@@ -363,6 +363,24 @@ GtkWidget *clawt_gtk_build_avatar(ClawtClient  *client,
                                   gint          size);
 
 /**
+ * clawt_gtk_build_avatar_from:
+ * @texture: (nullable): the agent's picture, or %NULL for its face or
+ *   initials
+ *
+ * The same, for a caller that has asked for the picture already with
+ * clawt_gtk_avatar_texture() -- the transcript does, because asking waits
+ * and it has to look at what is on screen again afterwards.  This one
+ * never waits.
+ *
+ * Returns: (transfer floating): the avatar
+ */
+GtkWidget *clawt_gtk_build_avatar_from(GdkTexture   *texture,
+                                       const gchar  *name,
+                                       const gchar  *agent_id,
+                                       const gchar  *color,
+                                       gint          size);
+
+/**
  * clawt_gtk_combo_row_new:
  *
  * An #AdwComboRow whose popover shows every choice whole.

@@ -967,6 +967,7 @@ struct _ClawtWindow {
      * activity line says for it ("" for a frame that names no room).
      */
     GHashTable        *typing_rooms;
+    guint              typing_edges;    /* frames heard, for a listing */
 
     /* Which fill owns each menu; see clawt_gtk_fill_session_menu(). */
     guint              session_menu_generation;
@@ -1135,6 +1136,7 @@ struct _ClawtWindow {
     GtkWidget         *flow_subtitle;
     GtkWidget         *flow_include_user;
     gchar             *flow_room;
+    guint              flow_generation;   /* moves with flow_room */
     ClawtGtkFollow     flow_follow;
 
     /*
@@ -1229,6 +1231,7 @@ typedef struct {
      * views that leave it out are zero-filled to NULL.
      */
     const gchar  *fold_viewer;
+    const guint  *generation;   /* moves when the view is taken over */
 } TranscriptView;
 
 /*
@@ -1415,7 +1418,7 @@ void
 clawt_gtk_append_message(ClawtWindow *self, const gchar *sender, const gchar *body,
                          gboolean from_user, gint64 ts);
 
-void
+gboolean
 clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                             const gchar *sender, const gchar *body, gboolean from_user,
                             gint64 ts, const gchar *task, gint64 depth,
@@ -1423,7 +1426,7 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                             gint64 consult, gboolean interrupted,
                             const gchar *steered);
 
-void
+gboolean
 clawt_gtk_append_message_marked(ClawtWindow *self, const gchar *sender,
                                 const gchar *body, gboolean from_user,
                                 gint64 ts, gboolean acknowledged,

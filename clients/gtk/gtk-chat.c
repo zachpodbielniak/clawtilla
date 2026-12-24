@@ -3308,7 +3308,15 @@ fold_box_new(ClawtWindow *self, GtkWidget *text, const gchar *sender,
     return box;
 }
 
-void
+/*
+ * Drawing a message waits: for the sender's picture the first time, and
+ * for each file it carries.  So what is borrowed from the window is
+ * copied before that, and a conversation opened in the meantime is not
+ * handed this one's message.
+ *
+ * Returns: %FALSE if the view was taken over while it was being drawn
+ */
+gboolean
 clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                             const gchar *sender, const gchar *body, gboolean from_user,
                             gint64 ts, const gchar *task, gint64 depth,
@@ -3343,7 +3351,34 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
         { "Fork from here\xe2\x80\xa6", "fork" }
     };
     g_autofree gchar *fork_room = NULL;
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    g_autofree gchar *view_agent = g_strdup(view->agent_id);
+    g_autofree gchar *view_color = g_strdup(view->color);
+    g_autofree gchar *fold_viewer = g_strdup(view->fold_viewer);
+    g_autofree gchar *message_id = NULL;
+    g_autoptr(JsonNode) reactions = NULL;
+    /* the sender's own face, not that of the agent whose view this is */
+    gboolean own = view_agent != NULL && g_strcmp0(sender, view_agent) == 0;
+    gboolean face_picture = own ? view->has_avatar
+        : g_strcmp0(clawt_gtk_agent_row_data(self, sender,
+                                             "agent-has-avatar"), "1") == 0;
+    g_autoptr(GdkTexture) picture = NULL;
+    guint generation = *view->generation;
+
+    if (view->into == self->transcript) {
+        message_id = g_strdup(self->appending_message_id);
+        if (self->appending_reactions != NULL)
+            reactions = json_node_ref(self->appending_reactions);
+    }
+
+    /* asked for before the view's place in the run is touched */
+    if (!from_user && face_picture) {
+        picture = clawt_gtk_avatar_texture(self->client, sender);
+        if (generation != *view->generation)
+            return FALSE;
+    }
+
+    g_autoptr(GtkWidget) row =
+        g_object_ref_sink(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
     GtkWidget *text = gtk_label_new(NULL);
     gtk_widget_add_css_class(row, "clawt-chat-run");
     g_autoptr(GDateTime) when = (ts > 0)
@@ -3490,18 +3525,10 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
              * sender here and from the display name there, so one
              * agent was two colours on one screen.
              */
-            gboolean own = (view->agent_id != NULL &&
-                            g_strcmp0(sender, view->agent_id) == 0);
-            const gchar *face_color = own ? view->color
+            const gchar *face_color = own ? view_color
                 : clawt_gtk_agent_row_data(self, sender, "agent-color");
-            gboolean face_picture = own ? view->has_avatar
-                : g_strcmp0(clawt_gtk_agent_row_data(self, sender,
-                                                     "agent-has-avatar"),
-                            "1") == 0;
-            const gchar *face_id = own ? view->agent_id : sender;
-            GtkWidget *avatar = clawt_gtk_build_avatar(
-                self->client, sender, face_id, face_picture, face_color,
-                CHAT_AVATAR);
+            GtkWidget *avatar = clawt_gtk_build_avatar_from(
+                picture, sender, sender, face_color, CHAT_AVATAR);
 
             gtk_widget_add_css_class(header, "clawt-run-header");
 
@@ -3535,7 +3562,7 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
              * this is the same "open it full size" the attachment
              * thumbnails already offer as buttons.
              */
-            if (face_picture && face_id != NULL) {
+            if (face_picture) {
                 GtkWidget *open = gtk_button_new();
 
                 gtk_button_set_child(GTK_BUTTON(open), avatar);
@@ -3544,7 +3571,7 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                 gtk_widget_set_valign(open, GTK_ALIGN_CENTER);
                 gtk_widget_set_tooltip_text(open, "See this picture larger");
                 g_object_set_data_full(G_OBJECT(open), "agent-id",
-                                       g_strdup(face_id), g_free);
+                                       g_strdup(sender), g_free);
                 g_object_set_data_full(G_OBJECT(open), "agent-name",
                                        g_strdup(sender), g_free);
                 g_signal_connect(open, "clicked",
@@ -3653,9 +3680,9 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
          * delivery already draws as sections and is left alone.
          */
         if (n_sections == 0 &&
-            clawt_chat_should_fold(sender, view->fold_viewer, body)) {
+            clawt_chat_should_fold(sender, fold_viewer, body)) {
             GtkWidget *folded = fold_box_new(self, text, sender,
-                                             view->fold_viewer, body);
+                                             fold_viewer, body);
 
             gtk_box_append(GTK_BOX(line), folded);
             gtk_widget_set_hexpand(folded, TRUE);
@@ -3723,15 +3750,12 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
      * the row remembers which message it is so "Add reaction" and a chip
      * click know what to react to.
      */
-    if (view->into == self->transcript && self->appending_message_id != NULL &&
-        self->selected_room != NULL) {
+    if (message_id != NULL && self->selected_room != NULL) {
         GtkWidget *bar = reactions_bar_new(self, self->selected_room,
-                                           self->appending_message_id,
-                                           self->appending_reactions,
-                                           from_user);
+                                           message_id, reactions, from_user);
 
         g_object_set_data_full(G_OBJECT(row), "react-message",
-                               g_strdup(self->appending_message_id), g_free);
+                               g_strdup(message_id), g_free);
         g_object_set_data_full(G_OBJECT(row), "react-room",
                                g_strdup(self->selected_room), g_free);
         if (bar != NULL)
@@ -3739,6 +3763,8 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
     }
 
     append_attachment_previews(self, row, body, from_user);
+    if (generation != *view->generation)
+        return FALSE;
 
     /*
      * The body travels with the row, so the menu can copy what was
@@ -3750,12 +3776,12 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
      * A message of the chat transcript, with an id, in a conversation
      * with one agent can be forked: its row keeps the id and the room.
      */
-    if (view->into == self->transcript && self->appending_message_id != NULL)
+    if (message_id != NULL)
         fork_room = clawt_gtk_fork_room(self);
 
     if (fork_room != NULL) {
         g_object_set_data_full(G_OBJECT(row), "message-id",
-                               g_strdup(self->appending_message_id), g_free);
+                               g_strdup(message_id), g_free);
         g_object_set_data_full(G_OBJECT(row), "room",
                                g_steal_pointer(&fork_room), g_free);
         add_context_menu(self, row, message_menu_fork,
@@ -3807,6 +3833,8 @@ clawt_gtk_append_message_to(ClawtWindow *self, const TranscriptView *view,
                         : (new_day ? 6 : chat_run_spacing(self)));
 
     gtk_box_append(view->into, row);
+
+    return TRUE;
 }
 
 /*
@@ -3822,7 +3850,8 @@ clawt_gtk_append_message(ClawtWindow *self, const gchar *sender, const gchar *bo
                             self->selected_color,
                             /* a group room has no agent and folds nothing */
                             self->selected_room_entry == NULL
-                                ? self->selected_agent : NULL };
+                                ? self->selected_agent : NULL,
+                            &self->history_generation };
 
     clawt_gtk_append_message_to(self, &view, sender, body, from_user, ts, NULL, 0,
                                 FALSE, 0, 0, FALSE, NULL);
@@ -3834,7 +3863,7 @@ clawt_gtk_append_message(ClawtWindow *self, const gchar *sender, const gchar *bo
  * live event path come through here, so a mark seen on reopening a
  * conversation is the mark seen when it arrived.
  */
-void
+gboolean
 clawt_gtk_append_message_marked(ClawtWindow *self, const gchar *sender,
                                 const gchar *body, gboolean from_user,
                                 gint64 ts, gboolean acknowledged,
@@ -3847,11 +3876,12 @@ clawt_gtk_append_message_marked(ClawtWindow *self, const gchar *sender,
                             self->selected_color,
                             /* a group room has no agent and folds nothing */
                             self->selected_room_entry == NULL
-                                ? self->selected_agent : NULL };
+                                ? self->selected_agent : NULL,
+                            &self->history_generation };
 
-    clawt_gtk_append_message_to(self, &view, sender, body, from_user, ts, NULL, 0,
-                                acknowledged, merged, consult, interrupted,
-                                steered);
+    return clawt_gtk_append_message_to(self, &view, sender, body, from_user, ts,
+                                       NULL, 0, acknowledged, merged, consult,
+                                       interrupted, steered);
 }
 
 /*
@@ -6182,6 +6212,7 @@ clawt_gtk_load_history(ClawtWindow *self)
             const gchar *id = clawt_json_string(message, "id", NULL);
             gint64 ts = clawt_json_int(message, "ts", 0);
             guint run = s_at;
+            gboolean in_place;
 
             while (d_at < asked->len &&
                    clawt_decision_precedes(g_ptr_array_index(asked, d_at),
@@ -6232,7 +6263,7 @@ clawt_gtk_load_history(ClawtWindow *self)
             self->appending_message_id = id;
             self->appending_reactions = json_object_get_member(message,
                                                                "reactions");
-            clawt_gtk_append_message_marked(self, sender,
+            in_place = clawt_gtk_append_message_marked(self, sender,
                                      clawt_json_string(message, "body", ""),
                                      g_strcmp0(sender, "user") == 0, ts,
                                      clawt_json_int(message, "acknowledged", 0) != 0,
@@ -6242,6 +6273,9 @@ clawt_gtk_load_history(ClawtWindow *self)
                                      clawt_json_string(message, "steered", NULL));
             self->appending_message_id = NULL;
             self->appending_reactions = NULL;
+            /* a newer load, or another daemon, has the transcript now */
+            if (!in_place)
+                return;
             clawt_gtk_mark_crosstalk(self,
                                      clawt_json_string(message, "crosstalk_room", NULL),
                                      clawt_json_string(message, "answer_from", NULL));

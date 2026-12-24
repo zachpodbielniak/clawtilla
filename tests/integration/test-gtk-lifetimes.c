@@ -1577,6 +1577,143 @@ test_a_save_stays_with_its_daemon(void)
 	fake_stop(other);
 }
 
+static void
+drop_client(Fixture *f)
+{
+	/* the answer is in, and nobody has looked at it yet */
+	settle(50);
+	clawt_client_disconnect(f->client);
+	g_clear_object(&f->client);
+	settle(50);
+}
+
+/* The last holder of a connection lets go while a picture is asked for. */
+static void
+test_a_face_whose_daemon_is_left(void)
+{
+	Fixture f;
+	g_autoptr(ClawtConnection) first = NULL;
+	g_autoptr(GdkTexture) face = NULL;
+	guint timer;
+
+	memset(&f, 0, sizeof(f));
+	f.fake = fake_start(ELSEWHERE, "agent.avatar");
+	first = clawt_connection_new_local("first", f.fake->path);
+	f.client = clawt_connection_create_client(first);
+	g_assert_true(clawt_client_connect(f.client, NULL));
+	f.step = drop_client;
+	f.answer = A_FACE;
+	timer = g_timeout_add(5, on_held, &f);
+	face = clawt_gtk_avatar_texture(f.client, "chief");
+	g_assert_nonnull(face);
+	g_assert_null(f.client);
+	g_source_remove(timer);
+	settle(20);
+	fake_stop(f.fake);
+}
+
+/*
+ * A message is drawn once its sender's picture is here.  Another
+ * conversation, or another daemon, opened by then does not get it.
+ */
+static void
+test_a_message_stays_in_its_conversation(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ELSEWHERE, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	g_autoptr(GString) text = g_string_new(NULL);
+
+	fixture_start(&f, "agent.avatar");
+	clawt_gtk_select_agent(f.window, "scout");
+	settle(50);
+	clawt_gtk_avatar_invalidate(f.client, "scout");
+	f.steps = 0;
+	f.step = choose_rover;
+	arrive(&f, message_event("m1", "for the first one"));
+	g_assert_cmpuint(f.steps, >, 0);
+	g_assert_cmpstr(f.window->selected_agent, ==, "rover");
+	gather_text(GTK_WIDGET(f.window->transcript), text);
+	g_assert_null(strstr(text->str, "for the first one"));
+
+	clawt_gtk_select_agent(f.window, "scout");
+	settle(50);
+	clawt_gtk_avatar_invalidate(f.client, "scout");
+	f.steps = 0;
+	elsewhere = second;
+	f.step = go_elsewhere;
+	arrive(&f, message_event("m2", "for the first daemon"));
+	g_assert_cmpuint(f.steps, >, 0);
+	g_string_truncate(text, 0);
+	gather_text(GTK_WIDGET(f.window->transcript), text);
+	g_assert_null(strstr(text->str, "for the first daemon"));
+	fixture_stop(&f);
+	fake_stop(other);
+}
+
+typedef struct {
+	ClawtWindow *window;
+	AdwDialog   *dialog;
+	gchar       *name;
+} Closer;
+
+static void
+closer_free(gpointer data)
+{
+	Closer *closer = data;
+
+	g_free(closer->name);
+	g_free(closer);
+}
+
+/* as adding a connector does: closes, then asks, then uses its own */
+static void
+on_close_and_ask(GtkButton *button, gpointer data)
+{
+	Closer *closer = data;
+	g_autoptr(JsonNode) reply = NULL;
+
+	(void)button;
+	clawt_gtk_close_dialog(closer->dialog);
+	reply = clawt_window_request(closer->window, "connector.discover", NULL);
+	g_assert_cmpstr(closer->name, ==, "tickets");
+}
+
+static void
+wait_out_the_animation(Fixture *f)
+{
+	(void)f;
+	settle(800);
+}
+
+static void
+test_a_dialog_that_closes_and_then_asks(void)
+{
+	Fixture f;
+	AdwDialog *dialog = adw_dialog_new();
+	GtkWidget *button = gtk_button_new_with_label("Add");
+	Closer *closer = g_new0(Closer, 1);
+	gpointer alive = dialog;
+
+	fixture_start(&f, "connector.discover");
+	g_object_add_weak_pointer(G_OBJECT(dialog), &alive);
+	closer->window = f.window;
+	closer->dialog = dialog;
+	closer->name = g_strdup("tickets");
+	g_object_set_data_full(G_OBJECT(dialog), "closer", closer, closer_free);
+	g_signal_connect(button, "clicked", G_CALLBACK(on_close_and_ask), closer);
+	adw_dialog_set_child(dialog, button);
+	clawt_gtk_present_dialog(dialog, GTK_WIDGET(f.window));
+	settle(500);
+	f.step = wait_out_the_animation;
+	g_signal_emit_by_name(button, "clicked");
+	g_assert_cmpuint(f.steps, ==, 1);
+	settle(300);
+	g_assert_null(alive);
+	fixture_stop(&f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1668,6 +1805,12 @@ main(int argc, char **argv)
 	                test_messages_arriving_during_a_load);
 	g_test_add_func("/gtk/lifetimes/a-save-stays-with-its-daemon",
 	                test_a_save_stays_with_its_daemon);
+	g_test_add_func("/gtk/lifetimes/a-face-whose-daemon-is-left",
+	                test_a_face_whose_daemon_is_left);
+	g_test_add_func("/gtk/lifetimes/a-message-stays-in-its-conversation",
+	                test_a_message_stays_in_its_conversation);
+	g_test_add_func("/gtk/lifetimes/a-dialog-that-closes-and-then-asks",
+	                test_a_dialog_that_closes_and_then_asks);
 	status = g_test_run();
 	clawt_test_remove_tree(home);
 

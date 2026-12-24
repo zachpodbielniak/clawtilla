@@ -172,21 +172,24 @@ on_activate(AdwApplication *app, gpointer user_data)
         g_object_get_data(G_OBJECT(app), "connection"));
     g_autoptr(ClawtClient) client = NULL;
     ClawtWindow *window;
+    gboolean first;
 
     /*
      * A connection for each window.  They used to share the startup one,
      * and choosing another daemon in one window closed it under the
      * others, which went on looking connected and sent nothing.
      */
-    client = started ? open_client(connection)
-                     : g_object_ref(CLAWT_CLIENT(user_data));
+    /* noted before anything waits: a second activation may come in then */
+    first = !started;
+    started = TRUE;
+    client = first ? g_object_ref(CLAWT_CLIENT(user_data))
+                   : open_client(connection);
 
     window = clawt_window_new(app, client, connection);
-    if (!started)
+    if (first)
         clawt_window_set_remembered(
             window, GPOINTER_TO_INT(g_object_get_data(
                         G_OBJECT(app), "connection-remembered")));
-    started = TRUE;
     gtk_window_present(GTK_WINDOW(window));
 
     /*

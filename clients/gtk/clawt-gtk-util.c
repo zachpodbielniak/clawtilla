@@ -279,6 +279,7 @@ fetch_avatar_texture(ClawtClient *client, const gchar *agent_id,
 GdkTexture *
 clawt_gtk_avatar_texture(ClawtClient *client, const gchar *agent_id)
 {
+    g_autoptr(ClawtClient) held = NULL;
     AvatarCache *cache;
     GdkTexture *cached;
     GdkTexture *texture;
@@ -287,6 +288,11 @@ clawt_gtk_avatar_texture(ClawtClient *client, const gchar *agent_id)
     g_return_val_if_fail(client != NULL, NULL);
     g_return_val_if_fail(agent_id != NULL, NULL);
 
+    /*
+     * The tables are the client's, and asking waits: a window that
+     * changes daemon meanwhile lets go of the last reference to it.
+     */
+    held = g_object_ref(client);
     cache = avatar_cache(client);
     cached = g_hash_table_lookup(cache->textures, agent_id);
 
@@ -647,23 +653,39 @@ clawt_gtk_build_avatar(
     const gchar  *color,
     gint          size
 ){
+    g_autoptr(GdkTexture) texture = NULL;
+    g_autofree gchar *own_name = g_strdup(name);
+    g_autofree gchar *own_id = g_strdup(agent_id);
+    g_autofree gchar *own_color = g_strdup(color);
+
+    /* copied: asking waits, and the row these came from may go meanwhile */
+    if (has_avatar && own_id != NULL)
+        texture = clawt_gtk_avatar_texture(client, own_id);
+
+    return clawt_gtk_build_avatar_from(texture, own_name, own_id, own_color,
+                                       size);
+}
+
+GtkWidget *
+clawt_gtk_build_avatar_from(
+    GdkTexture   *texture,
+    const gchar  *name,
+    const gchar  *agent_id,
+    const gchar  *color,
+    gint          size
+){
     GtkWidget *avatar;
     const gchar *ink;
     gint face;
 
     /* ── A picture always wins ── */
-    if (has_avatar && agent_id != NULL) {
-        g_autoptr(GdkTexture) texture =
-            clawt_gtk_avatar_texture(client, agent_id);
-
-        if (texture != NULL) {
-            avatar = adw_avatar_new(size, name, TRUE);
-            gtk_widget_add_css_class(avatar, "clawt-avatar");
-            adw_avatar_set_custom_image(ADW_AVATAR(avatar),
-                                        GDK_PAINTABLE(texture));
-            remember_zoom_base(avatar, size);
-            return avatar;
-        }
+    if (texture != NULL) {
+        avatar = adw_avatar_new(size, name, TRUE);
+        gtk_widget_add_css_class(avatar, "clawt-avatar");
+        adw_avatar_set_custom_image(ADW_AVATAR(avatar),
+                                    GDK_PAINTABLE(texture));
+        remember_zoom_base(avatar, size);
+        return avatar;
     }
 
     /*

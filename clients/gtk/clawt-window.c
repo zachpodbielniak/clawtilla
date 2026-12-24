@@ -3049,6 +3049,9 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
     if (g_strcmp0(kind, "message") == 0) {
         const gchar *from = clawt_event_get_detail(event, "from");
         const gchar *body = clawt_event_get_detail(event, "body");
+        g_autoptr(ClawtClient) client = self->client != NULL
+            ? g_object_ref(self->client) : NULL;
+        gboolean in_place;
 
         /*
          * Matched on the room, and only on the room.
@@ -3092,7 +3095,7 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
              */
             /* The id rides along so the row can be forked (#152). */
             self->appending_message_id = clawt_event_get_detail(event, "id");
-            clawt_gtk_append_message_marked(self, from != NULL ? from : "?",
+            in_place = clawt_gtk_append_message_marked(self, from != NULL ? from : "?",
                                      body != NULL ? body : "",
                                      g_strcmp0(from, "user") == 0,
                                      clawt_event_get_timestamp(event) /
@@ -3103,6 +3106,18 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
                                      clawt_event_get_detail_int(event, "interrupted") != 0,
                                      NULL);
             self->appending_message_id = NULL;
+
+            /* the window went to another daemon: nothing here is its */
+            if (self->client != client)
+                return;
+
+            /*
+             * Another conversation was opened while this was drawn, so
+             * it was not: what is below is about the one on screen.
+             */
+            if (!in_place)
+                goto counted;
+
             clawt_gtk_mark_crosstalk(self,
                                      clawt_event_get_detail(event, "crosstalk_room"),
                                      clawt_event_get_detail(event, "answer_from"));
@@ -3119,7 +3134,8 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
              * enough that relying on the indicator alone leaves a
              * spinner running under an answer that has already arrived.
              */
-            if (clawt_chat_reply_ends_wait(from, self->selected_agent)) {
+            if (self->selected_room != NULL &&
+                clawt_chat_reply_ends_wait(from, self->selected_agent)) {
                 g_hash_table_remove(self->typing_rooms, self->selected_room);
                 clawt_gtk_set_activity(self, NULL);
             }
@@ -3164,6 +3180,7 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
             clawt_gtk_load_history(self);
         }
 
+    counted:
         /*
          * Anything that was not for the room on screen counts.  Done
          * before the refresh below, because that is what draws the pill.
@@ -5926,6 +5943,7 @@ forget_daemon_state(ClawtWindow *self)
     g_clear_pointer(&self->selected_conversation, g_free);
     clawt_gtk_clear_session(self);
     g_clear_pointer(&self->flow_room, g_free);
+    self->flow_generation++;
 
     leave_conversation(self);
     clawt_gtk_browser_forget(self);
@@ -8966,26 +8984,35 @@ hold_closing(gpointer object)
 }
 
 /*
- * A dialog closed while a handler of its own is waiting.
+ * A dialog closed while a handler of its own is waiting, or about to.
  *
  * The same thing as the window's, one level down: Escape in the middle
  * of a slow Save took the dialog's struct and every row in it from under
  * the function that asked, which then read them.  Here rather than a
  * reference in each of those functions, because there are dozens and the
  * next one would not have it.
+ *
+ * Held whether or not anything is waiting now: a button that closes its
+ * dialog and only then asks -- Add on a connector, which goes on to ask
+ * how to sign in -- starts its wait with the dialog already on its way out.
  */
 static void
 on_dialog_closed(AdwDialog *dialog, gpointer user_data)
 {
     (void)user_data;
 
-    if (clawt_gtk_is_waiting())
-        hold_closing(dialog);
+    hold_closing(dialog);
+
+    /* or the end of the wait asks */
+    if (!clawt_gtk_is_waiting())
+        clawt_window_close_waiting();
 }
 
 void
 clawt_gtk_present_dialog(AdwDialog *dialog, GtkWidget *parent)
 {
+    /* once, however often a kept dialog is raised */
+    g_signal_handlers_disconnect_by_func(dialog, on_dialog_closed, NULL);
     g_signal_connect(dialog, "closed", G_CALLBACK(on_dialog_closed), NULL);
     adw_dialog_present(dialog, parent);
 }
