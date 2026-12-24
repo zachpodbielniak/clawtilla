@@ -332,4 +332,20 @@ do
 		fail "${pkg} can be installed but docs/getting-started.org does not name it"
 done < "${fixture}/packages"
 
+# ── and every documented runtime package is installable ───────────────
+#
+# gstreamer1-plugins-good was named in prose and in no row, so an install
+# that says it brings everything left it out (VENTURE #1002).
+sed -n '/^\*\*\* Runtime packages/,/^~make install-deps~/p' "${doc}" |
+	grep '^| ~' | cut -d'|' -f2-4 | grep -oE '~[^~]+~' | tr -d '~' |
+	sort -u > "${fixture}/runtime"
+grep -qx podman "${fixture}/runtime" || fail 'no runtime packages found in the doc'
+grep -qx gstreamer1-plugins-good "${fixture}/runtime" ||
+	fail 'the doc does not list gstreamer1-plugins-good as a runtime package'
+while IFS= read -r pkg
+do
+	grep -qxF "${pkg}" "${fixture}/packages" ||
+		fail "docs/getting-started.org lists ${pkg}, which is never installed"
+done < "${fixture}/runtime"
+
 echo 'test-install-deps: OK'

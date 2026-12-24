@@ -141,6 +141,7 @@ Only for the features that use them:
 | ~xorriso~ | ~xorriso~ | ~libisoburn~ | the cloud-init seed that gives a VM a login |
 | ~xorg-x11-server-Xvfb~ | ~xvfb~ | ~xorg-server-xvfb~ | browser sessions (~GSURF=1~) |
 | ~apprise~ | ~apprise~ | ~apprise~ | the ~apprise~ notifier (Fedora's ~python3-apprise~ is the library; ~apprise~ is the CLI) |
+| ~gstreamer1-plugins-good~ | ~gstreamer1.0-plugins-good~ | ~gst-plugins-good~ | Point and Chat's crop and thumbnail (~pngenc~, ~pngdec~) |
 
 ~make install-deps~ installs the qemu that matches ~uname -m~.
 
@@ -433,6 +434,8 @@ systemctl --user enable --now clawtilla
 #+end_src
 
 The unit is =Type=notify= with a watchdog. The daemon sends =READY=1= once it serves: its configuration is loaded, its fleet's mailboxes and memory stores, its task store and its revision history are read and its control socket is listening. The autostart agents come up after that, one by one, each reporting its own state (=clawtilla agent list=); =systemctl --user start= does not wait for them (since 0.94.0, VENTURE #718 -- it used to, which kept the unit =activating=, with no watchdog, for as long as a large fleet took to start). Before =READY=1= the daemon asks systemd for five more minutes at each step of its start and as each agent's files are read (=TimeoutStartSec=300= is the base), and it reads those files (and ~tasks.db~ and ~revisions.db~, VENTURE #726) side by side on worker threads, so a slow disk makes a start slower rather than one systemd kills.
+
+The unit runs the configuration named with ~-c~ (~clawtilla -c /srv/fleet/clawtilla.yaml --generate-systemd-service~), or ~%h/.clawtilla/config.yaml~ when none is named; its watchdog and stop times are read from the same file.
 
 After that its main loop sends =WATCHDOG=1= at half of =WatchdogSec=. A daemon whose loop has stalled, or whose process is stopped, goes quiet; systemd kills it and =Restart=on-failure= starts it again. =STOPPING=1= is sent on a clean shutdown. Run any other way (a terminal, =clawtilla daemon=) there is no =$NOTIFY_SOCKET= and none of this happens.
 

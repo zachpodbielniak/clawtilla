@@ -42,6 +42,24 @@ G_BEGIN_DECLS
 gchar *clawt_expand_path(const gchar *path);
 
 /**
+ * clawt_boolean_from_text:
+ * @text: (nullable): what somebody typed
+ * @out: (out) (optional): the value, when it is one
+ *
+ * Reads a yes or a no: true, yes, on or 1; false, no, off or 0; in any
+ * case.  The words clawtilla.yaml takes, so a value means the same on a
+ * command line as in the file.
+ *
+ * A word that is neither is not a no.  Read as one it saved a routine
+ * switched off when somebody had typed `enabled=on` (VENTURE #1002).
+ * Since: 0.102.0
+ *
+ * Returns: %FALSE, with @out untouched, when @text is not one of them
+ */
+gboolean clawt_boolean_from_text(const gchar *text,
+                                 gboolean    *out);
+
+/**
  * clawt_ensure_dir:
  * @path: directory to create
  * @mode: permissions for any directory created

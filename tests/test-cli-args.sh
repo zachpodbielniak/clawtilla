@@ -119,6 +119,14 @@ check_usage 1 "clawtilla unmute <agent>" "unmute"
 check_usage 0 "notices dismiss <ID>" "notices --help"
 check_usage 1 "notices dismiss <ID>" "notices dismiss"
 
+# VENTURE #1002: a word `notices` does not read is refused.  `notices
+# clear scout` cleared every agent's.
+check_usage 1 "'scout' is not something" "notices clear scout"
+check_usage 1 "'scout' is not something" "notices list scout"
+check_usage 1 "notices read <ID|--all>" "notices read --all --agent scout"
+check_usage 1 "notices read <ID|--all>" "notices read 4 --all"
+check_usage 1 "'5' is not something" "notices dismiss 4 5"
+
 # `agent face` (0.53.0): the shape list and a shape's SVG need no daemon,
 # so they are answered against a socket that does not exist; a colour
 # that is not hex is refused rather than written into the markup.
@@ -169,6 +177,79 @@ check_raw 1 "give it with -c" "-s /nonexistent/d.sock config edit"
 
 # Item 2: cp's local side is the daemon's machine; refused when remote.
 check_raw 1 "is not on this machine" "-H 192.0.2.1 cp notes.org scout:/mnt/clawtilla/exchange/scout/"
+
+# VENTURE #1002: what reads this machine's files does not answer for a
+# daemon on another one, nor for a connection nobody saved.
+#
+# With a HOME and a runtime directory that are not there: a build without
+# the refusal would read the operator's fleet, and sentinel writes to it.
+export HOME=/nonexistent XDG_RUNTIME_DIR=/nonexistent
+for local_only in "cost --chart" "cost --task t1" "cost --by agent,tag" \
+    "why --cost ${BASH_SOURCE[0]}:1" "sentinel" "backup list"
+do
+    check_raw 1 "this machine's own files" "-H 192.0.2.1 ${local_only}"
+    check_raw 1 "no saved connection called 'nope'" "-p nope ${local_only}"
+done
+check_raw 1 "run it there" "-H 192.0.2.1 account login work"
+check_raw 1 "run it there" "-H 192.0.2.1 skill edit review"
+
+# A port is whole and in range; 70000 was cast to 4464 and dialled.
+for port in 70000 0 -1 65536
+do
+    check_raw 1 "--port is a whole number from 1 to 65535" \
+        "-H 192.0.2.1 --port ${port} status"
+done
+
+for client in "clawtilla-web --daemon-port" "clawtilla-gtk --port"
+do
+    program="${cli%/*}/${client% *}"
+    # The GTK client is not built without libadwaita.
+    [[ -x "${program}" ]] || continue
+    output="$(timeout 20 "${program}" --host 192.0.2.1 "${client#* }" 70000 2>&1)"
+    if [[ $? -ne 1 || "${output}" != *"must be between 1 and 65535"* ]]
+    then
+        echo "test-cli-args: ${client} 70000 should be refused: ${output}"
+        failures=$((failures + 1))
+    fi
+done
+
+# A number that is not one was 0, and sentinel wrote a report by it.
+check_raw 1 "--days is a whole number" "sentinel --days l0 --output -"
+check_raw 1 "--daily-spend is a whole number" "sentinel --daily-spend 5usd --output -"
+check_raw 1 "--size is a whole number" "agent face --svg cloud --size big"
+
+# The unit runs the file its times were read from, by its whole path and
+# spelled for systemd, where %, $, a quote and a backslash mean something.
+fixture="$(mktemp -d "${TMPDIR:-/tmp}/clawt-cli-args-XXXXXX")"
+trap 'rm -rf -- "${fixture}"' EXIT
+cli_path="$(realpath "${cli}")"
+mkdir "${fixture}/a b%\$c\"d"
+unit_config="${fixture}/a b%\$c\"d/fleet.yaml"
+printf 'daemon:\n  watchdog_seconds: 77\n' > "${unit_config}"
+check_unit () {
+    if [[ $# -ne 2 ]]
+    then
+        echo "\`check_unit()\` requires 2 positional arguments"
+        echo 'check_unit <expected --config word> <unit text>'
+        exit 1
+    fi
+
+    if [[ "${2}" != *"clawtillad --foreground --config ${1}"$'\n'* ]]
+    then
+        echo "test-cli-args: the unit should run --config ${1}: ${2}"
+        failures=$((failures + 1))
+    fi
+}
+
+# shellcheck disable=SC2016 # the dollar is part of the name
+unit="$(cd "${fixture}" && "${cli_path}" -c './a b%$c"d/fleet.yaml' --generate-systemd-service)"
+check_unit "\"$(realpath "${fixture}")/a b%%\$\$c\\\"d/fleet.yaml\"" "${unit}"
+if [[ "${unit}" != *$'\nWatchdogSec=77\n'* ]]
+then
+    echo "test-cli-args: the unit's times are not from the file named: ${unit}"
+    failures=$((failures + 1))
+fi
+check_unit '%h/.clawtilla/config.yaml' "$("${cli}" --generate-systemd-service)"
 
 if [[ ${failures} -ne 0 ]]
 then

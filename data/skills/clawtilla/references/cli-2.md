@@ -8,7 +8,7 @@ tasks). Verified against clients/cli/main.c and clients/cli/backup.c.
 | Command | What it does |
 |---|---|
 | `clawtilla cost [--today \| --days N] [--agent ID] [--by-day]` | spend per agent and total, last turn, idle flag (`orchestration.idle_hours`); `--by-day` adds 14 days (or N) |
-| `clawtilla cost --by agent\|model\|origin\|day\|tag\|agent,tag [--csv] [--chart] [--task ID] [--today \| --days N] [--agent ID]` | group the ledger; UNPRICED turns are counted, not priced (unknown is not free). `--chart` is the tag bars and UpSet, then each bot. `--by agent,tag` is one row per bot (the turn once) and a row per tag. `--task` lists that task's priced turns and provenance paths. `--chart`, `--by agent,tag` and `--task` read the ledger files in this process |
+| `clawtilla cost --by agent\|model\|origin\|day\|tag\|agent,tag [--csv] [--chart] [--task ID] [--today \| --days N] [--agent ID]` | group the ledger; UNPRICED turns are counted, not priced (unknown is not free). `--chart` is the tag bars and UpSet, then each bot. `--by agent,tag` is one row per bot (the turn once) and a row per tag. `--task` lists that task's priced turns and provenance paths. `--chart`, `--by agent,tag` and `--task` read this machine's ledger files, so they (and `why --cost`, `sentinel`, `backup`) are refused with `-H` or a `-p` naming a daemon elsewhere |
 | `clawtilla limits [--cached] [--json]` | each provider login's plan windows, credits and resets; runs each CLI (up to 60 s) unless `--cached` |
 | `clawtilla sentinel [--events DIR] [--output FILE\|-] [--days N] [--min-failures N] [--queue-wait SECONDS] [--daily-spend MICROS]` | read-only scan of the event log; writes `<state_dir>/sentinel.yaml` (the Issues view) |
 | `clawtilla memory list <agent> [--category C]` / `search <agent> <query>` / `journal <agent>` | what an agent wrote down (read-only from the CLI) |
@@ -33,7 +33,7 @@ See [spending-and-usage.md](spending-and-usage.md).
 | `clawtilla browser [list]` | every browser session (`agents.browser.mode`) |
 | `clawtilla browser open AGENT URL` / `click AGENT X Y` / `screenshot AGENT FILE` / `stop AGENT` / `secrets AGENT` | drive one; `secrets` lists vault entries it may fill |
 | `clawtilla folders [list]` | host folders shared with the fleet |
-| `clawtilla folders add <path> [inside] [--ro] [--team T] [--agent A] [--relabel WHICH]` | share one (no flag = every agent with a computer; flags repeat) |
+| `clawtilla folders add <path> [inside] [--ro] [--team T] [--agent A] [--relabel WHICH]` | share one (no flag = every agent with a computer; flags repeat). A relative path is taken from your directory; with a daemon on another machine give the whole path there |
 | `clawtilla folders rm <inside>` | stop sharing. `folders add/rm` exit 1 and name the agent when the fleet re-render refused one |
 | `clawtilla image` | container images known (add to `defaults.container_images`) |
 | `clawtilla image vm list` / `catalog` / `get <url-or-id> [name]` / `rm <name> [--force]` / `cancel <name>` | VM disk images |
@@ -49,7 +49,7 @@ See [computers.md](computers.md).
 | `clawtilla config validate --file PATH [--strict]` | validate a local YAML without a daemon; `--strict` makes warnings errors |
 | `clawtilla config render <agent>` | the libreclaw config.yaml clawtilla writes for that agent |
 | `clawtilla config edit` | open the local config in `$EDITOR`, then reload; not reloaded when the editor exits non-zero; refused with `-H` or a remote `-p` (the file is this machine's) and with `-s` unless `-c` names the file |
-| `clawtilla config reload` | make the daemon re-read its config (as SIGHUP) |
+| `clawtilla config reload` | make the daemon re-read its config (as SIGHUP); exits 1 and names the agent when one's configuration was refused |
 | `clawtilla model` | providers, their models, and which run agents (takes no verb) |
 
 There is **no `clawtilla config set`**. Fleet-level keys change through `config edit`, or an
@@ -63,7 +63,7 @@ project fields through `team set` / `project set`. Every key:
 |---|---|
 | `clawtilla integration types` | kinds there are (matrix, mcp, notify, grokbot, ...) |
 | `clawtilla integration list [agent]` / `show <name>` | instances, and what an agent has |
-| `clawtilla integration add <name> <type> [key=value...]` | add one |
+| `clawtilla integration add <name> <type> [key=value...]` | add one. A secret is `key=file:PATH`, `env:NAME` or `command:"..."`, as many as it needs; a yes/no is true/yes/on/1 or false/no/off/0; anything else is refused |
 | `clawtilla integration set <name> [key=value...]` / `set <name> --agent <id> key=value...` | change it, fleet-wide or for one agent |
 | `clawtilla integration scope <name> all\|none\|<ids>` | who gets it |
 | `clawtilla integration rm <name>` / `health <agent> [name]` / `test <name>` | remove; reachability; send one notification |
@@ -73,7 +73,7 @@ project fields through `team set` / `project set`. Every key:
 | `clawtilla matrix bootstrap <agent> [--reset --yes] [--abandon-late]` | cross-signing; password echo-off/stdin; recovery key printed once; refused for 15 min after a timed-out one unless --abandon-late |
 | `clawtilla matrix status <agent>` | can it verify; open cards; recovery key path (never the key) |
 | `clawtilla connector catalog` / `list` / `registry-refresh` | known services; yours; import the MCP registry (`connectors.registry_enabled`) |
-| `clawtilla connector add <name> --provider <id> [--account L] [--client-id ID] [--instance URL] [--scopes "a b"] [--scope all\|selected\|none] [--agents a,b] [--command CMD] [--url URL] [--tools a,b] [--apply-writes off\|all]` | add one; `--url` alone means any remote MCP server |
+| `clawtilla connector add <name> --provider <id> [--account L] [--client-id ID] [--instance URL] [--scopes "a b"] [--scope all\|selected\|none] [--agents a,b] [--command CMD] [--url URL] [--tools a,b] [--apply-writes off\|all]` | add one; `--url` alone means any remote MCP server. Each option is an `integrations.*` key (`--args a,b` too); one it does not know, or without a value, is refused and nothing is added |
 | `clawtilla connector connect <name>` / `discover <name>` | authorize or sign in / ask a remote server how |
 | `clawtilla connector key <name>` | paste a token on stdin instead |
 | `clawtilla connector refresh <name>` / `revoke <name>` / `rm <name>` | renew; forget here and withdraw there; delete |

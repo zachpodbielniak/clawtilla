@@ -498,17 +498,10 @@ clawt_ipc_payload_boolean(JsonObject *payload, const gchar *key,
             return json_object_get_boolean_member(payload, key);
 
         if (type == G_TYPE_STRING) {
-            const gchar *text = json_node_get_string(node);
+            gboolean value = fallback;
 
-            if (g_ascii_strcasecmp(text, "true") == 0 ||
-                g_ascii_strcasecmp(text, "yes") == 0 ||
-                g_strcmp0(text, "1") == 0)
-                return TRUE;
-
-            if (g_ascii_strcasecmp(text, "false") == 0 ||
-                g_ascii_strcasecmp(text, "no") == 0 ||
-                g_strcmp0(text, "0") == 0)
-                return FALSE;
+            if (clawt_boolean_from_text(json_node_get_string(node), &value))
+                return value;
         }
     }
 

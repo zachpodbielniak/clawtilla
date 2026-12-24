@@ -63,6 +63,14 @@ removes what it recognises wherever it appears, so
 ~clawtilla send bot read --license and summarize~ used to print the
 licence, send nothing, and exit 0.
 
+An option a command does not take, an option with its value missing and a
+number that is not one are refused with exit 1, naming the word, and
+nothing is sent: ~clawtilla agent rm foo --prge~ removes nothing, and
+~clawtilla cost --days l0~ prints no total (since 0.102.0, VENTURE #1002).
+A command that takes only names refuses a word too many the same way. Free
+text -- a message, an answer, a comment, a description -- is sent as it is
+typed, dashes and all.
+
 *** Commands
 
 | Command | What it does |
@@ -92,7 +100,7 @@ licence, send nothing, and exit 0.
 | ~agent edit <id> [FILE...]~ | open them in ~$EDITOR~ |
 | ~agent discover~ | agents on disk that the config does not know about |
 | ~account list/add/rm/login~ | separate logins for an agent CLI; ~login~ runs the CLI's own login against the account's directory |
-| ~agent import <id> [--from DIR \vert{} --link DIR \vert{} --git URL] [--keep-git]~ | adopt one, keeping its state |
+| ~agent import <id> [--from DIR \vert{} --link DIR \vert{} --git URL] [--keep-git]~ | adopt one, keeping its state; it is not started, and an id with nothing on disk is refused |
 | ~agent rename <id> <new-id>~ | a new id for a stopped agent, keeping its files, rooms, tasks and every setting naming it |
 | ~agent forget <id>~ | move one aside; nothing is deleted |
 | ~agent git-init~ | make the state directory a git repository, with a ~.gitignore~ that keeps credentials out |
@@ -103,7 +111,7 @@ licence, send nothing, and exit 0.
 | ~room read <agent or room>~, ~room read --all~ | mark a conversation (or every one) read, in every client at once (0.52.0) |
 | ~notices [--agent A] [--all]~ | the notification list: unread chats, decisions waiting, Grok jobs needing attention, then the alerts (=*= unread, =x= dismissed with ~--all~) (0.52.0) |
 | ~notices read <id>~, ~notices read --all~ | mark one alert, or every one, read -- in every client |
-| ~notices dismiss <id>~, ~notices clear [--agent A]~ | hide one alert, or every one (an agent's) |
+| ~notices dismiss <id>~, ~notices clear [--agent A]~ | hide one alert, or every one (an agent's); a word that is not an option is refused, so ~notices clear scout~ clears nothing |
 | ~mute <agent> [--for 2h]~, ~unmute <agent>~ | silence an agent's notifications everywhere -- the bells, the totals, the push and desktop notifiers -- until unmuted, or for =90s=, =30m=, =2h=, =3d= (a bare number is minutes); =clawtilla mute= and =clawtilla unmute= (0.52.0) |
 | ~team list~ | teams, what each handles, who leads it, how many running |
 | ~team create <id> [DESCRIPTION]~ | |
@@ -114,7 +122,7 @@ licence, send nothing, and exit 0.
 | ~task board --agent A [--team T] [--window today\vert{}<N>h\vert{}<N>d] [--no-timeline] [--json]~ | the agent board: one section per column, cards with their worker chips, then the lanes (0.78.0; [[*The agent board: ~task board~][below]]) |
 | ~activity~ | every turn running across the fleet, with its age and last step |
 | ~decision list [--all]~ | choices agents are waiting on you for |
-| ~decision answer <id> <answer>~ | free text; it routes back to the agent |
+| ~decision answer <id> <answer>~ | free text, quoted or not; it routes back to the agent |
 | ~decision dismiss <id>~ | it carries on with its default |
 | ~decision delete <id>~ | gone from the inbox for good, answered or not; an open one is withdrawn first |
 | ~skill proposals~ | skills agents have proposed, each printed in full (the draft, or a change's diff) |
@@ -128,7 +136,7 @@ licence, send nothing, and exit 0.
 | ~computer shared~ | the machines agents share, their type and state, and who is on each |
 | ~cp <src> <dst>~ | either side may be ~<agent>:<path>~ |
 | ~config show/validate/render/edit~ | |
-| ~config reload~ | re-read the config file the daemon was started with |
+| ~config reload~ | re-read the config file the daemon was started with; exits 1, naming the agent, when one's configuration was refused |
 | ~folders list/add/rm~ | folders every agent with a computer gets |
 | ~memory list/search <agent>~ | what an agent has remembered; read-only |
 | ~sentinel [--output FILE] [--days N]~ | read the event log (read-only) for recurring trouble, as YAML; offline |

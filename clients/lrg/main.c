@@ -160,6 +160,12 @@ main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* 0 is not given; anything else out of range was cut to 16 bits. */
+    if (opt_port < 0 || opt_port > G_MAXUINT16) {
+        g_printerr("%s: --port must be between 1 and 65535\n", CLAWT_LRG_BIN_NAME);
+        return EXIT_FAILURE;
+    }
+
     if (opt_version) {
         g_print("%s %s (%s)\n", CLAWT_LRG_BIN_NAME, CLAWT_VERSION_STRING,
                 CLAWT_GIT_SHA);

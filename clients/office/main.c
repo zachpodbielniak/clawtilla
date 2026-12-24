@@ -1065,6 +1065,11 @@ main(int argc, char *argv[])
         g_print("%s", license_text);
         return EXIT_SUCCESS;
     }
+    /* 0 is not given; anything else out of range was cut to 16 bits. */
+    if (opt_port < 0 || opt_port > G_MAXUINT16) {
+        g_printerr("%s: --daemon-port must be between 1 and 65535\n", CLAWT_OFFICE_BIN_NAME);
+        return EXIT_FAILURE;
+    }
     if (opt_2d && opt_3d) {
         g_printerr("%s: --2d or --3d, not both\n", CLAWT_OFFICE_BIN_NAME);
         return EXIT_FAILURE;

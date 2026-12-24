@@ -11,7 +11,8 @@
  * agent, `send` called a message that went into the running turn
  * "queued", and `attachment get` wrote a file named by whoever sent it
  * over whatever had that name in the current directory -- `.bashrc`
- * included.  Each runs the real `clawtilla` against a fake daemon on a
+ * included.  Since then also what a verb sends, and that one it cannot
+ * carry out sends nothing (VENTURE #1001, #1002).  Each runs the real `clawtilla` against a fake daemon on a
  * unix socket that answers the hello and then the one request with a
  * canned payload, so no daemon, agent or network is needed.
  */
@@ -32,6 +33,13 @@ typedef struct {
     gchar    *payload;     /* JSON object the request is answered with */
     gchar    *asked;       /* the request's kind, once it arrived */
     gchar    *sent;        /* and its payload, as JSON */
+    GString  *log;         /* every request: "KIND PAYLOAD\n" */
+    gboolean  images;      /* the download script: see fake_image_event() */
+    gboolean  hang_up;     /* close after the download, or without
+                            * @images after the first request */
+    gboolean  ends_first;  /* with both: the download's end, then close */
+    ClawtEvent *ring;      /* what a subscription from cursor 0 replays */
+    ClawtEvent *live;      /* happens before the first request's answer */
     GSocket  *listener;
     GThread  *thread;
     GMutex    lock;
@@ -44,6 +52,28 @@ fake_send(GOutputStream *out, JsonNode *frame)
     g_autofree gchar *line = clawt_ipc_frame_to_line(frame);
 
     g_output_stream_write_all(out, line, strlen(line), NULL, NULL, NULL);
+}
+
+static void
+fake_send_event(GOutputStream *out, ClawtEvent *event, guint64 cursor)
+{
+    g_autoptr(JsonNode) frame = clawt_ipc_event_new(event);
+
+    json_object_set_int_member(json_node_get_object(frame), "cursor",
+                               (gint64)cursor);
+    fake_send(out, frame);
+}
+
+/* The end of a download called img: @failure, or ready at /new/img. */
+static void
+fake_image_event(GOutputStream *out, guint64 cursor, const gchar *failure)
+{
+    g_autoptr(ClawtEvent) event = clawt_event_new("image.finished", "img");
+
+    clawt_event_set_detail(event, "path", "/new/img");
+    if (failure != NULL)
+        clawt_event_set_detail(event, "error", failure);
+    fake_send_event(out, event, cursor);
 }
 
 /* Polls, so a CLI that never connects leaves a thread the test can join. */
@@ -93,12 +123,14 @@ fake_thread(gpointer data)
     out = g_io_stream_get_output_stream(G_IO_STREAM(connection));
 
     /* The hello, then the request; anything after gets an empty yes. */
-    for (n = 0; n < 4; n++) {
+    for (n = 0; n < 16; n++) {
         g_autofree gchar *line = g_data_input_stream_read_line(in, NULL, NULL,
                                                                NULL);
         g_autoptr(JsonNode) frame = NULL;
         g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *payload = NULL;
         const gchar *kind;
+        gboolean subscribing;
 
         if (line == NULL)
             break;
@@ -106,25 +138,63 @@ fake_thread(gpointer data)
         if (frame == NULL)
             break;
         kind = clawt_ipc_frame_get_kind(frame);
+        subscribing = g_strcmp0(kind, "control.subscribe") == 0;
+
+        if (n > 0 && !subscribing && fake->live != NULL) {
+            fake_send_event(out, fake->live, 9);
+            g_clear_pointer(&fake->live, clawt_event_free);
+        }
 
         if (n == 0) {
             reply = clawt_ipc_response_new(frame,
                                            clawt_ipc_payload_new(NULL, NULL));
         } else {
+            if (json_object_has_member(json_node_get_object(frame),
+                                       "payload"))
+                payload = json_to_string(json_object_get_member(
+                    json_node_get_object(frame), "payload"), FALSE);
+
             g_mutex_lock(&fake->lock);
             if (fake->asked == NULL) {
                 fake->asked = g_strdup(kind);
-                fake->sent = json_to_string(json_object_get_member(
-                    json_node_get_object(frame), "payload"), FALSE);
+                fake->sent = g_strdup(payload);
             }
+            g_string_append_printf(fake->log, "%s %s\n", kind,
+                                   payload != NULL ? payload : "");
             g_mutex_unlock(&fake->lock);
             reply = clawt_ipc_response_new(frame,
                                            json_from_string(fake->payload,
                                                             NULL));
         }
         fake_send(out, reply);
+
+        /*
+         * What the daemon's event ring does: a subscription from cursor 0
+         * is sent the end of an earlier download first.
+         */
+        if (subscribing &&
+            clawt_ipc_payload_int(clawt_ipc_frame_get_payload(frame),
+                                  "cursor", 0) == 0) {
+            if (fake->images)
+                fake_image_event(out, 1, "the old download failed");
+            if (fake->ring != NULL)
+                fake_send_event(out, fake->ring, 1);
+        }
+
+        if (fake->hang_up && n > 0 && !subscribing && !fake->images)
+            break;
+
+        if (g_strcmp0(kind, "image.vm_download") == 0) {
+            if (fake->hang_up && !fake->ends_first)
+                break;
+            if (fake->images)
+                fake_image_event(out, 2, NULL);
+            if (fake->hang_up)
+                break;
+        }
     }
 
+    g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
     return NULL;
 }
 
@@ -139,6 +209,7 @@ fake_start(const gchar *payload)
     g_assert_no_error(error);
     fake->path = g_build_filename(fake->dir, "daemon.sock", NULL);
     fake->payload = g_strdup(payload);
+    fake->log = g_string_new(NULL);
     g_mutex_init(&fake->lock);
 
     fake->listener = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
@@ -169,6 +240,9 @@ fake_stop(FakeDaemon *fake)
     g_free(fake->asked);
     g_free(fake->sent);
     g_free(fake->payload);
+    g_string_free(fake->log, TRUE);
+    g_clear_pointer(&fake->ring, clawt_event_free);
+    g_clear_pointer(&fake->live, clawt_event_free);
     g_free(fake->path);
     g_free(fake->dir);
     g_free(fake);
@@ -461,6 +535,599 @@ test_task_list_refuses_what_it_cannot_send(void)
     }
 }
 
+/* The @member of the first request's payload, as text. */
+static gchar *
+sent_string(FakeDaemon *fake, const gchar *member)
+{
+    g_autoptr(JsonNode) sent = NULL;
+    gchar *value = NULL;
+
+    g_mutex_lock(&fake->lock);
+    if (fake->sent != NULL)
+        sent = json_from_string(fake->sent, NULL);
+    g_mutex_unlock(&fake->lock);
+
+    g_assert_nonnull(sent);
+    value = g_strdup(clawt_ipc_payload_string(json_node_get_object(sent),
+                                              member));
+    return value;
+}
+
+/*
+ * A mistyped option is refused, and an id with nothing on disk is not
+ * adopted.  `agent import foo --form DIR` made a new agent called foo,
+ * started it, and said it had been imported.
+ */
+static void
+test_agent_import_makes_nothing_new(void)
+{
+    FakeDaemon *fake = fake_start("{\"found\":[{\"id\":\"ghost\"}]}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "agent", "import", "foo",
+                            "--form", "/tmp/x", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "'--form'"));
+    fake_stop(fake);
+
+    fake = fake_start("{\"found\":[{\"id\":\"ghost\"}]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "agent", "import", "foo",
+                            NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "nothing on disk to adopt"));
+    g_assert_null(strstr(fake->log->str, "agent.create"));
+    fake_stop(fake);
+
+    /* One that is there is adopted, and is not started. */
+    fake = fake_start("{\"found\":[{\"id\":\"ghost\"}]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "agent", "import",
+                            "ghost", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->log->str,
+                            "agent.create {\"id\":\"ghost\","
+                            "\"start\":\"false\"}"));
+    fake_stop(fake);
+}
+
+/* Two secrets in one command are two references, not the last one. */
+static void
+test_integration_set_sends_every_secret(void)
+{
+    FakeDaemon *fake = fake_start("{}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                            "home", "access_token=env:TOK",
+                            "password=file:/p:q", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"secret_key\":\"access_token\","
+                            "\"secret_backend\":\"env\","
+                            "\"secret_locator\":\"TOK\""));
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"secrets\":[{\"key\":\"password\","
+                            "\"backend\":\"file\","
+                            "\"locator\":\"/p:q\"}]"));
+    fake_stop(fake);
+
+    /* A secret's file is one the daemon opens: from here, not from there. */
+    {
+        g_autofree gchar *here = NULL;
+        g_autofree gchar *wanted = NULL;
+
+        fake = fake_start("{}");
+        here = realpath(fake->dir, NULL);
+        wanted = g_strdup_printf("\"secret_locator\":\"%s/tok\"", here);
+        g_clear_pointer(&out, g_free);
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                                "home", "password=file:tok", NULL), ==, 0);
+        g_assert_nonnull(strstr(fake->sent, wanted));
+        fake_stop(fake);
+    }
+}
+
+/*
+ * `connector add` sends each option as the schema has it, and refuses
+ * what it cannot send rather than saying the connector was added.
+ */
+static void
+test_connector_add_drops_nothing(void)
+{
+    static const gchar *const refused[][3] = {
+        { "--bogus", "x", "'bogus'" },
+        { "--trailing", NULL, "--trailing needs a value" },
+        { "stray", NULL, "'stray'" },
+        { "--env", "FOO=1", "env is a mapping" },
+        { "--name", "other", "'name'" }
+    };
+    FakeDaemon *fake = fake_start("{}");
+    g_autofree gchar *out = NULL;
+    gsize i;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "connector", "add", "my",
+                            "--provider", "custom", "--command", "/bin/true",
+                            "--args", "-a,b", "--client-secret", "env:S",
+                            NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent, "\"args\":[\"-a\",\"b\"]"));
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"secret_key\":\"client_secret\","
+                            "\"secret_backend\":\"env\""));
+    fake_stop(fake);
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        g_autofree gchar *said = NULL;
+
+        fake = fake_start("{}");
+        g_assert_cmpint(run_cli(fake, fake->dir, &said, "connector", "add",
+                                "my", "--provider", "custom", refused[i][0],
+                                refused[i][1], NULL), ==, 1);
+        g_assert_nonnull(strstr(said, refused[i][2]));
+        g_assert_null(fake->asked);
+        fake_stop(fake);
+    }
+}
+
+/*
+ * A second download of the same name waits for its own end, not for the
+ * first one's, which the daemon still holds; and losing the daemon ends
+ * the wait.
+ */
+static void
+test_image_get_waits_for_its_own_download(void)
+{
+    FakeDaemon *fake = fake_start("{\"name\":\"img\"}");
+    g_autofree gchar *out = NULL;
+
+    fake->images = TRUE;
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "image", "vm", "get",
+                            "img", NULL), ==, 0);
+    g_assert_nonnull(strstr(out, "img is ready: /new/img"));
+    g_assert_null(strstr(out, "the old download failed"));
+    fake_stop(fake);
+
+    fake = fake_start("{\"name\":\"img\"}");
+    fake->images = TRUE;
+    fake->hang_up = TRUE;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "image", "vm", "get",
+                            "img", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "lost the daemon"));
+    fake_stop(fake);
+
+    /* An end that arrived is the answer, though the daemon went with it. */
+    fake = fake_start("{\"name\":\"img\"}");
+    fake->images = TRUE;
+    fake->hang_up = TRUE;
+    fake->ends_first = TRUE;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "image", "vm", "get",
+                            "img", NULL), ==, 0);
+    g_assert_nonnull(strstr(out, "img is ready: /new/img"));
+    g_assert_null(strstr(out, "lost the daemon"));
+    fake_stop(fake);
+}
+
+/* -f is an option of `federation log`, not the fleet to follow. */
+static void
+test_federation_log_f_names_no_fleet(void)
+{
+    FakeDaemon *fake = fake_start("{\"entries\":[]}");
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *alias = NULL;
+
+    /* --json ends it after the listing. */
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            "--json", NULL), ==, 0);
+    g_assert_cmpstr(fake->asked, ==, "federation.audit");
+    alias = sent_string(fake, "alias");
+    g_assert_null(alias);
+    fake_stop(fake);
+
+    fake = fake_start("{\"entries\":[]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            "acme", "--json", NULL), ==, 0);
+    alias = sent_string(fake, "alias");
+    g_assert_cmpstr(alias, ==, "acme");
+    fake_stop(fake);
+
+    /* Following ends, and says so, when the daemon goes. */
+    fake = fake_start("{\"entries\":[]}");
+    fake->hang_up = TRUE;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "lost the daemon"));
+    fake_stop(fake);
+}
+
+/* A reload that refused an agent's configuration is not a success. */
+static void
+test_config_reload_reports_refusals(void)
+{
+    FakeDaemon *fake = fake_start(
+        "{\"refused\":[{\"agent\":\"scout\",\"message\":\"bad block\"}]}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "config", "reload", NULL),
+                    ==, 1);
+    g_assert_nonnull(strstr(out, "scout: bad block"));
+    g_assert_null(strstr(out, "Reloaded."));
+    fake_stop(fake);
+
+    fake = fake_start("{\"recreate\":[\"scout: its container\"]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "config", "reload", NULL),
+                    ==, 0);
+    g_assert_nonnull(strstr(out, "Reloaded."));
+    g_assert_nonnull(strstr(out, "scout: its container"));
+    fake_stop(fake);
+}
+
+/*
+ * A relative path means the directory the command was typed in; the
+ * daemon would look for it from its own.  One that is absolute, or that
+ * begins with ~, goes as it was typed.
+ */
+static void
+test_relative_paths_are_the_callers(void)
+{
+    static const struct {
+        const gchar *argv[6];
+        const gchar *member;
+    } verbs[] = {
+        { { "folders", "add", "PATH" }, "source" },
+        { { "agent", "mount", "add", "scout", "PATH", "/work" }, "source" },
+        { { "skill", "import", "PATH" }, "source" },
+        { { "agent", "import", "scout", "--from", "PATH" }, "from" },
+        { { "account", "add", "work", "claude-code", "PATH" }, "config_dir" },
+        { { "integration", "set", "v", "service_token_file=PATH" },
+          "service_token_file" }
+    };
+    static const gchar *const typed[] = { ".", "./x/../y", "/abs/z", "~/w" };
+    gsize i;
+    gsize t;
+
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+        for (t = 0; t < G_N_ELEMENTS(typed); t++) {
+            FakeDaemon *fake = fake_start("{}");
+            g_autofree gchar *here = realpath(fake->dir, NULL);
+            g_autofree gchar *wanted = NULL;
+            g_autofree gchar *got = NULL;
+            g_autofree gchar *out = NULL;
+            const gchar *argv[6] = { NULL };
+            gsize a;
+
+            g_autofree gchar *setting = NULL;
+
+            for (a = 0; a < G_N_ELEMENTS(argv); a++) {
+                argv[a] = g_strcmp0(verbs[i].argv[a], "PATH") == 0
+                    ? typed[t] : verbs[i].argv[a];
+                if (argv[a] != NULL && g_str_has_suffix(argv[a], "=PATH"))
+                    argv[a] = setting = g_strdup_printf(
+                        "%.*s%s", (int)strlen(argv[a]) - 4, argv[a],
+                        typed[t]);
+            }
+
+            wanted = (typed[t][0] == '.')
+                ? g_canonicalize_filename(typed[t], here)
+                : g_strdup(typed[t]);
+
+            run_cli(fake, fake->dir, &out, argv[0], argv[1], argv[2],
+                    argv[3], argv[4], argv[5], NULL);
+            got = sent_string(fake, verbs[i].member);
+            g_assert_cmpstr(got, ==, wanted);
+            fake_stop(fake);
+        }
+    }
+}
+
+/* Words after a free-text argument are part of it, quoted or not. */
+static void
+test_free_text_is_sent_whole(void)
+{
+    static const struct {
+        const gchar *argv[5];
+        const gchar *member;
+    } verbs[] = {
+        { { "decision", "answer", "d1" }, "answer" },
+        { { "task", "comment", "t1" }, "text" },
+        { { "task", "review", "t1", "changes" }, "notes" },
+        { { "skill", "reject", "p1" }, "note" },
+        { { "memory", "search", "scout" }, "query" },
+        { { "team", "create", "forge" }, "description" },
+        { { "agent", "set", "scout", "description" }, "value" },
+        { { "task", "retry", "t1" }, "reason" },
+        { { "teach", "start", "scout", "agent" }, "goal" }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+        FakeDaemon *fake = fake_start("{\"memories\":[],\"total\":0,"
+                                      "\"decision\":{\"agent\":\"a\"}}");
+        g_autofree gchar *out = NULL;
+        g_autofree gchar *got = NULL;
+        const gchar *argv[8] = { NULL };
+        const gchar *const words[] = { "neither,", "do", "X" };
+        gsize n = 0;
+        gsize w;
+
+        while (n < G_N_ELEMENTS(verbs[i].argv) && verbs[i].argv[n] != NULL) {
+            argv[n] = verbs[i].argv[n];
+            n++;
+        }
+        for (w = 0; w < G_N_ELEMENTS(words); w++)
+            argv[n++] = words[w];
+
+        run_cli(fake, fake->dir, &out, argv[0], argv[1], argv[2], argv[3],
+                argv[4], argv[5], argv[6], argv[7], NULL);
+        got = sent_string(fake, verbs[i].member);
+        g_assert_cmpstr(got, ==, "neither, do X");
+        fake_stop(fake);
+    }
+}
+
+/* A setting that is neither yes nor no is refused, not saved as no. */
+static void
+test_settings_are_read_or_refused(void)
+{
+    FakeDaemon *fake = fake_start("{}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                            "home", "enabled=on", "encryption=False",
+                            "imap_port=993", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent, "\"enabled\":true"));
+    g_assert_nonnull(strstr(fake->sent, "\"encryption\":false"));
+    g_assert_nonnull(strstr(fake->sent, "\"imap_port\":993"));
+    fake_stop(fake);
+
+    fake = fake_start("{}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "trigger", "set", "hook",
+                            "enabled=On", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent, "\"enabled\":true"));
+    fake_stop(fake);
+
+    fake = fake_start("{}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "trigger", "set", "hook",
+                            "enabled=ture", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "enabled is true or false, not 'ture'"));
+    g_assert_null(fake->asked);
+    fake_stop(fake);
+
+    fake = fake_start("{}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "integration", "set",
+                            "home", "imap_port=abc", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "imap_port is a whole number, not 'abc'"));
+    g_assert_null(fake->asked);
+    fake_stop(fake);
+}
+
+/* An audit line at @seconds, as the daemon publishes it. */
+static ClawtEvent *
+audit_event(const gchar *kind, gint64 seconds)
+{
+    ClawtEvent *event = clawt_event_new("federation.audit", "lab");
+
+    clawt_event_set_timestamp(event, seconds * G_USEC_PER_SEC + 5);
+    clawt_event_set_detail(event, "direction", "in");
+    clawt_event_set_detail(event, "kind", kind);
+    clawt_event_set_detail(event, "outcome", "ok");
+    return event;
+}
+
+static guint
+times_in(const gchar *text, const gchar *what)
+{
+    guint n = 0;
+
+    while ((text = strstr(text, what)) != NULL) {
+        text += strlen(what);
+        n++;
+    }
+    return n;
+}
+
+/*
+ * Following prints what happens from now on, once: not what the daemon
+ * still held, which the listing has shown, and stamped with when it
+ * happened (VENTURE #1002).
+ */
+static void
+test_following_replays_nothing(void)
+{
+    static const gchar rows[] =
+        "{\"entries\":[{\"time\":1000000,\"direction\":\"in\","
+        "\"peer\":\"lab\",\"kind\":\"old.row\",\"outcome\":\"ok\","
+        "\"detail\":\"\"}],\"leases\":[]}";
+    FakeDaemon *fake = fake_start(rows);
+    g_autoptr(GDateTime) then = g_date_time_new_from_unix_local(2000000);
+    g_autofree gchar *stamp = g_date_time_format(then, "%F %T  in");
+    g_autofree gchar *out = NULL;
+    ClawtEvent *view;
+
+    fake->hang_up = TRUE;
+    fake->ring = audit_event("old.row", 1000000);
+    fake->live = audit_event("new.row", 2000000);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log",
+                            "--follow", NULL), ==, 1);
+    g_assert_cmpuint(times_in(out, "old.row"), ==, 1);
+    g_assert_cmpuint(times_in(out, "new.row"), ==, 1);
+    /* After the listing, and at its own time. */
+    g_assert_nonnull(strstr(strstr(out, "old.row"), "new.row"));
+    g_assert_nonnull(strstr(out, stamp));
+    fake_stop(fake);
+
+    /* One that is in the listing as well is one line. */
+    fake = fake_start(rows);
+    fake->hang_up = TRUE;
+    fake->live = audit_event("old.row", 1000000);
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            NULL), ==, 1);
+    g_assert_cmpuint(times_in(out, "old.row"), ==, 1);
+    fake_stop(fake);
+
+    fake = fake_start(rows);
+    fake->hang_up = TRUE;
+    view = clawt_event_new("view.offered", "dm:old");
+    clawt_event_set_detail(view, "room", "dm:old");
+    clawt_event_set_detail(view, "agent", "old-agent");
+    fake->ring = view;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "view", "status",
+                            "--watch", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "Remote view is off everywhere."));
+    g_assert_null(strstr(out, "old"));
+    fake_stop(fake);
+}
+
+/* An option's value is not the fleet's alias, nor one of its settings. */
+static void
+test_federation_reads_option_values(void)
+{
+    static const gchar *const options[] = {
+        "--task", "--agent", "--limit", NULL
+    };
+    FakeDaemon *fake;
+    g_autofree gchar *out = NULL;
+    gsize i;
+
+    for (i = 0; options[i] != NULL; i++) {
+        g_autofree gchar *said = NULL;
+        g_autofree gchar *alias = NULL;
+
+        fake = fake_start("{\"rooms\":[]}");
+        g_assert_cmpint(run_cli(fake, fake->dir, &said, "federation",
+                                "transcript", options[i], "7", "lab", NULL),
+                        ==, 0);
+        alias = sent_string(fake, "alias");
+        g_assert_cmpstr(alias, ==, "lab");
+        fake_stop(fake);
+    }
+
+    fake = fake_start("{}");
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "set", "lab",
+                            "--label", "x=y", "--endpoint", "https://h/?a=b",
+                            "cap.exec=deny", NULL), ==, 0);
+    g_assert_nonnull(strstr(fake->sent,
+                            "\"grant\":{\"cap.exec\":\"deny\"}"));
+    g_assert_nonnull(strstr(fake->sent, "\"label\":\"x=y\""));
+    fake_stop(fake);
+}
+
+/*
+ * A word a verb does not read is refused before anything is asked for.
+ * `agent rm foo --prge` removed foo, `computer rebuild foo --dry-run`
+ * rebuilt it, and `cost --days l0` printed the whole ledger.
+ */
+static void
+test_unread_words_are_refused(void)
+{
+    static const struct {
+        const gchar *argv[7];
+        const gchar *said;
+    } refused[] = {
+        { { "agent", "rm", "foo", "--prge" }, "'--prge'" },
+        { { "agent", "reap", "foo", "--froce" }, "'--froce'" },
+        { { "agent", "stop", "foo", "--remove" }, "'--remove'" },
+        { { "agent", "reset", "foo", "bar" }, "'bar'" },
+        { { "agent", "interrupt", "foo", "--now" }, "'--now'" },
+        { { "agent", "mount", "add", "foo", "/a", "/b", "--r0" }, "'--r0'" },
+        { { "computer", "stop", "foo", "--rmove" }, "'--rmove'" },
+        { { "computer", "start", "foo", "bar" }, "'bar'" },
+        { { "computer", "restart", "foo", "-r" }, "'-r'" },
+        { { "computer", "rebuild", "foo", "--dry-run" }, "'--dry-run'" },
+        { { "session", "new", "foo", "--name" }, "'--name'" },
+        { { "session", "rename", "foo", "s1", "--name" }, "'--name'" },
+        { { "session", "rm", "foo", "--yse" }, "'--yse'" },
+        { { "session", "fork", "room", "m1", "--nmae" }, "'--nmae'" },
+        { { "folders", "add", "/a", "--r0" }, "'--r0'" },
+        { { "memory", "undo", "foo", "3", "--scop", "team" }, "'--scop'" },
+        { { "memory", "undo", "foo", "l3" }, "'l3'" },
+        { { "memory", "list", "foo", "--categry", "x" }, "'--categry'" },
+        { { "federation", "invite", "--teir", "owned" }, "'--teir'" },
+        { { "federation", "invite", "--expires", "soon" }, "'soon'" },
+        { { "federation", "revoke", "lab", "--tier", "owned" }, "'--tier'" },
+        { { "federation", "log", "-F" }, "'-F'" },
+        { { "agent", "forget", "foo", "--dry-run" }, "'--dry-run'" },
+        { { "agent", "rename", "foo", "bar", "baz" }, "'baz'" },
+        { { "team", "rm", "crew", "--dry-run" }, "'--dry-run'" },
+        { { "fleet", "export", "--help" }, "'--help'" },
+        { { "image", "vm", "rm", "img", "--froce" }, "'--froce'" },
+        { { "integration", "rm", "m", "--agent", "foo" }, "'--agent'" },
+        { { "task", "checkout-remove", "t", "--froce" }, "'--froce'" },
+        { { "resume", "--al" }, "'--al'" },
+        { { "grok", "jobs", "--opne" }, "'--opne'" },
+        { { "attachment", "get", "a", "--output", "f" }, "'--output'" },
+        { { "federation", "log", "--limit", "x" }, "'x'" },
+        { { "federation", "log", "--limit" }, "--limit needs a value" },
+        { { "office", "character", "foo", "--driect" }, "'--driect'" },
+        { { "rehearsal", "rm", "r1", "--jsn" }, "'--jsn'" },
+        { { "skill", "test", "s", "--agnt", "a" }, "'--agnt'" },
+        { { "trigger", "test", "t", "--rnu" }, "'--rnu'" },
+        { { "integration", "matrix-flows", "m", "--agnt" }, "'--agnt'" },
+        { { "view", "status", "--wach" }, "'--wach'" },
+        { { "browser", "click", "foo", "1o", "20" }, "'1o'" },
+        { { "cost", "--days", "foo" }, "'foo'" },
+        { { "cost", "--days", "-1" }, "'-1'" }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        const gchar *const *a = refused[i].argv;
+        FakeDaemon *fake = fake_start("{}");
+        g_autofree gchar *out = NULL;
+
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, a[0], a[1], a[2],
+                                a[3], a[4], a[5], a[6], NULL), ==, 1);
+        g_assert_nonnull(strstr(out, refused[i].said));
+        g_assert_null(fake->asked);
+        fake_stop(fake);
+    }
+}
+
+/* And the options they do take still arrive. */
+static void
+test_known_words_are_sent(void)
+{
+    static const struct {
+        const gchar *argv[7];
+        const gchar *sent;
+    } taken[] = {
+        { { "agent", "rm", "foo", "--purge", "--with-computer" },
+          "\"remove_files\":\"true\"" },
+        { { "agent", "reap", "foo", "--force" }, "\"force\":\"true\"" },
+        { { "image", "vm", "rm", "img", "--force" }, "\"force\":true" },
+        { { "decision", "delete", "d1" }, "\"d1\"" },
+        { { "task", "assign", "t1", "foo" }, "\"agent\":\"foo\"" },
+        { { "history", "diff", "3", "4" }, "\"to\":\"4\"" },
+        { { "computer", "stop", "foo", "--remove" }, "\"remove\":true" },
+        { { "computer", "restart", "foo", "--remove" }, "\"remove\":true" },
+        { { "session", "new", "foo", "My", "plan", "--", "two" },
+          "\"name\":\"My plan -- two\"" },
+        { { "folders", "add", "/a", "/b", "--ro" }, "\"mode\":\"ro\"" },
+        { { "memory", "undo", "foo", "3", "--scope", "team" },
+          "\"scope\":\"team\",\"id\":3" },
+        { { "skill", "test", "s", "t1", "--agent", "a" },
+          "\"agent\":\"a\"" }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(taken); i++) {
+        const gchar *const *a = taken[i].argv;
+        FakeDaemon *fake = fake_start("{\"runs\":[]}");
+        g_autofree gchar *out = NULL;
+
+        g_assert_cmpint(run_cli(fake, fake->dir, &out, a[0], a[1], a[2],
+                                a[3], a[4], a[5], a[6], NULL), ==, 0);
+        g_assert_nonnull(fake->sent);
+        g_assert_nonnull(strstr(fake->sent, taken[i].sent));
+        fake_stop(fake);
+    }
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -480,6 +1147,33 @@ main(gint argc, gchar *argv[])
                     test_task_list_says_how_to_go_on);
     g_test_add_func("/cli-replies/task-list-refusals",
                     test_task_list_refuses_what_it_cannot_send);
+
+    g_test_add_func("/cli-replies/agent-import-makes-nothing-new",
+                    test_agent_import_makes_nothing_new);
+    g_test_add_func("/cli-replies/integration-set-every-secret",
+                    test_integration_set_sends_every_secret);
+    g_test_add_func("/cli-replies/connector-add-drops-nothing",
+                    test_connector_add_drops_nothing);
+    g_test_add_func("/cli-replies/image-get-its-own-download",
+                    test_image_get_waits_for_its_own_download);
+    g_test_add_func("/cli-replies/federation-log-f",
+                    test_federation_log_f_names_no_fleet);
+    g_test_add_func("/cli-replies/config-reload-refusals",
+                    test_config_reload_reports_refusals);
+    g_test_add_func("/cli-replies/relative-paths",
+                    test_relative_paths_are_the_callers);
+    g_test_add_func("/cli-replies/free-text-whole",
+                    test_free_text_is_sent_whole);
+    g_test_add_func("/cli-replies/settings-read-or-refused",
+                    test_settings_are_read_or_refused);
+    g_test_add_func("/cli-replies/following-replays-nothing",
+                    test_following_replays_nothing);
+    g_test_add_func("/cli-replies/federation-option-values",
+                    test_federation_reads_option_values);
+    g_test_add_func("/cli-replies/unread-words-refused",
+                    test_unread_words_are_refused);
+    g_test_add_func("/cli-replies/known-words-sent",
+                    test_known_words_are_sent);
 
     return g_test_run();
 }

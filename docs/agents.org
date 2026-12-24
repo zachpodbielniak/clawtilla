@@ -2557,7 +2557,10 @@ clawtilla agent import ghost-writer
 adopts one. Import *is* create with the same id: the workspace and the
 state directory are already where the daemon looks, so adopting is a
 config entry and nothing else. There is deliberately no second code path
-that could treat an imported agent differently from a created one.
+that could treat an imported agent differently from a created one. The
+command does two things around it (0.102.0): it refuses an id ~agent
+discover~ does not list, because create would make an empty agent of that
+name, and it leaves the agent stopped so that you can check it over first.
 
 #+begin_src bash
 clawtilla agent forget ghost-writer

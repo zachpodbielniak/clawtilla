@@ -335,6 +335,12 @@ main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* 0 is not given; anything else out of range was cut to 16 bits. */
+    if (opt_port < 0 || opt_port > G_MAXUINT16) {
+        g_printerr("clawtilla-gtk: --port must be between 1 and 65535\n");
+        return EXIT_FAILURE;
+    }
+
     if (opt_version) {
         g_print("clawtilla-gtk %s (%s)\n", CLAWT_VERSION_STRING,
                 CLAWT_GIT_SHA);

@@ -114,6 +114,18 @@ grep -q '        test-litter: the suite passed but left' out.log ||
 grep -q '1 passed, 0 skipped, 5 failed' out.log ||
 	fail 'the counts are wrong'
 
+# ── An option without its value is refused, not looped on (#1002) ──────
+
+for option in -j --jobs -t --timeout -l --log-dir -b --build-dir -p --pod-modules
+do
+	if timeout 10 bash tools/clawt-test-run.sh "${option}" > out.log 2>&1
+	then
+		fail "${option} without a value was accepted"
+	fi
+	grep -qF -- "${option} takes a value" out.log ||
+		fail "${option} without a value was not refused by name"
+done
+
 # ── A green run still has to clear the floor ──────────────────────────
 
 if bash tools/clawt-test-run.sh -b build/fake "${bin}/test-good" > out.log 2>&1

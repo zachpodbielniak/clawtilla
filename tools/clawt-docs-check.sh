@@ -281,28 +281,37 @@ check_tool_coverage () {
 
 # Every CLI subcommand is named in a doc.
 #
-# The CLI dispatches on argv[1] before option parsing, so the verb list
-# is exactly this grep and cannot drift from a second copy.
+# The names come from the table the CLI dispatches on, verbs[] in main.c.
+# This used to look for the comparisons that table replaced and found two
+# of them, so every other command went unchecked (VENTURE #1002); a
+# main.c with no table to read is now a failure rather than a pass.
 check_cli_verb_coverage () {
     [ -f clients/cli/main.c ] || return 0
     [ -d docs ] || return 0
 
-    known_verbs=$(grep -oE 'g_strcmp0\(argv\[1\], "[a-z-]+"\)' \
-                            clients/cli/main.c \
-                        | sed 's/.*"\(.*\)".*/\1/' | sort -u)
+    known_verbs=$(sed -n '/^static const ClawtVerb verbs\[\]/,/^};/s/^ *{ "\([a-z-]*\)".*/\1/p' \
+                      clients/cli/main.c | sort -u)
+    if [ -z "${known_verbs}" ]
+    then
+        echo "docs-check: no commands found in clients/cli/main.c's verbs[]"
+        FAIL=1
+    fi
     for local_verb in ${known_verbs}
     do
         # Either spelled out in prose, or as a row in the CLI reference
         # table, which drops the program name -- requiring "clawtilla foo"
-        # alone reported `event` missing while it sat in that table.
+        # alone reported `event` missing while it sat in that table.  Only
+        # that table: `~model~` anywhere else is a config key or a column.
         #
         # No \\b here: grep on this machine is ugrep, which refuses a word
         # boundary inside an alternation ("empty (sub)expression") and
         # then exits non-zero, which this reads as "not documented".  A
         # check whose regex fails reports every item as missing, which is
         # indistinguishable from a tree with no docs at all.
-        if ! grep -rqE "(clawtilla|~)${local_verb}([ ~]|$)" \
-                docs/ README.org 2>/dev/null
+        if ! grep -rqE "clawtilla ${local_verb}([^a-z_.-]|$)" \
+                docs/ README.org 2>/dev/null &&
+           ! grep -qE "^[|] ~${local_verb}([^a-z_.-]|$)" \
+                docs/clients.org 2>/dev/null
         then
             echo "docs-check: CLI verb 'clawtilla ${local_verb}' is documented nowhere"
             FAIL=1

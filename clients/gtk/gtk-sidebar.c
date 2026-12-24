@@ -3041,7 +3041,7 @@ on_menu_computer(GSimpleAction *action, GVariant *parameter,
     json_builder_end_object(payload);
 
     reply = clawt_window_request(self, kind,
-                                 json_node_ref(json_builder_get_root(payload)));
+                                 json_builder_get_root(payload));
 
     if (reply != NULL) {
         JsonObject *root = clawt_payload_of(reply);

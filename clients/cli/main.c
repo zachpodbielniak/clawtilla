@@ -52,7 +52,7 @@ static gboolean opt_generate_service = FALSE;
 static gchar   *opt_config_path = NULL;
 static gchar   *opt_profile = NULL;
 static gchar   *opt_host = NULL;
-static gint     opt_port = 0;
+static gint     opt_port = CLAWT_DEFAULT_TCP_PORT;
 static gchar   *opt_token = NULL;
 static gchar   *opt_token_file = NULL;
 
@@ -228,6 +228,40 @@ print_version(void)
 }
 
 /*
+ * The file the unit's daemon reads: the one named with -c, as systemd
+ * spells it, or the default under whichever home the unit runs in.  The
+ * default was written whatever -c said, beside a watchdog and a drain read
+ * from the other file (VENTURE #1002).  In ExecStart= a percent sign, a
+ * dollar, a quote and a backslash each mean something.
+ */
+static gchar *
+systemd_config_word(void)
+{
+    g_autofree gchar *expanded = NULL;
+    g_autofree gchar *absolute = NULL;
+    GString *word;
+    const gchar *c;
+
+    if (opt_config_path == NULL)
+        return g_strdup("%h/.clawtilla/config.yaml");
+
+    expanded = clawt_expand_path(opt_config_path);
+    absolute = g_canonicalize_filename(expanded, NULL);
+    word = g_string_new("\"");
+
+    for (c = absolute; *c != '\0'; c++) {
+        if (*c == '%' || *c == '$')
+            g_string_append_c(word, *c);
+        else if (*c == '"' || *c == '\\')
+            g_string_append_c(word, '\\');
+        g_string_append_c(word, *c);
+    }
+
+    g_string_append_c(word, '"');
+    return g_string_free(word, FALSE);
+}
+
+/*
  * The unit names the binary by the path this build was configured with,
  * so a locally-built clawtilla does not silently generate a unit pointing
  * at a packaged one somewhere else on the system.
@@ -235,6 +269,7 @@ print_version(void)
 static void
 print_systemd_service(void)
 {
+    g_autofree gchar *config_word = systemd_config_word();
     g_autoptr(ClawtConfig) config = clawt_config_load(opt_config_path, NULL);
     gint64 watchdog = config != NULL
         ? clawt_config_get_int(config, "daemon.watchdog_seconds") : 60;
@@ -276,7 +311,7 @@ print_systemd_service(void)
         "# Extended by the daemon for each agent it starts.\n"
         "TimeoutStartSec=300\n"
         "ExecStart=%s/clawtillad --foreground "
-        "--config %%h/.clawtilla/config.yaml\n"
+        "--config %s\n"
         "ExecReload=/bin/kill -HUP $MAINPID\n"
         "\n"
         "# Restarted on failure but not on a clean exit, so asking the\n"
@@ -294,7 +329,7 @@ print_systemd_service(void)
         "# The agents' sockets live under XDG_RUNTIME_DIR, which systemd\n"
         "# removes when your last session ends.  For a fleet that survives\n"
         "# logout:  loginctl enable-linger $USER\n",
-        watchdog, CLAWT_BINDIR, drain + 60);
+        watchdog, CLAWT_BINDIR, config_word, drain + 60);
 }
 
 static void
@@ -403,7 +438,7 @@ connect_to_daemon(void)
 
         connection = clawt_connection_new_remote(
             opt_host, opt_host,
-            opt_port > 0 ? (guint16)opt_port : CLAWT_DEFAULT_TCP_PORT,
+            (guint16)opt_port,
             from_file != NULL ? from_file : opt_token);
     } else if (opt_profile != NULL) {
         g_autoptr(GPtrArray) saved = clawt_connection_list_load(NULL, &error);
@@ -678,6 +713,231 @@ string_array_member(JsonObject *object, const gchar *key)
     g_ptr_array_add(out, NULL);
 
     return (GStrv)g_ptr_array_free(out, FALSE);
+}
+
+/* The @valued or @flags list of a verb that has none. */
+static const gchar *const no_options[] = { NULL };
+
+/*
+ * Whether every word from @from is one the verb reads.
+ *
+ * @flags: options that stand alone
+ * @valued: options whose value is the next word
+ * @words: how many words that are not options it takes
+ *
+ * A verb that picked out the options it knew ran without the ones it did
+ * not: `agent rm foo --prge` removed foo, kept its files and exited 0
+ * (VENTURE #1002).  A lone `-` is a word, and a NULL is one the caller
+ * has already taken.
+ *
+ * Returns: %FALSE having said which word
+ */
+static gboolean
+words_are_known(gint argc, gchar **argv, gint from, const gchar *verb,
+                const gchar *const *flags, const gchar *const *valued,
+                gint words)
+{
+    gint i;
+
+    for (i = from; i < argc; i++) {
+        if (argv[i] == NULL)
+            continue;
+
+        if (g_strv_contains(valued, argv[i])) {
+            if (i + 1 >= argc) {
+                g_printerr("clawtilla: %s: %s needs a value\n", verb,
+                           argv[i]);
+                return FALSE;
+            }
+            i++;
+            continue;
+        }
+
+        if (g_strv_contains(flags, argv[i]))
+            continue;
+
+        if ((argv[i][0] == '-' && argv[i][1] != '\0') || words-- <= 0) {
+            g_printerr("clawtilla: %s does not take '%s'\n", verb, argv[i]);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+/*
+ * A number typed on the command line, whole and in range.
+ *
+ * Read with g_ascii_strtoll() alone, a word is 0, and 0 often means "no
+ * limit": `cost --days l0` printed the whole ledger as the last ten days
+ * (VENTURE #1002).
+ *
+ * Returns: %FALSE having said why, with @out untouched
+ */
+static gboolean
+number_from(const gchar *what, const gchar *text, gint64 least, gint64 most,
+            gint64 *out)
+{
+    if (g_ascii_string_to_signed(text, 10, least, most, out, NULL))
+        return TRUE;
+
+    if (most == G_MAXINT64)
+        g_printerr("clawtilla: %s is a whole number, %" G_GINT64_FORMAT
+                   " or more, not '%s'\n", what, least, text);
+    else
+        g_printerr("clawtilla: %s is a whole number from %" G_GINT64_FORMAT
+                   " to %" G_GINT64_FORMAT ", not '%s'\n", what, least, most,
+                   text);
+    return FALSE;
+}
+
+/*
+ * Words from @from, joined by spaces. NULL when there are none.
+ *
+ * Every argument that is free text and comes last is read this way: a verb
+ * that took argv[from] alone sent the first word of an answer somebody had
+ * not quoted, and exited 0 (VENTURE #1002).
+ */
+static gchar *
+join_from(gint argc, gchar **argv, gint from)
+{
+    GString *text;
+    gint i;
+
+    if (from >= argc)
+        return NULL;
+
+    text = g_string_new(argv[from]);
+
+    for (i = from + 1; i < argc; i++)
+        g_string_append_printf(text, " %s", argv[i]);
+
+    return g_string_free(text, FALSE);
+}
+
+/*
+ * A path the daemon will open, as it has to be spelled for the daemon.
+ *
+ * The daemon resolves a relative path in its own working directory, so
+ * `folders add .` shared whatever directory the daemon was started from.
+ * An absolute path, or one beginning with ~ or $HOME, means the same
+ * there and goes as it was typed; anything else is made absolute from
+ * here -- and refused when the daemon is on another machine, where "here"
+ * names nothing (VENTURE #1002).
+ *
+ * Returns: (transfer full) (nullable): the path, or %NULL having said why
+ */
+static gchar *
+path_for_daemon(const gchar *typed)
+{
+    g_autofree gchar *expanded = clawt_expand_path(typed);
+
+    if (g_path_is_absolute(expanded))
+        return g_strdup(typed);
+
+    if (cli_daemon_is_remote()) {
+        g_printerr("clawtilla: '%s' would name a path on the daemon's "
+                   "machine, which is not this one; give the whole path "
+                   "there.\n", typed);
+        return NULL;
+    }
+
+    return g_canonicalize_filename(typed, NULL);
+}
+
+/*
+ * Whether --host or --profile leaves @what about this machine.
+ *
+ * Some commands read this machine's config, ledgers and event log rather
+ * than asking the daemon.  Given another daemon they used to answer about
+ * this machine anyway, with nothing to say whose numbers those were
+ * (VENTURE #1002).  A profile nobody saved is refused as connecting to it
+ * would be.
+ *
+ * Returns: %FALSE having said why
+ */
+static gboolean
+require_this_machine(const gchar *what)
+{
+    if (opt_host == NULL && opt_profile != NULL) {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(GPtrArray) saved = clawt_connection_list_load(NULL, &error);
+
+        if (saved == NULL) {
+            g_printerr("clawtilla: %s\n", error->message);
+            return FALSE;
+        }
+
+        if (clawt_connection_list_find(saved, opt_profile) == NULL) {
+            g_printerr("clawtilla: there is no saved connection called "
+                       "'%s'\n", opt_profile);
+            return FALSE;
+        }
+    }
+
+    if (!cli_daemon_is_remote())
+        return TRUE;
+
+    g_printerr("clawtilla: %s reads this machine's own files, and that "
+               "daemon is on another; run it there.\n", what);
+    return FALSE;
+}
+
+/*
+ * Subscribes to what happens from now on, never a replay.
+ *
+ * At cursor 0 the daemon first sends what it still holds, up to 1024
+ * events: `chat` printed old answers as replies (VENTURE #878) and `image
+ * vm get` took an earlier download's end for its own (VENTURE #1001).  A
+ * cursor no bus reaches replays nothing; by cursor rather than by
+ * comparing timestamps, which a remote daemon's clock would skew.
+ *
+ * Returns: %FALSE having said why
+ */
+static gboolean
+subscribe_from_now(ClawtClient *client)
+{
+    if (clawt_client_subscribe(client, (guint64)G_MAXINT64, NULL, NULL))
+        return TRUE;
+
+    g_printerr("clawtilla: could not subscribe to the event stream\n");
+    return FALSE;
+}
+
+static void
+on_stream_lost(ClawtClient *client, gpointer user_data)
+{
+    (void)client;
+
+    g_main_loop_quit(user_data);
+}
+
+/*
+ * Prints what the event stream brings until Ctrl-C, or until the daemon
+ * goes: nothing connects again, so a follower that stayed would show
+ * nothing for ever and look as though nothing was happening.
+ */
+static gint
+follow_stream(ClawtClient *client)
+{
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+
+    g_signal_connect(client, "disconnected", G_CALLBACK(on_stream_lost),
+                     loop);
+
+    /* It may have gone while the listing before this was being answered. */
+    if (clawt_client_is_connected(client))
+        g_main_loop_run(loop);
+
+    g_signal_handlers_disconnect_by_data(client, loop);
+
+    /* Events are handed over from an idle; the last ones read count too. */
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+
+    g_printerr("clawtilla: lost the daemon\n");
+
+    return EXIT_FAILURE;
 }
 
 /* ── agent ───────────────────────────────────────────────────────── */
@@ -1034,12 +1294,15 @@ cmd_agent_face_offline(gint argc, gchar *argv[])
         const gchar *color = face_flag(argc, argv, 5, "--color");
         const gchar *size = face_flag(argc, argv, 5, "--size");
         g_autofree gchar *svg = NULL;
+        gint64 pixels = 128;
+
+        if (size != NULL && !number_from("--size", size, 8, 4096, &pixels))
+            return EXIT_FAILURE;
 
         svg = clawt_face_svg(shape,
                              color != NULL ? color
                                            : clawt_face_palette_color(7),
-                             size != NULL ? (guint)CLAMP(atoi(size), 8, 4096)
-                                          : 128,
+                             (guint)pixels,
                              NULL, clawt_face_seed(argv[4]), FALSE);
         if (svg == NULL) {
             g_printerr("clawtilla: '%s' is not a colour: use #rgb or "
@@ -1086,6 +1349,10 @@ cmd_agent_face(ClawtClient *client, gint argc, gchar *argv[])
         const gchar *size = face_flag(argc, argv, 5, "--size");
         g_autofree gchar *svg = NULL;
         gint shape;
+        gint64 pixels = 128;
+
+        if (size != NULL && !number_from("--size", size, 8, 4096, &pixels))
+            return EXIT_FAILURE;
 
         if (who == NULL) {
             print_face_usage();
@@ -1110,8 +1377,7 @@ cmd_agent_face(ClawtClient *client, gint argc, gchar *argv[])
                                  ? color
                                  : member_or(agent, "color_resolved",
                                              clawt_face_palette_color(7)),
-                             size != NULL ? (guint)CLAMP(atoi(size), 8, 4096)
-                                          : 128,
+                             (guint)pixels,
                              NULL, clawt_face_seed(who), FALSE);
         if (svg == NULL) {
             g_printerr("clawtilla: '%s' is not a colour\n", color);
@@ -1966,12 +2232,16 @@ cmd_agent(int argc, char *argv[])
      * the same refusal the parent gets.
      */
     if (g_strcmp0(verb, "reap") == 0) {
+        static const gchar *const reap_flags[] = { "--force", NULL };
         gboolean force = argc > 4 && g_strcmp0(argv[4], "--force") == 0;
 
         if (target == NULL) {
             g_printerr("Usage: clawtilla agent reap <agent> [--force]\n");
             return EXIT_FAILURE;
         }
+        if (!words_are_known(argc, argv, 4, "agent reap", reap_flags,
+                             no_options, 0))
+            return EXIT_FAILURE;
         reply = call(client, "agent.reap",
                      build_payload("agent", target, "force",
                                    force ? "true" : "false", NULL));
@@ -1982,6 +2252,9 @@ cmd_agent(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "rm") == 0) {
+        static const gchar *const rm_flags[] = {
+            "--with-computer", "--purge", NULL
+        };
         gboolean with_computer = FALSE;
         gboolean purge = FALSE;
         gint i;
@@ -1997,6 +2270,10 @@ cmd_agent(int argc, char *argv[])
                        "credentials. Not undoable.\n");
             return EXIT_FAILURE;
         }
+
+        if (!words_are_known(argc, argv, 4, "agent rm", rm_flags, no_options,
+                             0))
+            return EXIT_FAILURE;
 
         for (i = 4; i < argc; i++) {
             if (g_strcmp0(argv[i], "--with-computer") == 0)
@@ -2080,6 +2357,10 @@ cmd_agent(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
+        if (!words_are_known(argc, argv, 4, "agent interrupt", no_options,
+                             no_options, 0))
+            return EXIT_FAILURE;
+
         reply = call(client, "agent.interrupt",
                      build_payload("agent", target, NULL));
 
@@ -2111,14 +2392,18 @@ cmd_agent(int argc, char *argv[])
     if (g_strcmp0(verb, "start") == 0 || g_strcmp0(verb, "stop") == 0 ||
         g_strcmp0(verb, "restart") == 0) {
         g_autofree gchar *kind = NULL;
+        g_autofree gchar *what = NULL;
 
         if (target == NULL) {
             g_printerr("Usage: clawtilla agent %s <agent>\n", verb);
             return EXIT_FAILURE;
         }
 
-        kind = g_strdup_printf("agent.%s",
-                               g_strcmp0(verb, "rm") == 0 ? "remove" : verb);
+        what = g_strdup_printf("agent %s", verb);
+        if (!words_are_known(argc, argv, 4, what, no_options, no_options, 0))
+            return EXIT_FAILURE;
+
+        kind = g_strdup_printf("agent.%s", verb);
 
         reply = call(client, kind, build_payload("agent", target, NULL));
         if (reply == NULL)
@@ -2148,6 +2433,10 @@ cmd_agent(int argc, char *argv[])
                        "files again.\n");
             return EXIT_FAILURE;
         }
+
+        if (!words_are_known(argc, argv, 4, "agent reset", no_options,
+                             no_options, 0))
+            return EXIT_FAILURE;
 
         reply = call(client, "agent.reset",
                      build_payload("agent", target, NULL));
@@ -2266,8 +2555,10 @@ cmd_agent(int argc, char *argv[])
         }
 
         if (g_strcmp0(action, "add") == 0) {
+            static const gchar *const mount_valued[] = { "--relabel", NULL };
             const gchar *mode = "ro";
             const gchar *relabel = NULL;
+            g_autofree gchar *source = NULL;
             gint arg;
 
             if (argc < 7) {
@@ -2285,6 +2576,10 @@ cmd_agent(int argc, char *argv[])
              * existed the CLI could add such a mount and could not
              * spell the fix its own refusal recommends.
              */
+            if (!words_are_known(argc, argv, 7, "agent mount add", no_options,
+                                 mount_valued, 1))
+                return EXIT_FAILURE;
+
             for (arg = 7; arg < argc; arg++) {
                 if (g_strcmp0(argv[arg], "--relabel") == 0 &&
                     arg + 1 < argc) {
@@ -2301,9 +2596,14 @@ cmd_agent(int argc, char *argv[])
                 }
             }
 
+            source = path_for_daemon(argv[5]);
+
+            if (source == NULL)
+                return EXIT_FAILURE;
+
             reply = call(client, "agent.mount.add",
                          build_payload("agent", who,
-                                       "source", argv[5],
+                                       "source", source,
                                        "target", argv[6],
                                        "mode", mode,
                                        "relabel", relabel,
@@ -2311,7 +2611,7 @@ cmd_agent(int argc, char *argv[])
             if (reply == NULL)
                 return EXIT_FAILURE;
 
-            g_print("%s now sees %s at %s.\n", who, argv[5], argv[6]);
+            g_print("%s now sees %s at %s.\n", who, source, argv[6]);
             g_print("Takes effect when the agent next starts.\n");
 
             if (report_refusals(reply))
@@ -2531,7 +2831,24 @@ cmd_agent(int argc, char *argv[])
                 mode = "git";
             } else if (g_strcmp0(argv[arg], "--keep-git") == 0) {
                 keep_git = TRUE;
+            } else {
+                /*
+                 * Said rather than skipped.  `--form DIR` left nothing to
+                 * import from, so the id was adopted instead: a new, empty
+                 * agent, running, reported as the one imported (VENTURE
+                 * #1001).
+                 */
+                g_printerr("clawtilla: agent import: '%s' is not an option, "
+                           "or needs a value; it takes --from DIR, --link "
+                           "DIR, --git URL and --keep-git\n", argv[arg]);
+                return EXIT_FAILURE;
             }
+        }
+
+        if (from == NULL && keep_git) {
+            g_printerr("clawtilla: agent import: --keep-git goes with "
+                       "--from, --link or --git\n");
+            return EXIT_FAILURE;
         }
 
         /*
@@ -2541,8 +2858,18 @@ cmd_agent(int argc, char *argv[])
          * all.
          */
         if (from != NULL) {
+            g_autofree gchar *source = NULL;
+
+            /* A repository is a URL unless it is a directory that is here. */
+            source = (g_strcmp0(mode, "git") == 0 &&
+                      !g_file_test(from, G_FILE_TEST_IS_DIR))
+                ? g_strdup(from) : path_for_daemon(from);
+
+            if (source == NULL)
+                return EXIT_FAILURE;
+
             reply = call_for(client, "agent.import",
-                             build_payload("id", target, "from", from,
+                             build_payload("id", target, "from", source,
                                            "mode", mode,
                                            "keep_git",
                                            keep_git ? "true" : "false",
@@ -2575,9 +2902,42 @@ cmd_agent(int argc, char *argv[])
          * so adopting one is a config entry and nothing else. There is
          * deliberately no second code path that could treat an imported
          * agent differently from a created one.
+         *
+         * Asked for first, because create makes whatever is missing: a
+         * mistyped id came back as a new agent called imported.  And not
+         * started, which create does unless told: "check it over before
+         * starting it" was said of an agent already running.
          */
+        {
+            g_autoptr(JsonNode) on_disk = call(client, "agent.discover",
+                                               NULL);
+            JsonArray *found;
+            gboolean there = FALSE;
+            guint i;
+
+            if (on_disk == NULL)
+                return EXIT_FAILURE;
+
+            found = json_object_get_array_member(
+                json_node_get_object(on_disk), "found");
+
+            for (i = 0; found != NULL && i < json_array_get_length(found) &&
+                        !there; i++)
+                there = g_strcmp0(
+                    member_or(json_array_get_object_element(found, i), "id",
+                              NULL), target) == 0;
+
+            if (!there) {
+                g_printerr("clawtilla: there is nothing on disk to adopt as "
+                           "'%s', or it is an agent already. `clawtilla "
+                           "agent discover` lists what there is; --from, "
+                           "--link or --git bring one in.\n", target);
+                return EXIT_FAILURE;
+            }
+        }
+
         reply = call(client, "agent.create",
-                     build_payload("id", target, NULL));
+                     build_payload("id", target, "start", "false", NULL));
 
         if (reply == NULL)
             return EXIT_FAILURE;
@@ -2777,6 +3137,8 @@ cmd_agent(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "set") == 0) {
+        g_autofree gchar *value = NULL;
+
         if (argc < 6) {
             g_printerr("Usage: clawtilla agent set <agent> <key> <value>\n");
             g_printerr("  e.g. clawtilla agent set researcher model.model "
@@ -2784,16 +3146,18 @@ cmd_agent(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
+        value = join_from(argc, argv, 5);
+
         reply = call(client, "agent.set",
                      build_payload("agent", argv[3], "key", argv[4],
-                                   "value", argv[5], NULL));
+                                   "value", value, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
         g_print("%s: %s = %s\n", argv[3],
                 json_object_get_string_member_with_default(
                     json_node_get_object(reply), "key", argv[4]),
-                argv[5]);
+                value);
 
         /*
          * ...but the point of the call is the render, so a refusal means
@@ -3023,24 +3387,6 @@ on_chat_line(GIOChannel *channel, GIOCondition condition, gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
-/* Words from @from, joined by spaces. NULL when there are none. */
-static gchar *
-join_from(gint argc, gchar **argv, gint from)
-{
-    GString *text;
-    gint i;
-
-    if (from >= argc)
-        return NULL;
-
-    text = g_string_new(argv[from]);
-
-    for (i = from + 1; i < argc; i++)
-        g_string_append_printf(text, " %s", argv[i]);
-
-    return g_string_free(text, FALSE);
-}
-
 /*
  * The open session named by a sid or, if that misses, by its exact name.
  *
@@ -3138,8 +3484,13 @@ cmd_session(gint argc, gchar **argv)
         const gchar *room = agent;
         const gchar *message_id = NULL;
         const gchar *name = NULL;
+        static const gchar *const fork_valued[] = { "--name", NULL };
         JsonObject *root;
         gint i;
+
+        if (!words_are_known(argc, argv, 4, "session fork", no_options,
+                             fork_valued, 1))
+            return EXIT_FAILURE;
 
         for (i = 4; i < argc; i++) {
             if (g_strcmp0(argv[i], "--name") == 0 && i + 1 < argc)
@@ -3246,6 +3597,13 @@ cmd_session(gint argc, gchar **argv)
         g_autofree gchar *name = join_from(argc, argv, 4);
         JsonObject *root;
 
+        /* A name is words; `session new bob --name` made one called that. */
+        if (name != NULL && name[0] == '-') {
+            g_printerr("clawtilla: session new does not take '%s'; the name "
+                       "is the words after the agent\n", argv[4]);
+            return EXIT_FAILURE;
+        }
+
         g_print("Persona, memories, skills and tasks are shared. This "
                 "session has its own history and CLI context.\n");
 
@@ -3274,6 +3632,12 @@ cmd_session(gint argc, gchar **argv)
             return EXIT_FAILURE;
         }
 
+        if (name[0] == '-') {
+            g_printerr("clawtilla: session rename does not take '%s'; the "
+                       "name is the words after the session\n", argv[5]);
+            return EXIT_FAILURE;
+        }
+
         reply = call(client, "session.rename",
                      build_payload("agent", agent, "sid", sid, "name", name,
                                    NULL));
@@ -3298,9 +3662,14 @@ cmd_session(gint argc, gchar **argv)
     }
 
     if (g_strcmp0(verb, "rm") == 0) {
+        static const gchar *const rm_flags[] = { "--yes", NULL };
         const gchar *sid = NULL;
         gboolean yes = FALSE;
         gint i;
+
+        if (!words_are_known(argc, argv, 4, "session rm", rm_flags,
+                             no_options, 1))
+            return EXIT_FAILURE;
 
         for (i = 4; i < argc; i++) {
             if (g_strcmp0(argv[i], "--yes") == 0)
@@ -3395,17 +3764,8 @@ cmd_chat(int argc, char *argv[])
     }
     g_signal_connect(client, "event", G_CALLBACK(on_chat_event), &watch);
 
-    /*
-     * From now on, never a replay: at cursor 0 the daemon replays what
-     * it holds -- up to 1024 events -- and the chat printed the agent's
-     * old answers as replies (VENTURE #878).  A cursor no bus reaches
-     * replays nothing and leaves the live stream; by cursor rather than
-     * by comparing timestamps, which a remote daemon's clock would skew.
-     */
-    if (!clawt_client_subscribe(client, (guint64)G_MAXINT64, NULL, NULL)) {
-        g_printerr("clawtilla: could not subscribe to the event stream\n");
+    if (!subscribe_from_now(client))
         return EXIT_FAILURE;
-    }
 
     if (session_room != NULL)
         g_print("Chatting with %s in %s. Ctrl-D to leave.\n> ", agent_id,
@@ -3707,7 +4067,9 @@ cmd_memory(int argc, char *argv[])
 
     if (g_strcmp0(verb, "undo") == 0) {
         g_autoptr(JsonBuilder) builder = json_builder_new();
+        static const gchar *const undo_valued[] = { "--scope", NULL };
         const gchar *scope = "agent";
+        gint64 change;
         int arg;
 
         if (argc < 5) {
@@ -3715,6 +4077,12 @@ cmd_memory(int argc, char *argv[])
                        "[--scope agent|team|fleet]\n");
             return EXIT_FAILURE;
         }
+
+        /* An unread --scope undid the agent's change of that number. */
+        if (!words_are_known(argc, argv, 5, "memory undo", no_options,
+                             undo_valued, 0) ||
+            !number_from("the change", argv[4], 1, G_MAXINT64, &change))
+            return EXIT_FAILURE;
 
         for (arg = 5; arg + 1 < argc; arg++)
             if (g_strcmp0(argv[arg], "--scope") == 0)
@@ -3726,8 +4094,7 @@ cmd_memory(int argc, char *argv[])
         json_builder_set_member_name(builder, "scope");
         json_builder_add_string_value(builder, scope);
         json_builder_set_member_name(builder, "id");
-        json_builder_add_int_value(builder,
-                                   g_ascii_strtoll(argv[4], NULL, 10));
+        json_builder_add_int_value(builder, change);
         json_builder_end_object(builder);
 
         reply = call(client, "memory.undo", json_builder_get_root(builder));
@@ -3739,16 +4106,23 @@ cmd_memory(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "search") == 0) {
+        g_autofree gchar *query = join_from(argc, argv, 4);
+
         if (argc < 5) {
             g_printerr("Usage: clawtilla memory search <agent> <query>\n");
             return EXIT_FAILURE;
         }
 
         reply = call(client, "memory.search",
-                     build_payload("agent", target, "query", argv[4], NULL));
+                     build_payload("agent", target, "query", query, NULL));
     } else {
+        static const gchar *const list_valued[] = { "--category", NULL };
         const gchar *category = NULL;
         int arg;
+
+        if (!words_are_known(argc, argv, 4, "memory list", no_options,
+                             list_valued, 0))
+            return EXIT_FAILURE;
 
         for (arg = 4; arg + 1 < argc; arg++) {
             if (g_strcmp0(argv[arg], "--category") == 0)
@@ -3929,20 +4303,34 @@ cmd_folders(int argc, char *argv[])
         return EXIT_FAILURE;
 
     if (g_strcmp0(verb, "add") == 0) {
-        const gchar *source = (argc > 3) ? argv[3] : NULL;
+        g_autofree gchar *source = NULL;
         const gchar *target = NULL;
         const gchar *mode = "rw";
         const gchar *relabel = NULL;
+        static const gchar *const folder_flags[] = { "--ro", "--rw", NULL };
+        static const gchar *const folder_valued[] = {
+            "--relabel", "--team", "--agent", NULL
+        };
         g_autoptr(GPtrArray) teams = g_ptr_array_new();
         g_autoptr(GPtrArray) agents = g_ptr_array_new();
         gint arg;
 
-        if (source == NULL) {
+        if (argc < 4) {
             g_printerr("Usage: clawtilla folders add <path> [inside] "
                        "[--ro] [--relabel WHICH]\n");
             print_relabel_help();
             return EXIT_FAILURE;
         }
+
+        /* `folders add . --r0` shared it to be written to, at "--r0". */
+        if (!words_are_known(argc, argv, 4, "folders add", folder_flags,
+                             folder_valued, 1))
+            return EXIT_FAILURE;
+
+        source = path_for_daemon(argv[3]);
+
+        if (source == NULL)
+            return EXIT_FAILURE;
 
         for (arg = 4; arg < argc; arg++) {
             if (g_strcmp0(argv[arg], "--ro") == 0)
@@ -4422,6 +4810,14 @@ cmd_account(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* The login runs here, against a directory on the daemon's machine. */
+    if (g_strcmp0(verb, "login") == 0 && cli_daemon_is_remote()) {
+        g_printerr("clawtilla: account login runs the CLI's login on "
+                   "this machine, and that daemon's agents run on "
+                   "another; run it there.\n");
+        return EXIT_FAILURE;
+    }
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
@@ -4468,14 +4864,22 @@ cmd_account(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "add") == 0) {
+        g_autofree gchar *dir = NULL;
+        g_autofree gchar *description = join_from(argc, argv, 6);
+
         if (argc < 6) {
             g_printerr("Usage: clawtilla account add <id> <provider> <dir> [DESCRIPTION]\n");
             return EXIT_FAILURE;
         }
+
+        dir = path_for_daemon(argv[5]);
+        if (dir == NULL)
+            return EXIT_FAILURE;
+
         reply = call(client, "account.add",
                      build_payload("id", argv[3], "provider", argv[4],
-                                   "config_dir", argv[5],
-                                   "description", (argc > 6) ? argv[6] : NULL, NULL));
+                                   "config_dir", dir,
+                                   "description", description, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
         g_print("Added account %s. Log in to it once:\n"
@@ -4912,9 +5316,11 @@ cmd_project(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "set") == 0 && argc > 5) {
+        g_autofree gchar *value = join_from(argc, argv, 5);
+
         reply = call(client, "project.set",
                      build_payload("project", argv[3], "key", argv[4],
-                                   "value", argv[5], NULL));
+                                   "value", value, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -5161,15 +5567,18 @@ cmd_team(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "create") == 0) {
+        g_autofree gchar *description = NULL;
+
         if (argc < 4) {
             g_printerr("Usage: clawtilla team create <id> [DESCRIPTION]\n");
             return EXIT_FAILURE;
         }
 
+        description = join_from(argc, argv, 4);
+
         reply = call(client, "team.create",
                      build_payload("id", argv[3],
-                                   "description",
-                                   (argc > 4) ? argv[4] : NULL, NULL));
+                                   "description", description, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -5185,6 +5594,8 @@ cmd_team(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "set") == 0) {
+        g_autofree gchar *value = join_from(argc, argv, 5);
+
         if (argc < 6) {
             g_printerr("Usage: clawtilla team set <id> <key> <value>\n");
             g_printerr("  keys: name, description, color, order,\n"
@@ -5198,11 +5609,11 @@ cmd_team(int argc, char *argv[])
 
         reply = call(client, "team.set",
                      build_payload("team", argv[3], "key", argv[4],
-                                   "value", argv[5], NULL));
+                                   "value", value, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        g_print("%s: %s = %s\n", argv[3], argv[4], argv[5]);
+        g_print("%s: %s = %s\n", argv[3], argv[4], value);
 
         if (report_refusals(reply))
             return EXIT_FAILURE;
@@ -5453,6 +5864,8 @@ cmd_notices(int argc, char *argv[])
         "  clawtilla notices dismiss 42      hide one alert\n"
         "  clawtilla notices clear           hide every alert\n";
     const gchar *agent = NULL;
+    const gchar *id = NULL;
+    gboolean takes_id;
     gboolean all = FALSE;
     gint i;
 
@@ -5462,32 +5875,44 @@ cmd_notices(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
-    /* --agent and --all, wherever they are after the verb. */
+    if (verb != NULL && g_strcmp0(verb, "list") != 0 &&
+        g_strcmp0(verb, "read") != 0 && g_strcmp0(verb, "dismiss") != 0 &&
+        g_strcmp0(verb, "clear") != 0) {
+        g_printerr("clawtilla: unknown notices verb '%s'\n%s", verb, usage);
+        return EXIT_FAILURE;
+    }
+
+    takes_id = g_strcmp0(verb, "read") == 0 || g_strcmp0(verb, "dismiss") == 0;
+
+    /*
+     * --agent and --all, wherever they are after the verb.  A word nobody
+     * reads is refused: `notices clear scout` was taken as `notices clear`
+     * and cleared the whole fleet's (VENTURE #1002).
+     */
     for (i = (verb != NULL) ? 3 : 2; i < argc; i++) {
         if (g_strcmp0(argv[i], "--agent") == 0 && i + 1 < argc)
             agent = argv[++i];
         else if (g_strcmp0(argv[i], "--all") == 0)
             all = TRUE;
-        else if (verb == NULL || argv[i][0] == '-') {
-            g_printerr("%s", usage);
+        else if (takes_id && id == NULL && argv[i][0] != '-')
+            id = argv[i];
+        else {
+            g_printerr("clawtilla: notices: '%s' is not something it "
+                       "takes here\n%s", argv[i], usage);
             return EXIT_FAILURE;
         }
     }
 
     /*
      * Every verb's arguments are checked before the daemon is reached,
-     * so a typo is a usage message rather than a connection error.
+     * so a typo is a usage message rather than a connection error.  One
+     * notice or, for read, all of them -- and an agent's are not a thing
+     * either can be asked for, so --agent is not quietly dropped.
      */
-    if ((g_strcmp0(verb, "read") == 0 && !all && argc != 4) ||
-        (g_strcmp0(verb, "dismiss") == 0 && argc != 4)) {
+    if (takes_id &&
+        (agent != NULL || (id != NULL) == all ||
+         (all && g_strcmp0(verb, "dismiss") == 0))) {
         g_printerr("%s", usage);
-        return EXIT_FAILURE;
-    }
-
-    if (verb != NULL && g_strcmp0(verb, "list") != 0 &&
-        g_strcmp0(verb, "read") != 0 && g_strcmp0(verb, "dismiss") != 0 &&
-        g_strcmp0(verb, "clear") != 0) {
-        g_printerr("clawtilla: unknown notices verb '%s'\n%s", verb, usage);
         return EXIT_FAILURE;
     }
 
@@ -5504,7 +5929,7 @@ cmd_notices(int argc, char *argv[])
                          build_payload("all", "true", NULL));
         else
             reply = call(client, "notice.read",
-                         build_payload("id", argv[3], NULL));
+                         build_payload("id", id, NULL));
 
         if (reply == NULL)
             return EXIT_FAILURE;
@@ -5517,11 +5942,11 @@ cmd_notices(int argc, char *argv[])
 
     if (g_strcmp0(verb, "dismiss") == 0) {
         reply = call(client, "notice.dismiss",
-                     build_payload("id", argv[3], NULL));
+                     build_payload("id", id, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        g_print("Dismissed %s.\n", argv[3]);
+        g_print("Dismissed %s.\n", id);
         return EXIT_SUCCESS;
     }
 
@@ -6106,24 +6531,94 @@ fed_option(int argc, char *argv[], const gchar *flag)
     return NULL;
 }
 
-/* The first argument after the verb that is not an option or its value. */
+/* Every option of a federation verb whose value is the next word. */
+static const gchar *const fed_valued[] = {
+    "--tier", "--expires", "--note", "--endpoint", "--access-id", "--alias",
+    "--tag", "--filter", "--label", "--owner", "--on-revoke", "--limit",
+    "--hostname", "--task", "--agent", "--candidate", NULL
+};
+
+/*
+ * Which options each federation verb reads; every one reads --json, and a
+ * verb that is not here reads no other.  A value missing from the list
+ * above was read as the fleet's alias, a mistyped `--teir owned` made an
+ * invite at the default tier, and an option of another verb is no less
+ * dropped than one there is none of (VENTURE #1002).
+ */
+static const struct {
+    const gchar *verb;
+    const gchar *options;
+} fed_options[] = {
+    { "invite",     "--tier --expires --note --endpoint --access-id "
+                    "--confirm --qr" },
+    { "accept",     "--tier --alias --tag" },
+    { "link",       "--alias --tag" },
+    { "list",       "--filter" },
+    { "set",        "--tier --label --owner --endpoint --on-revoke" },
+    { "log",        "--limit --follow -f" },
+    { "discover",   "--candidate" },
+    { "transcript", "--task --agent --limit" },
+    { "expose",     "--cloudflare --hostname" }
+};
+
+/* Whether the options are ones this verb reads, each with its value. */
+static gboolean
+fed_options_are_known(int argc, char *argv[])
+{
+    g_auto(GStrv) takes = NULL;
+    gsize v;
+    gint i;
+
+    for (v = 0; v < G_N_ELEMENTS(fed_options); v++)
+        if (g_strcmp0(argv[2], fed_options[v].verb) == 0)
+            takes = g_strsplit(fed_options[v].options, " ", -1);
+
+    for (i = 3; i < argc; i++) {
+        if (argv[i][0] != '-' || argv[i][1] == '\0')
+            continue;
+
+        /* `tag ALIAS -TAG` takes a tag away. */
+        if (g_strcmp0(argv[2], "tag") == 0 && argv[i][1] != '-')
+            continue;
+
+        if (g_strcmp0(argv[i], "--json") != 0 &&
+            (takes == NULL ||
+             !g_strv_contains((const gchar *const *)takes, argv[i]))) {
+            g_printerr("clawtilla: federation %s does not take '%s'\n",
+                       argv[2], argv[i]);
+            return FALSE;
+        }
+
+        if (g_strv_contains(fed_valued, argv[i]) && ++i >= argc) {
+            g_printerr("clawtilla: federation %s: %s needs a value\n",
+                       argv[2], argv[i - 1]);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * The first argument after the verb that is not an option or its value.
+ *
+ * A short option is one too: `federation log -f` took -f as the fleet to
+ * follow, and waited for ever on a fleet of that name (VENTURE #1001).
+ * `tag ALIAS -TAG` reads its words itself, after the alias.
+ */
 static const gchar *
 fed_positional(int argc, char *argv[], guint nth)
 {
-    static const gchar *takes_value[] = {
-        "--tier", "--expires", "--note", "--endpoint", "--access-id", "--alias",
-        "--tag", "--filter", "--label", "--owner", "--on-revoke", "--limit",
-        "--hostname", "--token-file", NULL
-    };
     guint seen = 0;
     gint i;
 
     for (i = 3; i < argc; i++) {
         if (g_str_has_prefix(argv[i], "--")) {
-            if (g_strv_contains(takes_value, argv[i]))
+            if (g_strv_contains(fed_valued, argv[i]))
                 i++;
             continue;
         }
+        if (argv[i][0] == '-' && argv[i][1] != '\0')
+            continue;
         if (seen++ == nth)
             return argv[i];
     }
@@ -6200,47 +6695,87 @@ fed_print_show(JsonObject *o)
         g_print("  ! %s\n", json_array_get_string_element(problems, i));
 }
 
-/* One line of the federation audit, or of work crossing fleets, as it happens (`federation log -f`). */
-static void
-on_fed_audit_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
-{
-    const gchar *alias = user_data;
-    g_autoptr(GDateTime) now = g_date_time_new_now_local();
-    g_autofree gchar *stamp = g_date_time_format(now, "%F %T");
+/* `federation log -f`: what it follows, and what it has printed. */
+typedef struct {
+    const gchar *alias;
+    GHashTable  *listed;    /* the listing's lines, each with its second */
+    GPtrArray   *held;      /* events that came before the listing did */
+} FedFollow;
 
-    (void)client;
+/* One line of the audit, the same from the listing and from an event. */
+static gchar *
+fed_audit_line(gint64 seconds, const gchar *direction, const gchar *peer,
+               const gchar *kind, const gchar *outcome, const gchar *detail)
+{
+    g_autoptr(GDateTime) when = g_date_time_new_from_unix_local(seconds);
+    g_autofree gchar *stamp = when != NULL
+        ? g_date_time_format(when, "%F %T") : NULL;
+
+    return g_strdup_printf("%s  %-5s %-16s %-14s %-8s %s",
+                           stamp != NULL ? stamp : "?",
+                           direction != NULL ? direction : "?",
+                           peer != NULL ? peer : "",
+                           kind != NULL ? kind : "",
+                           outcome != NULL ? outcome : "",
+                           detail != NULL ? detail : "");
+}
+
+/* One event, stamped with when it happened rather than when it arrived. */
+static void
+fed_follow_print(FedFollow *follow, ClawtEvent *event)
+{
+    gint64 seconds = clawt_event_get_timestamp(event) / G_USEC_PER_SEC;
+    const gchar *subject = clawt_event_get_subject(event);
+    g_autofree gchar *line = NULL;
+
     /*
      * Work crossing fleets (federation.task, 0.73.7) is followed here too:
      * the audit says an envelope moved, this says what became of the task.
      */
     if (g_strcmp0(clawt_event_get_kind(event), "federation.task") == 0) {
+        g_autoptr(GDateTime) when = g_date_time_new_from_unix_local(seconds);
+        g_autofree gchar *stamp = when != NULL
+            ? g_date_time_format(when, "%F %T") : NULL;
         const gchar *from = clawt_event_get_detail(event, "alias");
         const gchar *title = clawt_event_get_detail(event, "title");
 
-        if (alias != NULL && g_strcmp0(from, alias) != 0)
+        if (follow->alias != NULL && g_strcmp0(from, follow->alias) != 0)
             return;
-        g_print("%s  task  %-16s %-14s %-8s %s%s%s\n", stamp,
-                from != NULL ? from : "",
+        g_print("%s  task  %-16s %-14s %-8s %s%s%s\n",
+                stamp != NULL ? stamp : "?", from != NULL ? from : "",
                 g_strcmp0(clawt_event_get_detail(event, "side"), "doing") == 0
                     ? "doing for them" : "delegated",
                 clawt_event_get_detail(event, "state") != NULL
                     ? clawt_event_get_detail(event, "state") : "",
-                clawt_event_get_subject(event) != NULL ? clawt_event_get_subject(event) : "",
+                subject != NULL ? subject : "",
                 title != NULL ? " -- " : "", title != NULL ? title : "");
         return;
     }
     if (g_strcmp0(clawt_event_get_kind(event), "federation.audit") != 0
-        || (alias != NULL && g_strcmp0(clawt_event_get_subject(event), alias) != 0))
+        || (follow->alias != NULL && g_strcmp0(subject, follow->alias) != 0))
         return;
-    g_print("%s  %-5s %-16s %-14s %-8s %s\n", stamp,
-            clawt_event_get_detail(event, "direction") != NULL
-                ? clawt_event_get_detail(event, "direction") : "?",
-            clawt_event_get_subject(event) != NULL ? clawt_event_get_subject(event) : "",
-            clawt_event_get_detail(event, "kind") != NULL ? clawt_event_get_detail(event, "kind") : "",
-            clawt_event_get_detail(event, "outcome") != NULL
-                ? clawt_event_get_detail(event, "outcome") : "",
-            clawt_event_get_detail(event, "detail") != NULL
-                ? clawt_event_get_detail(event, "detail") : "");
+
+    line = fed_audit_line(seconds, clawt_event_get_detail(event, "direction"),
+                          subject, clawt_event_get_detail(event, "kind"),
+                          clawt_event_get_detail(event, "outcome"),
+                          clawt_event_get_detail(event, "detail"));
+    /* An event may still have been on its way when the listing had it. */
+    if (!g_hash_table_contains(follow->listed, line))
+        g_print("%s\n", line);
+}
+
+/* What the audit gains while it is followed. */
+static void
+on_fed_audit_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
+{
+    FedFollow *follow = user_data;
+
+    (void)client;
+
+    if (follow->held != NULL)
+        g_ptr_array_add(follow->held, clawt_event_copy(event));
+    else
+        fed_follow_print(follow, event);
 }
 
 static gint
@@ -6326,6 +6861,9 @@ cmd_federation(int argc, char *argv[])
         return verb == NULL ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
+    if (!fed_options_are_known(argc, argv))
+        return EXIT_FAILURE;
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
@@ -6375,8 +6913,13 @@ cmd_federation(int argc, char *argv[])
     if (g_strcmp0(verb, "invite") == 0) {
         g_autoptr(JsonBuilder) b = json_builder_new();
         const gchar *expires = fed_option(argc, argv, "--expires");
+        gint64 hours = 0;
         const gchar *access_id = fed_option(argc, argv, "--access-id");
         g_autofree gchar *access_secret = NULL;
+
+        if (expires != NULL &&
+            !number_from("--expires", expires, 1, G_MAXINT, &hours))
+            return EXIT_FAILURE;
 
         json_builder_begin_object(b);
 #define OPT(flag, key) do { const gchar *v_ = fed_option(argc, argv, flag); \
@@ -6388,7 +6931,7 @@ cmd_federation(int argc, char *argv[])
 #undef OPT
         if (expires != NULL) {
             json_builder_set_member_name(b, "expires_hours");
-            json_builder_add_int_value(b, g_ascii_strtoll(expires, NULL, 10));
+            json_builder_add_int_value(b, hours);
         }
         if (fed_has_flag(argc, argv, "--confirm")) {
             json_builder_set_member_name(b, "confirm");
@@ -6599,6 +7142,16 @@ cmd_federation(int argc, char *argv[])
         JsonArray *rows;
         g_autoptr(JsonBuilder) b = json_builder_new();
         const gchar *limit = fed_option(argc, argv, "--limit");
+        gboolean following = !json && (fed_has_flag(argc, argv, "-f") ||
+                                       fed_has_flag(argc, argv, "--follow"));
+        FedFollow follow = { NULL, NULL, NULL };
+        gint status = EXIT_FAILURE;
+        gint64 count = 50;
+
+        follow.alias = alias;
+        if (limit != NULL &&
+            !number_from("--limit", limit, 1, G_MAXINT, &count))
+            return EXIT_FAILURE;
 
         json_builder_begin_object(b);
         if (alias != NULL) {
@@ -6606,38 +7159,59 @@ cmd_federation(int argc, char *argv[])
             json_builder_add_string_value(b, alias);
         }
         json_builder_set_member_name(b, "limit");
-        json_builder_add_int_value(b, limit != NULL ? g_ascii_strtoll(limit, NULL, 10) : 50);
+        json_builder_add_int_value(b, count);
         json_builder_end_object(b);
+
+        /*
+         * Subscribed before the listing, so a line written between the two
+         * is not missed, and held until it is printed.  From now on only:
+         * the daemon's ring replayed lines the listing had just shown.
+         */
+        if (following) {
+            follow.held = g_ptr_array_new_with_free_func(
+                (GDestroyNotify)clawt_event_free);
+            g_signal_connect(client, "event", G_CALLBACK(on_fed_audit_event),
+                             &follow);
+            if (!subscribe_from_now(client))
+                goto log_done;
+        }
+
         reply = fed_call(client, "federation.audit", json_builder_get_root(b), 0);
         if (reply == NULL)
-            return EXIT_FAILURE;
+            goto log_done;
         if (json) {
             fed_print_json(reply);
             return EXIT_SUCCESS;
         }
+        follow.listed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                              NULL);
         rows = json_object_get_array_member(json_node_get_object(reply), "entries");
         for (i = 0; rows != NULL && i < json_array_get_length(rows); i++) {
             JsonObject *e = json_array_get_object_element(rows, i);
-            g_autoptr(GDateTime) when = g_date_time_new_from_unix_local(
-                json_object_get_int_member_with_default(e, "time", 0));
-            g_autofree gchar *stamp = when != NULL ? g_date_time_format(when, "%F %T") : NULL;
-            g_print("%s  %-5s %-16s %-14s %-8s %s\n", stamp != NULL ? stamp : "?",
-                    member_or(e, "direction", "?"), member_or(e, "peer", ""),
-                    member_or(e, "kind", ""), member_or(e, "outcome", ""),
-                    member_or(e, "detail", ""));
-        }
-        /* -f: and every new line as it happens, until interrupted (0.72.0). */
-        if (fed_has_flag(argc, argv, "-f") || fed_has_flag(argc, argv, "--follow")) {
-            g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+            gchar *line = fed_audit_line(
+                json_object_get_int_member_with_default(e, "time", 0),
+                member_or(e, "direction", NULL), member_or(e, "peer", NULL),
+                member_or(e, "kind", NULL), member_or(e, "outcome", NULL),
+                member_or(e, "detail", NULL));
 
-            g_signal_connect(client, "event", G_CALLBACK(on_fed_audit_event), (gpointer)alias);
-            if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
-                g_printerr("clawtilla: could not subscribe to the event stream\n");
-                return EXIT_FAILURE;
-            }
-            g_main_loop_run(loop);
+            g_print("%s\n", line);
+            g_hash_table_add(follow.listed, line);
         }
-        return EXIT_SUCCESS;
+        status = EXIT_SUCCESS;
+
+        /* -f: and every new line as it happens, until interrupted (0.72.0). */
+        if (following) {
+            for (i = 0; i < follow.held->len; i++)
+                fed_follow_print(&follow, g_ptr_array_index(follow.held, i));
+            g_clear_pointer(&follow.held, g_ptr_array_unref);
+            status = follow_stream(client);
+        }
+
+    log_done:
+        g_signal_handlers_disconnect_by_data(client, &follow);
+        g_clear_pointer(&follow.held, g_ptr_array_unref);
+        g_clear_pointer(&follow.listed, g_hash_table_unref);
+        return status;
     }
 
     if (g_strcmp0(verb, "discover") == 0) {
@@ -6721,6 +7295,7 @@ cmd_federation(int argc, char *argv[])
     if (g_strcmp0(verb, "transcript") == 0) {
         JsonArray *rooms;
         const gchar *limit = fed_option(argc, argv, "--limit");
+        gint64 count = 0;
         g_autoptr(JsonBuilder) b = json_builder_new();
 
         if (alias == NULL) {
@@ -6728,6 +7303,9 @@ cmd_federation(int argc, char *argv[])
                        " [--limit N]\n");
             return EXIT_FAILURE;
         }
+        if (limit != NULL &&
+            !number_from("--limit", limit, 1, G_MAXINT, &count))
+            return EXIT_FAILURE;
         json_builder_begin_object(b);
         json_builder_set_member_name(b, "alias");
         json_builder_add_string_value(b, alias);
@@ -6741,7 +7319,7 @@ cmd_federation(int argc, char *argv[])
         }
         if (limit != NULL) {
             json_builder_set_member_name(b, "limit");
-            json_builder_add_int_value(b, g_ascii_strtoll(limit, NULL, 10));
+            json_builder_add_int_value(b, count);
         }
         json_builder_end_object(b);
         /*
@@ -6848,6 +7426,11 @@ cmd_federation(int argc, char *argv[])
         for (k = 4; k < argc; k++) {
             const gchar *eq = strchr(argv[k], '=');
             g_autofree gchar *field = NULL;
+            /* An option's value may hold a `=` of its own. */
+            if (g_strv_contains(fed_valued, argv[k])) {
+                k++;
+                continue;
+            }
             if (g_str_has_prefix(argv[k], "--") || eq == NULL)
                 continue;
             field = g_strndup(argv[k], eq - argv[k]);
@@ -7228,6 +7811,11 @@ cmd_office(int argc, char *argv[])
         gboolean install = g_strcmp0(verb, "custodians") == 0 && argc > 3 &&
                            g_strcmp0(argv[3], "install") == 0;
         gboolean character = g_strcmp0(verb, "character") == 0;
+        static const gchar *const character_flags[] = {
+            "--direct", "--json", NULL
+        };
+        static const gchar *const json_flag[] = { "--json", NULL };
+        static const gchar *const team_valued[] = { "--team", NULL };
         JsonObject *answer;
         gint k;
 
@@ -7235,6 +7823,13 @@ cmd_office(int argc, char *argv[])
             g_printerr("Usage: clawtilla office character <agent>\n");
             return EXIT_FAILURE;
         }
+        if (!words_are_known(argc, argv, character || install ? 4 : 3,
+                             character ? "office character"
+                             : install ? "office custodians install"
+                                       : "office custodians",
+                             character ? character_flags : json_flag,
+                             install ? team_valued : no_options, 0))
+            return EXIT_FAILURE;
         json_builder_begin_object(builder);
         if (character) {
             json_builder_set_member_name(builder, "agent");
@@ -7676,6 +8271,7 @@ cmd_rehearsal(int argc, char *argv[])
 {
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(JsonNode) reply = NULL;
+    static const gchar *const json_flag[] = { "--json", NULL };
     const gchar *verb = (argc > 2) ? argv[2] : "list";
     const gchar *id = NULL;
     gboolean json = FALSE;
@@ -7693,6 +8289,10 @@ cmd_rehearsal(int argc, char *argv[])
         g_print("%s", rehearsal_usage);
         return EXIT_SUCCESS;
     }
+
+    if (!words_are_known(argc, argv, 3, "rehearsal", json_flag, no_options,
+                         1))
+        return EXIT_FAILURE;
 
     if (g_strcmp0(verb, "list") != 0 && g_strcmp0(verb, "show") != 0 &&
         g_strcmp0(verb, "cancel") != 0 && g_strcmp0(verb, "rm") != 0) {
@@ -7825,6 +8425,9 @@ cmd_why(int argc, char *argv[])
                    "[--tree]\n");
         return EXIT_FAILURE;
     }
+
+    if (cost && !require_this_machine("why --cost"))
+        return EXIT_FAILURE;
 
     /*
      * The last colon starts the line only when a digit follows it, so a
@@ -8543,7 +9146,9 @@ cmd_cost(int argc, char *argv[])
             g_date_time_unref(midnight);
             g_date_time_unref(today);
         } else if (g_strcmp0(argv[i], "--days") == 0 && i + 1 < (guint)argc) {
-            days = g_ascii_strtoll(argv[++i], NULL, 10);
+            /* 0 is everything on record; a word used to be 0. */
+            if (!number_from("--days", argv[++i], 0, 36500, &days))
+                return EXIT_FAILURE;
             if (days > 0)
                 since = (g_get_real_time() / G_USEC_PER_SEC) - days * 86400;
         } else if (g_strcmp0(argv[i], "--agent") == 0 && i + 1 < (guint)argc) {
@@ -8647,6 +9252,10 @@ cmd_cost(int argc, char *argv[])
                        "use --csv without them\n");
             return EXIT_FAILURE;
         }
+        if (!require_this_machine(chart ? "cost --chart"
+                                  : task_id != NULL ? "cost --task"
+                                                    : "cost --by agent,tag"))
+            return EXIT_FAILURE;
         return cost_from_files(since,
                                group_by != NULL ? group_by : "tag",
                                only_agent, chart, task_id, csv);
@@ -9095,6 +9704,8 @@ cmd_decision(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "answer") == 0) {
+        g_autofree gchar *answer = join_from(argc, argv, 4);
+
         if (argc < 5) {
             g_printerr("Usage: clawtilla decision answer <id> <answer>\n"
                        "\n"
@@ -9105,7 +9716,7 @@ cmd_decision(int argc, char *argv[])
 
         reply = call(client, "decision.answer",
                      build_payload("decision", argv[3],
-                                   "answer", argv[4],
+                                   "answer", answer,
                                    "via", CLAWT_DECISION_VIA_CLI, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
@@ -9253,14 +9864,20 @@ cmd_browser(int argc, char *argv[])
     if (g_strcmp0(verb, "click") == 0 && argc > 5) {
         g_autoptr(JsonBuilder) builder = json_builder_new();
         g_autofree gchar *line = NULL;
+        gint64 x;
+        gint64 y;
+
+        if (!number_from("X", argv[4], 0, G_MAXINT, &x) ||
+            !number_from("Y", argv[5], 0, G_MAXINT, &y))
+            return EXIT_FAILURE;
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "agent");
         json_builder_add_string_value(builder, argv[3]);
         json_builder_set_member_name(builder, "x");
-        json_builder_add_int_value(builder, g_ascii_strtoll(argv[4], NULL, 10));
+        json_builder_add_int_value(builder, x);
         json_builder_set_member_name(builder, "y");
-        json_builder_add_int_value(builder, g_ascii_strtoll(argv[5], NULL, 10));
+        json_builder_add_int_value(builder, y);
         json_builder_end_object(builder);
         reply = call(client, "browser.click", json_builder_get_root(builder));
         if (reply == NULL)
@@ -10183,6 +10800,8 @@ cmd_task(int argc, char *argv[])
 
     /* The operator's verdict on a result in review. */
     if (g_strcmp0(verb, "review") == 0) {
+        g_autofree gchar *notes = join_from(argc, argv, 5);
+
         if (argc < 5 || (g_strcmp0(argv[4], "accept") != 0 &&
                          g_strcmp0(argv[4], "changes") != 0) ||
             (g_strcmp0(argv[4], "changes") == 0 && argc < 6)) {
@@ -10194,7 +10813,7 @@ cmd_task(int argc, char *argv[])
 
         reply = call(client, "task.review",
                      build_payload("task", argv[3], "verdict", argv[4],
-                                   "notes", argc > 5 ? argv[5] : NULL, NULL));
+                                   "notes", notes, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -10225,6 +10844,7 @@ cmd_task(int argc, char *argv[])
     if (g_strcmp0(verb, "comment") == 0) {
         JsonObject *root;
         const gchar *author;
+        g_autofree gchar *text = join_from(argc, argv, 4);
 
         if (argc < 5) {
             g_printerr("Usage: clawtilla task comment <task-id> <text>\n");
@@ -10232,7 +10852,7 @@ cmd_task(int argc, char *argv[])
         }
 
         reply = call(client, "task.comment",
-                     build_payload("task", argv[3], "text", argv[4], NULL));
+                     build_payload("task", argv[3], "text", text, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -10309,6 +10929,7 @@ cmd_task(int argc, char *argv[])
      * that never made a task is retried.
      */
     if (g_strcmp0(verb, "retry") == 0) {
+        g_autofree gchar *reason = join_from(argc, argv, 4);
         const gchar *key;
 
         if (argc < 4) {
@@ -10321,8 +10942,7 @@ cmd_task(int argc, char *argv[])
 
         reply = call(client, "task.retry",
                      build_payload(key, argv[3],
-                                   "reason", (argc > 4) ? argv[4] : NULL,
-                                   NULL));
+                                   "reason", reason, NULL));
         if (reply == NULL)
             return EXIT_FAILURE;
 
@@ -10649,6 +11269,23 @@ cmd_computer(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /*
+     * Before anything is asked for: `computer rebuild foo --dry-run`
+     * rebuilt it.  A command line is exec's own, and the relay's is
+     * written by the daemon.
+     */
+    if (g_strcmp0(verb, "exec") != 0 &&
+        g_strcmp0(verb, "desktop-mcp") != 0) {
+        static const gchar *const stop_flags[] = { "--remove", NULL };
+        g_autofree gchar *what = g_strdup_printf("computer %s", verb);
+
+        if (!words_are_known(argc, argv, 4, what,
+                             g_str_has_suffix(verb, "start") ||
+                             g_strcmp0(verb, "stop") == 0
+                                 ? stop_flags : no_options, no_options, 0))
+            return EXIT_FAILURE;
+    }
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
@@ -10818,7 +11455,7 @@ cmd_computer(int argc, char *argv[])
          * answers; a stop is bounded by the machine's shutdown grace.
          */
         reply = call_for(client, frame,
-                         json_node_ref(json_builder_get_root(payload)),
+                         json_builder_get_root(payload),
                          g_strcmp0(verb, "stop") == 0 ? 0
                                                       : CLI_BOOT_WAIT_SECONDS);
         if (reply == NULL)
@@ -11125,10 +11762,7 @@ cmd_config(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
-        report_refusals(reply);
-        g_print("Reloaded.\n");
-
-        return EXIT_SUCCESS;
+        return report_reload(reply);
     }
 
     /*
@@ -11291,6 +11925,7 @@ typedef struct {
     const gchar *name;
     GMainLoop   *loop;
     gint         status;
+    gboolean     finished;
 } ImageWatch;
 
 static gchar *
@@ -11371,6 +12006,7 @@ on_image_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                     clawt_event_get_detail(event, "path"));
         }
 
+        watch->finished = TRUE;
         g_main_loop_quit(watch->loop);
     }
 }
@@ -11458,7 +12094,6 @@ cmd_image_vm(int argc, char *argv[])
 
     if (g_strcmp0(verb, "get") == 0) {
         g_autoptr(JsonBuilder) builder = json_builder_new();
-        g_autoptr(GMainContext) context = NULL;
         g_autoptr(GMainLoop) loop = NULL;
         ImageWatch watch;
         const gchar *url = (argc > 4) ? argv[4] : NULL;
@@ -11485,20 +12120,21 @@ cmd_image_vm(int argc, char *argv[])
          * Subscribed before asking, because a small image can finish
          * before a subscription made afterwards would have seen anything
          * -- and then this waits for an event that has already been and
-         * gone.
+         * gone.  From now on only: a replay holds the end of the last
+         * download of the same name.
          */
         watch.loop = loop = g_main_loop_new(NULL, FALSE);
         watch.status = EXIT_SUCCESS;
+        watch.finished = FALSE;
         watch.name = NULL;
 
         g_signal_connect(client, "event", G_CALLBACK(on_image_event),
                          &watch);
+        g_signal_connect(client, "disconnected",
+                         G_CALLBACK(on_stream_lost), loop);
 
-        if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
-            g_printerr("clawtilla: could not subscribe to the event "
-                       "stream\n");
+        if (!subscribe_from_now(client))
             return EXIT_FAILURE;
-        }
 
         reply = call(client, "image.vm_download",
                      json_builder_get_root(builder));
@@ -11511,10 +12147,21 @@ cmd_image_vm(int argc, char *argv[])
 
         g_print("Fetching %s\n", watch.name);
 
-        context = g_main_context_ref(g_main_context_default());
-        (void)context;
+        /* It may have gone with the answer, before there was a loop to quit. */
+        if (!watch.finished && clawt_client_is_connected(client))
+            g_main_loop_run(loop);
 
-        g_main_loop_run(loop);
+        /* Events are handed over from an idle; the last one read counts. */
+        while (!watch.finished && g_main_context_iteration(NULL, FALSE))
+            ;
+
+        /* Nothing else would end the wait: its event cannot arrive now. */
+        if (!watch.finished) {
+            g_printerr("\nclawtilla: lost the daemon while waiting for %s; "
+                       "`clawtilla image vm list` says what came of it\n",
+                       watch.name);
+            return EXIT_FAILURE;
+        }
 
         return watch.status;
     }
@@ -11759,7 +12406,8 @@ read_secret(const gchar *prompt)
  * the first one.
  */
 static gboolean
-apply_setting(JsonBuilder *builder, const gchar *argument)
+apply_setting(JsonBuilder *builder, JsonArray *secrets,
+              const gchar *argument)
 {
     g_auto(GStrv) parts = g_strsplit(argument, "=", 2);
     g_autofree gchar *schema_key = NULL;
@@ -11784,7 +12432,9 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
     schema_key = g_strdup_printf("integrations.%s", key);
     entry = clawt_config_schema_lookup(schema_key);
 
-    if (entry == NULL) {
+    /* Its name and type are arguments already on the frame, not settings. */
+    if (entry == NULL || g_strcmp0(key, "name") == 0 ||
+        g_strcmp0(key, "type") == 0) {
         g_printerr("clawtilla: '%s' is not something an integration holds\n",
                    key);
         return FALSE;
@@ -11793,20 +12443,47 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
     switch (entry->type) {
     case CLAWT_SCHEMA_SECRET: {
         g_auto(GStrv) ref = g_strsplit(value, ":", 2);
+        g_autofree gchar *file = NULL;
+        JsonObject *one;
 
-        if (ref[1] == NULL) {
+        if (ref[0] == NULL || ref[1] == NULL) {
             g_printerr("clawtilla: %s must be a reference -- file:PATH, "
                        "env:NAME or command:\"...\"\n", key);
             return FALSE;
         }
 
-        json_builder_set_member_name(builder, "secret_key");
-        json_builder_add_string_value(builder, key);
-        json_builder_set_member_name(builder, "secret_backend");
-        json_builder_add_string_value(builder, ref[0]);
-        json_builder_set_member_name(builder, "secret_locator");
-        json_builder_add_string_value(builder, ref[1]);
+        /* The daemon opens it, so the path is spelled for the daemon. */
+        if (g_ascii_strcasecmp(ref[0], "file") == 0 && *ref[1] != '\0') {
+            file = path_for_daemon(ref[1]);
+            if (file == NULL)
+                return FALSE;
+        }
 
+        /*
+         * Collected, and written once: as secret_key, secret_backend and
+         * secret_locator the second secret overwrote the first, and one
+         * was saved (VENTURE #1001).
+         */
+        one = json_object_new();
+        json_object_set_string_member(one, "key", key);
+        json_object_set_string_member(one, "backend", ref[0]);
+        json_object_set_string_member(one, "locator",
+                                      file != NULL ? file : ref[1]);
+        json_array_add_object_element(secrets, one);
+
+        return TRUE;
+    }
+
+    case CLAWT_SCHEMA_PATH: {
+        g_autofree gchar *path = NULL;
+
+        /* Nothing after the = clears it. */
+        path = *value != '\0' ? path_for_daemon(value) : g_strdup("");
+        if (path == NULL)
+            return FALSE;
+
+        json_builder_set_member_name(builder, key);
+        json_builder_add_string_value(builder, path);
         return TRUE;
     }
 
@@ -11830,17 +12507,20 @@ apply_setting(JsonBuilder *builder, const gchar *argument)
     }
 
     case CLAWT_SCHEMA_INT:
-        json_builder_set_member_name(builder, key);
-        json_builder_add_int_value(builder, g_ascii_strtoll(value, NULL, 10));
-        return TRUE;
+    case CLAWT_SCHEMA_BOOLEAN: {
+        g_autoptr(GError) error = NULL;
+        JsonNode *node = clawt_cli_scalar_node(entry->type, key, value,
+                                               &error);
 
-    case CLAWT_SCHEMA_BOOLEAN:
+        if (node == NULL) {
+            g_printerr("clawtilla: %s\n", error->message);
+            return FALSE;
+        }
+
         json_builder_set_member_name(builder, key);
-        json_builder_add_boolean_value(builder,
-                                       g_strcmp0(value, "true") == 0 ||
-                                       g_strcmp0(value, "yes") == 0 ||
-                                       g_strcmp0(value, "1") == 0);
+        json_builder_add_value(builder, node);
         return TRUE;
+    }
 
     case CLAWT_SCHEMA_MAPPING:
         g_printerr("clawtilla: %s is a mapping; edit it in the config "
@@ -11863,6 +12543,7 @@ build_integration_payload(const gchar *name, const gchar *type_id,
                           int argc, char *argv[], int first)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonArray) secrets = json_array_new();
     int i;
 
     json_builder_begin_object(builder);
@@ -11887,10 +12568,11 @@ build_integration_payload(const gchar *name, const gchar *type_id,
         if (argv[i] == NULL)
             continue;
 
-        if (!apply_setting(builder, argv[i]))
+        if (!apply_setting(builder, secrets, argv[i]))
             return NULL;
     }
 
+    clawt_integration_secrets_write(secrets, builder);
     json_builder_end_object(builder);
 
     return json_builder_get_root(builder);
@@ -13304,9 +13986,14 @@ cmd_view(int argc, char *argv[])
         return EXIT_FAILURE;
 
     if (g_strcmp0(verb, "status") == 0 || g_strcmp0(verb, "list") == 0) {
+        static const gchar *const watch_flags[] = { "--watch", "-w", NULL };
         gboolean watch = FALSE;
         JsonArray *leases;
         guint i;
+
+        if (!words_are_known(argc, argv, 3, "view status", watch_flags,
+                             no_options, 0))
+            return EXIT_FAILURE;
 
         for (arg = 3; arg < argc; arg++) {
             if (g_strcmp0(argv[arg], "--watch") == 0 ||
@@ -13316,15 +14003,13 @@ cmd_view(int argc, char *argv[])
 
         /*
          * Subscribed before the listing, so a change between the two is
-         * printed rather than missed.
+         * printed rather than missed.  From now on only: what the daemon
+         * still held was printed as though it had just happened.
          */
         if (watch) {
             g_signal_connect(client, "event", G_CALLBACK(on_view_event), NULL);
-            if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
-                g_printerr("clawtilla: could not subscribe to the event "
-                           "stream\n");
+            if (!subscribe_from_now(client))
                 return EXIT_FAILURE;
-            }
         }
 
         reply = call(client, "view.list", NULL);
@@ -13338,11 +14023,8 @@ cmd_view(int argc, char *argv[])
         for (i = 0; leases != NULL && i < json_array_get_length(leases); i++)
             print_view_lease(json_array_get_object_element(leases, i));
 
-        if (watch) {
-            g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
-
-            g_main_loop_run(loop);
-        }
+        if (watch)
+            return follow_stream(client);
         return EXIT_SUCCESS;
     }
 
@@ -13613,6 +14295,7 @@ cmd_connector(int argc, char *argv[])
 
     if (g_strcmp0(verb, "add") == 0) {
         g_autoptr(JsonBuilder) builder = json_builder_new();
+        g_autoptr(JsonArray) secrets = json_array_new();
         const gchar *client_id = NULL;
         gboolean have_provider = FALSE;
         gboolean have_url = FALSE;
@@ -13629,31 +14312,36 @@ cmd_connector(int argc, char *argv[])
          * daemon looks for is the schema key: a `--client-id` passed
          * straight through becomes `client-id`, which nothing has ever
          * heard of and which is ignored without a word.
+         *
+         * Each pair is then `integration add`'s key=value, so the schema
+         * says which are lists and which there are.  Two names were lists
+         * here and everything else went over as text: --args was dropped
+         * by the daemon, and --bogus with it, under "Added connector"
+         * (VENTURE #1001).
          */
-        for (a = 4; a + 1 < argc; a += 2) {
+        for (a = 4; a < argc; a += 2) {
             g_autofree gchar *key = NULL;
+            g_autofree gchar *setting = NULL;
 
-            if (argv[a] == NULL || !g_str_has_prefix(argv[a], "--"))
-                continue;
+            if (!g_str_has_prefix(argv[a], "--")) {
+                g_printerr("clawtilla: connector add: '%s' is not an "
+                           "option; each is --name VALUE\n", argv[a]);
+                return EXIT_FAILURE;
+            }
 
             key = g_strdup(argv[a] + 2);
             g_strdelimit(key, "-", '_');
 
-            if (g_strcmp0(key, "agents") == 0 ||
-                g_strcmp0(key, "tools") == 0) {
-                g_auto(GStrv) values = g_strsplit(argv[a + 1], ",", -1);
-                gsize v;
-
-                json_builder_set_member_name(builder, key);
-                json_builder_begin_array(builder);
-
-                for (v = 0; values[v] != NULL; v++)
-                    json_builder_add_string_value(builder,
-                                                  g_strstrip(values[v]));
-
-                json_builder_end_array(builder);
-                continue;
+            if (a + 1 >= argc) {
+                g_printerr("clawtilla: connector add: %s needs a value\n",
+                           argv[a]);
+                return EXIT_FAILURE;
             }
+
+            setting = g_strdup_printf("%s=%s", key, argv[a + 1]);
+
+            if (!apply_setting(builder, secrets, setting))
+                return EXIT_FAILURE;
 
             if (g_strcmp0(key, "provider") == 0)
                 have_provider = TRUE;
@@ -13663,11 +14351,9 @@ cmd_connector(int argc, char *argv[])
 
             if (g_strcmp0(key, "client_id") == 0)
                 client_id = argv[a + 1];
-
-            json_builder_set_member_name(builder, key);
-            json_builder_add_string_value(builder, argv[a + 1]);
         }
 
+        clawt_integration_secrets_write(secrets, builder);
         json_builder_end_object(builder);
 
         /* A URL alone is a remote server; the daemon fills the provider. */
@@ -14263,6 +14949,10 @@ cmd_integration(int argc, char *argv[])
         JsonArray *flows;
         int a;
 
+        if (!words_are_known(argc, argv, 4, "integration matrix-flows",
+                             no_options, no_options, 1))
+            return EXIT_FAILURE;
+
         for (a = 4; a < argc; a++) {
             if (argv[a] != NULL) {
                 homeserver = argv[a];
@@ -14307,6 +14997,10 @@ cmd_integration(int argc, char *argv[])
                            g_strcmp0(flow_flag, "oidc") == 0;
         JsonObject *root;
         int a;
+
+        if (!words_are_known(argc, argv, 4, "integration matrix-login",
+                             no_options, no_options, 2))
+            return EXIT_FAILURE;
 
         for (a = 4; a < argc; a++) {
             if (argv[a] == NULL)
@@ -14571,6 +15265,14 @@ cmd_skill(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    /* The file is the daemon's; the editor is this machine's. */
+    if (g_strcmp0(verb, "edit") == 0 && cli_daemon_is_remote()) {
+        g_printerr("clawtilla: skill edit opens SKILL.md in an editor on "
+                   "this machine, and that daemon is on another; run it "
+                   "there.\n");
+        return EXIT_FAILURE;
+    }
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
@@ -14611,10 +15313,15 @@ cmd_skill(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "test") == 0 && name != NULL) {
+        static const gchar *const test_valued[] = { "--agent", NULL };
         const gchar *test = NULL;
         const gchar *agent = NULL;
         JsonArray *runs;
         gint arg;
+
+        if (!words_are_known(argc, argv, 4, "skill test", no_options,
+                             test_valued, 1))
+            return EXIT_FAILURE;
 
         for (arg = 4; arg < argc; arg++) {
             if (g_strcmp0(argv[arg], "--agent") == 0 && arg + 1 < argc)
@@ -14764,6 +15471,7 @@ cmd_skill(int argc, char *argv[])
 
     if (g_strcmp0(verb, "new") == 0) {
         g_autoptr(JsonBuilder) builder = json_builder_new();
+        g_autofree gchar *description = join_from(argc, argv, 4);
 
         if (name == NULL || argc < 5) {
             g_printerr("Usage: clawtilla skill new <name> <description>\n");
@@ -14774,7 +15482,7 @@ cmd_skill(int argc, char *argv[])
         json_builder_set_member_name(builder, "name");
         json_builder_add_string_value(builder, name);
         json_builder_set_member_name(builder, "description");
-        json_builder_add_string_value(builder, argv[4]);
+        json_builder_add_string_value(builder, description);
         json_builder_end_object(builder);
 
         reply = call(client, "skill.create", json_builder_get_root(builder));
@@ -14789,6 +15497,12 @@ cmd_skill(int argc, char *argv[])
 
             g_print("Wrote %s\n", path);
 
+            /* On the daemon's machine, where no editor here can open it. */
+            if (cli_daemon_is_remote()) {
+                g_print("It is on the daemon's machine; write it there.\n");
+                return EXIT_SUCCESS;
+            }
+
             {
                 g_autoptr(GPtrArray) paths = g_ptr_array_new();
 
@@ -14802,15 +15516,21 @@ cmd_skill(int argc, char *argv[])
     if (g_strcmp0(verb, "import") == 0) {
         g_autoptr(JsonBuilder) builder = json_builder_new();
         JsonObject *skill;
+        g_autofree gchar *source = NULL;
 
         if (name == NULL) {
             g_printerr("Usage: clawtilla skill import <dir> [origin]\n");
             return EXIT_FAILURE;
         }
 
+        source = path_for_daemon(name);
+
+        if (source == NULL)
+            return EXIT_FAILURE;
+
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "source");
-        json_builder_add_string_value(builder, name);
+        json_builder_add_string_value(builder, source);
 
         if (argc > 4) {
             json_builder_set_member_name(builder, "origin");
@@ -14856,9 +15576,8 @@ cmd_skill(int argc, char *argv[])
 
         g_print("%s is now %s.\n", name,
                 g_strcmp0(verb, "enable") == 0 ? "enabled" : "disabled");
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     if (g_strcmp0(verb, "rm") == 0) {
@@ -14879,9 +15598,8 @@ cmd_skill(int argc, char *argv[])
             return EXIT_FAILURE;
 
         g_print("Removed %s.\n", name);
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     if (g_strcmp0(verb, "assign") == 0 || g_strcmp0(verb, "unassign") == 0) {
@@ -14936,9 +15654,8 @@ cmd_skill(int argc, char *argv[])
                                                    : "taken from",
                     target);
 
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     if (g_strcmp0(verb, "proposals") == 0) {
@@ -15000,8 +15717,10 @@ cmd_skill(int argc, char *argv[])
         json_builder_set_member_name(builder, "action");
         json_builder_add_string_value(builder, verb);
         if (argc > 4) {
+            g_autofree gchar *note = join_from(argc, argv, 4);
+
             json_builder_set_member_name(builder, "note");
-            json_builder_add_string_value(builder, argv[4]);
+            json_builder_add_string_value(builder, note);
         }
         json_builder_end_object(builder);
 
@@ -15024,9 +15743,8 @@ cmd_skill(int argc, char *argv[])
         g_print("%" G_GINT64_FORMAT " skill(s) in the library.\n",
                 json_object_get_int_member(json_node_get_object(reply),
                                            "count"));
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     g_printerr("clawtilla: unknown skill verb '%s'\n", verb);
@@ -15157,7 +15875,7 @@ cmd_teach(int argc, char *argv[])
     if (g_strcmp0(verb, "start") == 0) {
         const gchar *agent = (argc > 3) ? argv[3] : NULL;
         const gchar *kind = (argc > 4) ? argv[4] : "agent";
-        const gchar *goal = (argc > 5) ? argv[5] : NULL;
+        g_autofree gchar *goal = join_from(argc, argv, 5);
         JsonObject *trace;
 
         if (agent == NULL) {
@@ -16195,12 +16913,17 @@ cmd_attachment(int argc, char *argv[])
     /* get */
     {
         const gchar *output = flag_value(argc, argv, "-o", used);
+        static const gchar *const get_valued[] = { "-o", NULL };
         g_autofree gchar *sent_name = NULL;
         g_autofree gchar *name = NULL;
         g_autoptr(GBytes) file = NULL;
         g_autoptr(GError) error = NULL;
         const gchar *bytes;
         gsize length = 0;
+
+        if (!words_are_known(argc, argv, 4, "attachment get", no_options,
+                             get_valued, 0))
+            return EXIT_FAILURE;
 
         /* In pieces when it is large: a reply holds 8 MiB (VENTURE #976). */
         file = clawt_client_get_attachment(client, what, &sent_name, &error);
@@ -16384,7 +17107,15 @@ cmd_grok(int argc, char *argv[])
         g_autoptr(JsonBuilder) builder = json_builder_new();
         const gchar *only_bot = flag_value(argc, argv, "--bot", used);
         const gchar *agent = flag_value(argc, argv, "--agent", used);
+        static const gchar *const jobs_flags[] = { "--open", NULL };
+        static const gchar *const jobs_valued[] = {
+            "--bot", "--agent", NULL
+        };
         JsonArray *jobs;
+
+        if (!words_are_known(argc, argv, 3, "grok jobs", jobs_flags,
+                             jobs_valued, 0))
+            return EXIT_FAILURE;
 
         json_builder_begin_object(builder);
         if (only_bot != NULL) {
@@ -16454,6 +17185,7 @@ cmd_grok(int argc, char *argv[])
         const gchar *agent = flag_value(argc, argv, "--agent", used);
         const gchar *context = flag_value(argc, argv, "--context", used);
         const gchar *timeout = flag_value(argc, argv, "--timeout", used);
+        gint64 minutes = 10;
         gboolean test = g_strcmp0(verb, "test") == 0;
         int a;
 
@@ -16484,6 +17216,10 @@ cmd_grok(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
+        if (timeout != NULL &&
+            !number_from("--timeout", timeout, 1, G_MAXINT, &minutes))
+            return EXIT_FAILURE;
+
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "bot");
         json_builder_add_string_value(builder, bot);
@@ -16498,10 +17234,7 @@ cmd_grok(int argc, char *argv[])
         if (timeout != NULL || test) {
             json_builder_set_member_name(builder, "timeout_minutes");
             json_builder_add_int_value(builder,
-                                       timeout != NULL
-                                           ? g_ascii_strtoll(timeout, NULL,
-                                                             10)
-                                           : 10);
+                                       minutes);
         }
         json_builder_end_object(builder);
 
@@ -16965,16 +17698,19 @@ cmd_trigger(int argc, char *argv[])
 
             switch (entry->type) {
             case CLAWT_SCHEMA_BOOLEAN:
-                json_builder_add_boolean_value(
-                    builder, g_strcmp0(parts[1], "true") == 0 ||
-                             g_strcmp0(parts[1], "yes") == 0 ||
-                             g_strcmp0(parts[1], "1") == 0);
-                break;
+            case CLAWT_SCHEMA_INT: {
+                g_autoptr(GError) error = NULL;
+                JsonNode *node = clawt_cli_scalar_node(entry->type, parts[0],
+                                                       parts[1], &error);
 
-            case CLAWT_SCHEMA_INT:
-                json_builder_add_int_value(
-                    builder, g_ascii_strtoll(parts[1], NULL, 10));
+                if (node == NULL) {
+                    g_printerr("clawtilla: %s\n", error->message);
+                    return EXIT_FAILURE;
+                }
+
+                json_builder_add_value(builder, node);
                 break;
+            }
 
             default:
                 /*
@@ -17093,12 +17829,17 @@ cmd_trigger(int argc, char *argv[])
         g_autoptr(JsonBuilder) builder = json_builder_new();
         gboolean run = FALSE;
         JsonObject *root;
+        static const gchar *const run_flag[] = { "--run", NULL };
         int a;
 
         if (id == NULL) {
             g_printerr("Usage: clawtilla trigger test <id> [--run]\n");
             return EXIT_FAILURE;
         }
+
+        if (!words_are_known(argc, argv, 4, "trigger test", run_flag,
+                             no_options, 0))
+            return EXIT_FAILURE;
 
         for (a = 4; a < argc; a++) {
             if (g_strcmp0(argv[a], "--run") == 0)
@@ -17752,7 +18493,9 @@ cmd_remote(int argc, char *argv[])
          */
         for (arg = 5; arg < argc; arg++) {
             if (g_strcmp0(argv[arg], "--port") == 0 && arg + 1 < argc) {
-                port = g_ascii_strtoll(argv[++arg], NULL, 10);
+                if (!number_from("--port", argv[++arg], 1, G_MAXUINT16,
+                                 &port))
+                    return EXIT_FAILURE;
             } else if (g_strcmp0(argv[arg], "--token-file") == 0 &&
                        arg + 1 < argc) {
                 token_file = argv[++arg];
@@ -17816,12 +18559,6 @@ cmd_remote(int argc, char *argv[])
 
         if (token != NULL && *token == '\0') {
             g_printerr("clawtilla: the token was empty\n");
-            return EXIT_FAILURE;
-        }
-
-        if (port <= 0 || port > G_MAXUINT16) {
-            g_printerr("clawtilla: %" G_GINT64_FORMAT " is not a port\n",
-                       port);
             return EXIT_FAILURE;
         }
 
@@ -18225,7 +18962,11 @@ cmd_sentinel(int argc, char *argv[])
     g_autofree gchar *state_dir = NULL;
     g_autofree gchar *events = NULL;
     g_autofree gchar *output = NULL;
+    static const gchar *const counts[] = {
+        "--days", "--min-failures", "--queue-wait", NULL
+    };
     ClawtSentinelOptions options;
+    gint64 count = 0;
     int arg;
 
     clawt_sentinel_options_init(&options);
@@ -18259,26 +19000,34 @@ cmd_sentinel(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
+        if (g_strv_contains(counts, flag) &&
+            !number_from(flag, value, 0, G_MAXINT, &count))
+            return EXIT_FAILURE;
+
         if (g_strcmp0(flag, "--events") == 0)
             events = g_strdup(value);
         else if (g_strcmp0(flag, "--output") == 0)
             output = g_strdup(value);
         else if (g_strcmp0(flag, "--days") == 0)
-            options.days = (guint)g_ascii_strtoull(value, NULL, 10);
+            options.days = (guint)count;
         else if (g_strcmp0(flag, "--min-failures") == 0)
-            options.min_failures = (guint)g_ascii_strtoull(value, NULL, 10);
+            options.min_failures = (guint)count;
         else if (g_strcmp0(flag, "--queue-wait") == 0)
-            options.queue_wait_seconds =
-                (guint)g_ascii_strtoull(value, NULL, 10);
-        else if (g_strcmp0(flag, "--daily-spend") == 0)
-            options.daily_spend_micros = g_ascii_strtoll(value, NULL, 10);
-        else {
+            options.queue_wait_seconds = (guint)count;
+        else if (g_strcmp0(flag, "--daily-spend") == 0) {
+            if (!number_from(flag, value, 0, G_MAXINT64,
+                             &options.daily_spend_micros))
+                return EXIT_FAILURE;
+        } else {
             g_printerr("clawtilla sentinel: unknown option %s\n", flag);
             return EXIT_FAILURE;
         }
 
         arg++;
     }
+
+    if (!require_this_machine("sentinel"))
+        return EXIT_FAILURE;
 
     /*
      * The config supplies the defaults and the state directory.  A flag
@@ -18409,6 +19158,16 @@ cmd_cp(int argc, char *argv[])
     return (reply != NULL) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+/* Archives of this machine's state directory, whichever daemon is named. */
+static gint
+cmd_backup(int argc, char *argv[])
+{
+    if (!require_this_machine("backup"))
+        return EXIT_FAILURE;
+
+    return clawt_cli_backup(argc, argv);
+}
+
 /* ── the verb table ──────────────────────────────────────────────── */
 
 /*
@@ -18437,7 +19196,7 @@ typedef struct {
  * dispatcher matches on the name and find_verb() scans the whole table.
  */
 static const ClawtVerb verbs[] = {
-    { "backup", "<create|verify|preview|restore>", "Offline verified state archives", clawt_cli_backup },
+    { "backup", "<create|verify|preview|restore>", "Offline verified state archives", cmd_backup },
     { "daemon",  "[token]",  "Run the daemon, or print its token",
       cmd_daemon },
     { "remote",  "<verb>",   "Saved connections to other machines",
@@ -18654,6 +19413,205 @@ build_usage_text(void)
     return g_string_free(text, FALSE);
 }
 
+/*
+ * The commands whose words after their own name are only names and ids: how
+ * many, and the one option a few of them take.
+ *
+ * Checked before the command runs.  Each of these reads the words it wants
+ * and never looked at the rest, so `team rm crew --dry-run` removed crew
+ * and `fleet export --help` exported to a directory called --help (VENTURE
+ * #1002).  A command that reads options checks its own words, and is not
+ * here; nor is one with free text, where a dash is only a dash.
+ */
+static const struct {
+    const gchar *command;
+    gint         words;
+    const gchar *flags[2];
+} plain_commands[] = {
+    { "agent discover", 0, { NULL } },
+    { "agent files", 1, { NULL } },
+    { "agent forget", 1, { NULL } },
+    { "agent git-init", 1, { NULL } },
+    { "agent list", 0, { NULL } },
+    { "agent mount list", 1, { NULL } },
+    { "agent mount rm", 2, { NULL } },
+    { "agent rename", 2, { NULL } },
+    { "agent show", 1, { NULL } },
+    { "account list", 0, { NULL } },
+    { "account rm", 1, { NULL } },
+    { "activity", 0, { NULL } },
+    { "attachment list", 1, { NULL } },
+    { "broker key", 1, { NULL } },
+    { "broker logs", 0, { NULL } },
+    { "broker open", 0, { NULL } },
+    { "broker restart", 0, { NULL } },
+    { "broker serve", 1, { NULL } },
+    { "broker start", 0, { NULL } },
+    { "broker status", 0, { NULL } },
+    { "broker stop", 0, { NULL } },
+    { "browser click", 3, { NULL } },
+    { "browser list", 0, { NULL } },
+    { "browser open", 2, { NULL } },
+    { "browser screenshot", 2, { NULL } },
+    { "browser secrets", 1, { NULL } },
+    { "browser stop", 1, { NULL } },
+    { "computer shared", 0, { NULL } },
+    { "config edit", 0, { NULL } },
+    { "config reload", 0, { NULL } },
+    { "config render", 1, { NULL } },
+    { "config show", 0, { NULL } },
+    { "connector catalog", 0, { NULL } },
+    { "connector connect", 1, { NULL } },
+    { "connector discover", 1, { NULL } },
+    { "connector key", 1, { NULL } },
+    { "connector list", 0, { NULL } },
+    { "connector refresh", 1, { NULL } },
+    { "connector registry-refresh", 0, { NULL } },
+    { "connector revoke", 1, { NULL } },
+    { "connector rm", 1, { NULL } },
+    { "cp", 2, { NULL } },
+    { "daemon token", 0, { NULL } },
+    { "decision delete", 1, { NULL } },
+    { "decision dismiss", 1, { NULL } },
+    { "decision list", 0, { "--all", NULL } },
+    { "device list", 0, { NULL } },
+    { "device revoke", 1, { NULL } },
+    { "event list", 1, { NULL } },
+    { "fleet export", 1, { NULL } },
+    { "folders list", 0, { NULL } },
+    { "folders rm", 1, { NULL } },
+    { "grok bots", 0, { NULL } },
+    { "grok remove", 1, { NULL } },
+    { "history diff", 2, { NULL } },
+    { "history list", 2, { NULL } },
+    { "history restore", 1, { NULL } },
+    { "history show", 1, { NULL } },
+    { "image vm cancel", 1, { NULL } },
+    { "image vm catalog", 0, { NULL } },
+    { "image vm get", 2, { NULL } },
+    { "image vm list", 0, { NULL } },
+    { "image vm rm", 1, { "--force", NULL } },
+    { "inbox check", 2, { NULL } },
+    { "inbox list", 1, { NULL } },
+    { "inbox messages", 2, { NULL } },
+    { "integration health", 2, { NULL } },
+    { "integration list", 1, { NULL } },
+    { "integration rm", 1, { NULL } },
+    { "integration scope", 2, { NULL } },
+    { "integration show", 1, { NULL } },
+    { "integration test", 1, { NULL } },
+    { "integration types", 0, { NULL } },
+    { "mailbox ack", 2, { NULL } },
+    { "mailbox dead", 1, { NULL } },
+    { "mailbox list", 1, { NULL } },
+    { "mailbox purge", 1, { NULL } },
+    { "mailbox requeue", 2, { NULL } },
+    { "mailserver dns", 0, { NULL } },
+    { "mailserver logs", 0, { NULL } },
+    { "mailserver restart", 0, { NULL } },
+    { "mailserver start", 0, { NULL } },
+    { "mailserver status", 0, { NULL } },
+    { "mailserver stop", 0, { NULL } },
+    { "memory accept", 2, { NULL } },
+    { "memory journal", 1, { NULL } },
+    { "memory proposals", 1, { NULL } },
+    { "memory reject", 2, { NULL } },
+    { "memory review", 1, { NULL } },
+    { "model", 0, { NULL } },
+    { "office api-key", 1, { NULL } },
+    { "office choreography", 0, { "--json", NULL } },
+    { "office layout", 0, { "--json", NULL } },
+    { "office off", 0, { "--json", NULL } },
+    { "office on", 0, { "--json", NULL } },
+    { "office peer-pair", 2, { NULL } },
+    { "office peers", 0, { "--json", NULL } },
+    { "office renderer", 1, { "--json", NULL } },
+    { "office use", 1, { "--json", NULL } },
+    { "office who", 0, { "--json", NULL } },
+    { "office worlds", 0, { "--json", NULL } },
+    { "pause", 1, { NULL } },
+    { "plugin list", 0, { NULL } },
+    { "project list", 0, { NULL } },
+    { "project remove", 1, { NULL } },
+    { "project rm", 1, { NULL } },
+    { "remote list", 0, { NULL } },
+    { "remote rm", 1, { NULL } },
+    { "resume", 1, { "--all", NULL } },
+    { "room list", 0, { NULL } },
+    { "routine list", 0, { NULL } },
+    { "routine rm", 1, { NULL } },
+    { "routine run", 1, { NULL } },
+    { "routine test", 1, { NULL } },
+    { "session archive", 2, { NULL } },
+    { "session reset", 2, { NULL } },
+    { "skill assign", 2, { NULL } },
+    { "skill disable", 1, { NULL } },
+    { "skill enable", 1, { NULL } },
+    { "skill import", 2, { NULL } },
+    { "skill list", 0, { NULL } },
+    { "skill proposals", 0, { NULL } },
+    { "skill reload", 0, { NULL } },
+    { "skill rm", 1, { NULL } },
+    { "skill show", 1, { NULL } },
+    { "skill tests", 1, { NULL } },
+    { "skill unassign", 2, { NULL } },
+    { "status", 0, { NULL } },
+    { "task assign", 2, { NULL } },
+    { "task cancel", 1, { NULL } },
+    { "task candidates", 1, { NULL } },
+    { "task checkout-remove", 1, { "--force", NULL } },
+    { "task diff", 1, { NULL } },
+    { "task incidents", 0, { NULL } },
+    { "task link", 2, { NULL } },
+    { "task pick", 2, { NULL } },
+    { "task unlink", 2, { NULL } },
+    { "task venture-retry", 1, { NULL } },
+    { "team assign", 3, { NULL } },
+    { "team list", 0, { NULL } },
+    { "team rm", 1, { NULL } },
+    { "team unassign", 2, { NULL } },
+    { "teach commit", 1, { NULL } },
+    { "teach draft", 2, { NULL } },
+    { "teach list", 0, { NULL } },
+    { "teach remove", 1, { NULL } },
+    { "teach rm", 1, { NULL } },
+    { "teach show", 1, { NULL } },
+    { "teach stop", 1, { NULL } },
+    { "teach synthesize", 2, { NULL } },
+    { "trigger capture", 1, { NULL } },
+    { "trigger deliveries", 1, { NULL } },
+    { "trigger list", 0, { NULL } },
+    { "trigger rm", 1, { NULL } },
+    { "trigger rotate", 1, { NULL } },
+    { "wait cancel", 1, { NULL } },
+    { "wait list", 1, { NULL } }
+};
+
+/* Whether the words are ones a command of that table takes, or it is none. */
+static gboolean
+plain_words_are_known(gint argc, gchar **argv)
+{
+    gint depth;
+
+    /* The longest name first: `image vm rm` rather than an `image`. */
+    for (depth = MIN(3, argc - 1); depth > 0; depth--) {
+        g_autoptr(GString) name = g_string_new(argv[1]);
+        gsize i;
+        gint w;
+
+        for (w = 2; w <= depth; w++)
+            g_string_append_printf(name, " %s", argv[w]);
+
+        for (i = 0; i < G_N_ELEMENTS(plain_commands); i++)
+            if (g_strcmp0(name->str, plain_commands[i].command) == 0)
+                return words_are_known(argc, argv, depth + 1, name->str,
+                                       plain_commands[i].flags, no_options,
+                                       plain_commands[i].words);
+    }
+
+    return TRUE;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -18724,6 +19682,13 @@ main(int argc, char *argv[])
                 g_printerr("clawtilla: %s\n", error->message);
                 return EXIT_FAILURE;
             }
+        }
+
+        /* Cast to sixteen bits, 70000 dialled port 4464 (VENTURE #1002). */
+        if (opt_port < 1 || opt_port > G_MAXUINT16) {
+            g_printerr("clawtilla: --port is a whole number from 1 to %d, "
+                       "not %d\n", G_MAXUINT16, opt_port);
+            return EXIT_FAILURE;
         }
 
         /* Anything left before the verb was not an option we know. */
@@ -18804,7 +19769,8 @@ main(int argc, char *argv[])
 
         for (i = 0; verbs[i].name != NULL; i++) {
             if (g_strcmp0(argv[1], verbs[i].name) == 0)
-                return verbs[i].run(argc, argv);
+                return plain_words_are_known(argc, argv)
+                    ? verbs[i].run(argc, argv) : EXIT_FAILURE;
         }
     }
 

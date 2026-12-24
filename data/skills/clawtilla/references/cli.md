@@ -17,6 +17,12 @@ Global flags are parsed only from words *before* the verb, so a message body
 can never be eaten as a flag. `clawtilla agent list -s SOCK` does not work;
 `clawtilla -s SOCK agent list` does.
 
+An option a command does not take, a missing value or a number that is not one
+is refused with exit 1 and nothing is sent, and so is a word too many after a
+command that takes only names. Free text (a message, an answer, a comment, a
+description) is sent as typed. A session's name is words, never an
+option: `session new scout --name x` is refused.
+
 | Option | Meaning |
 |---|---|
 | `-c, --config FILE` | fleet config (default `~/.clawtilla/config.yaml`) |
@@ -29,7 +35,7 @@ can never be eaten as a flag. `clawtilla agent list -s SOCK` does not work;
 | `-V, --version` | clawtilla and libreclaw versions |
 | `--license` | AGPL-3.0-or-later notice |
 | `--generate-config` | print a starter config YAML (data/default-config.yaml) |
-| `--generate-systemd-service` | print a `systemd --user` unit (`clawtilla.service`; `ExecReload` sends SIGHUP) |
+| `--generate-systemd-service` | print a `systemd --user` unit (`clawtilla.service`; `ExecReload` sends SIGHUP); it runs the file named with `-c` |
 
 No arguments prints the command list and exits non-zero.
 
@@ -88,7 +94,7 @@ runs the same daemon in the foreground.
 | `face <agent> [SHAPE\|initials\|auto\|random] [--color HEX\|auto]`, `face --list`, `face --svg <agent\|SHAPE> [--color HEX] [--size N]` | the generated face |
 | `git-init [agent]` | version an agent's state directory |
 | `discover` | agents on disk the config does not know |
-| `import <id> [--from DIR \| --link DIR \| --git URL] [--keep-git]` | adopt one, keeping its state |
+| `import <id> [--from DIR \| --link DIR \| --git URL] [--keep-git]` | adopt one, keeping its state; left stopped; with no option the id must be one `agent discover` lists |
 | `forget <id>` | move it aside; nothing deleted |
 | `rename <id> <new-id>` | a new id for a STOPPED agent (0.92.0): workspace (when at the default path), state dir, its dm/session/inbox rooms (transcripts rewritten), every task naming it, its named sessions and every config value flagged `AGENT_REF` (room members, routines, triggers, chief_of_staff, review_by, mounts, projects, integrations, federation.inbox_agent) move with it. An own CONTAINER (0.92.1) is stopped, committed to `localhost/clawtilla/<new>:renamed-<when>`, set aside as `<name>.before-rename` (kept; `podman rm` it later) and `computer.container.image` is set to the commit, so installed state survives; the exchange dir moves too. Refused: running, mailbox not empty, a distrobox/VM of its own, podman unable to say whether the container exists, an existing `.before-rename`, helper/scratch/rehearsal agents. Federation peers see the new id at the next roster push |
 
@@ -120,7 +126,7 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 | `clawtilla room share <room> <fleet-alias>` / `unshare` | share a declared room with a linked fleet (both grants need `join_rooms`); it appears there as `fedroom:HOST:ROOM` |
 | `clawtilla room read <agent\|room>` / `room read --all` | mark read |
 | `clawtilla notices [--agent A] [--all]` | what wants you, and alerts |
-| `clawtilla notices read <ID\|--all>` / `dismiss <ID>` / `clear [--agent A]` | settle notices |
+| `clawtilla notices read <ID\|--all>` / `dismiss <ID>` / `clear [--agent A]` | settle notices; one id each, and a stray word is refused (`clear scout` clears nothing: say `--agent scout`) |
 | `clawtilla mute <agent> [--for 90s\|30m\|2h\|3d]` | silence its notifications (bare number = minutes) |
 | `clawtilla unmute <agent>` | let them through again |
 | `clawtilla event list [subject]` | the daemon's event history; subject is an agent, room or task |
