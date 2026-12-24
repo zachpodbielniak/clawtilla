@@ -89,6 +89,7 @@ typedef struct {
     guint            rooms;
     guint            tasks;
     guint            waits;
+    ClawtTranscriptIndex *index;       /* owned: what recall reads */
     GError          *error;            /* why it is being undone */
 } RenameJob;
 
@@ -110,6 +111,7 @@ rename_job_clear(gpointer data)
     RenameJob *job = data;
 
     g_clear_object(&job->daemon);
+    g_clear_object(&job->index);
     g_clear_pointer(&job->context, g_main_context_unref);
     if (job->pending != NULL)
         clawt_ipc_pending_respond(
@@ -556,7 +558,19 @@ rename_move_files(RenameJob *job)
 static void
 rename_drop_old(RenameJob *job)
 {
+    g_autoptr(GError) index_error = NULL;
     guint i;
+
+    /*
+     * What recall searches is keyed on the room too: left under the old
+     * id the agent recalled nothing it had said before, and those rows
+     * went with the next agent to be given that id and purged.
+     */
+    if (job->index != NULL &&
+        !clawt_transcript_index_rename_agent(job->index, job->from, job->to,
+                                             &index_error))
+        g_warning("rename %s: recall keeps its conversations under the old "
+                  "id: %s", job->from, index_error->message);
 
     for (i = 0; i < job->moves->len; i++) {
         RenameMove *move = g_ptr_array_index(job->moves, i);
@@ -565,6 +579,16 @@ rename_drop_old(RenameJob *job)
 
         if (!move->transcript || g_stat(move->from, &info) != 0)
             continue;
+
+        /*
+         * One listed late was never checked against what is at its
+         * destination, and nothing there is written over.
+         */
+        if (!move->done && g_file_test(move->to, G_FILE_TEST_EXISTS)) {
+            g_warning("rename %s: %s was kept: %s already exists", job->from,
+                      move->from, move->to);
+            continue;
+        }
 
         if ((goffset)info.st_size != move->size &&
             !rewrite_transcript(move, job->from, job->to, &error)) {
@@ -812,6 +836,62 @@ rename_finish(RenameJob *job)
         job->request, json_builder_get_root(builder)));
 }
 
+/* Whether @room_id's transcript is one of the moves already. */
+static gboolean
+has_transcript(RenameJob *job, const gchar *room_id)
+{
+    guint i;
+
+    for (i = 0; i < job->moves->len; i++) {
+        RenameMove *move = g_ptr_array_index(job->moves, i);
+
+        if (g_strcmp0(move->old_room, room_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * The transcripts of the rooms whose id carries the agent.  Listed when
+ * the files move and not when the rename was asked for: a commit takes
+ * minutes, and a conversation may have begun meanwhile.
+ *
+ * @late: again once the save has landed, for a room that began -- or
+ * whose first line was still queued -- while the files moved.  Its file
+ * may not be there yet, so it is not looked for: rename_drop_old() runs
+ * behind that line, and makes the copy.
+ */
+static void
+add_transcripts(RenameJob *job, gboolean late)
+{
+    ClawtDaemon *self = job->daemon;
+    g_autoptr(GPtrArray) rooms = NULL;
+    guint i;
+
+    rooms = self->rooms != NULL ? clawt_room_manager_list(self->rooms) : NULL;
+
+    for (i = 0; rooms != NULL && i < rooms->len; i++) {
+        const gchar *room_id = clawt_room_get_id(g_ptr_array_index(rooms, i));
+        g_autofree gchar *renamed = clawt_room_id_rename_agent(
+            room_id, job->from, job->to);
+        g_autofree gchar *old_path = NULL;
+        g_autofree gchar *new_path = NULL;
+
+        if (renamed == NULL || (late && has_transcript(job, room_id)))
+            continue;
+
+        old_path = clawt_room_manager_get_transcript_path(self->rooms,
+                                                          room_id);
+        new_path = clawt_room_manager_get_transcript_path(self->rooms,
+                                                          renamed);
+
+        if (old_path != NULL && new_path != NULL &&
+            (late || g_file_test(old_path, G_FILE_TEST_EXISTS)))
+            add_move(job, old_path, new_path, room_id, renamed);
+    }
+}
+
 /* The save has landed, or was refused: the rest follows, or is undone. */
 static void
 rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
@@ -824,6 +904,10 @@ rename_settled(ClawtDaemon *self, const GError *refused, gpointer data)
         rename_unwind(job);
         return;
     }
+
+    add_transcripts(job, TRUE);
+    if (self->transcripts != NULL)
+        job->index = g_object_ref(self->transcripts);
 
     if (self->rooms != NULL)
         job->rooms = clawt_room_manager_rename_agent(self->rooms, job->from,
@@ -926,41 +1010,6 @@ rename_moved(RenameJob *job)
                             rename_job_release);
 }
 
-/*
- * The transcripts of the rooms whose id carries the agent.  Listed now
- * and not when the rename was asked for: a commit takes minutes, and a
- * conversation may have begun meanwhile.
- */
-static void
-add_transcripts(RenameJob *job)
-{
-    ClawtDaemon *self = job->daemon;
-    g_autoptr(GPtrArray) rooms = NULL;
-    guint i;
-
-    rooms = self->rooms != NULL ? clawt_room_manager_list(self->rooms) : NULL;
-
-    for (i = 0; rooms != NULL && i < rooms->len; i++) {
-        const gchar *room_id = clawt_room_get_id(g_ptr_array_index(rooms, i));
-        g_autofree gchar *renamed = clawt_room_id_rename_agent(
-            room_id, job->from, job->to);
-        g_autofree gchar *old_path = NULL;
-        g_autofree gchar *new_path = NULL;
-
-        if (renamed == NULL)
-            continue;
-
-        old_path = clawt_room_manager_get_transcript_path(self->rooms,
-                                                          room_id);
-        new_path = clawt_room_manager_get_transcript_path(self->rooms,
-                                                          renamed);
-
-        if (old_path != NULL && new_path != NULL &&
-            g_file_test(old_path, G_FILE_TEST_EXISTS))
-            add_move(job, old_path, new_path, room_id, renamed);
-    }
-}
-
 static void
 rename_staged(RenameJob *job)
 {
@@ -969,7 +1018,7 @@ rename_staged(RenameJob *job)
         return;
     }
 
-    add_transcripts(job);
+    add_transcripts(job, FALSE);
     writer_run(job, rename_move_files, rename_moved);
 }
 

@@ -439,38 +439,109 @@ forget_room(ClawtTranscriptIndex *self, const gchar *room_id, GError **error)
                         room_id, error);
 }
 
+/*
+ * Every room with a message here, or %NULL with @error.  Asked of the
+ * index rather than built from the files: a room whose transcript is
+ * already gone may still have its messages here.
+ */
+static GPtrArray *
+list_rooms(ClawtTranscriptIndex *self, GError **error)
+{
+    g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
+    sqlite3_stmt *stmt = NULL;
+    gint rc;
+
+    if (sqlite3_prepare_v2(self->db, "SELECT DISTINCT room_id FROM messages",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        fail(self, error, "could not read the transcript index");
+        return NULL;
+    }
+
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        g_ptr_array_add(rooms, g_strdup(
+            (const gchar *)sqlite3_column_text(stmt, 0)));
+
+    /* read to its end, or some rooms were not seen */
+    if (rc != SQLITE_DONE)
+        fail(self, error, "could not read the transcript index");
+    sqlite3_finalize(stmt);
+
+    return rc == SQLITE_DONE ? g_steal_pointer(&rooms) : NULL;
+}
+
 gboolean
 clawt_transcript_index_forget_agent(ClawtTranscriptIndex  *self,
                                     const gchar           *agent_id,
                                     GError               **error)
 {
-    g_autoptr(GPtrArray) rooms = g_ptr_array_new_with_free_func(g_free);
-    sqlite3_stmt *stmt = NULL;
+    g_autoptr(GPtrArray) rooms = NULL;
     guint i;
 
     g_return_val_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self), FALSE);
     g_return_val_if_fail(agent_id != NULL, FALSE);
 
-    /*
-     * Asked of the index rather than built from the files: a room whose
-     * transcript is already gone may still have its messages here.
-     */
-    if (sqlite3_prepare_v2(self->db, "SELECT DISTINCT room_id FROM messages",
-                           -1, &stmt, NULL) != SQLITE_OK)
-        return fail(self, error, "could not read the transcript index");
+    rooms = list_rooms(self, error);
+    if (rooms == NULL)
+        return FALSE;
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const gchar *room_id = (const gchar *)sqlite3_column_text(stmt, 0);
+    for (i = 0; i < rooms->len; i++) {
+        const gchar *room_id = g_ptr_array_index(rooms, i);
 
-        if (clawt_room_id_is_of_agent(room_id, agent_id))
-            g_ptr_array_add(rooms, g_strdup(room_id));
-    }
-    sqlite3_finalize(stmt);
-
-    for (i = 0; i < rooms->len; i++)
-        if (!forget_room(self, g_ptr_array_index(rooms, i), error))
+        if (clawt_room_id_is_of_agent(room_id, agent_id) &&
+            !forget_room(self, room_id, error))
             return FALSE;
+    }
 
+    return TRUE;
+}
+
+gboolean
+clawt_transcript_index_rename_agent(ClawtTranscriptIndex  *self,
+                                    const gchar           *from,
+                                    const gchar           *to,
+                                    GError               **error)
+{
+    g_autoptr(GPtrArray) rooms = NULL;
+    sqlite3_stmt *stmt = NULL;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_TRANSCRIPT_INDEX(self), FALSE);
+    g_return_val_if_fail(from != NULL && to != NULL, FALSE);
+
+    rooms = list_rooms(self, error);
+    if (rooms == NULL)
+        return FALSE;
+
+    /* The rows a transcript's lines are, changed as those are. */
+    if (sqlite3_prepare_v2(self->db,
+                           "UPDATE messages SET room_id = ?1, sender_id = "
+                           "CASE sender_id WHEN ?2 THEN ?3 ELSE sender_id END "
+                           "WHERE room_id = ?4", -1, &stmt,
+                           NULL) != SQLITE_OK)
+        return fail(self, error, "could not prepare the transcript rename");
+
+    for (i = 0; i < rooms->len; i++) {
+        const gchar *room_id = g_ptr_array_index(rooms, i);
+        g_autofree gchar *renamed = clawt_room_id_rename_agent(room_id, from,
+                                                               to);
+
+        if (renamed == NULL)
+            continue;
+
+        sqlite3_bind_text(stmt, 1, renamed, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, from, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, to, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, room_id, -1, SQLITE_TRANSIENT);
+
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            fail(self, error, "could not rename in the transcript index");
+            sqlite3_finalize(stmt);
+            return FALSE;
+        }
+        sqlite3_reset(stmt);
+    }
+
+    sqlite3_finalize(stmt);
     return TRUE;
 }
 
