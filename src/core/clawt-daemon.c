@@ -9136,6 +9136,10 @@ daemon_start_agent_async(ClawtDaemon             *self,
  * daemon_start_agent_async() for the rest of the daemon, with nobody
  * waiting on it: the routine guard restarting an agent whose computer
  * refused, from inside the scheduler's tick.
+ *
+ * Nobody waiting also means nobody to try again, so one that comes while
+ * the agent's machine is being rebuilt is kept until that is over: a
+ * refusal then left an agent woken by a message asleep on it.
  */
 void
 clawt_daemon_start_agent_background(
@@ -9144,6 +9148,17 @@ clawt_daemon_start_agent_background(
 ){
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 	g_return_if_fail(agent_id != NULL);
+
+	if (!clawt_daemon_computer_check_not_rebuilding(self, agent_id, NULL)) {
+		if (self->rebuild_waiting == NULL)
+			self->rebuild_waiting = g_hash_table_new_full(
+				g_str_hash, g_str_equal, g_free, NULL);
+		g_hash_table_add(self->rebuild_waiting, g_strdup(agent_id));
+		return;
+	}
+
+	if (self->rebuild_waiting != NULL)
+		g_hash_table_remove(self->rebuild_waiting, agent_id);
 
 	daemon_start_agent_async(self, agent_id, NULL, NULL, NULL, NULL);
 }
@@ -18032,6 +18047,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->renaming, g_hash_table_unref);
     g_clear_pointer(&self->stopping, g_hash_table_unref);
     g_clear_pointer(&self->rebuilding, g_hash_table_unref);
+    g_clear_pointer(&self->rebuild_waiting, g_hash_table_unref);
     g_clear_pointer(&self->agent_socket_binds, g_hash_table_unref);
     g_clear_pointer(&self->reply_failures, g_hash_table_unref);
     g_clear_pointer(&self->checkout_busy, g_hash_table_unref);

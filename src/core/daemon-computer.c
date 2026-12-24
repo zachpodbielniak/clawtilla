@@ -856,10 +856,39 @@ rebuild_worker(GTask *task, gpointer source, gpointer data,
         g_task_return_error(task, error);
 }
 
+/* The starts that were kept because their machine was being rebuilt. */
+static void
+start_the_waiting(ClawtDaemon *self)
+{
+    g_autofree gpointer *ids = NULL;
+    guint n = 0;
+    guint i;
+
+    if (!self->running || self->rebuild_waiting == NULL)
+        return;
+
+    /* A copy of the names: each start takes its own out of the set. */
+    ids = g_hash_table_get_keys_as_array(self->rebuild_waiting, &n);
+    for (i = 0; i < n; i++)
+        ids[i] = g_strdup(ids[i]);
+
+    for (i = 0; i < n; i++) {
+        g_autofree gchar *id = ids[i];
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, id);
+
+        if (agent != NULL &&
+            clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_RUNNING)
+            clawt_daemon_start_agent_background(self, id);
+        else
+            g_hash_table_remove(self->rebuild_waiting, id);
+    }
+}
+
 static void
 on_rebuild_ran(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     RebuildWork *work = g_task_get_task_data(G_TASK(result));
+    g_autoptr(ClawtDaemon) self = NULL;
     g_autoptr(GError) error = NULL;
     gboolean ok;
 
@@ -868,8 +897,14 @@ on_rebuild_ran(GObject *source, GAsyncResult *result, gpointer user_data)
 
     ok = g_task_propagate_boolean(G_TASK(result), &error);
     rebuild_end(work, ok);
-    work->func(work->daemon, work->agent_id, work->note, error,
-               work->func_data);
+
+    /*
+     * Taken out of the work, whose last reference may be the worker's:
+     * the daemon is let go of here, on its own context.
+     */
+    self = g_steal_pointer(&work->daemon);
+    work->func(self, work->agent_id, work->note, error, work->func_data);
+    start_the_waiting(self);
 }
 
 gboolean

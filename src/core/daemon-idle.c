@@ -163,6 +163,13 @@ on_wake(gpointer user_data)
 {
     Wake *wake = user_data;
 
+    /* Its machine is being rebuilt: this start is kept until it is there. */
+    if (!clawt_daemon_computer_check_not_rebuilding(wake->daemon,
+                                                    wake->agent_id, NULL)) {
+        clawt_daemon_start_agent_background(wake->daemon, wake->agent_id);
+        return G_SOURCE_REMOVE;
+    }
+
     clawt_daemon_start_agent_then(wake->daemon, wake->agent_id, on_woken,
                                   NULL, NULL);
 

@@ -602,6 +602,9 @@ clawt_daemon_rebuild_teardown(
 		g_clear_pointer(&self->rebuild_pending, g_ptr_array_unref);
 	}
 
+	if (self->rebuild_waiting != NULL)
+		g_hash_table_remove_all(self->rebuild_waiting);
+
 	/*
 	 * And one on the worker goes on without us -- a create cannot be
 	 * called back -- so the agent is told now, by the only daemon that

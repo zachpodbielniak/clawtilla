@@ -193,6 +193,8 @@ struct _ClawtDaemon {
     GHashTable         *stopping;
     /* machines a rebuild is destroying and making again now, by owner name */
     GHashTable         *rebuilding;
+    /* agents the daemon was to start meanwhile, started when it is over */
+    GHashTable         *rebuild_waiting;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;

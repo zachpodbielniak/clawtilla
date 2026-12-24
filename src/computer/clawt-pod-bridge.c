@@ -481,14 +481,17 @@ clawt_pod_bridge_load_module_for(ClawtPodBridge  *self,
 
     key = instance_key(module_name, connection_uri);
 
+    /*
+     * Asked before the lock as well as under it, so that a module which is
+     * loaded never waits for another that is slow to reach its backend.
+     */
+    if (clawt_pod_bridge_has_module_for(self, module_name, connection_uri))
+        return TRUE;
+
     loading = g_rec_mutex_locker_new(&self->load_lock);
 
-    {
-        g_autoptr(PodModule) loaded = dup_module(self, key);
-
-        if (loaded != NULL)
-            return TRUE;
-    }
+    if (clawt_pod_bridge_has_module_for(self, module_name, connection_uri))
+        return TRUE;
 
     path = find_module(self, module_name);
 

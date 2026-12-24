@@ -1567,7 +1567,8 @@ typedef struct {
 } Fleet;
 
 /*
- * A daemon on the fake podman with `keeper`, whose container is its own,
+ * A daemon on the fake podman with `keeper` and `lazy`, whose containers
+ * are their own (`lazy`'s starts with its first command, not with it),
  * and `one` and `two` on the shared machine `box`.  FALSE with the test
  * skipped when the container module has not been built.
  */
@@ -1605,12 +1606,17 @@ fleet_setup(
 		"    computer:\n      type: container\n"
 		"      container:\n        image: fedora:44\n"
 		"        connection: \"%s\"\n"
+		"  - id: lazy\n    runtime:\n      autostart: false\n"
+		"    computer:\n      type: container\n      start: on_first_use\n"
+		"      container:\n        image: fedora:44\n"
+		"        connection: \"%s\"\n"
 		"  - id: one\n    runtime:\n      autostart: false\n"
 		"    computer:\n      use: box\n"
 		"  - id: two\n    runtime:\n      autostart: false\n"
 		"    computer:\n      use: box\n",
 		fleet->dir, fleet->socket, fleet->dir, CLAWT_TEST_POD_MODULE_DIR,
-		fleet->dir, fleet->dir, fleet->podman->uri, fleet->podman->uri);
+		fleet->dir, fleet->dir, fleet->podman->uri, fleet->podman->uri,
+		fleet->podman->uri);
 	g_assert_true(g_file_set_contents(path, yaml, -1, &error));
 	g_assert_no_error(error);
 
@@ -1843,6 +1849,85 @@ test_rebuild_leaves_the_loop_running(
 	fleet_teardown(&fleet);
 }
 
+/*
+ * A start nobody is waiting on -- a message waking an agent stopped for
+ * being idle -- is kept while the machine is rebuilt and made afterwards.
+ * Refused like a person's, it left the message to an agent nothing would
+ * wake again.  A rename is refused meanwhile.
+ */
+static void
+test_a_start_waits_for_the_rebuild(
+	void
+){
+	Fleet fleet = { 0 };
+	g_autofree gchar *stub = NULL;
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	Answer answer = { 0 };
+	Answer renamed = { 0 };
+	ClawtAgent *agent;
+	gint64 until;
+
+	if (!fleet_setup(&fleet))
+		return;
+
+	stub = g_build_filename(fleet.dir, "libreclaw", NULL);
+	g_assert_true(g_file_set_contents(stub, "#!/bin/sh\nexec sleep 600\n",
+	                                  -1, NULL));
+	g_assert_cmpint(g_chmod(stub, 0755), ==, 0);
+	clawt_daemon_set_libreclaw_binary(fleet.daemon, stub);
+
+	agent = clawt_agent_manager_get(fleet.daemon->agents, "lazy");
+	g_assert_cmpint(clawt_agent_get_state(agent), ==,
+	                CLAWT_AGENT_STATE_STOPPED);
+
+	fleet.podman->create_delay_ms = 1000;
+	clawt_client_request_async(fleet.client, "computer.rebuild",
+	                           agent_payload("lazy"), NULL, on_answer,
+	                           &answer);
+	until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (fleet.daemon->rebuilding == NULL ||
+	       g_hash_table_size(fleet.daemon->rebuilding) == 0) {
+		g_assert_cmpint(g_get_monotonic_time(), <, until);
+		if (!g_main_context_iteration(fleet.context, FALSE))
+			g_usleep(1000);
+	}
+
+	clawt_daemon_start_agent_background(fleet.daemon, "lazy");
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "from");
+	json_builder_add_string_value(builder, "lazy");
+	json_builder_set_member_name(builder, "to");
+	json_builder_add_string_value(builder, "holder");
+	json_builder_end_object(builder);
+	clawt_client_request_async(fleet.client, "agent.rename",
+	                           json_builder_get_root(builder), NULL,
+	                           on_answer, &renamed);
+	fleet_wait(&fleet, &renamed.done);
+	g_assert_nonnull(renamed.error);
+	g_assert_nonnull(strstr(renamed.error->message, "being rebuilt"));
+	g_assert_false(answer.done);
+	g_assert_cmpint(clawt_agent_get_state(agent), ==,
+	                CLAWT_AGENT_STATE_STOPPED);
+
+	fleet_wait(&fleet, &answer.done);
+	g_assert_no_error(answer.error);
+
+	until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_STOPPED) {
+		g_assert_cmpint(g_get_monotonic_time(), <, until);
+		if (!g_main_context_iteration(fleet.context, FALSE))
+			g_usleep(1000);
+	}
+	g_assert_cmpuint(g_hash_table_size(fleet.daemon->rebuild_waiting), ==, 0);
+
+	clawt_daemon_stop_agent(fleet.daemon, "lazy", FALSE);
+	g_clear_pointer(&answer.reply, json_node_unref);
+	g_clear_pointer(&renamed.reply, json_node_unref);
+	g_clear_error(&renamed.error);
+	fleet_teardown(&fleet);
+}
+
 /* ── Loading a module once ─────────────────────────────────────────── */
 
 typedef struct {
@@ -1995,6 +2080,8 @@ main(
 	                test_computer_start_is_the_shared_machine);
 	g_test_add_func("/container-keep/daemon/rebuild-leaves-the-loop",
 	                test_rebuild_leaves_the_loop_running);
+	g_test_add_func("/container-keep/daemon/start-waits-for-the-rebuild",
+	                test_a_start_waits_for_the_rebuild);
 	g_test_add_func("/container-keep/module-loads-once",
 	                test_module_loads_once);
 

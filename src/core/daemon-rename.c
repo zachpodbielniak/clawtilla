@@ -736,6 +736,11 @@ rename_refusal(ClawtDaemon *self, ClawtAgent *agent, ClawtAgentConfig *config)
     if (self->renaming != NULL && g_hash_table_contains(self->renaming, id))
         return g_strdup_printf("%s is already being renamed", id);
 
+    /* It would finish as a machine under the old id. */
+    if (!clawt_daemon_computer_check_not_rebuilding(self, id, NULL))
+        return g_strdup_printf("%s's computer is being rebuilt; rename it "
+                               "once that has finished", id);
+
     return NULL;
 }
 

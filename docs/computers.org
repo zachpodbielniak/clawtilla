@@ -457,7 +457,7 @@ naming a path no bind brings in needs no operation, since the namespace
 starts from nothing and the path is already absent.
 
 A denial names the host's path and covers it wherever a bind shows it,
-which may be at another name inside the box.  Two limits:
+which may be at another name inside the box.  Three limits:
 
 - *A denied path that does not exist yet is not covered.*  bwrap would
   have to make it: an empty file left on the host under a writable bind,
@@ -467,6 +467,10 @@ which may be at another name inside the box.  Two limits:
   ~runtime.confine: bwrap~, whose one box lasts as long as the agent.
 - *Denying a directory above a bind does not take the bind away.*  The
   narrower grant is what somebody asked for.  Deny the path itself.
+- *An agent's copy of the CLI login is a copy.*  Under
+  ~runtime.confine: bwrap~ the box has clawtilla's own copy at
+  =~/.claude= and its like, and denying a file of the live login does not
+  hide the copy of it.  Give the agent an account of its own instead.
 
 A command's working directory is resolved and checked first, and the box
 is started in it (~--chdir~); a relative one is relative to ~root~, as it
@@ -1436,7 +1440,10 @@ The rebuild runs on a worker and the answer comes when it is done, so a
 client waits and the rest of the fleet does not.  Until then the machine
 belongs to the rebuild: starting the agent, removing it, and
 ~computer.start~, ~stop~, ~restart~ or a second ~rebuild~ -- for any agent
-on that machine -- are refused with "is being rebuilt".
+on that machine -- are refused with "is being rebuilt", and so is renaming
+the agent.  A start the daemon makes by itself, such as a message waking an
+agent that was stopped for being idle, is kept and made when the rebuild is
+over.
 
 *** An agent asking for a rebuild
 
