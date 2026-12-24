@@ -321,9 +321,16 @@ clawt_daemon_teardown_computer_done(ClawtDaemon *self, const gchar *agent_id,
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-    /* A 404 is podman's word that there is no such container. */
-    if (error == NULL || strstr(error->message, "HTTP 404") != NULL ||
-        g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED)) {
+    /*
+     * A 404 is podman's word that there is no such container.
+     *
+     * NOT_SUPPORTED is nobody's word about the machine: a record is only
+     * of a type that has one, and what answers with it is a podomation
+     * module that could not be loaded.  Taken for "nothing to destroy" it
+     * struck the record off, and the container was left with nothing
+     * pointing at it (#1019).
+     */
+    if (error == NULL || strstr(error->message, "HTTP 404") != NULL) {
         record_strike(self, agent_id, "computer");
         return;
     }
