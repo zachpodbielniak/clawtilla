@@ -130,6 +130,18 @@ void clawt_teach_recorder_set_stop_reason(ClawtTeachRecorder *self,
 gboolean clawt_teach_recorder_is_active(ClawtTeachRecorder *self);
 
 /**
+ * clawt_teach_recorder_is_starting:
+ * @self: a #ClawtTeachRecorder
+ *
+ * Returns: %TRUE from clawt_teach_recorder_start_async() until its
+ *   clawt_teach_recorder_start_finish(): a worker is using the recorder
+ *   and its directory, and it is not active yet
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_teach_recorder_is_starting(ClawtTeachRecorder *self);
+
+/**
  * clawt_teach_recorder_is_stopping:
  * @self: a #ClawtTeachRecorder
  *

@@ -1141,6 +1141,15 @@ clawt_agent_designer_commit(ClawtAgentDesigner *self, GError **error)
     return agent;
 }
 
+void
+clawt_agent_designer_set_config(ClawtAgentDesigner *self, ClawtConfig *config)
+{
+    g_return_if_fail(CLAWT_IS_AGENT_DESIGNER(self));
+    g_return_if_fail(CLAWT_IS_CONFIG(config));
+
+    g_set_object(&self->config, config);
+}
+
 static void
 clawt_agent_designer_dispose(GObject *object)
 {

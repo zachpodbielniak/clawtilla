@@ -189,6 +189,80 @@ on_designed(GObject *source, GAsyncResult *result, gpointer user_data)
     design_job_free(job);
 }
 
+/* design.commit's answer, made once the agent exists. */
+typedef struct {
+    JsonNode *request;
+    gchar    *draft_id;
+    gchar    *agent_id;
+    gboolean  start;
+    JsonNode *reply;     /* made at once, outside a request */
+} DesignCommit;
+
+static void
+design_commit_clear(gpointer data)
+{
+    DesignCommit *commit = data;
+
+    json_node_unref(commit->request);
+    g_free(commit->draft_id);
+    g_free(commit->agent_id);
+    g_clear_pointer(&commit->reply, json_node_unref);
+}
+
+static void
+design_commit_release(gpointer data)
+{
+    g_rc_box_release_full(data, design_commit_clear);
+}
+
+/*
+ * The save landed and the reload has run, or why not.  On an error the
+ * answer held for the request is already the refusal, and the draft is
+ * kept: the design was paid for, and committing it again is the retry.
+ */
+static void
+on_design_committed(ClawtDaemon *self, const GError *error, gpointer data)
+{
+    DesignCommit *commit = data;
+    g_autoptr(JsonBuilder) builder = NULL;
+    JsonNode *reply;
+
+    if (error != NULL) {
+        if (self->settle_reply == NULL)
+            commit->reply = clawt_ipc_error_new(commit->request, error->code,
+                                                error->message);
+        return;
+    }
+
+    g_hash_table_remove(self->drafts, commit->draft_id);
+    clawt_agent_manager_load(self->agents, NULL);
+    clawt_event_bus_emit(self->bus, "agent.created", commit->agent_id);
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    clawt_daemon_add_render_refusals(builder, NULL);
+    json_builder_set_member_name(builder, "id");
+    json_builder_add_string_value(builder, commit->agent_id);
+    json_builder_set_member_name(builder, "committed");
+    json_builder_add_boolean_value(builder, TRUE);
+    json_builder_end_object(builder);
+
+    reply = clawt_ipc_response_new(commit->request,
+                                   json_builder_get_root(builder));
+
+    /*
+     * The same start agent.create does, and for the same reason: an agent
+     * designed and committed is an agent somebody wanted.  Without
+     * holding the loop, the reply held until the start is over and its
+     * outcome written in then (VENTURE #358).
+     */
+    if (commit->start)
+        clawt_daemon_start_agent_into_reply(self, commit->agent_id, reply);
+
+    if (!clawt_daemon_settle_reply(self, reply))
+        commit->reply = reply;
+}
+
 JsonNode *
 clawt_daemon_handle_design(
     ClawtDaemon  *self,
@@ -397,7 +471,7 @@ clawt_daemon_handle_design(
         ClawtAgentDesigner *designer = (draft_id != NULL)
             ? g_hash_table_lookup(self->drafts, draft_id) : NULL;
         ClawtAgentConfig *created;
-        gboolean start;
+        DesignCommit *commit;
         JsonNode *reply;
 
         /*
@@ -418,6 +492,8 @@ clawt_daemon_handle_design(
              * worker ahead of the render below rather than written here
              * on the loop (VENTURE #416).
              */
+            /* a reload since the design made a new one (VENTURE #1001) */
+            clawt_agent_designer_set_config(designer, self->config);
             created = clawt_agent_designer_commit_into(designer, files,
                                                        &error);
 
@@ -431,50 +507,40 @@ clawt_daemon_handle_design(
             clawt_daemon_render_enqueue(self, files, NULL, NULL, NULL);
         }
 
-        if (!clawt_config_save(self->config, &error))
+        commit = g_rc_box_new0(DesignCommit);
+        commit->request = json_node_ref(request);
+        commit->draft_id = g_strdup(draft_id);
+        commit->agent_id = g_strdup(clawt_agent_config_get_id(created));
+        commit->start = clawt_ipc_payload_boolean(payload, "start", TRUE);
+
+        if (!clawt_config_save(self->config, &error)) {
+            clawt_config_remove_agent(self->config, commit->agent_id);
+            design_commit_release(commit);
             return clawt_ipc_error_new(request, error->code, error->message);
-
-        clawt_agent_manager_load(self->agents, NULL);
-
-        {
-
-            clawt_daemon_render_fleet_queue(self);
-
-            json_builder_begin_object(builder);
-            clawt_daemon_add_render_refusals(builder, NULL);
         }
 
-        json_builder_set_member_name(builder, "id");
-        json_builder_add_string_value(builder,
-                                      clawt_agent_config_get_id(created));
-        json_builder_set_member_name(builder, "committed");
-        json_builder_add_boolean_value(builder, TRUE);
-
         /*
-         * The same start agent.create does, and for the same reason: an
-         * agent designed and committed is an agent somebody wanted. The
-         * designer's own comment says it commits "the same path as
-         * creating an agent by hand", which was true of the config call
-         * and had already stopped being true of the validation around
-         * it once before.
+         * As agent.create does it (VENTURE #251): the agent is made, and
+         * the answer with it, once the save has landed.  A refused one
+         * reloads the file as it stands, so the agent is not left in
+         * memory for the next save to write after the person was told it
+         * had failed (VENTURE #1002).
          */
-        start = clawt_ipc_payload_boolean(payload, "start", TRUE);
+        clawt_daemon_reload_after_save_full(self, on_design_committed,
+                                            g_rc_box_acquire(commit),
+                                            design_commit_release);
+        reply = g_steal_pointer(&commit->reply);
 
-        json_builder_end_object(builder);
-
-        reply = clawt_ipc_response_new(request,
-                                       json_builder_get_root(builder));
-
-        /*
-         * Started without holding the loop, the reply held until the
-         * start is over and its outcome written in then (VENTURE #358,
-         * clawt_daemon_start_agent_into_reply()).
-         */
-        if (start)
-            clawt_daemon_start_agent_into_reply(
-                self, clawt_agent_config_get_id(created), reply);
-
-        g_hash_table_remove(self->drafts, draft_id);
+        /* the request's answer is replaced as the save settles */
+        if (reply == NULL) {
+            json_builder_begin_object(builder);
+            json_builder_set_member_name(builder, "id");
+            json_builder_add_string_value(builder, commit->agent_id);
+            json_builder_end_object(builder);
+            reply = clawt_ipc_response_new(request,
+                                           json_builder_get_root(builder));
+        }
+        design_commit_release(commit);
 
         return reply;
     }

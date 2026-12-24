@@ -1621,6 +1621,42 @@ test_the_trace_rendering_carries_the_caveat(void)
     g_assert_nonnull(strstr(rendered, "cut a release"));
 }
 
+/*
+ * Between the start being asked for and the backend's answer the recorder
+ * is not active, and is not nothing either: a worker holds it and its
+ * directory (VENTURE #1002).
+ */
+static void
+on_test_started(GObject *source, GAsyncResult *result, gpointer data)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_teach_recorder_start_finish(
+        CLAWT_TEACH_RECORDER(source), result, &error));
+    g_assert_no_error(error);
+    *(gboolean *)data = TRUE;
+}
+
+static void
+test_a_starting_recorder_says_so(void)
+{
+    g_autoptr(ClawtTeachRecorder) recorder =
+        make_recorder(TEST_TYPE_HELD_RECORDER, "starting",
+                      CLAWT_TEACH_SOURCE_HOST_DEMO);
+    gboolean started = FALSE;
+
+    g_assert_false(clawt_teach_recorder_is_starting(recorder));
+    clawt_teach_recorder_start_async(recorder, on_test_started, &started);
+    g_assert_true(clawt_teach_recorder_is_starting(recorder));
+
+    while (!started)
+        g_main_context_iteration(NULL, TRUE);
+
+    g_assert_false(clawt_teach_recorder_is_starting(recorder));
+    g_assert_true(clawt_teach_recorder_is_active(recorder));
+    clawt_teach_recorder_stop(recorder, "done", NULL);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1699,6 +1735,7 @@ main(int argc, char *argv[])
                     test_a_live_trace_is_read_under_the_lock);
     g_test_add_func("/teach/rendering-caveat",
                     test_the_trace_rendering_carries_the_caveat);
+    g_test_add_func("/teach/starting-says-so", test_a_starting_recorder_says_so);
 
     /*
      * Made before g_test_init() runs anything and taken away after, so

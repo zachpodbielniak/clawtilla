@@ -104,7 +104,13 @@ recorder_for_agent(ClawtDaemon *self, const gchar *agent_id)
         ClawtTeachRecorder *recorder = value;
         ClawtTeachTrace *trace = clawt_teach_recorder_get_trace(recorder);
 
-        if (!clawt_teach_recorder_is_active(recorder))
+        /*
+         * One still starting counts: its backend is being asked now, and
+         * a second start let in here was two recordings at once (VENTURE
+         * #1002).
+         */
+        if (!clawt_teach_recorder_is_active(recorder) &&
+            !clawt_teach_recorder_is_starting(recorder))
             continue;
 
         if (g_strcmp0(clawt_teach_trace_get_agent_id(trace), agent_id) == 0)
@@ -667,6 +673,12 @@ clawt_daemon_handle_teach(
                                        "no recording of that name is "
                                        "running");
 
+        /* a stop now would end nothing, and the start would go on */
+        if (clawt_teach_recorder_is_starting(recorder))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                       "that recording is still starting; "
+                                       "try again in a moment");
+
         job = g_new0(RecorderJob, 1);
         job->daemon = g_object_ref(self);
         job->recorder = g_object_ref(recorder);
@@ -733,6 +745,11 @@ clawt_daemon_handle_teach(
                                        "that is not a recording id");
 
         recorder = g_hash_table_lookup(self->teach_recorders, id);
+
+        if (recorder != NULL && clawt_teach_recorder_is_starting(recorder))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                       "that recording is still starting; "
+                                       "try again in a moment");
 
         if (recorder != NULL && clawt_teach_recorder_is_active(recorder))
             return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
