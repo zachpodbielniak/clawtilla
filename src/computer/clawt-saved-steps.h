@@ -253,8 +253,9 @@ clawt_step_run_can_save(
  * One acting call as a step, for gowl's and gnome-desktop-mcp's
  * spellings: `send_key`/`key_combo`/`key_press`, `send_text`/`type_text`,
  * `send_mouse_move`/`mouse_move`, `send_mouse` (a click where the pointer
- * is)/`mouse_click`, `send_scroll`/`mouse_scroll`.  A gowl click needs a
- * move before it, so the pointer is carried across calls.
+ * is)/`mouse_click`, `send_scroll` (the same)/`mouse_scroll`.  A gowl
+ * click or scroll needs a move before it, so the pointer is carried
+ * across calls.  A scroll keeps its distance, in whole notches.
  *
  * Returns: (transfer full) (nullable): the step, or %NULL
  */

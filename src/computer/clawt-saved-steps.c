@@ -272,6 +272,41 @@ arg_int(
 	return FALSE;
 }
 
+/*
+ * A scroll distance.  Absent leaves @out as it was; one that is not a
+ * whole number of notches is FALSE, since a step stores whole ones and a
+ * replay of a rounded distance ends somewhere else.
+ */
+static gboolean
+arg_notches(
+	JsonObject  *arguments,
+	const gchar *key,
+	gint        *out
+){
+	JsonNode *node;
+	gdouble value;
+
+	if (arguments == NULL || !json_object_has_member(arguments, key))
+		return TRUE;
+
+	node = json_object_get_member(arguments, key);
+
+	if (!JSON_NODE_HOLDS_VALUE(node) ||
+		(json_node_get_value_type(node) != G_TYPE_INT64 &&
+			json_node_get_value_type(node) != G_TYPE_DOUBLE))
+		return FALSE;
+
+	value = json_node_get_double(node);
+
+	if (!(value >= -G_MAXINT16 && value <= G_MAXINT16) ||
+		value != (gdouble)(gint)value)
+		return FALSE;
+
+	*out = (gint)value;
+
+	return TRUE;
+}
+
 static guint
 button_of(
 	JsonObject *arguments
@@ -374,25 +409,49 @@ clawt_saved_step_from_call(
 		}
 	}
 
-	else if (g_strcmp0(tool, "send_scroll") == 0 ||
-		g_strcmp0(tool, "mouse_scroll") == 0) {
+	/*
+	 * gowl scrolls where the pointer is, by @amount notches one way; the
+	 * replay moves the pointer first, so it has to be known, as for a
+	 * click.
+	 */
+	else if (g_strcmp0(tool, "send_scroll") == 0) {
 		const gchar *direction = arg_string(arguments, "direction");
+		gint amount = 1;
 
-		if (direction != NULL) {
+		if (direction != NULL && *pointer_x >= 0 && *pointer_y >= 0 &&
+			arg_notches(arguments, "amount", &amount) && amount >= 1) {
 			event = clawt_input_event_new(CLAWT_INPUT_SCROLL);
-			event->x = MAX(*pointer_x, 0);
-			event->y = MAX(*pointer_y, 0);
+			event->x = *pointer_x;
+			event->y = *pointer_y;
 
-			if (g_strcmp0(direction, "up") == 0)
-				event->dy = -1;
-			else if (g_strcmp0(direction, "down") == 0)
-				event->dy = 1;
-			else if (g_strcmp0(direction, "left") == 0)
-				event->dx = -1;
-			else if (g_strcmp0(direction, "right") == 0)
-				event->dx = 1;
+			if (g_ascii_strcasecmp(direction, "up") == 0)
+				event->dy = -amount;
+			else if (g_ascii_strcasecmp(direction, "down") == 0)
+				event->dy = amount;
+			else if (g_ascii_strcasecmp(direction, "left") == 0)
+				event->dx = -amount;
+			else if (g_ascii_strcasecmp(direction, "right") == 0)
+				event->dx = amount;
 			else
 				g_clear_pointer(&event, clawt_input_event_free);
+		}
+	}
+
+	/* gnome-desktop-mcp says where, and how far on each axis. */
+	else if (g_strcmp0(tool, "mouse_scroll") == 0) {
+		gint dx = 0;
+		gint dy = 0;
+
+		if (arg_int(arguments, "x", &x) && arg_int(arguments, "y", &y) &&
+			arg_notches(arguments, "dx", &dx) &&
+			arg_notches(arguments, "dy", &dy) && (dx != 0 || dy != 0)) {
+			event = clawt_input_event_new(CLAWT_INPUT_SCROLL);
+			event->x = x;
+			event->y = y;
+			event->dx = dx;
+			event->dy = dy;
+			*pointer_x = x;
+			*pointer_y = y;
 		}
 	}
 
@@ -435,10 +494,14 @@ clawt_saved_step_describe(
 		return g_strdup_printf("Move the pointer to %d, %d", event->x,
 			event->y);
 
-	case CLAWT_INPUT_SCROLL:
-		return g_strdup_printf("Scroll %s",
-			event->dy < 0 ? "up" : event->dy > 0 ? "down"
-				: event->dx < 0 ? "left" : "right");
+	case CLAWT_INPUT_SCROLL: {
+		const gchar *way = event->dy < 0 ? "up" : event->dy > 0 ? "down"
+			: event->dx < 0 ? "left" : "right";
+		gint far = (gint)ABS(event->dy != 0 ? event->dy : event->dx);
+
+		return far > 1 ? g_strdup_printf("Scroll %s %d notches", way, far)
+			: g_strdup_printf("Scroll %s", way);
+	}
 	}
 
 	return g_strdup("A step");

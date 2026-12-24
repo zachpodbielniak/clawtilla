@@ -4388,10 +4388,11 @@ spellings alike:
 | typed text | ~send_text~ (~text~) | ~type_text~ (~text~) |
 | a pointer move | ~send_mouse_move~ (~x~, ~y~) | ~mouse_move~ (~x~, ~y~) |
 | a click | ~send_mouse~ ~click~ where the last recorded move put the pointer | ~mouse_click~ (~x~, ~y~, ~button~) |
-| a scroll | ~send_scroll~ (~direction~) | ~mouse_scroll~ (~direction~) |
+| a scroll | ~send_scroll~ (~direction~, ~amount~) where the last recorded move put the pointer | ~mouse_scroll~ (~x~, ~y~, ~dx~, ~dy~) |
 
 Any other acting call -- focusing a window by id, launching an
-application, a drag, a gowl click with no recorded move before it --
+application, a drag, a gowl click or scroll with no recorded move before
+it, a scroll of part of a notch --
 makes the *whole* turn unsaveable, with the reason.  Half a task
 replayed is worse than none.
 

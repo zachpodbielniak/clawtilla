@@ -51,6 +51,12 @@ test_calls_become_steps(
 	g_autoptr(JsonObject) gnome_click = args("{\"x\": 5, \"y\": 6, "
 		"\"button\": 1}");
 	g_autoptr(JsonObject) scroll = args("{\"direction\": \"down\"}");
+	g_autoptr(JsonObject) far_scroll = args("{\"direction\": \"up\", "
+		"\"amount\": 10}");
+	g_autoptr(JsonObject) half_scroll = args("{\"direction\": \"up\", "
+		"\"amount\": 2.5}");
+	g_autoptr(JsonObject) gnome_scroll = args("{\"x\": 40, \"y\": 50, "
+		"\"dx\": 0, \"dy\": 3.0}");
 	g_autoptr(ClawtInputEvent) event = NULL;
 	g_autofree gchar *why = NULL;
 	g_autofree gchar *line = NULL;
@@ -101,8 +107,35 @@ test_calls_become_steps(
 
 	event = clawt_saved_step_from_call("send_scroll", scroll, &x, &y, NULL);
 	g_assert_cmpint(event->kind, ==, CLAWT_INPUT_SCROLL);
-	g_assert_cmpfloat(event->dy, >, 0);
+	g_assert_cmpfloat(event->dy, ==, 1);
 	g_clear_pointer(&event, clawt_input_event_free);
+
+	/* As far as it was recorded, not one notch. */
+	event = clawt_saved_step_from_call("send_scroll", far_scroll, &x, &y,
+		NULL);
+	g_assert_cmpfloat(event->dy, ==, -10);
+	g_assert_cmpint(event->x, ==, 5);
+	g_clear_pointer(&line, g_free);
+	line = clawt_saved_step_describe(event);
+	g_assert_cmpstr(line, ==, "Scroll up 10 notches");
+	g_clear_pointer(&line, g_free);
+	g_clear_pointer(&event, clawt_input_event_free);
+
+	event = clawt_saved_step_from_call("mouse_scroll", gnome_scroll, &x, &y,
+		NULL);
+	g_assert_nonnull(event);
+	g_assert_cmpint(event->x, ==, 40);
+	g_assert_cmpint(event->y, ==, 50);
+	g_assert_cmpfloat(event->dy, ==, 3);
+	g_assert_cmpfloat(event->dx, ==, 0);
+	g_clear_pointer(&event, clawt_input_event_free);
+
+	/* Half a notch cannot be stored, nor a place nobody recorded. */
+	g_assert_null(clawt_saved_step_from_call("send_scroll", half_scroll, &x,
+		&y, NULL));
+	x = y = -1;
+	g_assert_null(clawt_saved_step_from_call("send_scroll", scroll, &x, &y,
+		NULL));
 
 	/* Acting, but not something a replay can repeat exactly. */
 	g_assert_null(clawt_saved_step_from_call("focus_window", move, &x, &y,
