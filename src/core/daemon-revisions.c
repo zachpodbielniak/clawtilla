@@ -200,6 +200,7 @@ clawt_daemon_revisions_record_persona(
 ){
 	const ClawtWorkspaceFile *files;
 	g_autofree gchar *workspace = NULL;
+	gboolean follow;
 	guint n = 0;
 	guint i;
 
@@ -211,6 +212,9 @@ clawt_daemon_revisions_record_persona(
 	workspace = clawt_agent_config_get_workspace(agent);
 	if (workspace == NULL)
 		return;
+
+	/* Asked of the whole fleet, so once and not for each file. */
+	follow = clawt_agent_config_follows_links(agent);
 
 	files = clawt_workspace_files(&n);
 
@@ -229,7 +233,7 @@ clawt_daemon_revisions_record_persona(
 		                          files[i].name);
 		clawt_revisions_record_below_later(
 			self->revisions, "persona", subject, workspace, path,
-			clawt_agent_config_follows_links(agent), author,
+			follow, author,
 			self->revision_note);
 	}
 }

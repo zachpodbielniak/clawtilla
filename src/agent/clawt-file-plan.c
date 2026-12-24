@@ -325,6 +325,22 @@ clawt_file_plan_add_root(ClawtFilePlan *self, const gchar *path,
     g_ptr_array_add(self->roots, root);
 }
 
+gboolean
+clawt_file_plan_has_root(ClawtFilePlan *self, const gchar *path)
+{
+    guint i;
+
+    g_return_val_if_fail(self != NULL, FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+
+    for (i = 0; i < self->roots->len; i++)
+        if (strcmp(((Root *)g_ptr_array_index(self->roots, i))->path,
+                   path) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
 void
 clawt_file_plan_free(ClawtFilePlan *self)
 {

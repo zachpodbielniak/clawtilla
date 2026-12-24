@@ -140,6 +140,16 @@ void clawt_file_plan_add_root(ClawtFilePlan *self,
                               gboolean       follow);
 
 /**
+ * clawt_file_plan_has_root: (skip)
+ * @self: a plan
+ * @path: a directory
+ *
+ * Returns: whether clawt_file_plan_add_root() has said how @path is treated
+ */
+gboolean clawt_file_plan_has_root(ClawtFilePlan *self,
+                                  const gchar   *path);
+
+/**
  * clawt_file_plan_free: (skip)
  * @self: (nullable) (transfer full): a plan
  */

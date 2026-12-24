@@ -7526,19 +7526,32 @@ clawt_config_schema_agent_path_candidates(const gchar *path)
     return (GStrv)g_ptr_array_steal(names, NULL);
 }
 
+/* Agent key to fleet key, the first row of each: every getter asks. */
+static gpointer
+build_fleet_key_index(gpointer data)
+{
+    GHashTable *index = g_hash_table_new(g_str_hash, g_str_equal);
+    gsize i;
+
+    (void)data;
+
+    for (i = 0; i < G_N_ELEMENTS(agent_keys); i++)
+        if (!g_hash_table_contains(index, agent_keys[i].agent_key))
+            g_hash_table_insert(index, (gpointer)agent_keys[i].agent_key,
+                                (gpointer)agent_keys[i].fleet_key);
+
+    return index;
+}
+
 const gchar *
 clawt_config_schema_fleet_key_for(const gchar *agent_key)
 {
-    gsize i;
+    static GOnce once = G_ONCE_INIT;
 
     g_return_val_if_fail(agent_key != NULL, NULL);
 
-    for (i = 0; i < G_N_ELEMENTS(agent_keys); i++) {
-        if (g_strcmp0(agent_keys[i].agent_key, agent_key) == 0)
-            return agent_keys[i].fleet_key;
-    }
-
-    return NULL;
+    return g_hash_table_lookup(g_once(&once, build_fleet_key_index, NULL),
+                               agent_key);
 }
 
 /*

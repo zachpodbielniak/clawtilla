@@ -1234,8 +1234,17 @@ clawt_workspace_plan_roots(ClawtAgentConfig *agent, ClawtFilePlan *plan)
     g_return_if_fail(agent != NULL);
     g_return_if_fail(plan != NULL);
 
-    follow = clawt_agent_config_follows_links(agent);
+    /*
+     * Once for a plan, though each part of it asks: whether links are
+     * followed is a question about every other agent of the fleet, and
+     * eight times that for each of five hundred kept a re-render, and the
+     * request waiting for it, for longer than the client waits.
+     */
     workspace = clawt_agent_config_get_workspace(agent);
+    if (workspace != NULL && clawt_file_plan_has_root(plan, workspace))
+        return;
+
+    follow = clawt_agent_config_follows_links(agent);
     config = clawt_agent_config_get_config(agent);
 
     if (config != NULL)
