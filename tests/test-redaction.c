@@ -65,6 +65,34 @@ test_an_authorization_header(void)
 }
 
 /*
+ * The scheme after a name that is not `Authorization`.  The assignment
+ * pattern took one word for the value, and the word was "Bearer".
+ */
+static void
+test_a_scheme_before_the_value(void)
+{
+    g_autofree gchar *header =
+        clawt_redact_secrets("X-Auth-Token: Bearer opaquevalue1234567890");
+
+    assert_redacted("X-Auth-Token: Bearer opaquevalue1234567890",
+                    "opaquevalue1234567890");
+    assert_redacted("{\"auth\": \"Bearer opaquevalue1234567890\"}",
+                    "opaquevalue1234567890");
+    assert_redacted("HTTP_AUTH=\"Basic dXNlcjpodW50ZXIyaHVudGVyMg==\"",
+                    "dXNlcjpodW50ZXIyaHVudGVyMg");
+    assert_redacted("token: Bearer opaquevalue1234567890",
+                    "opaquevalue1234567890");
+    assert_redacted("api_key: ApiKey opaquevalue1234567890",
+                    "opaquevalue1234567890");
+
+    /* The scheme stays, as it does after Authorization. */
+    g_assert_cmpstr(header, ==, "X-Auth-Token: Bearer [REDACTED]");
+
+    /* And a value that is one word is still the value. */
+    assert_redacted("token: opaquevalue1234567890", "opaquevalue1234567890");
+}
+
+/*
  * The header name and the scheme survive.
  *
  * A log line reading "[REDACTED]" says nothing about which request it
@@ -298,6 +326,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/redaction/authorization-header",
                     test_an_authorization_header);
+    g_test_add_func("/redaction/scheme-before-the-value",
+                    test_a_scheme_before_the_value);
     g_test_add_func("/redaction/header-stays-readable",
                     test_the_header_stays_readable);
     g_test_add_func("/redaction/forge-tokens", test_forge_tokens);

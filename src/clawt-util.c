@@ -1222,6 +1222,10 @@ clawt_utf8_truncate(const gchar *text, gsize max_bytes, gboolean from_end)
 #define REDACT_UNCHECKED \
     "[REDACTED: this text could not be checked for secrets]"
 
+/* The words that name how a credential is presented, not what it is. */
+#define REDACT_SCHEMES \
+    "bearer|basic|digest|token|negotiate|api-?key|bot"
+
 gchar *
 clawt_redact_secrets(const gchar *text)
 {
@@ -1294,7 +1298,7 @@ clawt_redact_secrets(const gchar *text)
      */
     static const gchar *prefixed[] = {
         "((?i:(?:proxy-)?authorization)\\s{0,64}:\\s{0,64}"
-        "(?i:bearer|basic|token|digest)?\\s{0,64})([^\\s\"',;)}]{8,})",
+        "(?i:" REDACT_SCHEMES ")?\\s{0,64})([^\\s\"',;)}]{8,})",
         "((?i:bearer)\\s{1,64})([^\\s\"',;)}]{8,})",
         /*
          * A URL's password: `https://user:pass@host`, which a clone or a
@@ -1341,8 +1345,15 @@ clawt_redact_secrets(const gchar *text)
         g_autoptr(GRegex) regex = NULL;
         gchar *replaced;
 
+        /*
+         * The scheme stays with the name.  `X-Auth-Token: Bearer <key>`
+         * is an assignment whose value is two words, and taking only the
+         * first replaced "Bearer", left the key beside it, and left the
+         * bearer pattern below nothing to find it by.
+         */
         pattern = g_strdup_printf(
-            "((?i:%s)[\"']?\\s{0,64}[:=]\\s{0,64}[\"']?)"
+            "((?i:%s)[\"']?\\s{0,64}[:=]\\s{0,64}[\"']?"
+            "(?:(?i:" REDACT_SCHEMES ")\\s{1,64})?)"
             "([^\\s\"',;)}]{4,})",
             assignment_keys[i]);
 
