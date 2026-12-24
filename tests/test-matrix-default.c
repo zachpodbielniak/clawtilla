@@ -258,6 +258,24 @@ test_two_secrets_are_both_saved(
 	g_assert_null(clawt_config_get_integration(
 		clawt_daemon_get_config(fixture.daemon), "other"));
 
+	/* Nor is part of a refused change kept for the next save to write. */
+	g_clear_pointer(&refused, json_node_unref);
+	refused = ask(&fixture, "integration.update",
+	              "{\"name\":\"home\",\"homeserver\":\"https://m.example\","
+	              "\"access_token\":{\"backend\":\"env\",\"locator\":\"NEW\"},"
+	              "\"password\":{\"backend\":\"vault\",\"locator\":\"x\"}}");
+	g_assert_false(reply_ok(refused));
+	instance = clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "home");
+	g_assert_nonnull(instance);
+	g_clear_pointer(&token, clawt_secret_ref_free);
+	token = clawt_integration_config_get_secret(instance, NULL,
+	                                            "access_token");
+	g_assert_nonnull(token);
+	g_assert_cmpstr(clawt_secret_ref_get_locator(token), ==, "TOK");
+	g_assert_null(clawt_integration_config_get_string(instance, NULL,
+	                                                  "homeserver"));
+
 	daemon_teardown(&fixture);
 }
 

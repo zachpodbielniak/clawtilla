@@ -393,12 +393,16 @@ clawt_daemon_handle_integration(
 
         broken_before = matrix_glib_embedded_agents(self->config, instance);
 
-        if (!clawt_daemon_apply_integration_fields(instance, payload, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
+        /*
+         * Either refusal comes after fields were written: with the second
+         * of two secrets refused, the first is in the instance already.
+         */
+        if (clawt_daemon_apply_integration_fields(instance, payload, &error))
+            broken_after = matrix_glib_embedded_agents(self->config,
+                                                       instance);
 
-        broken_after = matrix_glib_embedded_agents(self->config, instance);
-
-        if (!check_matrix_glib_embedded(broken_before, broken_after,
+        if (error != NULL ||
+            !check_matrix_glib_embedded(broken_before, broken_after,
                                         &error)) {
             g_autoptr(GError) reload_error = NULL;
 
