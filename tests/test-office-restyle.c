@@ -973,6 +973,62 @@ test_restyle_records_its_spend(void)
 	g_clear_object(&the_mock);
 }
 
+/*
+ * A restyle reads and writes only inside packs: a base whose map names its
+ * tiles anywhere else is refused before a card is put to anybody.
+ */
+static void
+test_restyle_tiles_stay_in_the_pack(
+	void
+){
+	static const gchar *const files[] = { "office.yaml", "office.rlevel",
+	                                      "tiles.png", NULL };
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) asked = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *map = shipped("map.tmj");
+	g_autofree gchar *to = NULL;
+	g_auto(GStrv) parts = NULL;
+	g_autofree gchar *outside = NULL;
+	guint i;
+
+	the_mock = g_object_new(mock_media_get_type(), NULL);
+	setup(&fixture);
+
+	if (!clawt_office_sheet_available()) {
+		g_test_skip("this build cannot cut tiles, and refuses every restyle");
+		teardown(&fixture);
+		g_clear_object(&the_mock);
+		return;
+	}
+
+	base = g_build_filename(fixture.daemon->state_dir, "office", "worlds", "mine", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(base, 0700), ==, 0);
+	for (i = 0; files[i] != NULL; i++) {
+		g_autofree gchar *from = g_build_filename(CLAWT_TEST_FIXTURES, "..", "..", "data",
+			"office", "worlds", "modern-office", files[i], NULL);
+		g_autofree gchar *copy = g_build_filename(base, files[i], NULL);
+		g_autofree gchar *data = NULL;
+		gsize length = 0;
+
+		if (g_file_get_contents(from, &data, &length, NULL))
+			g_assert_true(g_file_set_contents(copy, data, (gssize)length, NULL));
+	}
+	parts = g_strsplit(map, "\"tiles.png\"", 2);
+	g_assert_cmpuint(g_strv_length(parts), ==, 2);
+	outside = g_strconcat(parts[0], "\"../tiles.png\"", parts[1], NULL);
+	to = g_build_filename(base, "map.tmj", NULL);
+	g_assert_true(g_file_set_contents(to, outside, -1, NULL));
+
+	asked = restyle(&fixture, "mine", "neon", "neon signs", FALSE);
+	g_assert_true(clawt_ipc_frame_is_error(asked));
+	g_assert_nonnull(strstr(json_object_get_string_member(json_node_get_object(asked),
+	                                                      "error"), "inside its pack"));
+
+	teardown(&fixture);
+	g_clear_object(&the_mock);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -998,6 +1054,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/office-restyle/refusals", test_refusals);
 	g_test_add_func("/office-restyle/one-assembly-per-name",
 	                test_one_assembly_per_name);
+	g_test_add_func("/office-restyle/tiles-stay-in-the-pack",
+	                test_restyle_tiles_stay_in_the_pack);
 
 	return g_test_run();
 }

@@ -211,6 +211,19 @@ read_base_pack(
 		return NULL;
 	}
 	base->tiles_path = g_strdup(json_object_get_string_member(tileset, "image"));
+
+	/*
+	 * Read from the base pack and written into the new one, so held to
+	 * the rule every other path in a pack is: a map is a file an agent
+	 * may have written, and nothing else checks what it names.
+	 */
+	if (base->tiles_path == NULL ||
+	    !clawt_office_pack_path_is_safe(base->tiles_path)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "the base map's tileset image is not a path inside "
+		                    "its pack");
+		return NULL;
+	}
 	base->tile = (guint)json_object_get_int_member_with_default(tileset, "tilewidth", 32);
 	base->columns = (guint)json_object_get_int_member_with_default(tileset, "columns", 8);
 

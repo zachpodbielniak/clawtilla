@@ -169,10 +169,16 @@ sync_roster(ClawtDaemon *self)
         ClawtAgentConfig *config = clawt_agent_get_config(agent);
         gboolean ephemeral = config != NULL && clawt_agent_config_is_ephemeral(config);
 
-        /* someone walking out keeps walking: the removal is theirs */
+        /*
+         * Walking out, and yet in the fleet: removed and made again under
+         * the same id.  The one leaving is out of the manager before
+         * anybody hears of it, so this is somebody new, who starts from
+         * nothing -- skipped here, it was drawn heading out for as long
+         * as the daemon ran (VENTURE #1002).
+         */
         if (clawt_office_presence_resolve(self->office, clawt_agent_get_id(agent), now,
                                           NULL, NULL, NULL) == CLAWT_OFFICE_LEAVING)
-            continue;
+            clawt_office_presence_remove(self->office, clawt_agent_get_id(agent));
 
         clawt_office_presence_set_participant(
             self->office,

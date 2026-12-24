@@ -488,7 +488,7 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
      * from trigger.dropped; `waiting_on` and `question` from a
      * task.changed whose task waits on somebody; `base` from
      * integration.health; `signal`, `since`, `child` and `nudge_sent`
-     * from task.stuck.
+     * from task.stuck; `failures` from routine.turned_off.
      */
     {
         static const gchar *const carried[] = {
@@ -501,6 +501,7 @@ on_bus_event(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
             "kind", "team", "routine", "recipient", "occurrences",
             "delivery", "max_pending", "waiting_on", "question", "base",
             "signal", "since", "child", "nudge_sent",
+            "failures",
             NULL
         };
         gsize k;
