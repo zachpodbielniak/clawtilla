@@ -4363,9 +4363,205 @@ test_cancel_withdraws_the_question(void)
         /* the attempt made at once has failed: nothing is on the wire */
         run_for(&p, 300);
         g_assert_true(clawt_task_manager_cancel(p.a->tasks, unsent, "or not", "user"));
-        g_assert_cmpuint(stored_outbox(p.a), ==, 0);
+        /* The task is taken back; it was tried, so its cancel still goes. */
+        {
+            g_autoptr(JsonArray) left = clawt_fed_store_outbox(p.a->fed_store);
+
+            g_assert_cmpuint(json_array_get_length(left), ==, 1);
+            g_assert_cmpstr(json_object_get_string_member(
+                json_array_get_object_element(left, 0), "kind"), ==, "task.cancel");
+        }
     }
     one_up(&p, FALSE);
+out:
+    pair_down(&p);
+}
+
+/*
+ * A rotation pushed to a fleet that dials us is given time to be taken,
+ * and what is said meanwhile waits with it: the fleet opens what is
+ * sealed for it with the newest of our keys it holds, so a message sealed
+ * with the old one behind the news of the new one was dropped there, and
+ * counted here as sent.
+ */
+static void
+test_words_behind_a_rotation(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab") || !wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    send_as_operator(p.ca, "b-chief@bravo-lab", "say something", "fed:bravo-lab:user:b-chief");
+    if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "say something")
+        || !wait_for_pipe(&p, p.b, "alpha"))
+        goto out;
+    rotate_now(p.cb, NULL, NULL);
+    {
+        g_autoptr(ClawtMessage) reply = clawt_message_new("fed:alpha:b-chief:user", "b-chief",
+                                                          "right behind it");
+        g_assert_cmpint(clawt_mailbox_router_send(p.b->router, reply, &error), >=, 0);
+        g_assert_no_error(error);
+    }
+    /* Held, for as long as A has not said that it holds the new key. */
+    if (g_hash_table_contains(p.b->fed_untold, "alpha"))
+        g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    wait_for_line(&p, p.ca, "fed:bravo-lab:user:b-chief", "right behind it");
+out:
+    pair_down(&p);
+}
+
+/*
+ * A connection a fleet left open when it went away is not a way to reach
+ * it.  A says nothing more, but a connection of its stays: what B has for
+ * it waits in the outbox until A is back, and is not pushed into that.
+ */
+static void
+test_a_silent_connection_is_no_way(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *b_sock = NULL;
+    g_autofree gchar *req = NULL;
+    g_autoptr(ClawtClient) left = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    req = g_strdup_printf("{\"alias\":\"alpha\",\"endpoint\":\"unix:%s/a.sock#ipc\"}", p.dir);
+    must(p.cb, "federation.peer.set", req);
+    if (!wait_for(&p, p.cb, "health", "live") || !wait_for_refs(&p, p.cb, "a-chief@alpha a-worker@alpha"))
+        goto out;
+    b_sock = g_build_filename(p.dir, "b.sock", NULL);
+    left = clawt_client_new(b_sock);
+    clawt_client_set_hello_func(left, hello_as_a, &p, NULL);
+    g_assert_true(clawt_client_connect(left, &error));
+    g_assert_no_error(error);
+
+    one_down(&p, TRUE);
+    if (wait_for(&p, p.cb, "health", "offline")) {
+        send_as_operator(p.cb, "a-chief@alpha", "asleep?", "fed:alpha:user:a-chief");
+        run_for(&p, 1500);
+        g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    }
+    clawt_client_disconnect(left);
+    one_up(&p, TRUE);
+    if (!g_test_failed())
+        wait_for_line(&p, p.ca, "fed:bravo-lab:a-chief:user", "asleep?");
+out:
+    pair_down(&p);
+}
+
+/*
+ * B took A's new key, its answer to that was lost, and A was away until
+ * the old key had run out: A still thinks B knows only that one, and B
+ * refuses it.  A tries the next, and is heard.
+ */
+static void
+test_a_lost_answer_to_a_rotation(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    KeysWait of_a;
+    ClawtFedPeer *peer;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    rotate_now(p.ca, NULL, NULL);
+    of_a.on = p.b;
+    of_a.fleet = p.a->fed_fleet_id;
+    of_a.want = 2;
+    if (!wait_until(&p, "B to hold A's new key", probe_keys, &of_a))
+        goto out;
+    one_down(&p, TRUE);
+    {
+        g_autofree gchar *db = g_build_filename(p.dir, "a", "federation", "federation.db", NULL);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+        g_autoptr(JsonObject) row = json_object_new();
+
+        g_assert_no_error(error);
+        json_object_set_int_member(row, "index", 0);
+        clawt_fed_store_kv_set(store, "rotations", alias, row);
+    }
+    one_up(&p, TRUE);
+    g_assert_cmpuint(g_hash_table_size(p.a->fed_untold), ==, 1);
+    peer = clawt_fed_registry_by_fleet(p.b->fed_registry, p.a->fed_fleet_id);
+    g_array_index(peer->key_until, gint64, 0) = 1;
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    g_assert_cmpuint(g_hash_table_size(p.a->fed_untold), ==, 0);
+    send_as_operator(p.ca, "b-chief@bravo-lab", "found it", "fed:bravo-lab:user:b-chief");
+    wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "found it");
+out:
+    pair_down(&p);
+}
+
+/*
+ * A task that arrived, whose answer did not come back, is still in the
+ * outbox and running there.  Calling it off takes it out of the one and
+ * has to reach the other.
+ */
+static void
+test_cancel_of_an_unanswered_task(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *asked = NULL;
+    g_autofree gchar *req = NULL;
+    ClawtTask *real;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"allow\"}}");
+    real = cross_one(&p, "dig here", &asked);
+    if (real == NULL)
+        goto out;
+
+    /* As if the answer had been lost with the route to B, and A restarted. */
+    req = g_strdup_printf("{\"alias\":\"bravo-lab\",\"endpoint\":\"unix:%s/nobody.sock\"}",
+                          p.dir);
+    must(p.ca, "federation.peer.set", req);
+    one_down(&p, TRUE);
+    {
+        g_autofree gchar *db = g_build_filename(p.dir, "a", "federation", "federation.db", NULL);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+        g_autoptr(JsonObject) row = json_object_new();
+
+        g_assert_no_error(error);
+        json_object_set_string_member(row, "id", asked);
+        json_object_set_string_member(row, "alias", alias);
+        json_object_set_string_member(row, "kind", "task");
+        json_object_set_string_member(row, "body", "{}");
+        json_object_set_int_member(row, "queued", g_get_real_time() / G_USEC_PER_SEC);
+        clawt_fed_store_outbox_put(store, row);
+    }
+    one_up(&p, TRUE);
+    /* any attempt made meanwhile fails: nothing is on the wire */
+    run_for(&p, 300);
+    g_assert_true(clawt_task_manager_cancel(p.a->tasks, asked, "stop digging", "user"));
+    g_clear_pointer(&req, g_free);
+    req = g_strdup_printf("{\"alias\":\"bravo-lab\",\"endpoint\":\"unix:%s/b.sock#ipc\"}",
+                          p.dir);
+    must(p.ca, "federation.peer.set", req);
+    wait_for_state(&p, p.b, clawt_task_get_id(real), CLAWT_TASK_CANCELLED);
 out:
     pair_down(&p);
 }
@@ -4754,6 +4950,8 @@ main(int argc, char *argv[])
                   test_transcripts_and_deliveries_stay_theirs },
                 { "rotated-fleets-link", test_rotated_fleets_link },
                 { "rotation-reaches-the-absent", test_rotation_reaches_the_absent },
+                { "words-behind-a-rotation", test_words_behind_a_rotation },
+                { "a-lost-answer-to-a-rotation", test_a_lost_answer_to_a_rotation },
                 { "dead-endpoint-uses-the-connection", test_dead_endpoint_uses_the_connection },
                 { "refused-room-words-settle", test_refused_room_words_settle },
             };
@@ -4790,6 +4988,8 @@ main(int argc, char *argv[])
     g_test_add_data_func("/fed-link/revoke-lets-work-finish", GINT_TO_POINTER(TRUE),
                          test_revoke_ends_open_work);
     g_test_add_func("/fed-link/cancel-withdraws-the-question", test_cancel_withdraws_the_question);
+    g_test_add_func("/fed-link/cancel-of-an-unanswered-task", test_cancel_of_an_unanswered_task);
+    g_test_add_func("/fed-link/a-silent-connection-is-no-way", test_a_silent_connection_is_no_way);
     g_test_add_func("/fed-link/an-alias-is-one-fleets", test_an_alias_is_one_fleets);
     g_test_add_func("/fed-link/accept-checks-the-alias-first", test_accept_checks_the_alias_first);
     g_test_add_func("/fed-link/peer-records-stay-true", test_peer_records_stay_true);

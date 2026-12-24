@@ -72,7 +72,10 @@ typedef struct {
     gint64           volume_bucket; /* now / WEATHER_BUCKET of volume[0] */
     JsonObject      *their_budget;  /* what its hello says of our work there */
     gboolean         telling;       /* a rotation is on its way down our link */
-    gint64           told_at;       /* ... or was pushed then, and is settling */
+    gint64           told_at;       /* ... or was pushed then (monotonic us), and is settling */
+    guint            trying;        /* how many keys past the one it knows are being tried */
+    gint64           heard_at;      /* monotonic us: when it last spoke to us of itself */
+    gint64           silent_since;  /* ... and when our link to it last stopped answering */
     gboolean         they_hold_us;  /* its last answer: our link waits for approval */
     /*
      * Our roster as this peer may see it, as last built (VENTURE #212):
@@ -100,6 +103,7 @@ typedef struct {
     gchar    *room;       /* nullable: where to say what became of it */
     gint64    queued;     /* unix seconds */
     gboolean  in_flight;
+    gboolean  tried;      /* sent once at least: it may have arrived, unanswered */
 } FedOut;
 
 /* How many rotations a fleet's lineage may show: far more than anybody makes. */
@@ -112,9 +116,10 @@ typedef struct {
  * anything signed with the new key right behind it was dropped unheard.
  * The old key is good for a day after, so waiting costs nothing.
  */
-#define ROTATION_SETTLES (10)
+#define ROTATION_SETTLES (10 * G_USEC_PER_SEC)
 
 static const gchar *obj_str(JsonObject *o, const gchar *name);
+static PeerState *state_of(ClawtDaemon *self, const gchar *alias);
 static gboolean tell_rotation(ClawtDaemon *self, ClawtFedPeer *peer);
 static void relink_peer(ClawtDaemon *self, ClawtFedPeer *peer);
 static void fed_out_free(FedOut *out);
@@ -416,9 +421,13 @@ key_for(
     guint index = self->fed_key_index;
     gpointer known = peer != NULL && self->fed_untold != NULL
         ? g_hash_table_lookup(self->fed_untold, peer->alias) : NULL;
+    PeerState *ps = known != NULL ? state_of(self, peer->alias) : NULL;
 
     if (known != NULL && own_key(self, GPOINTER_TO_UINT(known) - 1) != NULL)
         index = GPOINTER_TO_UINT(known) - 1;
+    /* It refused that one: a later one it may have been told of (try_next_key()). */
+    if (ps != NULL && own_key(self, index + ps->trying) != NULL)
+        index += ps->trying;
     if (out_index != NULL)
         *out_index = index;
     return own_key(self, index);
@@ -446,6 +455,10 @@ knows_our_key(
     const gchar *alias,
     guint        index
 ){
+    PeerState *ps = state_of(self, alias);
+
+    if (ps != NULL)
+        ps->trying = 0;
     if (index < self->fed_key_index && own_key(self, index) != NULL) {
         if (GPOINTER_TO_UINT(g_hash_table_lookup(self->fed_untold, alias)) == index + 1)
             return;
@@ -2412,6 +2425,27 @@ link_usable(
 }
 
 /*
+ * Whether what is for @ps's fleet is pushed down the connection it keeps
+ * to us rather than sent on our own link.  Always when we have no link.
+ * With one that does not answer, only when the fleet has spoken since the
+ * link went quiet, and lately: a machine that went to sleep leaves its
+ * connection open behind it, and a push down that is taken as sent and
+ * reaches nobody, where the outbox would have kept it.
+ */
+static gboolean
+goes_by_push(
+    ClawtDaemon *self,
+    PeerState   *ps
+){
+    gint64 window = 3 * MAX(clawt_config_get_int(self->config, "federation.ping_seconds"), 5);
+
+    if (ps == NULL || ps->link == NULL)
+        return TRUE;
+    return !link_usable(ps) && ps->heard_at > ps->silent_since
+        && g_get_monotonic_time() - ps->heard_at <= window * G_USEC_PER_SEC;
+}
+
+/*
  * Our roster as @peer may see it, sent the way it can be reached: a
  * request on our link to it, or -- when it dials us, or our link does not
  * answer -- pushed down the IPC connection or WebSocket it keeps.
@@ -2433,7 +2467,7 @@ push_roster(
         return;
     body = object_text(roster);
 
-    if (!link_usable(ps) && push_envelope(self, peer, ps, "roster", body) > 0)
+    if (goes_by_push(self, ps) && push_envelope(self, peer, ps, "roster", body) > 0)
         return;
     if (ps->link != NULL)
         clawt_fed_link_request_async(ps->link, "roster", body, NULL, on_roster_sent,
@@ -3249,7 +3283,7 @@ hears_our_key(
     key_for(self, peer, &before);
     if (ps == NULL || index < 0 || index == (gint64)before || index > (gint64)self->fed_key_index) {
         /* Still the old one: not told after all, unless it is just being told. */
-        if (ps != NULL && ps->told_at != 0 && now_s() - ps->told_at >= ROTATION_SETTLES)
+        if (ps != NULL && ps->told_at != 0 && g_get_monotonic_time() - ps->told_at >= ROTATION_SETTLES)
             ps->told_at = 0;
         return;
     }
@@ -3721,8 +3755,10 @@ act_on_envelope(
     }
 
     ps = state_of(self, peer->alias);
-    if (ps != NULL)
+    if (ps != NULL) {
         ps->last_seen = now;
+        ps->heard_at = g_get_monotonic_time();
+    }
 
     /*
      * Nobody is left to hear the answer, so the fleet that sent this
@@ -3818,6 +3854,7 @@ act_on_events(
     g_signal_connect(a->socket, "closed", G_CALLBACK(on_peer_socket_closed), ps);
     soup_websocket_connection_set_keepalive_interval(a->socket, 30);
     ps->last_seen = now_s();
+    ps->heard_at = g_get_monotonic_time();
     /* What it may see, at once, rather than at the next change; and what waited for it. */
     push_roster(self, peer, ps);
     flush_soon(self, peer->alias);
@@ -3854,8 +3891,10 @@ act_on_arrival(
             } else {
                 PeerState *ps = state_of(self, peer->alias);
 
-                if (ps != NULL)
+                if (ps != NULL) {
                     ps->last_seen = now_s();
+                    ps->heard_at = g_get_monotonic_time();
+                }
                 answer_set(&answer, 200, NULL);
             }
             break;
@@ -4523,7 +4562,7 @@ tell_rotation(
         return TRUE;
     key_for(self, peer, &known);
     if (ps->told_at != 0 && known < self->fed_key_index) {
-        if (now_s() - ps->told_at < ROTATION_SETTLES)
+        if (g_get_monotonic_time() - ps->told_at < ROTATION_SETTLES)
             return TRUE;
         known++;
         knows_our_key(self, peer->alias, known);
@@ -4548,9 +4587,9 @@ tell_rotation(
     json_object_set_string_member(o, "proof", proof);
     body = object_text(o);
 
-    if (!link_usable(ps) && push_envelope(self, peer, ps, "rotate", body) > 0) {
+    if (goes_by_push(self, ps) && push_envelope(self, peer, ps, "rotate", body) > 0) {
         audit(self, "out", peer->alias, "rotate", "ok", "pushed");
-        ps->told_at = now_s();
+        ps->told_at = g_get_monotonic_time();
         return TRUE;
     }
     if (ps->link == NULL)
@@ -4597,6 +4636,28 @@ typedef struct {
     gint64           started;
     ClawtIpcPending *pending;
 } PingCall;
+
+/*
+ * @peer refused our hello as nobody's it knows.  While it is spoken to
+ * with an older key of ours, that key may be the reason: it took the next
+ * one, its answer to that was lost, and the old one has run out since.
+ * So each refusal tries the next key it may have been told of, and after
+ * the current one the one we think it knows again.  Nothing is recorded
+ * until one is answered.
+ */
+static void
+try_next_key(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    PeerState    *ps
+){
+    gpointer known = g_hash_table_lookup(self->fed_untold, peer->alias);
+
+    if (known == NULL || g_strcmp0(peer->status, "revoked") == 0)
+        return;
+    ps->trying = (ps->trying + 1) % (self->fed_key_index - (GPOINTER_TO_UINT(known) - 1) + 1);
+    relink_peer(self, peer);
+}
 
 static void
 on_ping(
@@ -4649,6 +4710,13 @@ on_ping(
             ps->backoff = 0;
             ps->latency_ms = (g_get_monotonic_time() - call->started) / 1000;
             weather_latency(ps, ps->latency_ms);
+            /* The key tried is the one it knows. */
+            if (peer != NULL && ps->trying > 0) {
+                guint index = 0;
+
+                key_for(self, peer, &index);
+                knows_our_key(self, peer->alias, index);
+            }
             if (peer != NULL)
                 hears_our_key(self, peer, o);
             /* What it says of our work there: its allowance, what is used. */
@@ -4688,7 +4756,15 @@ on_ping(
             audit(self, "out", call->alias, "hello", "ok", NULL);
         } else {
             guint max = (guint)MAX(clawt_config_get_int(self->config, "federation.reconnect_max_seconds"), 1);
-            ps->misses++;
+            if (ps->misses++ == 0)
+                ps->silent_since = call->started;
+            if (peer != NULL && g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_AUTH)
+                && CLAWT_FED_LINK(source) == ps->link) {
+                guint backoff = ps->backoff;
+
+                try_next_key(self, peer, ps);
+                ps->backoff = backoff;
+            }
             ps->backoff = ps->backoff == 0 ? 1 : MIN(ps->backoff * 2, max);
             ps->next_try = now + ps->backoff;
             if (error->code == CLAWT_ERROR_AUTH && error->domain == CLAWT_ERROR)
@@ -4790,8 +4866,9 @@ on_tick(
         PeerState *ps = value;
         ClawtFedPeer *peer = clawt_fed_registry_get(self->fed_registry, ps->alias);
 
-        if (peer != NULL && ps->told_at != 0)
-            tell_rotation(self, peer);
+        if (peer != NULL && g_strcmp0(peer->status, "revoked") != 0 && ps->told_at != 0
+            && (!tell_rotation(self, peer) || ps->told_at == 0))
+            flush_soon(self, ps->alias);
         if (peer == NULL || ps->link == NULL || ps->in_flight || now < ps->next_try)
             continue;
         if (g_strcmp0(peer->status, "revoked") == 0)
@@ -5310,6 +5387,8 @@ load_outbox(
         out->body = g_strdup(obj_str(o, "body"));
         out->room = g_strdup(obj_str(o, "room"));
         out->queued = json_object_get_int_member_with_default(o, "queued", now_s());
+        /* Not on record, so not ruled out. */
+        out->tried = TRUE;
         g_ptr_array_add(self->fed_outbox, out);
         if (out->room != NULL && g_strcmp0(out->kind, "message") == 0)
             g_hash_table_replace(self->fed_sent, sent_key(out->alias, out->id),
@@ -5546,35 +5625,44 @@ on_out_answer(
     g_autofree gchar *body = clawt_fed_link_request_finish(CLAWT_FED_LINK(source), result, &error);
     FedOut *out = fed_on(self) ? outbox_find(self, call->id, NULL) : NULL;
 
-    if (out != NULL) {
-        gboolean settled = TRUE;
-        g_autofree gchar *kind = g_strdup(out->kind);
-
+    if (out != NULL)
         out->in_flight = FALSE;
+    /* Called off while it was on the wire: its cancel follows, and it is not sent again. */
+    if (out != NULL && body == NULL && g_strcmp0(out->kind, "task") == 0) {
+        ClawtTask *proxy = clawt_task_manager_get(self->tasks, out->id);
+        guint index = 0;
+
+        if (proxy != NULL && clawt_task_state_is_finished(clawt_task_get_state(proxy))) {
+            outbox_find(self, call->id, &index);
+            fed_out_free(g_ptr_array_steal_index(self->fed_outbox, index));
+            save_outbox(self);
+            out = NULL;
+        }
+    }
+    if (out != NULL && (body != NULL || answer_is_final(state_of(self, call->alias), out, error))) {
+        guint index = 0;
+
+        /* Taken out first: what is said about it may send the rest again, and this with it. */
+        outbox_find(self, call->id, &index);
+        g_ptr_array_steal_index(self->fed_outbox, index);
+        save_outbox(self);
         if (body != NULL) {
             g_autoptr(JsonObject) o = parse_object(body);
-            if (g_strcmp0(kind, "message") == 0)
+            if (g_strcmp0(out->kind, "message") == 0)
                 apply_delivery(self, call->alias, call->id,
                                o != NULL && obj_str(o, "state") != NULL ? obj_str(o, "state")
                                                                          : "delivered",
                                o != NULL ? obj_str(o, "detail") : NULL);
-            else if (g_strcmp0(kind, "task") == 0)
+            else if (g_strcmp0(out->kind, "task") == 0)
                 apply_task_answer(self, call->alias, call->id, o, NULL);
-        } else if (!answer_is_final(state_of(self, call->alias), out, error)) {
-            settled = FALSE;
-        } else if (g_strcmp0(kind, "message") == 0) {
+        } else if (g_strcmp0(out->kind, "message") == 0) {
             apply_delivery(self, call->alias, call->id, "refused", error->message);
-        } else if (g_strcmp0(kind, "task") == 0) {
+        } else if (g_strcmp0(out->kind, "task") == 0) {
             apply_task_answer(self, call->alias, call->id, NULL, error->message);
-        } else if (g_str_has_prefix(kind, "room.")) {
+        } else if (g_str_has_prefix(out->kind, "room.")) {
             room_refused(self, out, "refused", error->message);
         }
-        if (settled) {
-            guint index;
-            if (outbox_find(self, call->id, &index) != NULL)
-                fed_out_free(g_ptr_array_steal_index(self->fed_outbox, index));
-            save_outbox(self);
-        }
+        fed_out_free(out);
     }
     g_object_unref(call->daemon);
     g_free(call->id);
@@ -5644,8 +5732,14 @@ flush_outbox(
     /* Before anything else, and also to a link still waiting for approval. */
     if (peer != NULL && g_strcmp0(peer->status, "revoked") != 0)
         tell_rotation(self, peer);
-    /* The link is made again when that is answered, and sends this then. */
-    if (peer == NULL || g_strcmp0(peer->status, "active") != 0 || (ps != NULL && ps->telling))
+    /*
+     * The link is made again when that is answered, and sends this then.
+     * One that was pushed is waited for too: the fleet opens what we seal
+     * with our newest seal key it holds, so anything sealed with the old
+     * one behind the news of the new one was dropped there unheard.
+     */
+    if (peer == NULL || g_strcmp0(peer->status, "active") != 0
+        || (ps != NULL && (ps->telling || ps->told_at != 0)))
         return;
     while (i < self->fed_outbox->len) {
         FedOut *out = g_ptr_array_index(self->fed_outbox, i);
@@ -5654,7 +5748,7 @@ flush_outbox(
             i++;
             continue;
         }
-        if (!link_usable(ps) && push_envelope(self, peer, ps, out->kind, out->body) > 0) {
+        if (goes_by_push(self, ps) && push_envelope(self, peer, ps, out->kind, out->body) > 0) {
             if (g_strcmp0(out->kind, "message") == 0 && out->room != NULL && self->fed_store != NULL)
                 clawt_fed_store_delivery_set(self->fed_store, out->id, out->room, "sent", NULL);
             if (g_strcmp0(out->kind, "message") == 0 && self->bus != NULL) {
@@ -5676,6 +5770,7 @@ flush_outbox(
             call->id = g_strdup(out->id);
             call->alias = g_strdup(alias);
             out->in_flight = TRUE;
+            out->tried = TRUE;
             clawt_fed_link_request_async(ps->link, out->kind, out->body, NULL, on_out_answer, call);
             i++;
             continue;
@@ -6912,6 +7007,38 @@ receive_task(
     }
 }
 
+/* Whether our proxy @task was cancelled on this side, not by the fleet doing it. */
+static gboolean
+called_off_here(
+    ClawtTask *task
+){
+    const gchar *who = clawt_task_get_cancelled_by(task);
+
+    return clawt_task_get_state(task) == CLAWT_TASK_CANCELLED
+        && (who == NULL || !g_str_has_prefix(who, "fleet:"));
+}
+
+/* Tells @alias that the work of our proxy @task is called off. */
+static void
+send_cancel(
+    ClawtDaemon *self,
+    const gchar *alias,
+    ClawtTask   *task
+){
+    const gchar *task_id = clawt_task_get_id(task);
+    g_autoptr(JsonObject) o = json_object_new();
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *out_id = g_strdup_printf("cancel-%s", task_id);
+
+    if (outbox_find(self, out_id, NULL) != NULL)
+        return;
+    json_object_set_string_member(o, "task", task_id);
+    if (clawt_task_get_reason(task) != NULL)
+        json_object_set_string_member(o, "reason", clawt_task_get_reason(task));
+    body = object_text(o);
+    enqueue(self, alias, "task.cancel", out_id, body, NULL);
+}
+
 /*
  * What the other fleet said about work we handed it: taken, held or
  * refused.  A refusal (or a fleet we could not reach before the outbox
@@ -6932,6 +7059,15 @@ apply_task_answer(
     const gchar *detail = o != NULL ? obj_str(o, "detail") : refusal;
     g_autofree gchar *note = NULL;
 
+    /*
+     * Taken, or held, after it was called off here: the cancel overtook
+     * the work, found nothing, and was answered ok.  Said again.
+     */
+    if (proxy != NULL && called_off_here(proxy)
+        && (g_strcmp0(state, "accepted") == 0 || g_strcmp0(state, "held") == 0)) {
+        send_cancel(self, alias, proxy);
+        return;
+    }
     if (proxy == NULL || clawt_task_state_is_finished(clawt_task_get_state(proxy)))
         return;
     audit(self, "out", alias, "task", state != NULL ? state : "refused", detail);
@@ -7249,26 +7385,25 @@ on_fed_task_changed(
         enqueue(self, alias, "task.state", out_id, body, NULL);
         return;
     }
-    if (state == CLAWT_TASK_CANCELLED
-        && !g_str_has_prefix(clawt_task_get_cancelled_by(task) != NULL
-                             ? clawt_task_get_cancelled_by(task) : "", "fleet:")) {
-        g_autoptr(JsonObject) o = json_object_new();
-        g_autofree gchar *body = NULL;
-        g_autofree gchar *out_id = g_strdup_printf("cancel-%s", task_id);
+    if (state == CLAWT_TASK_CANCELLED && called_off_here(task)) {
         guint index = 0;
         FedOut *unsent = outbox_find(self, task_id, &index);
 
-        /* It never left: taken back, rather than sent with its cancel behind it. */
+        /*
+         * Still waiting to go: taken back.  One that never left needs no
+         * cancel either; one that was sent may have arrived with only its
+         * answer lost, and be running there.  One on the wire is settled
+         * by its answer.
+         */
         if (unsent != NULL && !unsent->in_flight && g_strcmp0(unsent->alias, alias) == 0) {
+            gboolean tried = unsent->tried;
+
             fed_out_free(g_ptr_array_steal_index(self->fed_outbox, index));
             save_outbox(self);
-            return;
+            if (!tried)
+                return;
         }
-        json_object_set_string_member(o, "task", task_id);
-        if (clawt_task_get_reason(task) != NULL)
-            json_object_set_string_member(o, "reason", clawt_task_get_reason(task));
-        body = object_text(o);
-        enqueue(self, alias, "task.cancel", out_id, body, NULL);
+        send_cancel(self, alias, task);
     }
 }
 
@@ -10220,7 +10355,7 @@ notify_peer(
      * only, so a fleet linked over HTTP -- its WebSocket -- was never told
      * it had been revoked.
      */
-    if (!link_usable(state_of(self, peer->alias))
+    if (goes_by_push(self, state_of(self, peer->alias))
         && push_envelope(self, peer, state_of(self, peer->alias), kind, body) > 0)
         return;
     if (peer->endpoint == NULL)
