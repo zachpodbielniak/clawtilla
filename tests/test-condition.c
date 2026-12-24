@@ -729,6 +729,36 @@ test_command_exit_and_json(void)
 	g_assert_cmpstr(result_text(node), ==, "false");
 	json_node_unref(node);
 
+	/*
+	 * "ok eq true" is the only way a line of text can ask about a
+	 * boolean, so the word equals the boolean it spells, and no other.
+	 */
+	{
+		static const struct { const gchar *test; const gchar *is; } all[] = {
+			{ "ok eq true", "true" }, { "ok eq false", "false" },
+			{ "ok ne false", "true" }, { "off eq false", "true" },
+			{ "ok eq 1", "false" }, { "word eq true", "true" }
+		};
+		guint i;
+
+		cmd.stdout_text = "{\"ok\":true,\"off\":false,\"word\":\"true\"}";
+
+		for (i = 0; i < G_N_ELEMENTS(all); i++) {
+			g_autofree gchar *yaml = g_strdup_printf(
+				"kind: command\n"
+				"command: \"echo\"\n"
+				"expect_exit: 0\n"
+				"stdout_json: \"%s\"\n", all[i].test);
+
+			g_test_message("%s", all[i].test);
+			node = eval_tree(yaml, &cmd, NULL, NULL, 0, FALSE, &error);
+			g_assert_no_error(error);
+			g_assert_cmpstr(result_text(node), ==, all[i].is);
+			json_node_unref(node);
+		}
+	}
+
+	cmd.stdout_text = "{\"items\":[{\"n\":2}],\"name\":\"x\"}";
 	node = eval_tree(
 		"kind: command\n"
 		"command: \"echo\"\n"

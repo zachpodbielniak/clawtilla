@@ -382,10 +382,21 @@ clawt_daemon_routine_save(ClawtDaemon *self, const gchar *id,
             }
             break;
 
-        default:
-            clawt_routine_set_string(routine, leaf,
-                                     clawt_ipc_payload_string(payload, leaf));
+        default: {
+            const gchar *value = clawt_ipc_payload_string(payload, leaf);
+
+            /*
+             * Emptied, and it has no default: the key goes.  `expires: ''`
+             * is not a date, so a form that cleared the last day was
+             * refused by the config it had just written.
+             */
+            if (value != NULL && *value == '\0' &&
+                entries[i].default_value == NULL)
+                value = NULL;
+
+            clawt_routine_set_string(routine, leaf, value);
             break;
+        }
         }
     }
 
