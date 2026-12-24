@@ -35,7 +35,7 @@ Fleet keys `orchestration.mailbox.{max_depth,overflow,max_attempts,lease_seconds
 clawtilla mailbox list AGENT          # pending items + queued follow-ups, "N waiting for delivery"
 clawtilla mailbox dead AGENT          # dead letters with last_error
 clawtilla mailbox requeue AGENT ITEM  # resets attempts, not_before, last_error, and the expiry
-clawtilla mailbox ack AGENT ITEM      # refused unless the item is leased
+clawtilla mailbox ack AGENT ITEM      # discard a waiting or dead item; refused once handed over
 clawtilla mailbox purge AGENT         # drop expired items now
 clawtilla pause [AGENT] ; clawtilla resume [AGENT]   # hold delivery fleet-wide or per agent; turns in flight finish
 ```

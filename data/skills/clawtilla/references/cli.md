@@ -116,7 +116,7 @@ Keys and their effects: [config-keys.md](config-keys.md), [agents.md](agents.md)
 | `clawtilla session reset <agent> <sid>` | drop that one libreclaw conversation; not `agent reset` |
 | `clawtilla session fork <room> <message-id> [--name <name>]` | a new session with `<room>` up to and including that message; prints sid, room, name and `native` or `replay` (and why it is a replay) |
 | `clawtilla mailbox list <agent>` / `dead <agent>` | queued items / dead-lettered ones (a running agent's mailbox is empty: delivery acks at the socket) |
-| `clawtilla mailbox ack <agent> <item>` / `requeue <agent> <item>` | settle or retry one item |
+| `clawtilla mailbox ack <agent> <item>` / `requeue <agent> <item>` | `ack` takes a waiting or dead item out of the queue undelivered (refused once it was handed over); `requeue` retries a dead one |
 | `clawtilla mailbox purge <agent>` | drop expired items |
 | `clawtilla room list` | rooms and members |
 | `clawtilla room create <room> [MEMBER...] [--members a,b]` | make a group room; every member must be an existing agent id (refused otherwise, nothing written). `room add <room> <agent>` takes one agent, checked the same way |

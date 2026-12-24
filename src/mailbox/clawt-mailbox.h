@@ -201,6 +201,25 @@ gboolean clawt_mailbox_ack(ClawtMailbox  *self,
                            GError       **error);
 
 /**
+ * clawt_mailbox_discard:
+ * @self: a #ClawtMailbox
+ * @id: the item's id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Takes a waiting item, or a dead letter, out of the queue for good: it is
+ * settled without having been delivered.  For the operator, who may decide
+ * that nobody needs a message; an agent settles only what it was handed,
+ * with clawt_mailbox_ack().
+ *
+ * Returns: %TRUE if the item was waiting or dead and is now settled
+ *
+ * Since: 0.105.0
+ */
+gboolean clawt_mailbox_discard(ClawtMailbox  *self,
+                               const gchar   *id,
+                               GError       **error);
+
+/**
  * clawt_mailbox_nack:
  * @self: a #ClawtMailbox
  * @id: the item's id

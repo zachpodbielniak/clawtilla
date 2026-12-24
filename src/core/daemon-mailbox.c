@@ -90,8 +90,14 @@ clawt_daemon_handle_mailbox(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which message?");
 
+        /*
+         * This is the operator, acknowledging what a list showed them --
+         * and a list shows what is waiting and what is dead, never what is
+         * leased.  Asked for a lease as an agent is, the button beside
+         * every one of those could only be refused.
+         */
         ok = (g_strcmp0(kind, "mailbox.ack") == 0)
-             ? clawt_mailbox_ack(mailbox, item_id, &error)
+             ? clawt_mailbox_discard(mailbox, item_id, &error)
              : clawt_mailbox_requeue(mailbox, item_id, &error);
 
         if (!ok)

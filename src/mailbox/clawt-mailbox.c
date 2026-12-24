@@ -2768,6 +2768,56 @@ clawt_mailbox_ack(ClawtMailbox *self, const gchar *id, GError **error)
 }
 
 gboolean
+clawt_mailbox_discard(ClawtMailbox *self, const gchar *id, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+
+    /*
+     * A leased one is on its way to the agent this moment, and an
+     * acknowledged one has been there: neither can be taken back, and
+     * saying so is the difference between "gone" and "too late".
+     */
+    if (!item_is_in_state(self, id, CLAWT_MAILBOX_PENDING) &&
+        !item_is_in_state(self, id, CLAWT_MAILBOX_DEAD)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+                    "message %s is not waiting and is not a dead letter; "
+                    "there is nothing to discard", id);
+        return FALSE;
+    }
+
+    /* The state again in the write: a drain may have leased it since. */
+    if (sqlite3_prepare_v2(self->db,
+            "UPDATE items SET state = ?1, lease_expires_at = 0"
+            " WHERE id = ?2 AND state IN (?3, ?4)",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "discarding a message");
+        return FALSE;
+    }
+
+    sqlite3_bind_int(stmt, 1, CLAWT_MAILBOX_ACKED);
+    sqlite3_bind_text(stmt, 2, id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 3, CLAWT_MAILBOX_PENDING);
+    sqlite3_bind_int(stmt, 4, CLAWT_MAILBOX_DEAD);
+
+    if (!step_write(self, stmt, "discarding a message", error))
+        return FALSE;
+
+    if (sqlite3_changes(self->db) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+                    "message %s was handed over just now; it is too late to "
+                    "discard it", id);
+        return FALSE;
+    }
+
+    emit_depth_changed(self);
+
+    return TRUE;
+}
+
+gboolean
 clawt_mailbox_nack(ClawtMailbox  *self,
                    const gchar   *id,
                    const gchar   *reason,
