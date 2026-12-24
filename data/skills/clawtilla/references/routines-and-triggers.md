@@ -200,7 +200,7 @@ clawtilla trigger replay <id> [receipt] [--run]  # explain; --run needs explicit
 | `venture` | `X-Venture-Signature: sha256=<hex>`; unsigned refused |
 | `generic` | `Authorization: Bearer`, `X-Clawtilla-Token`, `X-Clawtilla-Signature`, or `?token=<secret>` (generic only) |
 
-Key absent = header sniffing (Forgejo, Gitea, GitHub, GitLab order). `provider: generic` is taken literally: a forge delivery to it gets 401. Generic reads only `repo ref actor title url number`; `triggers.header` names an extra event header.
+Any other name is refused at `add`/`set` (0.104.1+). Key absent = header sniffing (Forgejo, Gitea, GitHub, GitLab order). `provider: generic` is taken literally: a forge delivery to it gets 401. Generic reads only `repo ref actor title url number`; `triggers.header` names an extra event header.
 
 ### Filters (all 200 + `ignored` when they decline)
 

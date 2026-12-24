@@ -2450,7 +2450,10 @@ A secret is written by naming its *reference*: ~secret_key~,
 ~secret_backend~ (~file~, ~env~ or ~command~) and ~secret_locator~.  A
 form with more than one secret sends the others in ~secrets~, a list of
 objects with ~key~, ~backend~ and ~locator~ (since 0.102.0).  A number
-sent as null goes back to its default.  A refused ~integration.update~
+sent as null goes back to its default.  A field with a fixed set of values
+takes one its type has, and ~quiet_hours~ a time range (since 0.104.1); the
+refusal lists the values.  A blank choice is not set, and a value the entry
+already holds may be sent back.  A refused ~integration.update~
 changes nothing: what was applied before the refusal is undone.  A
 reply carries the reference back, never the value.
 

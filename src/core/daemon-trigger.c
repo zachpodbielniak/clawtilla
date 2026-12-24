@@ -1907,6 +1907,31 @@ check_trigger_fields(
 		}
 	}
 
+	/*
+	 * Who is calling decides how a delivery is authenticated, and a name
+	 * the enum does not have was saved and read as generic.  Blank is the
+	 * default; what the entry already says may stay.
+	 */
+	{
+		const gchar *provider = clawt_ipc_payload_string(payload, "provider");
+		gint value = 0;
+
+		if (provider != NULL && *provider != '\0' &&
+		    !clawt_enum_from_nick(CLAWT_TYPE_TRIGGER_PROVIDER, provider,
+		                          &value) &&
+		    (trigger == NULL ||
+		     g_strcmp0(provider, clawt_trigger_get_string(trigger,
+		                                                  "provider")) != 0)) {
+			g_autofree gchar *allowed = clawt_enum_nick_list(
+				CLAWT_TYPE_TRIGGER_PROVIDER);
+
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "'%s' is not a provider; it is one of: %s", provider,
+			            allowed);
+			return FALSE;
+		}
+	}
+
 	mode = (trigger != NULL) ? clawt_trigger_get_mode(trigger)
 	                         : CLAWT_TRIGGER_MODE_RUN;
 

@@ -16975,6 +16975,38 @@ apply_integration_secret(ClawtIntegrationConfig *instance,
 }
 
 /*
+ * One value about to be written.  A misspelt choice was saved, reported as
+ * saved, and read as something else: an unknown `events` word silenced the
+ * notifier, an unknown `priority` was sent as normal (VENTURE #1023).
+ * What is already there may stay, since a form sends every field back.
+ */
+static gboolean
+integration_value_ok(ClawtIntegrationConfig *instance, const gchar *agent_id,
+                     const gchar *leaf, const gchar *value, GError **error)
+{
+    g_auto(GStrv) words = NULL;
+    g_autofree gchar *now = NULL;
+
+    if (clawt_integration_check_value(
+            clawt_integration_config_get_type_id(instance), leaf, value,
+            NULL))
+        return TRUE;
+
+    words = clawt_integration_config_get_string_list(instance, agent_id,
+                                                     leaf);
+    now = (words != NULL) ? g_strjoinv(",", words) : NULL;
+
+    if (clawt_integration_config_has_key(instance, agent_id, leaf) &&
+        (g_strcmp0(value, now) == 0 ||
+         g_strcmp0(value, clawt_integration_config_get_string(
+                              instance, agent_id, leaf)) == 0))
+        return TRUE;
+
+    return clawt_integration_check_value(
+        clawt_integration_config_get_type_id(instance), leaf, value, error);
+}
+
+/*
  * Applies whatever the client sent, ignoring what it did not.
  *
  * Absent and empty are deliberately different: a member that is not
@@ -17066,6 +17098,11 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
 
         case CLAWT_SCHEMA_STRING_LIST: {
             g_auto(GStrv) values = clawt_ipc_payload_strv(payload, leaf);
+            g_autofree gchar *text = (values != NULL)
+                ? g_strjoinv(",", values) : NULL;
+
+            if (!integration_value_ok(instance, agent_id, leaf, text, error))
+                return FALSE;
 
             clawt_integration_config_set_string_list(
                 instance, agent_id, leaf, (const gchar *const *)values);
@@ -17075,11 +17112,21 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
         case CLAWT_SCHEMA_MAPPING:
             break;
 
-        default:
-            clawt_integration_config_set_string(
-                instance, agent_id, leaf,
-                clawt_ipc_payload_string(payload, leaf));
+        default: {
+            const gchar *text = clawt_ipc_payload_string(payload, leaf);
+
+            if (!integration_value_ok(instance, agent_id, leaf, text, error))
+                return FALSE;
+
+            /* blank is no value of an enum: the key goes, for its default */
+            if (entries[i].type == CLAWT_SCHEMA_ENUM &&
+                text != NULL && *text == '\0')
+                text = NULL;
+
+            clawt_integration_config_set_string(instance, agent_id, leaf,
+                                                text);
             break;
+        }
         }
     }
 

@@ -1260,6 +1260,7 @@ clawt_trigger_warnings(
 	g_autoptr(GPtrArray) out = g_ptr_array_new_with_free_func(g_free);
 	g_autoptr(GError) error = NULL;
 	const gchar *id;
+	const gchar *provider;
 	const gchar *mode;
 	gint64 pending = 0;
 	gint parsed;
@@ -1272,6 +1273,21 @@ clawt_trigger_warnings(
 		g_ptr_array_add(out, g_strdup_printf(
 			"trigger '%s': %s -- it refuses every delivery until this is "
 			"fixed", id, error->message));
+
+	/* Raw as well, and it says how a delivery proves itself. */
+	provider = clawt_trigger_has_key(self, "provider")
+		? clawt_trigger_get_string(self, "provider") : NULL;
+
+	if (provider != NULL && *provider != '\0' &&
+	    !clawt_enum_from_nick(CLAWT_TYPE_TRIGGER_PROVIDER, provider, &parsed)) {
+		g_autofree gchar *allowed = clawt_enum_nick_list(
+			CLAWT_TYPE_TRIGGER_PROVIDER);
+
+		g_ptr_array_add(out, g_strdup_printf(
+			"trigger '%s': '%s' is not a provider; read as 'generic', so a "
+			"forge's own signature is refused. It is one of: %s", id,
+			provider, allowed));
+	}
 
 	/*
 	 * Read raw rather than through clawt_trigger_get_mode(), which has

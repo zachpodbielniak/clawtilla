@@ -5285,6 +5285,63 @@ static gboolean check_agent_provider(const gchar *provider, const gchar *key,
                                      GError **error);
 
 /*
+ * An integration's own values that are none of its type's.  Only the keys
+ * whose choices the schema does not know: a schema enum is checked with
+ * the rest of the block, in warn_block_keys().
+ */
+static void
+warn_about_integration_values(ClawtConfig *self)
+{
+    static const gchar *const prefix = "integrations.";
+    const ClawtSchemaEntry *entries;
+    gsize n_entries = 0;
+    guint i;
+    gsize k;
+
+    entries = clawt_config_schema_get(&n_entries);
+
+    for (i = 0; i < self->integrations->len; i++) {
+        ClawtIntegrationConfig *instance =
+            g_ptr_array_index(self->integrations, i);
+
+        for (k = 0; k < n_entries; k++) {
+            const gchar *leaf;
+            g_autofree gchar *text = NULL;
+            g_autoptr(GError) why = NULL;
+
+            if (!g_str_has_prefix(entries[k].key, prefix) ||
+                (entries[k].type != CLAWT_SCHEMA_STRING &&
+                 entries[k].type != CLAWT_SCHEMA_STRING_LIST))
+                continue;
+
+            leaf = entries[k].key + strlen(prefix);
+
+            if (strchr(leaf, '.') != NULL ||
+                !clawt_integration_config_has_key(instance, NULL, leaf))
+                continue;
+
+            if (entries[k].type == CLAWT_SCHEMA_STRING_LIST) {
+                g_auto(GStrv) words = clawt_integration_config_get_string_list(
+                    instance, NULL, leaf);
+
+                text = (words != NULL) ? g_strjoinv(",", words) : NULL;
+            } else {
+                text = g_strdup(clawt_integration_config_get_string(
+                    instance, NULL, leaf));
+            }
+
+            if (!clawt_integration_check_value(
+                    clawt_integration_config_get_type_id(instance), leaf,
+                    text, &why))
+                g_ptr_array_add(self->warnings, g_strdup_printf(
+                    "integration '%s': %s",
+                    clawt_integration_config_get_name(instance),
+                    why->message));
+        }
+    }
+}
+
+/*
  * A provider no agent can run on, in the fleet's default or an agent's
  * own block.  A warning: the file loads, and that agent's turns fail.
  */
@@ -5444,6 +5501,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
      * reload_integrations() has built the instance list.
      */
     warn_about_socket_mounts(self);
+    warn_about_integration_values(self);
     warn_about_providers(self);
     warn_about_refused_drafts(self);
     reload_routines(self);
