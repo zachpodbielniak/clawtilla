@@ -42,6 +42,8 @@ struct _TestBox {
     gint      stops;
     gint      teardowns;
     gint      on_main;       /* stops and teardowns on the main thread */
+    gint      in_verb;       /* verbs under way now */
+    gint      overlaps;      /* ones begun while another was */
     GThread  *main_thread;
 };
 
@@ -52,8 +54,11 @@ box_hold(TestBox *self, gint *count, gboolean going_down)
 {
     if (going_down && g_thread_self() == self->main_thread)
         g_atomic_int_inc(&self->on_main);
+    if (g_atomic_int_add(&self->in_verb, 1) > 0)
+        g_atomic_int_inc(&self->overlaps);
     if (self->hold_ms > 0)
         g_usleep((gulong)self->hold_ms * 1000);
+    g_atomic_int_add(&self->in_verb, -1);
     g_atomic_int_inc(count);
 }
 
@@ -128,6 +133,7 @@ typedef struct {
     ClawtClient  *client;
     GSource      *ticker;
     guint         ticks;
+    const gchar  *pod;       /* a pod file's text, set before the setup */
 } Fixture;
 
 static gboolean
@@ -167,6 +173,14 @@ fixture_setup(Fixture *fixture, const gchar *agents)
         fixture->dir, fixture->dir, fixture->dir, fixture->dir, fixture->dir,
         fixture->dir, fixture->dir, binary, agents);
     g_assert_true(g_file_set_contents(fixture->config_path, yaml, -1, NULL));
+
+    if (fixture->pod != NULL) {
+        g_autofree gchar *pods = g_build_filename(fixture->dir, "pods", NULL);
+        g_autofree gchar *pod = g_build_filename(pods, "test.pod", NULL);
+
+        g_assert_cmpint(g_mkdir(pods, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(pod, fixture->pod, -1, NULL));
+    }
 
     fixture->context = g_main_context_new();
     g_main_context_push_thread_default(fixture->context);
@@ -1138,6 +1152,390 @@ test_a_stop_keeps_the_loop(void)
     fixture_teardown(&fixture);
 }
 
+/* ── A machine going down, whoever asked (VENTURE #1014) ─────────── */
+
+#define SLOW_RUNTIME \
+    "    env:\n      FAKE_LIBRECLAW_SLEEP: \"60\"\n" \
+    "    runtime:\n      restart: never\n      autostart: false\n"
+
+#define SHARED_FLEET \
+    "computers:\n  - id: alpha\n    type: vm\n" \
+    "    vm:\n      backend: qemu\n" \
+    "agents:\n" \
+    "  - id: kudu\n" SLOW_RUNTIME \
+    "    computer:\n      use: alpha\n" \
+    "  - id: oryx\n" SLOW_RUNTIME \
+    "    computer:\n      use: alpha\n"
+
+/* Until every machine on its way down is down. */
+static void
+wait_machines_down(Fixture *fixture)
+{
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (fixture->daemon->machines_down > 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture->context, TRUE);
+    }
+}
+
+static void
+wait_for_count(Fixture *fixture, gint *count, gint wanted)
+{
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    while (g_atomic_int_get(count) < wanted) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture->context, TRUE);
+    }
+}
+
+static void
+start_now(Fixture *fixture, const gchar *id)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_daemon_start_agent(fixture->daemon, id, &error));
+    g_assert_no_error(error);
+    clawt_daemon_render_flush(fixture->daemon);
+}
+
+/* What the agent's own libreclaw does: @id is RUNNING while this is open. */
+static GSocketConnection *
+link_agent(Fixture *fixture, const gchar *id)
+{
+    g_autofree gchar *path = g_build_filename(fixture->dir, "state",
+                                              "agents.sock", NULL);
+    g_autofree gchar *state = clawt_config_agent_state_dir(
+        clawt_daemon_get_config(fixture->daemon), id);
+    g_autofree gchar *token_path = g_build_filename(state, "token", NULL);
+    g_autofree gchar *token = NULL;
+    g_autofree gchar *hello = NULL;
+    g_autoptr(GSocketClient) client = g_socket_client_new();
+    g_autoptr(GSocketAddress) address = g_unix_socket_address_new(path);
+    g_autoptr(GError) error = NULL;
+    GSocketConnection *connection;
+
+    g_assert_true(g_file_get_contents(token_path, &token, NULL, NULL));
+    connection = g_socket_client_connect(client,
+                                         G_SOCKET_CONNECTABLE(address), NULL,
+                                         &error);
+    g_assert_no_error(error);
+    hello = g_strdup_printf(
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":"
+        "{\"agent_id\":\"%s\",\"token\":\"%s\"}}\n", id, g_strstrip(token));
+    g_assert_true(g_output_stream_write_all(
+        g_io_stream_get_output_stream(G_IO_STREAM(connection)), hello,
+        strlen(hello), NULL, NULL, &error));
+    g_assert_no_error(error);
+    wait_for_state(fixture, id, CLAWT_AGENT_STATE_RUNNING);
+    return connection;
+}
+
+/* Two agents, one machine: the last of them to stop takes it down. */
+static void
+test_a_shared_machine_keeps_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    Started started = { 0 };
+    Ask ask;
+
+    fixture_setup(&fixture, SHARED_FLEET);
+    box = give_box(&fixture, "kudu", 0);
+    clawt_agent_set_computer(agent_of(&fixture, "oryx"), CLAWT_COMPUTER(box));
+    start_now(&fixture, "kudu");
+    start_now(&fixture, "oryx");
+    box->hold_ms = HELD_MS;
+
+    /* not from under the other */
+    ask_ok(&fixture, "agent.stop", "{\"agent\":\"kudu\"}");
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+
+    ask_begin(&fixture, &ask, "agent.stop", "{\"agent\":\"oryx\"}");
+    wait_for_state(&fixture, "oryx", CLAWT_AGENT_STATE_STOPPED);
+
+    /* nobody starts on it while it goes; one nobody waits for is kept */
+    clawt_daemon_start_agent_then(fixture.daemon, "kudu", on_started,
+                                  &started, NULL);
+    while (!started.called)
+        g_main_context_iteration(fixture.context, TRUE);
+    g_assert_nonnull(started.error);
+    g_assert_nonnull(strstr(started.error, "is being stopped"));
+    clawt_daemon_start_agent_background(fixture.daemon, "kudu");
+    g_assert_false(ask.done);
+
+    ask_wait(&fixture, &ask);
+    g_assert_no_error(ask.error);
+    g_assert_cmpuint(ask.ticks, >=, MIN_TICKS);
+    ask_clear(&ask);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&box->on_main), ==, 0);
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
+
+    g_free(started.error);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * One agent stops while another is still coming up on their machine: it
+ * stays up for that one -- and goes when that start is stopped too, which
+ * is then the last that wanted it.
+ */
+static void
+test_a_shared_machine_waits_for_a_start(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    Started started = { 0 };
+
+    fixture_setup(&fixture, SHARED_FLEET);
+    box = give_box(&fixture, "kudu", 0);
+    clawt_agent_set_computer(agent_of(&fixture, "oryx"), CLAWT_COMPUTER(box));
+    start_now(&fixture, "kudu");
+
+    clawt_daemon_start_agent_then(fixture.daemon, "oryx", on_started,
+                                  &started, NULL);
+    ask_ok(&fixture, "agent.stop", "{\"agent\":\"kudu\"}");
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+    wait_for_state(&fixture, "oryx", CLAWT_AGENT_STATE_STARTING);
+    g_assert_null(started.error);
+
+    /* again, with that start stopped while it is bringing it up */
+    start_now(&fixture, "kudu");
+    ask_ok(&fixture, "agent.stop", "{\"agent\":\"oryx\"}");
+    box->hold_ms = 2 * HELD_MS;
+    clawt_daemon_start_agent_then(fixture.daemon, "oryx", on_started,
+                                  &started, NULL);
+    clawt_daemon_stop_agent_then(fixture.daemon, "kudu", NULL, NULL, NULL);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+    clawt_daemon_stop_agent_then(fixture.daemon, "oryx", NULL, NULL, NULL);
+    wait_for_count(&fixture, &box->stops, 1);
+    wait_machines_down(&fixture);
+    g_assert_nonnull(started.error);
+    g_assert_cmpint(clawt_computer_get_state(CLAWT_COMPUTER(box)), ==,
+                    CLAWT_COMPUTER_STATE_STOPPED);
+
+    g_free(started.error);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * An idle agent's machine goes down off the loop, and the message that
+ * wakes it meanwhile is not lost: it is up again once the machine is free.
+ */
+static void
+test_an_idle_stop_keeps_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    g_autoptr(GSocketConnection) link = NULL;
+    gint64 *since;
+    guint before;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: kudu\n" SLOW_RUNTIME
+                  "      idle_stop_hours: 1\n");
+    box = give_box(&fixture, "kudu", 0);
+    start_now(&fixture, "kudu");
+    link = link_agent(&fixture, "kudu");
+    box->hold_ms = HELD_MS;
+
+    since = g_hash_table_lookup(fixture.daemon->idle_started, "kudu");
+    g_assert_nonnull(since);
+    *since -= 2 * 3600;
+    before = fixture.ticks;
+    clawt_daemon_idle_tick(fixture.daemon);
+    g_assert_true(clawt_daemon_idle_is_asleep(fixture.daemon, "kudu"));
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+
+    ask_ok(&fixture, "msg.send",
+           "{\"target\":\"kudu\",\"body\":\"are you there?\"}");
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+    wait_machines_down(&fixture);
+    g_assert_cmpuint(fixture.ticks - before, >=, MIN_TICKS);
+    g_assert_cmpint(g_atomic_int_get(&box->on_main), ==, 0);
+
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 1);
+
+    g_io_stream_close(G_IO_STREAM(link), NULL, NULL);
+    fixture_teardown(&fixture);
+}
+
+/* A pod's stop_agent and restart_agent, on events nothing else sends. */
+static void
+test_a_pod_stop_keeps_the_loop(void)
+{
+    static const gchar *const kinds[] = { "trigger.changed",
+                                          "trigger.verified" };
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    guint i;
+
+    fixture.pod = "pod w = clawtilla->new(\"kudu\");\n"
+                  "w->on_trigger_changed =>\n"
+                  "    clawtilla->stop_agent(agent: \"kudu\");\n"
+                  "w->on_trigger_verified =>\n"
+                  "    clawtilla->restart_agent(agent: \"kudu\");\n";
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n" SLOW_RUNTIME);
+    box = give_box(&fixture, "kudu", 0);
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        guint before;
+
+        g_test_message("%s", kinds[i]);
+        box->hold_ms = 0;
+        start_now(&fixture, "kudu");
+        box->hold_ms = HELD_MS;
+
+        before = fixture.ticks;
+        clawt_event_bus_emit(clawt_daemon_get_event_bus(fixture.daemon),
+                             kinds[i], "kudu");
+        wait_for_count(&fixture, &box->stops, (gint)i + 1);
+        wait_machines_down(&fixture);
+        g_assert_cmpuint(fixture.ticks - before, >=, MIN_TICKS);
+        g_assert_cmpint(g_atomic_int_get(&box->on_main), ==, 0);
+        if (i == 1)
+            wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
+        g_assert_cmpint(clawt_agent_get_state(agent_of(&fixture, "kudu")),
+                        ==, i == 0 ? CLAWT_AGENT_STATE_STOPPED
+                                   : CLAWT_AGENT_STATE_STARTING);
+    }
+
+    fixture_teardown(&fixture);
+}
+
+static gboolean
+note_rebuilt(ClawtDaemon *daemon, const gchar *agent_id, gchar **out_note,
+             gpointer data, GError **error)
+{
+    (void)out_note;
+    (void)error;
+    g_assert_cmpint(clawt_agent_get_state(clawt_agent_manager_get(
+                        daemon->agents, agent_id)), ==,
+                    CLAWT_AGENT_STATE_STOPPED);
+    g_assert_cmpuint(daemon->machines_down, ==, 0);
+    (*(gint *)data)++;
+    return TRUE;
+}
+
+/* The operator's yes to a rebuild @id asked for. */
+static void
+approve_rebuild(Fixture *fixture, const gchar *id)
+{
+    g_autoptr(ClawtDecision) decision = clawt_decision_new(
+        CLAWT_REBUILD_DECISION_PREFIX "1", id, "rebuild it?");
+
+    clawt_decision_answer(decision, "approve",
+                          g_get_real_time() / G_USEC_PER_SEC);
+    g_assert_true(clawt_daemon_rebuild_settle(fixture->daemon, decision,
+                                              "answered"));
+}
+
+/* An approved rebuild stops the machine first, and waits for that. */
+static void
+test_a_rebuilds_stop_keeps_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    gint rebuilt = 0;
+    guint before;
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n" SLOW_RUNTIME);
+    fixture.daemon->rebuild_func = note_rebuilt;
+    fixture.daemon->rebuild_func_data = &rebuilt;
+    box = give_box(&fixture, "kudu", 0);
+    start_now(&fixture, "kudu");
+    box->hold_ms = HELD_MS;
+
+    before = fixture.ticks;
+    approve_rebuild(&fixture, "kudu");
+    wait_for_count(&fixture, &rebuilt, 1);
+    g_assert_cmpuint(fixture.ticks - before, >=, MIN_TICKS);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&box->on_main), ==, 0);
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
+
+    /* and one the daemon stops under is not begun */
+    approve_rebuild(&fixture, "kudu");
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STOPPED);
+    clawt_daemon_stop(fixture.daemon);
+    g_assert_cmpint(rebuilt, ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 2);
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * The agent is removed, machine and all, while its machine is still being
+ * stopped: the removal waits for the stop rather than race it.
+ */
+static void
+test_a_removal_waits_for_the_stop(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    Ask stop;
+    Ask removal;
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n" SLOW_RUNTIME
+                            "  - id: oryx\n");
+    box = give_box(&fixture, "kudu", 0);
+    start_now(&fixture, "kudu");
+    box->hold_ms = HELD_MS;
+
+    ask_begin(&fixture, &stop, "agent.stop", "{\"agent\":\"kudu\"}");
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STOPPED);
+    ask_begin(&fixture, &removal, "agent.remove",
+              "{\"agent\":\"kudu\",\"remove_computer\":true}");
+    while (agent_of(&fixture, "kudu") != NULL)
+        g_main_context_iteration(fixture.context, TRUE);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+
+    ask_wait(&fixture, &stop);
+    g_assert_no_error(stop.error);
+    g_assert_cmpint(g_atomic_int_get(&box->teardowns), ==, 0);
+    ask_wait(&fixture, &removal);
+    g_assert_no_error(removal.error);
+    g_assert_cmpint(g_atomic_int_get(&box->teardowns), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&box->overlaps), ==, 0);
+    g_assert_cmpint(clawt_computer_get_state(CLAWT_COMPUTER(box)), ==,
+                    CLAWT_COMPUTER_STATE_ABSENT);
+    g_assert_cmpint(g_atomic_int_get(&box->on_main), ==, 0);
+    ask_clear(&stop);
+    ask_clear(&removal);
+
+    fixture_teardown(&fixture);
+}
+
+/* A daemon that stops waits for it, and starts nothing afterwards. */
+static void
+test_a_stopping_daemon_waits_for_the_machine(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    Ask restart;
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n" SLOW_RUNTIME);
+    box = give_box(&fixture, "kudu", 0);
+    start_now(&fixture, "kudu");
+    box->hold_ms = HELD_MS;
+
+    ask_begin(&fixture, &restart, "agent.restart", "{\"agent\":\"kudu\"}");
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STOPPED);
+    clawt_daemon_stop(fixture.daemon);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 1);
+    g_assert_cmpint(g_atomic_int_get(&box->starts), ==, 1);
+    g_assert_cmpint(clawt_agent_get_state(agent_of(&fixture, "kudu")), ==,
+                    CLAWT_AGENT_STATE_STOPPED);
+
+    ask_wait(&fixture, &restart);
+    g_assert_nonnull(restart.error);
+    ask_clear(&restart);
+    fixture_teardown(&fixture);
+}
+
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
 #define PARENT_AGENT \
@@ -1348,6 +1746,20 @@ main(int argc, char **argv)
                     test_a_stopped_helper_is_not_retried);
     g_test_add_func("/agent-lifecycle/stop/keeps-the-loop",
                     test_a_stop_keeps_the_loop);
+    g_test_add_func("/agent-lifecycle/machine/shared-keeps-the-loop",
+                    test_a_shared_machine_keeps_the_loop);
+    g_test_add_func("/agent-lifecycle/machine/shared-waits-for-a-start",
+                    test_a_shared_machine_waits_for_a_start);
+    g_test_add_func("/agent-lifecycle/machine/idle-keeps-the-loop",
+                    test_an_idle_stop_keeps_the_loop);
+    g_test_add_func("/agent-lifecycle/machine/pod-keeps-the-loop",
+                    test_a_pod_stop_keeps_the_loop);
+    g_test_add_func("/agent-lifecycle/machine/rebuild-keeps-the-loop",
+                    test_a_rebuilds_stop_keeps_the_loop);
+    g_test_add_func("/agent-lifecycle/machine/removal-waits-for-the-stop",
+                    test_a_removal_waits_for_the_stop);
+    g_test_add_func("/agent-lifecycle/machine/a-stopping-daemon-waits",
+                    test_a_stopping_daemon_waits_for_the_machine);
     g_test_add_func("/agent-lifecycle/reap/takes-its-container",
                     test_a_reaped_helper_takes_its_container);
     g_test_add_func("/agent-lifecycle/helper/has-its-own-container-name",

@@ -232,7 +232,9 @@ a refusal with nothing in it to report.
 daemon's loop (VENTURE #358): the agent's files are written by the render
 worker and its computer comes up on a thread.  So the action returns ~ok~
 once the start is under way, and refuses only an agent that does not
-exist; a start that fails later -- a file that cannot be written, a
+exist.  ~stop_agent~ and the stop in ~restart_agent~ take the machine down
+on a worker as well, and the restart's start follows once it is down
+(VENTURE #1014).  A start that fails later -- a file that cannot be written, a
 computer that will not come up -- is warned about in the daemon's log
 (~agent NAME did not start: ...~) and shows on the agent as ERROR, not
 as the action's result.

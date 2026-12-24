@@ -1812,8 +1812,8 @@ test_rebuild_leaves_the_loop_running(
 
 	/* Into the middle of it: the request read, the create not answered. */
 	until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
-	while (fleet.daemon->rebuilding == NULL ||
-	       g_hash_table_size(fleet.daemon->rebuilding) == 0) {
+	while (fleet.daemon->machines_busy == NULL ||
+	       g_hash_table_size(fleet.daemon->machines_busy) == 0) {
 		g_assert_cmpint(g_get_monotonic_time(), <, until);
 		if (!g_main_context_iteration(fleet.context, FALSE))
 			g_usleep(1000);
@@ -1885,8 +1885,8 @@ test_a_start_waits_for_the_rebuild(
 	                           agent_payload("lazy"), NULL, on_answer,
 	                           &answer);
 	until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
-	while (fleet.daemon->rebuilding == NULL ||
-	       g_hash_table_size(fleet.daemon->rebuilding) == 0) {
+	while (fleet.daemon->machines_busy == NULL ||
+	       g_hash_table_size(fleet.daemon->machines_busy) == 0) {
 		g_assert_cmpint(g_get_monotonic_time(), <, until);
 		if (!g_main_context_iteration(fleet.context, FALSE))
 			g_usleep(1000);
@@ -1919,7 +1919,7 @@ test_a_start_waits_for_the_rebuild(
 		if (!g_main_context_iteration(fleet.context, FALSE))
 			g_usleep(1000);
 	}
-	g_assert_cmpuint(g_hash_table_size(fleet.daemon->rebuild_waiting), ==, 0);
+	g_assert_cmpuint(g_hash_table_size(fleet.daemon->starts_waiting), ==, 0);
 
 	clawt_daemon_stop_agent(fleet.daemon, "lazy", FALSE);
 	g_clear_pointer(&answer.reply, json_node_unref);

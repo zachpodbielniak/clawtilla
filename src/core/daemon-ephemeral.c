@@ -973,7 +973,7 @@ ephemeral_reap(ClawtDaemon         *self,
     }
 
     clawt_daemon_computer_down_then(
-        self, computer, reaping_destroys(computer),
+        self, agent_id, computer, reaping_destroys(computer),
         on_reaping_computer_down, reap, reaping_free);
 
     return TRUE;

@@ -57,6 +57,43 @@ clawt_daemon_shared_users(ClawtDaemon *self, const gchar *computer_id,
     return out;
 }
 
+GPtrArray *
+clawt_daemon_shared_in_use(ClawtDaemon *self, const gchar *computer_id,
+                           const gchar *except)
+{
+    GPtrArray *users = clawt_daemon_shared_users(self, computer_id, FALSE,
+                                                 except);
+    guint i = 0;
+
+    while (i < users->len) {
+        const gchar *id = g_ptr_array_index(users, i);
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, id);
+        gboolean in_use = clawt_daemon_start_pending(self, id);
+
+        if (!in_use && agent != NULL) {
+            switch (clawt_agent_get_state(agent)) {
+            case CLAWT_AGENT_STATE_STARTING:
+            case CLAWT_AGENT_STATE_RUNNING:
+            case CLAWT_AGENT_STATE_DEGRADED:
+            case CLAWT_AGENT_STATE_STOPPING:
+                in_use = TRUE;
+                break;
+            case CLAWT_AGENT_STATE_STOPPED:
+            case CLAWT_AGENT_STATE_ERROR:
+            case CLAWT_AGENT_STATE_SHADOW:
+                break;
+            }
+        }
+
+        if (in_use)
+            i++;
+        else
+            g_ptr_array_remove_index(users, i);
+    }
+
+    return users;
+}
+
 gchar *
 clawt_daemon_shared_busy_refusal(ClawtDaemon *self, const gchar *agent_id,
                                  const gchar *what)

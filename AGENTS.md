@@ -1204,6 +1204,13 @@ are checked by each caller before it. A server binary is chosen by running it
 - `clawt_computer_type_has_machine()` says which types have a machine to
   start and stop. A client answering from a list of its own would offer Stop
   on a backend added later.
+- **A machine has one user at a time.** `clawt_daemon_computer_down_then()`
+  is how anything on the loop takes a machine down, and it takes the
+  machine in `machines_busy` until it is: a start is refused or kept
+  (`clawt_daemon_start_agent_background()`), a second verb waits its turn.
+  Ask `clawt_daemon_machine_check_free()` before touching a machine, and
+  `clawt_daemon_shared_in_use()` -- not RUNNING -- before taking a shared
+  one from the others (VENTURE #1014).
 - Never decide there is nothing to build from state clawtilla remembers. A
   libvirt domain and a qcow2 belong to something else and can be deleted
   without telling us -- ask the hypervisor; provisioning is idempotent.

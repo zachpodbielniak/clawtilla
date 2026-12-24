@@ -201,10 +201,15 @@ struct _ClawtDaemon {
      * their files away: the id is not free until it has.
      */
     GHashTable         *removing;
-    /* machines a rebuild is destroying and making again now, by owner name */
-    GHashTable         *rebuilding;
+    /*
+     * owner name -> MachineBusy (daemon-computer.c): the machines being
+     * rebuilt or taken down now, and what waits its turn on each.
+     */
+    GHashTable         *machines_busy;
     /* agents the daemon was to start meanwhile, started when it is over */
-    GHashTable         *rebuild_waiting;
+    GHashTable         *starts_waiting;
+    /* machines going down, or waiting to: what a stop of the daemon waits for */
+    guint               machines_down;
     /* "agent\x1froom" -> why the turn behind its last reply failed (#229) */
     GHashTable         *reply_failures;
     gboolean            exchange_sweep_running;
@@ -1454,6 +1459,50 @@ typedef void (*ClawtAgentPurgeDone)(gboolean      ok,
                                     const GError *error,
                                     gpointer      data);
 
+/* What is being done to a machine while nothing else may be. */
+typedef enum {
+    CLAWT_MACHINE_REBUILD,
+    CLAWT_MACHINE_STOP,
+    CLAWT_MACHINE_TEARDOWN
+} ClawtMachineWork;
+
+/*
+ * The name of the machine @agent_id is on, as its computer carries it:
+ * its own id, or a shared machine's.  Read while it has a config entry.
+ *
+ * Returns: (transfer full): the name
+ */
+gchar *clawt_daemon_machine_owner(ClawtDaemon *self, const gchar *agent_id);
+
+/*
+ * %FALSE with @error while @agent_id's machine is being rebuilt, stopped
+ * or removed: nothing may start on it, or do anything else to it.
+ */
+gboolean clawt_daemon_machine_check_free(ClawtDaemon *self,
+                                         const gchar *agent_id,
+                                         GError     **error);
+
+/* The machine is @work's from here to clawt_daemon_machine_release(). */
+void clawt_daemon_machine_take(ClawtDaemon *self, const gchar *owner,
+                               ClawtMachineWork work);
+
+/*
+ * Takes the machine and calls @run, now or when whoever has it is done:
+ * two verbs at one machine at once is a removal racing a stop.
+ */
+void clawt_daemon_machine_queue(ClawtDaemon *self, const gchar *owner,
+                                ClawtMachineWork work,
+                                void (*run)(gpointer data), gpointer data);
+
+/* Its next in line runs, or it is free. */
+void clawt_daemon_machine_release(ClawtDaemon *self, const gchar *owner);
+
+/* Starts the agents whose start was kept until their machine was free. */
+void clawt_daemon_start_the_waiting(ClawtDaemon *self);
+
+/* Whether a start of @agent_id nobody has stopped is on its way. */
+gboolean clawt_daemon_start_pending(ClawtDaemon *self, const gchar *agent_id);
+
 /* Told how taking a machine down went: @error is %NULL when it is gone. */
 typedef void (*ClawtDaemonComputerDown)(ClawtDaemon  *self,
                                         const GError *error,
@@ -1461,12 +1510,17 @@ typedef void (*ClawtDaemonComputerDown)(ClawtDaemon  *self,
 
 /*
  * clawt_daemon_computer_down_then:
+ * @owner: the machine's name (clawt_daemon_machine_owner())
  * @teardown: destroy it (clawt_computer_teardown()), or only stop it
+ * @func: (nullable): told how it went
  *
- * Takes @computer down on a worker, and calls @func on the daemon's
- * context: podman and libvirt answer when they answer.
+ * Takes @computer down on a worker (clawt_computer_lifecycle_async()),
+ * and calls @func on the daemon's context: podman and libvirt answer when
+ * they answer.  Meanwhile nothing starts on the machine, and one already
+ * being rebuilt or taken down is waited for first.
  */
 void clawt_daemon_computer_down_then(ClawtDaemon             *self,
+                                     const gchar             *owner,
                                      ClawtComputer           *computer,
                                      gboolean                 teardown,
                                      ClawtDaemonComputerDown  func,
@@ -1518,10 +1572,13 @@ typedef void (*ClawtDaemonAgentStopped)(ClawtDaemon *self,
 /*
  * clawt_daemon_stop_agent() with its machine, which is stopped on a
  * worker; a start of the agent is refused until @func has been called.
- * With no machine of its own to stop, @func is called before this
- * returns.
+ * With no machine to stop, @func is called before this returns.
+ *
+ * What everything on the daemon's loop stops an agent with.
+ *
+ * Returns: %TRUE if it was running, or on its way up
  */
-void clawt_daemon_stop_agent_then(ClawtDaemon             *self,
+gboolean clawt_daemon_stop_agent_then(ClawtDaemon             *self,
                                   const gchar             *agent_id,
                                   ClawtDaemonAgentStopped  func,
                                   gpointer                 data,
@@ -5706,6 +5763,12 @@ void clawt_daemon_search_setup(ClawtDaemon *self);
 const gchar *clawt_daemon_shared_computer_id(ClawtDaemon *self, const gchar *agent_id);
 GPtrArray *clawt_daemon_shared_users(ClawtDaemon *self, const gchar *computer_id,
                                      gboolean running_only, const gchar *except);
+/*
+ * The agents @computer_id may not be taken from under: up, on their way
+ * up, or not yet down.  shared_users()'s running_only is only the first.
+ */
+GPtrArray *clawt_daemon_shared_in_use(ClawtDaemon *self, const gchar *computer_id,
+                                      const gchar *except);
 gchar *clawt_daemon_shared_busy_refusal(ClawtDaemon *self, const gchar *agent_id,
                                         const gchar *what);
 ClawtComputer *clawt_daemon_shared_computer_get(ClawtDaemon *self, ClawtAgent *agent,

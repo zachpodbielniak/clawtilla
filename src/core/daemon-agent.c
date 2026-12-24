@@ -2117,7 +2117,8 @@ on_removal_saved(ClawtDaemon *self, const GError *refused, gpointer data)
      */
     if (removal->pending != NULL) {
         clawt_daemon_computer_down_then(
-            self, removal->computer, TRUE, on_removal_computer_down,
+            self, removal->agent_id, removal->computer, TRUE,
+            on_removal_computer_down,
             g_rc_box_acquire(removal), agent_removal_release);
         return;
     }
