@@ -20,6 +20,7 @@
 #include <clawtilla.h>
 
 #include "computer/clawt-exec-output.h"
+#include "computer/clawt-vm-computer-private.h"
 #include "clawt-test-util.h"
 
 #include <glib/gstdio.h>
@@ -43,7 +44,7 @@ test_the_accumulator_keeps_only_the_limit(void)
 
     g_assert_cmpuint(clawt_exec_output_get_produced(output), ==, 1000000);
 
-    text = clawt_exec_output_finish(output, "stdout", &truncated, NULL);
+    text = clawt_exec_output_finish(output, &truncated);
     g_assert_true(truncated);
     g_assert_true(g_str_has_prefix(text, "aaaaaaaaaaaaaaaa\n\n[... output "
                                          "truncated at 16 bytes; 1000000 "
@@ -57,13 +58,11 @@ test_a_cut_never_splits_a_character(void)
     ClawtExecOutput *output = clawt_exec_output_new(4);
     g_autofree gchar *text = NULL;
     gboolean truncated = FALSE;
-    g_autoptr(GError) error = NULL;
 
     /* "abc" then a two-byte e-acute, cut after its first byte. */
     clawt_exec_output_append(output, "abc\xc3\xa9xyz", 8);
 
-    text = clawt_exec_output_finish(output, "stdout", &truncated, &error);
-    g_assert_no_error(error);
+    text = clawt_exec_output_finish(output, &truncated);
     g_assert_true(truncated);
     g_assert_true(g_str_has_prefix(text, "abc\n\n[..."));
     g_assert_true(g_utf8_validate(text, -1, NULL));
@@ -356,6 +355,130 @@ test_a_vm_commands_output_is_bounded(void)
 }
 
 /*
+ * A byte that is not UTF-8 costs that byte: the command ran, and its exit
+ * status, the rest of its output and its other stream are the answer.
+ */
+static void
+test_output_that_is_not_utf8_is_still_an_answer(void)
+{
+    const gchar *argv[] = { "/bin/sh", "-c",
+                            "printf 'a\\377b\\000c'; echo oops >&2; exit 3",
+                            NULL };
+    g_autofree gchar *made = g_dir_make_tmp("clawt-utf8-XXXXXX", NULL);
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *err = NULL;
+    g_autoptr(ClawtSandbox) sandbox = NULL;
+    g_autoptr(ClawtComputer) host = NULL;
+    g_autoptr(ClawtExecResult) result = NULL;
+    g_autoptr(GError) error = NULL;
+    gint status = -1;
+
+    g_assert_true(clawt_exec_run(argv, NULL, NULL, 30, 1, NULL, &status, &out,
+                                 &err, NULL, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(status, ==, 3);
+    g_assert_cmpstr(out, ==, "a\xef\xbf\xbd" "b\xef\xbf\xbd" "c");
+    g_assert_cmpstr(err, ==, "oops\n");
+
+    sandbox = clawt_sandbox_new(CLAWT_CONFINE_NONE, made);
+    host = clawt_host_computer_new("bytes", sandbox);
+    result = clawt_computer_exec(host, argv, NULL, 30, NULL, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(clawt_exec_result_get_exit_status(result), ==, 3);
+    g_assert_cmpstr(clawt_exec_result_get_stdout(result), ==, out);
+    g_assert_cmpstr(clawt_exec_result_get_stderr(result), ==, "oops\n");
+
+    clawt_test_remove_tree(made);
+}
+
+/*
+ * A command in the guest's graphical session has a deadline of its own.
+ * Only the connection had one, so a guest that hung after that held the
+ * thread that takes pictures of it for ever.
+ */
+static void
+test_a_vm_session_command_is_stopped_at_its_deadline(void)
+{
+    FakeSsh fake = { 0 };
+    g_autoptr(ClawtComputer) vm = NULL;
+    g_autoptr(ClawtGuestDesktop) desktop = clawt_guest_desktop_new("clawt");
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *none = NULL;
+    g_autofree gchar *large = NULL;
+    gchar *tail[] = { (gchar *)"gdbus", (gchar *)"call", NULL };
+    gint64 started;
+
+    fake_ssh_install(&fake, "exec sleep 20");
+    vm = reachable_vm();
+    clawt_vm_computer_set_desktop(CLAWT_VM_COMPUTER(vm), desktop);
+    clawt_vm_computer_test_set_session_timeout(CLAWT_VM_COMPUTER(vm), 1);
+
+    started = g_get_monotonic_time();
+    none = clawt_vm_computer_session_run(CLAWT_VM_COMPUTER(vm), tail, &error);
+    g_assert_null(none);
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT);
+    g_assert_cmpint((g_get_monotonic_time() - started) / 1000, <, 15000);
+    g_clear_error(&error);
+    fake_ssh_remove(&fake);
+
+    /* And a frame, larger than any output an agent is shown, is whole. */
+    memset(&fake, 0, sizeof fake);
+    fake_ssh_install(&fake, "head -c 3000000 /dev/zero | tr '\\000' b");
+    clawt_vm_computer_test_set_session_timeout(CLAWT_VM_COMPUTER(vm), 60);
+    large = clawt_vm_computer_session_run(CLAWT_VM_COMPUTER(vm), tail, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(strlen(large), ==, 3000000);
+
+    fake_ssh_remove(&fake);
+}
+
+/*
+ * A distrobox that could not be removed is still there: the error is
+ * reported and the computer is not called absent, or the next start would
+ * build over a box nobody removed.
+ */
+static void
+test_a_distrobox_that_stays_is_not_absent(void)
+{
+    FakeSsh fake = { 0 };
+    g_autoptr(ClawtPodBridge) bridge =
+        clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
+    g_autoptr(ClawtComputer) box = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *flag = NULL;
+
+    fake_program_install(&fake, "distrobox",
+        "[ \"$1\" = rm ] || exit 0\n"
+        "[ -e \"$(dirname \"$0\")/ok\" ] && exit 0\n"
+        "echo 'the box is in use' >&2; exit 1");
+    flag = g_build_filename(fake.dir, "ok", NULL);
+
+    if (!clawt_pod_bridge_load_module_for(bridge, "distrobox", NULL,
+                                          &error)) {
+        g_test_skip(error->message);
+        fake_ssh_remove(&fake);
+        return;
+    }
+
+    box = clawt_distrobox_computer_new("stays", bridge, NULL);
+    clawt_computer_set_state(box, CLAWT_COMPUTER_STATE_RUNNING, NULL);
+
+    g_assert_false(clawt_computer_teardown(box, &error));
+    g_assert_nonnull(error);
+    g_assert_cmpint(clawt_computer_get_state(box), ==,
+                    CLAWT_COMPUTER_STATE_ERROR);
+    g_clear_error(&error);
+
+    g_assert_true(g_file_set_contents(flag, "", -1, NULL));
+    g_assert_true(clawt_computer_teardown(box, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(clawt_computer_get_state(box), ==,
+                    CLAWT_COMPUTER_STATE_ABSENT);
+
+    fake_ssh_remove(&fake);
+}
+
+/*
  * A host command that names no directory runs in the root (#751), so a
  * relative name means the workspace's file.
  */
@@ -453,6 +576,12 @@ main(int argc, char *argv[])
                     test_a_grandchild_does_not_hold_the_wait);
     g_test_add_func("/exec-bounds/vm-deadline",
                     test_a_vm_command_is_stopped_at_its_deadline);
+    g_test_add_func("/exec-bounds/not-utf8-is-still-an-answer",
+                    test_output_that_is_not_utf8_is_still_an_answer);
+    g_test_add_func("/exec-bounds/vm-session-deadline",
+                    test_a_vm_session_command_is_stopped_at_its_deadline);
+    g_test_add_func("/exec-bounds/distrobox-that-stays",
+                    test_a_distrobox_that_stays_is_not_absent);
     g_test_add_func("/exec-bounds/vm-output-bounded",
                     test_a_vm_commands_output_is_bounded);
     g_test_add_func("/exec-bounds/most-specific-mount-decides",

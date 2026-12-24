@@ -1818,21 +1818,9 @@ host_exec_full(ClawtComputer        *computer,
     }
 
     bounded_stdout = clawt_exec_output_finish(
-        g_steal_pointer(&wait.out.text), "stdout", &truncated, error);
-
-    if (bounded_stdout == NULL) {
-        host_exec_clear_text(&wait);
-        g_main_context_unref(wait.context);
-        return NULL;
-    }
-
+        g_steal_pointer(&wait.out.text), &truncated);
     bounded_stderr = clawt_exec_output_finish(
-        g_steal_pointer(&wait.err.text), "stderr", &stderr_truncated, error);
-
-    if (bounded_stderr == NULL) {
-        g_main_context_unref(wait.context);
-        return NULL;
-    }
+        g_steal_pointer(&wait.err.text), &stderr_truncated);
 
     result = clawt_exec_result_new(host_exec_exit_code(wait.wait_status),
                                    bounded_stdout, bounded_stderr);

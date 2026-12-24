@@ -5456,6 +5456,102 @@ vm_kept_password(const gchar *agent_id)
 }
 
 /*
+ * Removing a VM removes its console's password, staged one included; both
+ * were left behind, and kept the directory with them.
+ */
+static void
+test_vm_teardown_takes_the_vnc_password(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-vncgone", "shutoff");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("vncgone", fake, "abcd1234");
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_build_filename(g_get_user_data_dir(),
+                                             "clawtilla", "vms", "vncgone",
+                                             NULL);
+    g_autofree gchar *staged = g_build_filename(dir, "vnc-password.new",
+                                                NULL);
+
+    g_assert_true(g_file_set_contents(staged, "efgh5678\n", -1, NULL));
+
+    g_assert_true(clawt_computer_teardown(computer, &error));
+    g_assert_no_error(error);
+    g_assert_true(fake_libvirt_asked(fake, "undefine"));
+    g_assert_false(g_file_test(dir, G_FILE_TEST_EXISTS));
+}
+
+/*
+ * The recorded ssh port is nobody's while the guest is off, so another
+ * program may have it by the next start -- which then failed, on that
+ * start and every later one.  The forward moves: in the record, in what
+ * is dialled and in libvirt's own definition, whose disk is left as it is.
+ * A port that is free stays.
+ */
+static void
+test_vm_taken_port_is_moved(void)
+{
+    g_autoptr(FakeLibvirt) fake =
+        fake_libvirt_new("clawt-porttaken", "shutoff");
+    g_autoptr(ClawtComputer) computer =
+        vm_with_fake_libvirt("porttaken", fake, NULL);
+    ClawtVmComputer *vm = CLAWT_VM_COMPUTER(computer);
+    g_autoptr(GSocketListener) other = g_socket_listener_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_build_filename(g_get_user_data_dir(),
+                                             "clawtilla", "vms", "porttaken",
+                                             NULL);
+    g_autofree gchar *path = g_build_filename(dir, "ssh-port", NULL);
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *range = NULL;
+    guint16 taken;
+    guint moved;
+
+    taken = g_socket_listener_add_any_inet_port(other, NULL, &error);
+    g_assert_no_error(error);
+
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    text = g_strdup_printf("%u\n", taken);
+    g_assert_true(g_file_set_contents(path, text, -1, NULL));
+
+    g_free(fake->xml);
+    fake->xml = g_strdup_printf(
+        "<domain type='kvm'>\n  <name>clawt-porttaken</name>\n"
+        "  <devices>\n    <disk><source file='/the/overlay'/></disk>\n"
+        "    <interface type='user'>\n"
+        "      <portForward proto='tcp' address='127.0.0.1'>\n"
+        "        <range start='%u' to='22'/>\n"
+        "      </portForward>\n    </interface>\n"
+        "  </devices>\n</domain>\n", taken);
+
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+
+    moved = clawt_vm_computer_get_ssh_port(vm);
+    g_assert_cmpuint(moved, !=, taken);
+    g_assert_true(g_file_get_contents(path, &kept, NULL, NULL));
+    g_assert_cmpuint((guint)g_ascii_strtoull(kept, NULL, 10), ==, moved);
+
+    range = g_strdup_printf("<range start='%u' to='22'/>", moved);
+    g_assert_nonnull(fake->defined);
+    g_assert_nonnull(strstr(fake->defined, range));
+    g_assert_nonnull(strstr(fake->defined, "/the/overlay"));
+
+    /* Free again at the next start, so nothing moves and nothing is said. */
+    g_assert_true(clawt_computer_stop(computer, &error));
+    g_assert_no_error(error);
+    g_clear_pointer(&fake->defined, g_free);
+    g_assert_true(clawt_computer_start(computer, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(clawt_vm_computer_get_ssh_port(vm), ==, moved);
+    g_assert_null(fake->defined);
+
+    g_socket_listener_close(other);
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * Every start of a stopped guest gives the console a fresh password,
  * written into the definition libvirt holds -- not into one rebuilt from
  * scratch, which would lose the guest's overlay -- and kept 0600 for a
@@ -7571,6 +7667,10 @@ main(int argc, char *argv[])
                     test_desktop_observe_only_omits_input_tools);
     g_test_add_func("/computer/desktop/with-input",
                     test_desktop_with_input_permits_acting);
+    g_test_add_func("/computer/vm/teardown-takes-the-vnc-password",
+                    test_vm_teardown_takes_the_vnc_password);
+    g_test_add_func("/computer/vm/taken-port-is-moved",
+                    test_vm_taken_port_is_moved);
     g_test_add_func("/computer/desktop/recording-grant",
                     test_recording_needs_its_own_grant);
     g_test_add_func("/computer/desktop/recording-without-input",

@@ -83,12 +83,11 @@ clawt_exec_output_get_produced(ClawtExecOutput *self)
 }
 
 gchar *
-clawt_exec_output_finish(ClawtExecOutput  *self,
-                         const gchar      *which,
-                         gboolean         *out_truncated,
-                         GError          **error)
+clawt_exec_output_finish(ClawtExecOutput *self,
+                         gboolean        *out_truncated)
 {
     g_autoptr(ClawtExecOutput) owned = self;
+    g_autofree gchar *text = NULL;
     gboolean truncated;
     const gchar *bad = NULL;
     gsize kept;
@@ -114,16 +113,19 @@ clawt_exec_output_finish(ClawtExecOutput  *self,
             g_utf8_get_char_validated(bad, (gssize)(kept - at)) ==
                 (gunichar)-2) {
             kept = at;
-        } else if (which != NULL) {
-            g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                        "Invalid UTF-8 in child %s at offset %"
-                        G_GSIZE_FORMAT, which, at);
-            return NULL;
         }
     }
 
+    /*
+     * Anything else that is not UTF-8 -- a NUL included, which the length
+     * makes it look at -- becomes U+FFFD.  Refusing the text instead threw
+     * away the exit status and the other stream of a command that had run,
+     * and left the caller thinking it had not.
+     */
+    text = g_utf8_make_valid(self->kept->str, (gssize)kept);
+
     if (!truncated)
-        return g_strndup(self->kept->str, kept);
+        return g_steal_pointer(&text);
 
     if (out_truncated != NULL)
         *out_truncated = TRUE;
@@ -135,10 +137,10 @@ clawt_exec_output_finish(ClawtExecOutput  *self,
      * asks a narrower question instead.
      */
     return g_strdup_printf(
-        "%.*s\n\n[... output truncated at %" G_GSIZE_FORMAT " bytes; "
+        "%s\n\n[... output truncated at %" G_GSIZE_FORMAT " bytes; "
         "%" G_GUINT64_FORMAT " bytes were produced. Narrow the command to "
         "see the rest.]",
-        (int)kept, self->kept->str, self->limit, self->produced);
+        text, self->limit, self->produced);
 }
 
 /* ── Running one command ─────────────────────────────────────────── */
@@ -352,6 +354,27 @@ clawt_exec_run(const gchar * const  *argv,
                gboolean             *out_truncated,
                GError              **error)
 {
+    return clawt_exec_run_limited(argv, envp, input,
+                                  CLAWT_COMPUTER_MAX_OUTPUT_BYTES,
+                                  timeout_seconds, grace_seconds, cancellable,
+                                  exit_status, stdout_text, stderr_text,
+                                  out_truncated, error);
+}
+
+gboolean
+clawt_exec_run_limited(const gchar * const  *argv,
+                       const gchar * const  *envp,
+                       const gchar          *input,
+                       gsize                 stdout_limit,
+                       guint                 timeout_seconds,
+                       guint                 grace_seconds,
+                       GCancellable         *cancellable,
+                       gint                 *exit_status,
+                       gchar               **stdout_text,
+                       gchar               **stderr_text,
+                       gboolean             *out_truncated,
+                       GError              **error)
+{
     g_autoptr(GSubprocessLauncher) launcher = NULL;
     g_autoptr(GMainContext) context = NULL;
     g_autofree gchar *out_text = NULL;
@@ -405,7 +428,7 @@ clawt_exec_run(const gchar * const  *argv,
 
     run.out.run = &run;
     run.out.stream = g_subprocess_get_stdout_pipe(run.process);
-    run.out.output = clawt_exec_output_new(CLAWT_COMPUTER_MAX_OUTPUT_BYTES);
+    run.out.output = clawt_exec_output_new(stdout_limit);
     run.err.run = &run;
     run.err.stream = g_subprocess_get_stderr_pipe(run.process);
     run.err.output = clawt_exec_output_new(CLAWT_COMPUTER_MAX_OUTPUT_BYTES);
@@ -454,13 +477,9 @@ clawt_exec_run(const gchar * const  *argv,
     g_main_context_pop_thread_default(context);
 
     out_text = clawt_exec_output_finish(g_steal_pointer(&run.out.output),
-                                        "stdout", &out_cut,
-                                        (run.timed_out || run.cancelled)
-                                            ? NULL : error);
+                                        &out_cut);
     err_text = clawt_exec_output_finish(g_steal_pointer(&run.err.output),
-                                        "stderr", &err_cut,
-                                        (run.timed_out || run.cancelled ||
-                                         out_text == NULL) ? NULL : error);
+                                        &err_cut);
 
     g_clear_object(&run.io_cancel);
 
@@ -475,11 +494,6 @@ clawt_exec_run(const gchar * const  *argv,
     if (run.cancelled) {
         g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                             "Operation was cancelled");
-        g_clear_object(&run.process);
-        return FALSE;
-    }
-
-    if (out_text == NULL || err_text == NULL) {
         g_clear_object(&run.process);
         return FALSE;
     }

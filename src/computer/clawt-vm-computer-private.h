@@ -92,6 +92,17 @@ void clawt_vm_computer_test_set_libvirt(ClawtVmComputer    *self,
                                         gpointer            user_data);
 
 /**
+ * clawt_vm_computer_test_set_session_timeout:
+ * @self: a #ClawtVmComputer
+ * @seconds: how long one command in the guest's session may take
+ *
+ * Test only, so that a guest which never answers is shown to be given up
+ * on without a test that takes as long as the real deadline.
+ */
+void clawt_vm_computer_test_set_session_timeout(ClawtVmComputer *self,
+                                                guint            seconds);
+
+/**
  * clawt_vm_computer_test_set_viewer:
  * @self: a #ClawtVmComputer
  * @uri: (nullable): the console's address

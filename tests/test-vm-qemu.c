@@ -227,6 +227,68 @@ test_an_old_socket_is_not_a_start(
 	guest_teardown(&guest);
 }
 
+/*
+ * The recorded ssh port was taken by something else while the guest was
+ * off: the guest starts on another, and that one is recorded and handed
+ * to qemu.
+ */
+static void
+test_a_taken_port_is_moved(
+	void
+){
+	Guest guest = { 0 };
+	g_autoptr(GSocketListener) other = g_socket_listener_new();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtComputer) unpinned = NULL;
+	g_autofree gchar *image = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *forward = NULL;
+	g_auto(GStrv) argv = NULL;
+	guint16 taken;
+	guint moved;
+
+	guest_setup(&guest, "taken");
+
+	/* The fixture's names its own route; this one leaves it to clawtilla. */
+	image = g_build_filename(guest.dir, "base.qcow2", NULL);
+	unpinned = clawt_vm_computer_new("taken", CLAWT_VM_BACKEND_QEMU, NULL);
+	clawt_vm_computer_set_image(CLAWT_VM_COMPUTER(unpinned), image);
+	clawt_vm_computer_set_emulator(CLAWT_VM_COMPUTER(unpinned), guest.qemu);
+	clawt_vm_computer_set_cloud_init(CLAWT_VM_COMPUTER(unpinned), FALSE);
+
+	taken = g_socket_listener_add_any_inet_port(other, NULL, &error);
+	g_assert_no_error(error);
+	state = g_build_filename(g_get_user_data_dir(), "clawtilla", "vms",
+	                         "taken", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(state, 0700), ==, 0);
+	path = g_build_filename(state, "ssh-port", NULL);
+	text = g_strdup_printf("%u\n", taken);
+	g_assert_true(g_file_set_contents(path, text, -1, NULL));
+
+	g_assert_true(clawt_computer_start(unpinned, &error));
+	g_assert_no_error(error);
+
+	moved = clawt_vm_computer_get_ssh_port(CLAWT_VM_COMPUTER(unpinned));
+	g_assert_cmpuint(moved, !=, taken);
+	g_clear_pointer(&text, g_free);
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_cmpuint((guint)g_ascii_strtoull(text, NULL, 10), ==, moved);
+
+	argv = clawt_vm_computer_build_qemu_argv(CLAWT_VM_COMPUTER(unpinned),
+	                                         "/nowhere");
+	line = g_strjoinv(" ", argv);
+	forward = g_strdup_printf(":%u-", moved);
+	g_assert_nonnull(strstr(line, forward));
+
+	g_assert_true(clawt_computer_stop(unpinned, &error));
+	g_assert_no_error(error);
+	g_socket_listener_close(other);
+	guest_teardown(&guest);
+}
+
 gint
 main(
 	gint    argc,
@@ -261,6 +323,8 @@ main(
 	g_test_add_func("/vm-qemu/start-after-it-went",
 	                test_start_after_the_guest_went);
 	g_test_add_func("/vm-qemu/old-socket", test_an_old_socket_is_not_a_start);
+
+	g_test_add_func("/vm-qemu/taken-port", test_a_taken_port_is_moved);
 
 	status = g_test_run();
 

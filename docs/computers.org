@@ -65,7 +65,9 @@ that keeps the first 256 KiB of each stream and counts the rest.  All
 three used to read a command's whole output and cut it afterwards, so
 ~yes~ or ~cat /dev/zero~ grew the daemon until it ran out of memory.
 ~ssh~ and ~vm~ share its spawn-and-wait too, ~clawt_exec_run()~; a cut
-never splits a UTF-8 character.  So does a container's input path (the
+never splits a UTF-8 character, and a byte that is not UTF-8 comes back
+as U+FFFD: the command ran, so its exit status and the rest of its output
+are still the answer.  So does a container's input path (the
 ~podman exec -i~ behind ~clawtilla_computer_write~ and ~_edit~, VENTURE
 #906), which read its output whole before cutting it and, once started,
 ignored a cancel until its deadline.
@@ -1604,7 +1606,10 @@ a free port on 127.0.0.1, forwards it to the guest's port 22, and
 records the choice in ~$XDG_DATA_HOME/clawtilla/vms/<agent>/ssh-port~.
 It has to be recorded -- a libvirt domain is defined with the port
 written into its XML, so choosing a new one on the next start would
-leave the daemon dialling a port nothing is listening on.
+leave the daemon dialling a port nothing is listening on.  Nothing holds
+the port while the guest is off, though, so when another program has it by
+the next start the forward moves to a free one -- in the file, and in the
+one line of the domain's definition that names it -- and the log says so.
 
 That file is the record, and it is re-read before every dial.
 ~computer.rebuild~ destroys the guest, deletes the file, and records a
@@ -2139,7 +2144,7 @@ Everything for one guest, under
 | ~seed.iso.built~ | what ~seed.iso~ was built from, written only once the ISO writer succeeded and the ISO was renamed into place; a start whose seed differs, or finds no stamp, rebuilds |
 | ~cloud-init/~ | the ~user-data~ and ~meta-data~ inside it |
 | ~id_ed25519~ | the generated key, when ~ssh_key~ is unset |
-| ~ssh-port~ | the forwarded port: kept across restarts, re-read before every dial |
+| ~ssh-port~ | the forwarded port: kept across restarts unless another program has it when the guest starts, re-read before every dial |
 | ~known_hosts~ | this agent's guests, kept out of yours |
 | ~overlay.session-<id>~ | only on a guest started with ~snapshot_on_start~ before 0.97.0: an external snapshot layer per boot (see [[*Overlays left by an older clawtilla][above]]); never made now, and never removed for you |
 
