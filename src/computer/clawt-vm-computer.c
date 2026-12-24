@@ -26,6 +26,9 @@
  */
 #define SHUTDOWN_GRACE_SECONDS (30)
 
+/* How long a killed qemu gets to be gone. */
+#define QEMU_KILL_SECONDS (5)
+
 /*
  * Between the SIGTERM a command's deadline sends its ssh and the SIGKILL
  * after it: the ssh backend's figure, for the same reason -- a killed ssh
@@ -2296,6 +2299,66 @@ ensure_cloud_init(ClawtVmComputer *self, GError **error)
 }
 
 /*
+ * Whether the qemu this computer started has gone.
+ *
+ * GLib reaps the child on its own thread, and a reaped GSubprocess has no
+ * identifier; g_subprocess_get_if_exited() may not be asked before a wait.
+ */
+static gboolean
+qemu_has_exited(ClawtVmComputer *self)
+{
+    return self->qemu != NULL &&
+           g_subprocess_get_identifier(self->qemu) == NULL;
+}
+
+/* Waits up to @seconds for qemu to be gone. */
+static gboolean
+qemu_wait_gone(ClawtVmComputer *self, guint seconds)
+{
+    gint64 deadline = g_get_monotonic_time() +
+                      (gint64)seconds * G_USEC_PER_SEC;
+
+    while (!qemu_has_exited(self)) {
+        if (g_get_monotonic_time() >= deadline)
+            return FALSE;
+
+        g_usleep(50 * 1000);
+    }
+
+    return TRUE;
+}
+
+/*
+ * Ends qemu and waits until it has gone, because a stop that only sends
+ * the signal is not a stop: the next start then runs a second qemu
+ * against a disk and a forwarded port the first one still holds.
+ */
+static gboolean
+qemu_stop(ClawtVmComputer *self, GError **error)
+{
+    g_subprocess_send_signal(self->qemu, SIGTERM);
+
+    if (!qemu_wait_gone(self, SHUTDOWN_GRACE_SECONDS)) {
+        g_warning("vm %s: qemu ignored a shutdown for %d seconds, so it is "
+                  "being killed", self->domain, SHUTDOWN_GRACE_SECONDS);
+        g_subprocess_force_exit(self->qemu);
+
+        if (!qemu_wait_gone(self, QEMU_KILL_SECONDS)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                        "qemu (pid %s) for %s could not be killed, so it "
+                        "still holds the VM's disk",
+                        g_subprocess_get_identifier(self->qemu),
+                        self->domain);
+            return FALSE;
+        }
+    }
+
+    g_clear_object(&self->qemu);
+
+    return TRUE;
+}
+
+/*
  * Waits for evidence that qemu is actually running.
  *
  * g_subprocess_newv() reports only that the exec happened, and qemu
@@ -2305,7 +2368,9 @@ ensure_cloud_init(ClawtVmComputer *self, GError **error)
  * refusing a connection to a port qemu had never bound.
  *
  * The QMP socket is the evidence, because qemu creates it as it starts
- * and it is there whether or not a port is being forwarded.
+ * and it is there whether or not a port is being forwarded.  vm_start()
+ * unlinks the last run's socket first, or that one would be the evidence;
+ * and a qemu that has exited is not up whatever it left behind.
  */
 static gboolean
 qemu_came_up(ClawtVmComputer *self, GError **error)
@@ -2314,6 +2379,9 @@ qemu_came_up(ClawtVmComputer *self, GError **error)
     guint attempt;
 
     for (attempt = 0; attempt < 20; attempt++) {
+        if (qemu_has_exited(self))
+            break;
+
         if (g_file_test(self->qmp_socket, G_FILE_TEST_EXISTS))
             return TRUE;
 
@@ -2952,6 +3020,19 @@ vm_start(ClawtComputer *computer, GError **error)
 {
     ClawtVmComputer *self = CLAWT_VM_COMPUTER(computer);
 
+    /*
+     * A guest that shut itself down, or a qemu that crashed, leaves the
+     * state saying RUNNING and a child that is no longer there; believing
+     * either made every later start a success that started nothing.
+     */
+    if (qemu_has_exited(self)) {
+        g_message("vm %s: its qemu has exited; starting it again",
+                  self->domain);
+        g_clear_object(&self->qemu);
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED,
+                                 NULL);
+    }
+
     if (clawt_computer_get_state(computer) == CLAWT_COMPUTER_STATE_RUNNING)
         return TRUE;
 
@@ -3018,6 +3099,9 @@ vm_start(ClawtComputer *computer, GError **error)
         }
 
         argv = clawt_vm_computer_build_qemu_argv(self, self->qmp_socket);
+
+        /* The last run's; qemu makes its own, and only that one counts. */
+        g_unlink(self->qmp_socket);
 
         self->qemu = g_subprocess_newv((const gchar * const *)argv,
                                        G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
@@ -3181,9 +3265,11 @@ vm_stop(ClawtComputer *computer, GError **error)
                                      NULL);
             return FALSE;
         }
-    } else if (self->qemu != NULL) {
-        g_subprocess_send_signal(self->qemu, SIGTERM);
-        g_clear_object(&self->qemu);
+    } else if (self->qemu != NULL && !qemu_stop(self, error)) {
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                 (error != NULL && *error != NULL)
+                                 ? (*error)->message : NULL);
+        return FALSE;
     }
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED, NULL);

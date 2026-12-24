@@ -2104,6 +2104,12 @@ Spawns ~qemu-system-*~ directly and drives QMP over a unix socket.  A
 base image plus a qcow2 overlay; guest commands over SSH.  No libvirtd
 required, which matters on a machine where you do not want one.
 
+A stop asks the guest to go and waits: up to 30 seconds, then it is
+killed.  Only then is the stop done, so a start straight after it finds
+the disk free.  A guest that shut itself down is started again by the next
+start, and the control socket the last run left behind is removed first,
+so it cannot be taken for the new one being up.
+
 *** What ends up in the VM's state directory
 
 Everything for one guest, under
