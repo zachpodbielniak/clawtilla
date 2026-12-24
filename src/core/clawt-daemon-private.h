@@ -1657,6 +1657,13 @@ gboolean clawt_daemon_relaunch_refusal(ClawtDaemon  *self,
                                        const gchar  *agent_id,
                                        GError      **error);
 
+/*
+ * Whether a reset has stopped @agent_id and is clearing its files, with
+ * the machine it was running on left up for the start that follows.
+ */
+gboolean clawt_daemon_relaunch_holds_machine(ClawtDaemon *self,
+                                             const gchar *agent_id);
+
 /* The daemon is stopping: everybody waiting on one is told so. */
 void clawt_daemon_relaunch_teardown(ClawtDaemon *self);
 
@@ -5586,6 +5593,9 @@ void clawt_daemon_task_scope_setup(ClawtDaemon *self);
  * per router, after it is made.
  */
 void clawt_daemon_fresh_setup(ClawtDaemon *self);
+
+/* Drops @agent_id's session, from an idle, as the router asks for it. */
+void clawt_daemon_fresh_session(ClawtDaemon *self, const gchar *agent_id);
 void clawt_daemon_task_scope_teardown(ClawtDaemon *self);
 void clawt_daemon_task_scope_sweep(ClawtDaemon *self);
 

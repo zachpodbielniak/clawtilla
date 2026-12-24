@@ -10514,6 +10514,7 @@ typedef struct {
     gboolean       requeue;
     gboolean       relaunch;   /* only a restart or a reset asked for it */
     gboolean       in_machine; /* its process has gone */
+    gboolean       machine_only; /* and had, before this was asked for */
     GPtrArray     *waiting;    /* StopThen */
 } StopRun;
 
@@ -10554,6 +10555,7 @@ stop_run_begin(ClawtDaemon *self, const gchar *agent_id,
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
     ClawtComputer *computer;
     StopRun *run;
+    gboolean machine_only = FALSE;
 
     /*
      * Its own socket closes whatever state it is in: an agent whose
@@ -10575,9 +10577,20 @@ stop_run_begin(ClawtDaemon *self, const gchar *agent_id,
         g_hash_table_remove(self->starts_waiting, agent_id))
         *was_running = TRUE;
 
-    if (agent == NULL ||
-        clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_STOPPED)
+    if (agent == NULL)
         return NULL;
+
+    /*
+     * Stopped already, by a reset that left its machine up to start it on
+     * again.  It will not now, and nobody else would take that machine
+     * down: a later stop finds the agent stopped.
+     */
+    if (clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_STOPPED) {
+        machine_only = stop_machine &&
+                       clawt_daemon_relaunch_holds_machine(self, agent_id);
+        if (!machine_only)
+            return NULL;
+    }
 
     *was_running = TRUE;
 
@@ -10587,6 +10600,7 @@ stop_run_begin(ClawtDaemon *self, const gchar *agent_id,
     run->agent = g_object_ref(agent);
     run->stop_machine = stop_machine;
     run->requeue = requeue;
+    run->machine_only = machine_only;
 
     /* Now: a removal served while this waits takes the entry with it. */
     run->shared = g_strdup(clawt_daemon_shared_computer_id(self, agent_id));
@@ -10620,7 +10634,8 @@ stop_run_exited(StopRun *run)
     gboolean stop_machine = run->stop_machine && run->computer != NULL;
 
     /* Its asks die with it: the hook that was waiting on each is gone. */
-    clawt_daemon_policy_abandon(self, run->agent_id);
+    if (!run->machine_only)
+        clawt_daemon_policy_abandon(self, run->agent_id);
 
     /*
      * And its machine, when the caller meant the whole thing.
@@ -10645,6 +10660,10 @@ stop_run_exited(StopRun *run)
         if (others->len > 0)
             stop_machine = FALSE;
     }
+
+    /* Said, and its tasks seen to, by the stop that ended its process. */
+    if (run->machine_only)
+        return stop_machine;
 
     clawt_event_bus_emit(self->bus, "agent.stopped", run->agent_id);
 

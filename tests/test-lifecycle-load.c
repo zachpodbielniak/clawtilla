@@ -482,6 +482,53 @@ test_a_stop_ends_a_restart(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A session that is to be dropped finds its agent on the way down: it is
+ * not started again by that, once the operator's stop is over.
+ */
+static void
+test_a_fresh_session_leaves_a_stop_alone(void)
+{
+    Fixture fixture;
+    gint64 deadline;
+    Ask stop;
+
+    fixture_setup(&fixture, "agents:\n  - id: a\n");
+    ask_ok(&fixture, "agent.start", "a");
+    iterate_for(fixture.context, 200 * 1000);
+
+    ask_begin(&fixture, &stop, "agent.stop", "a");
+    iterate_for(fixture.context, 100 * 1000);
+    g_assert_true(g_hash_table_contains(fixture.daemon->stopping, "a"));
+    clawt_daemon_fresh_session(fixture.daemon, "a");
+
+    ask_wait(&fixture, &stop, 20);
+    g_assert_no_error(stop.error);
+    ask_clear(&stop);
+
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (fixture.daemon->session_jobs > 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, FALSE);
+    }
+    iterate_for(fixture.context, 200 * 1000);
+    g_assert_cmpint(clawt_agent_get_state(agent_of(&fixture, "a")), ==,
+                    CLAWT_AGENT_STATE_STOPPED);
+
+    /* And one that is running comes back, as it always did. */
+    ask_ok(&fixture, "agent.start", "a");
+    clawt_daemon_fresh_session(fixture.daemon, "a");
+    deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (fixture.daemon->session_jobs > 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, FALSE);
+    }
+    iterate_for(fixture.context, 200 * 1000);
+    assert_up(&fixture, "a");
+
+    fixture_teardown(&fixture);
+}
+
 /* Whoever waits when the daemon stops is told, not left. */
 static void
 test_a_stopping_daemon_answers(void)
@@ -656,6 +703,8 @@ main(int argc, char **argv)
                     test_every_request_is_answered);
     g_test_add_func("/lifecycle-load/requests/a-stop-ends-a-restart",
                     test_a_stop_ends_a_restart);
+    g_test_add_func("/lifecycle-load/requests/a-fresh-session-and-a-stop",
+                    test_a_fresh_session_leaves_a_stop_alone);
     g_test_add_func("/lifecycle-load/requests/a-stopping-daemon-answers",
                     test_a_stopping_daemon_answers);
     g_test_add_func("/lifecycle-load/stop/one-that-crashed",

@@ -39,6 +39,7 @@ typedef struct {
 	gboolean     starting;    /* nobody can join it any more */
 	gboolean     called_off;  /* stopped by somebody else meanwhile */
 	gboolean     was_running;
+	gboolean     clearing;    /* its files are with the worker */
 
 	/* A reset's, for its worker. */
 	gchar       *sessions;
@@ -278,6 +279,19 @@ clawt_daemon_relaunch_refusal(ClawtDaemon *self, const gchar *agent_id,
 	return TRUE;
 }
 
+gboolean
+clawt_daemon_relaunch_holds_machine(ClawtDaemon *self, const gchar *agent_id)
+{
+	GQueue *line;
+	Relaunch *first;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	line = relaunches_of(self, agent_id);
+	first = line != NULL ? g_queue_peek_head(line) : NULL;
+	return first != NULL && first->clearing && first->was_running;
+}
+
 void
 clawt_daemon_relaunch_teardown(ClawtDaemon *self)
 {
@@ -462,6 +476,7 @@ on_reset_files_done(GObject *source, GAsyncResult *result, gpointer data)
 	(void)source;
 	(void)result;
 
+	relaunch->clearing = FALSE;
 	reset_forget_usage(relaunch);
 	relaunch_start(relaunch);
 	relaunch_unref(relaunch);
@@ -492,6 +507,7 @@ on_relaunch_stopped(ClawtDaemon *self, const gchar *agent_id,
 	if (self->main_context != NULL)
 		g_main_context_pop_thread_default(self->main_context);
 
+	relaunch->clearing = TRUE;
 	g_task_set_task_data(task, relaunch, NULL);
 	g_task_run_in_thread(task, reset_thread);
 }

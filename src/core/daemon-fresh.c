@@ -314,6 +314,7 @@ on_fresh_session_idle(gpointer user_data)
 	                    ? clawt_agent_manager_get(self->agents, fresh->agent_id)
 	                    : NULL;
 	SessionJob *job;
+	gboolean up;
 
 	if (agent == NULL || self->agents == NULL) {
 		if (self->router != NULL)
@@ -323,12 +324,21 @@ on_fresh_session_idle(gpointer user_data)
 	}
 
 	job = session_job_new(self, SESSION_JOB_CLEAR, fresh->agent_id);
-	job->was_running =
-		clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED;
+	up = clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED;
+
+	/*
+	 * One that is on its way down already is waited for like any other,
+	 * and is not this one's to start again.  Asked here, because whoever
+	 * is stopping it is told first, and has let go of it by the time
+	 * on_fresh_session_stopped() could ask.
+	 */
+	job->was_running = up &&
+		!(self->stopping != NULL &&
+		  g_hash_table_contains(self->stopping, fresh->agent_id));
 	job->delay_ms = self->fresh_clear_delay_ms;
 
 	/* Stopped first: the process holds its session files and database. */
-	if (job->was_running) {
+	if (up) {
 		FreshSessionJob *waiting = g_new0(FreshSessionJob, 1);
 
 		waiting->daemon = g_object_ref(self);
@@ -356,16 +366,17 @@ on_fresh_session_idle(gpointer user_data)
  * idle: stopping a process and starting another under a drain that is
  * still walking the mailbox is not something to do in place.
  */
-static void
-on_fresh_session_wanted(ClawtMailboxRouter *router, const gchar *agent_id,
-                        gpointer user_data)
+void
+clawt_daemon_fresh_session(ClawtDaemon *self, const gchar *agent_id)
 {
-	ClawtDaemon *self = CLAWT_DAEMON(user_data);
-	FreshSessionJob *job = g_new0(FreshSessionJob, 1);
-	GSource *source = g_idle_source_new();
+	FreshSessionJob *job;
+	GSource *source;
 
-	(void)router;
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	g_return_if_fail(agent_id != NULL);
 
+	job = g_new0(FreshSessionJob, 1);
+	source = g_idle_source_new();
 	job->daemon = g_object_ref(self);
 	job->agent_id = g_strdup(agent_id);
 	self->session_jobs++;
@@ -373,6 +384,15 @@ on_fresh_session_wanted(ClawtMailboxRouter *router, const gchar *agent_id,
 	                      fresh_session_job_free);
 	g_source_attach(source, self->main_context);
 	g_source_unref(source);
+}
+
+static void
+on_fresh_session_wanted(ClawtMailboxRouter *router, const gchar *agent_id,
+                        gpointer user_data)
+{
+	(void)router;
+
+	clawt_daemon_fresh_session(CLAWT_DAEMON(user_data), agent_id);
 }
 
 /* ── When a session started ──────────────────────────────────────── */
