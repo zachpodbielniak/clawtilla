@@ -110,6 +110,7 @@
 #include "chat/clawt-round.h"
 #include "chat/clawt-markdown.h"
 #include "chat/clawt-export.h"
+#include "chat/clawt-history-pages.h"
 #include "chat/clawt-loop-guard.h"
 #include "chat/clawt-repeat-watch.h"
 #include "chat/clawt-turn-watch.h"

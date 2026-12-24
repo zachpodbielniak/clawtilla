@@ -2484,48 +2484,36 @@ conversation_document(ClawtWebApp *app, const gchar *agent_id,
                       const gchar *session_room, ClawtExportFormat format,
                       GError **error)
 {
-    g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(GPtrArray) messages =
-        g_ptr_array_new_with_free_func((GDestroyNotify)clawt_message_free);
     g_autofree gchar *sid = session_sid_for(session_room, agent_id);
-    JsonObject *root;
-    JsonArray *list;
-    const gchar *room;
-    guint i;
+    g_autoptr(ClawtHistoryPages) pages = clawt_history_pages_new(
+        sid != NULL ? session_room : agent_id, "user");
+    g_autofree gchar *document = NULL;
+    g_autofree gchar *caveat = NULL;
+    JsonNode *payload;
 
-    clawt_web_payload_set(payload, "room", sid != NULL ? session_room
-                                                       : agent_id);
-    clawt_web_payload_set(payload, "as", "user");
-    clawt_web_payload_set_int(payload, "limit", 1000);
+    while ((payload = clawt_history_pages_next(pages)) != NULL) {
+        g_autoptr(GError) failure = NULL;
+        g_autoptr(JsonNode) reply = clawt_web_app_call_checked(
+            app, "room.history", payload, &failure);
 
-    reply = clawt_web_app_call(app, "room.history",
-                               clawt_web_payload_take(g_steal_pointer(&payload)));
-
-    /* An empty document would claim that nothing was ever said. */
-    if (reply == NULL) {
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                            clawt_web_app_last_error(app));
-        return NULL;
+        /* An empty document would claim that nothing was ever said. */
+        if (!clawt_history_pages_take(pages, reply, failure)) {
+            g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                                clawt_web_app_last_error(app));
+            return NULL;
+        }
     }
 
-    root = clawt_web_root(reply);
-    list = clawt_web_member_array(root, "messages");
-    room = clawt_web_member(root, "room", agent_id);
+    document = clawt_export_transcript(
+        clawt_history_pages_get_room(pages),
+        clawt_history_pages_get_messages(pages), format, error);
+    caveat = clawt_history_pages_dup_caveat(pages);
 
-    for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
-        JsonObject *item = json_array_get_object_element(list, i);
-        ClawtMessage *message = clawt_message_new(
-            room, clawt_web_member(item, "sender", "?"),
-            clawt_web_member(item, "body", ""));
+    /* a download has nowhere else to say it */
+    if (document != NULL && caveat != NULL)
+        return g_strconcat(document, "\n", caveat, "\n", NULL);
 
-        /* clawt_message_new() stamps now; when it was sent is the record */
-        clawt_message_set_timestamp(message,
-                                    clawt_web_member_int(item, "ts", 0));
-        g_ptr_array_add(messages, message);
-    }
-
-    return clawt_export_transcript(room, messages, format, error);
+    return g_steal_pointer(&document);
 }
 
 /*

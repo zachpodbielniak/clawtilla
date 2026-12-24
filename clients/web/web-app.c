@@ -338,6 +338,15 @@ clawt_web_app_call(ClawtWebApp *self,
                    const gchar *kind,
                    JsonNode    *payload)
 {
+    return clawt_web_app_call_checked(self, kind, payload, NULL);
+}
+
+JsonNode *
+clawt_web_app_call_checked(ClawtWebApp  *self,
+                           const gchar  *kind,
+                           JsonNode     *payload,
+                           GError      **out_error)
+{
     g_autoptr(GError) error = NULL;
     JsonNode *reply;
 
@@ -352,6 +361,9 @@ clawt_web_app_call(ClawtWebApp *self,
         self->last_error = g_strdup(error != NULL ? error->message
                                                   : "the daemon did not answer");
         g_debug("web: %s: %s", kind, self->last_error);
+
+        if (error != NULL)
+            g_propagate_error(out_error, g_steal_pointer(&error));
     } else {
         /*
          * A reply can succeed and still leave an agent behind: seven

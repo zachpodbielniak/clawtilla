@@ -110,6 +110,22 @@ JsonNode *clawt_web_app_call(ClawtWebApp *self,
                              JsonNode    *payload);
 
 /**
+ * clawt_web_app_call_checked:
+ * @self: a #ClawtWebApp
+ * @kind: an IPC frame kind
+ * @payload: (nullable) (transfer full): the request payload
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_web_app_call(), for a caller that acts on which failure it was.
+ *
+ * Returns: (transfer full) (nullable): the reply, or %NULL
+ */
+JsonNode *clawt_web_app_call_checked(ClawtWebApp  *self,
+                                     const gchar  *kind,
+                                     JsonNode     *payload,
+                                     GError      **error);
+
+/**
  * ClawtWebAnswerFunc:
  * @app: the app
  * @request: the request being answered

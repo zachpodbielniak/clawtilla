@@ -919,6 +919,94 @@ test_a_rename_keeps_the_hold(void)
     fixture_teardown(&fixture);
 }
 
+/* A handoff in @store as `from>to owner@room`, or "gone". */
+static gchar *
+handoff_line(ClawtHandoffStore *store, const gchar *id)
+{
+    g_autoptr(ClawtHandoff) handoff = clawt_handoff_store_get(store, id);
+
+    if (handoff == NULL)
+        return g_strdup("gone");
+
+    return g_strdup_printf("%s>%s %s@%s",
+                           clawt_handoff_get_from_agent(handoff),
+                           clawt_handoff_get_to_agent(handoff),
+                           clawt_handoff_get_owner(handoff),
+                           clawt_handoff_get_room(handoff));
+}
+
+/*
+ * A handoff still waiting names the agent by its new id, whichever side
+ * it was on, and so does a receipt; one between two others is untouched.
+ * On disk, not only in the running daemon (VENTURE #1014).
+ */
+static void
+test_a_rename_moves_its_handoffs(void)
+{
+    static const struct {
+        const gchar *from;
+        const gchar *to;
+        const gchar *room;
+        gboolean     settled;
+        const gchar *after;
+    } rows[] = {
+        { "kudu", "oryx", "dm:kudu:oryx", FALSE,
+          "zebra>oryx zebra@dm:oryx:zebra" },
+        { "oryx", "kudu", "ops", FALSE, "oryx>zebra oryx@ops" },
+        { "oryx", "kudu", "dm:kudu:oryx", TRUE,
+          "oryx>zebra oryx@dm:oryx:zebra" },
+        { "oryx", "eland", "dm:eland:oryx", FALSE,
+          "oryx>eland oryx@dm:eland:oryx" },
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtHandoffStore) reopened = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    gchar *ids[G_N_ELEMENTS(rows)];
+    guint i;
+
+    fixture_setup(&fixture, ONE_AGENT);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autoptr(ClawtHandoff) handoff = clawt_handoff_new(
+            "task-1", rows[i].from, rows[i].to, "it is yours");
+
+        clawt_handoff_set_owner(handoff, rows[i].from);
+        clawt_handoff_set_room(handoff, rows[i].room);
+        g_assert_true(clawt_handoff_store_queue(fixture.daemon->handoffs,
+                                                handoff, &error));
+        g_assert_no_error(error);
+
+        if (rows[i].settled) {
+            clawt_handoff_set_state(handoff, CLAWT_HANDOFF_DONE);
+            clawt_handoff_set_settled_at(handoff, 1000);
+            g_assert_true(clawt_handoff_store_update(
+                fixture.daemon->handoffs, handoff, &error));
+            g_assert_no_error(error);
+        }
+        ids[i] = g_strdup(clawt_handoff_get_id(handoff));
+    }
+
+    ask_ok(&fixture, "agent.rename", "{\"from\":\"kudu\",\"to\":\"zebra\"}");
+
+    path = g_build_filename(fixture.dir, "state", "handoffs.db", NULL);
+    reopened = clawt_handoff_store_new(path, &error);
+    g_assert_no_error(error);
+
+    for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+        g_autofree gchar *live = handoff_line(fixture.daemon->handoffs,
+                                              ids[i]);
+        g_autofree gchar *kept = handoff_line(reopened, ids[i]);
+
+        g_assert_cmpstr(live, ==, rows[i].after);
+        g_assert_cmpstr(kept, ==, rows[i].after);
+        g_free(ids[i]);
+    }
+
+    g_clear_object(&reopened);
+    fixture_teardown(&fixture);
+}
+
 /* ── Stopping ────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -1336,6 +1424,8 @@ main(int argc, char **argv)
                     test_a_rename_leaves_the_writer_free);
     g_test_add_func("/agent-lifecycle/rename/keeps-the-hold",
                     test_a_rename_keeps_the_hold);
+    g_test_add_func("/agent-lifecycle/rename/moves-its-handoffs",
+                    test_a_rename_moves_its_handoffs);
     g_test_add_func("/agent-lifecycle/stop/reaches-a-start-on-its-way",
                     test_a_stop_reaches_a_start_on_its_way);
     g_test_add_func("/agent-lifecycle/rename/takes-what-was-said",

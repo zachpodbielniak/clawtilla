@@ -296,12 +296,13 @@ on_agent_mcp_request(ClawtLink *link, JsonNode *request, gpointer user_data)
     ClawtDaemon *self = user_data;
 
     /*
-     * No room: this path forwards an MCP request over the agent's bridge
-     * link, which is per agent rather than per session.  The production
-     * route is the MCP server named in .mcp.json -- ai-glib's CLI clients
-     * drop a tool list handed to them -- and that one carries the room
-     * from the environment libreclaw set on the CLI.  Here the tools fold
-     * across the agent's running turns instead.
+     * The bridge link is per agent rather than per session, so a call
+     * here says which turn it is of only when its payload has a `room`
+     * (link_call_room()); without one the tools fold across the agent's
+     * running turns.  The production route is the MCP server named in
+     * .mcp.json -- ai-glib's CLI clients drop a tool list handed to them
+     * -- and that one carries the room from the environment libreclaw set
+     * on the CLI.
      *
      * The link answers a request later as well as now (VENTURE #248):
      * a tool that waits (clawtilla_computer_exec, clawtilla_routine_test)
@@ -4096,7 +4097,8 @@ clawt_daemon_send_or_record(ClawtDaemon *self, ClawtMessage *message,
      */
     if (sent < 0 &&
         (g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_FULL) ||
-         g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_BUSY))) {
+         g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_BUSY) ||
+         g_error_matches(refusal, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE))) {
         g_autoptr(GError) record_error = NULL;
 
         /* The router has said on it who had no room. */
@@ -18812,6 +18814,30 @@ on_link_tool_finished(GObject *source, GAsyncResult *result,
 }
 
 /*
+ * The room a link call says its turn is in, or %NULL.  `room` beside the
+ * JSON-RPC members, as `tool.rpc` has it.  Whatever holds the link wrote
+ * it, so it is believed under the rule a typing frame is: never another
+ * agent's room.  One it may not name counts as none, which is judged by
+ * the strictest turn running rather than by a room it chose.
+ */
+static const gchar *
+link_call_room(ClawtDaemon *self, const gchar *agent_id, JsonNode *request)
+{
+    const gchar *room = clawt_ipc_payload_string(
+        json_node_get_object(request), "room");
+
+    if (room == NULL || *room == '\0')
+        return NULL;
+
+    if (clawt_daemon_agent_may_type_in_room(self, agent_id, room))
+        return room;
+
+    g_info("agent %s: its link named a room that is not its own for a tool "
+           "call; the call is taken as naming none", agent_id);
+    return NULL;
+}
+
+/*
  * One tool call from an agent's link, dispatched as handle_request_saving()
  * dispatches an IPC request: its saves and posts captured, and the answer
  * held until they land (VENTURE #248, #361).  %NULL when the answer is
@@ -18825,6 +18851,7 @@ link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
     GPtrArray *outer_outcomes = self->save_outcomes;
     const gchar *agent_id = clawt_link_get_agent_id(link);
     const gchar *id = clawt_link_get_mcp_request_id(link);
+    const gchar *room = link_call_room(self, agent_id, request);
     ClawtMailboxRouterCapture *capture = NULL;
     JsonNode *reply = NULL;
     SaveWait *wait;
@@ -18837,17 +18864,18 @@ link_call_saving(ClawtDaemon *self, ClawtLink *link, JsonNode *request)
             (GDestroyNotify)save_outcome_free);
 
     /* The call itself: on a worker when it waits, here when it does not. */
-    if (clawt_mcp_tools_call_defers(self->mcp_tools, agent_id, request)) {
+    if (clawt_mcp_tools_call_defers_in_room(self->mcp_tools, agent_id, room,
+                                            request)) {
         LinkToolCall *call = g_new0(LinkToolCall, 1);
 
         call->link = g_object_ref(link);
         call->id = g_strdup(id);
-        clawt_mcp_tools_call_async(self->mcp_tools, agent_id, NULL, request,
+        clawt_mcp_tools_call_async(self->mcp_tools, agent_id, room, request,
                                    on_link_tool_finished, call);
     } else {
         /* a link call is always answered later, with clawt_link_answer_mcp() */
         capture = posts_capture_begin(self, TRUE);
-        reply = clawt_mcp_tools_call(self->mcp_tools, agent_id, NULL,
+        reply = clawt_mcp_tools_call(self->mcp_tools, agent_id, room,
                                      request);
         capture = posts_capture_end(self, capture);
     }

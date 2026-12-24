@@ -514,6 +514,35 @@ test_task_list_says_how_to_go_on(void)
     fake_stop(fake);
 }
 
+/* The end of a room, and how to go on; and how far back was asked for. */
+static void
+test_room_history_says_how_to_go_on(void)
+{
+    FakeDaemon *fake = fake_start(
+        "{\"room\":\"ops\",\"next\":\"m7\",\"messages\":["
+        "{\"id\":\"m7\",\"sender\":\"user\",\"body\":\"hello\"}]}");
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *err = NULL;
+
+    g_assert_cmpint(run_cli_split(fake, &out, &err, "room", "history", "ops",
+                                  "--limit", "1", "--before", "m8", NULL),
+                    ==, 0);
+    g_assert_nonnull(strstr(out, "hello"));
+    g_assert_null(strstr(out, "Older"));
+    g_assert_nonnull(strstr(err, "Older: clawtilla room history ops "
+                                 "--limit 1 --before m7 (or --all)\n"));
+    g_assert_nonnull(strstr(fake->sent, "\"before\":\"m8\""));
+    g_assert_nonnull(strstr(fake->sent, "\"limit\":\"1\""));
+    fake_stop(fake);
+
+    fake = fake_start("{}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "room", "history", "ops",
+                            "--all", "--limit", "3", NULL), ==, 1);
+    g_assert_null(fake->asked);
+    fake_stop(fake);
+}
+
 /* Refused here, before anything is asked. */
 static void
 test_task_list_refuses_what_it_cannot_send(void)
@@ -1145,6 +1174,8 @@ main(gint argc, gchar *argv[])
                     test_task_list_json_at_the_end);
     g_test_add_func("/cli-replies/task-list-next-page",
                     test_task_list_says_how_to_go_on);
+    g_test_add_func("/cli-replies/room-history-next-page",
+                    test_room_history_says_how_to_go_on);
     g_test_add_func("/cli-replies/task-list-refusals",
                     test_task_list_refuses_what_it_cannot_send);
 

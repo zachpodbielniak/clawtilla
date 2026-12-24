@@ -1079,18 +1079,42 @@ clawt_room_get_message_count(ClawtRoom *self)
 GPtrArray *
 clawt_room_get_history(ClawtRoom *self, guint limit)
 {
+    return clawt_room_get_history_before(self, NULL, limit, NULL);
+}
+
+GPtrArray *
+clawt_room_get_history_before(ClawtRoom *self, const gchar *before,
+                              guint limit, gboolean *out_more)
+{
     GPtrArray *out;
     guint start;
+    guint end;
     guint i;
+
+    if (out_more != NULL)
+        *out_more = FALSE;
 
     g_return_val_if_fail(CLAWT_IS_ROOM(self), NULL);
 
+    end = self->messages->len;
+
+    if (before != NULL) {
+        gint index = clawt_room_message_index(self, before, NULL);
+
+        if (index < 0)
+            return NULL;
+
+        end = (guint)index;
+    }
+
     out = g_ptr_array_new_with_free_func((GDestroyNotify)clawt_message_free);
 
-    start = (limit > 0 && self->messages->len > limit)
-            ? self->messages->len - limit : 0;
+    start = (limit > 0 && end > limit) ? end - limit : 0;
 
-    for (i = start; i < self->messages->len; i++)
+    if (out_more != NULL)
+        *out_more = start > 0;
+
+    for (i = start; i < end; i++)
         g_ptr_array_add(out,
                         clawt_message_copy(g_ptr_array_index(self->messages,
                                                              i)));

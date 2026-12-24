@@ -961,99 +961,59 @@ export_label(ClawtWindow *self)
     return g_strdelimit(label, G_DIR_SEPARATOR_S, '-');
 }
 
-/* As many of the last messages as one reply is asked for. */
-#define EXPORT_MESSAGES (5000)
-#define EXPORT_MESSAGES_LEAST (50)
-
 /*
- * The conversation on screen, as far back as one reply carries.
- *
- * A reply over the frame limit is refused whole, and a long conversation
- * reaches it well before EXPORT_MESSAGES; the newest half is then asked
- * for, and so on down.  What was left out is said: a file that silently
- * starts in the middle reads as the whole of it.
+ * The conversation on screen, all of it, read back from the daemon in as
+ * many replies as it takes (ClawtHistoryPages); NULL when it cannot be.
  */
-static JsonNode *
+static ClawtHistoryPages *
 export_history(ClawtWindow *self)
 {
     g_autoptr(ClawtClient) client = NULL;
-    g_autofree gchar *room = NULL;
-    g_autofree gchar *as = NULL;
-    g_autofree gchar *why = NULL;
-    g_autoptr(GError) error = NULL;
-    JsonNode *reply = NULL;
+    g_autoptr(ClawtHistoryPages) pages = NULL;
+    g_autofree gchar *caveat = NULL;
     const gchar *viewed;
     const gchar *viewer;
-    guint limit;
+    JsonNode *payload;
 
     viewed_conversation(self, &viewed, &viewer);
     if (viewed == NULL || self->client == NULL)
         return NULL;
 
     /* one conversation of one daemon, whatever is opened meanwhile */
-    room = g_strdup(viewed);
-    as = g_strdup(viewer);
+    pages = clawt_history_pages_new(viewed, viewer);
     client = g_object_ref(self->client);
 
-    for (limit = EXPORT_MESSAGES; limit >= EXPORT_MESSAGES_LEAST; limit /= 2) {
-        g_autofree gchar *asked = g_strdup_printf("%u", limit);
+    while ((payload = clawt_history_pages_next(pages)) != NULL) {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = clawt_gtk_request(client, "room.history",
+                                                      payload, &error);
 
-        g_clear_error(&error);
-        reply = clawt_gtk_request(
-            client, "room.history",
-            clawt_build_payload("room", room, "as", as, "limit", asked,
-                                NULL), &error);
+        if (!clawt_history_pages_take(pages, reply, error)) {
+            g_autofree gchar *why = clawt_ipc_reply_toast_text(error, NULL);
 
-        if (reply != NULL ||
-            !g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL))
-            break;
+            if (why != NULL)
+                clawt_window_toast(self, why);
+            return NULL;
+        }
     }
 
-    if (reply == NULL) {
-        why = clawt_ipc_reply_toast_text(error, NULL);
-        if (why != NULL)
-            clawt_window_toast(self, why);
-        return NULL;
-    }
+    caveat = clawt_history_pages_dup_caveat(pages);
+    if (caveat != NULL)
+        clawt_window_toast(self, caveat);
 
-    if (limit < EXPORT_MESSAGES) {
-        why = g_strdup_printf("This conversation is too long for one export: "
-                              "only its last %u messages are in it.", limit);
-        clawt_window_toast(self, why);
-    }
-
-    return reply;
+    return g_steal_pointer(&pages);
 }
 
 static gchar *
 conversation_markdown(ClawtWindow *self, const gchar *label)
 {
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(GPtrArray) messages = NULL;
-    JsonArray *array;
-    guint i;
+    g_autoptr(ClawtHistoryPages) pages = export_history(self);
 
-    reply = export_history(self);
-
-    if (reply == NULL)
+    if (pages == NULL)
         return NULL;
 
-    array = json_object_get_array_member(clawt_payload_of(reply), "messages");
-    messages = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)clawt_message_free);
-
-    for (i = 0; i < json_array_get_length(array); i++) {
-        JsonObject *one = json_array_get_object_element(array, i);
-        ClawtMessage *message = clawt_message_new(
-            clawt_json_string(clawt_payload_of(reply), "room", NULL),
-            clawt_json_string(one, "sender", "?"),
-            clawt_json_string(one, "body", ""));
-
-        clawt_message_set_timestamp(message, clawt_json_int(one, "ts", 0));
-        g_ptr_array_add(messages, message);
-    }
-
-    return clawt_export_transcript(label, messages,
+    return clawt_export_transcript(label,
+                                   clawt_history_pages_get_messages(pages),
                                    CLAWT_EXPORT_MARKDOWN, NULL);
 }
 

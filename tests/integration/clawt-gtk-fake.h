@@ -44,6 +44,7 @@ typedef struct {
 	JsonNode          *held;
 	gint64             history_most;    /* a longer room.history is refused
 	                                     * as over the frame limit; 0: any */
+	const gchar       *history_older;   /* the answer to one with `before` */
 	GPtrArray         *seen;        /* each request's frame, in order */
 	gboolean           stop;
 } FakeDaemon;
@@ -109,6 +110,16 @@ fake_answer(FakeDaemon *fake, JsonNode *request)
 			fake_send(fake, reply);
 			return;
 		}
+	}
+
+	if (fake->history_older != NULL && g_strcmp0(kind, "room.history") == 0 &&
+	    json_object_has_member(json_object_get_object_member(
+	                               json_node_get_object(request), "payload"),
+	                           "before")) {
+		reply = clawt_ipc_response_new(request,
+		                               fake_parse(fake->history_older));
+		fake_send(fake, reply);
+		return;
 	}
 
 	for (i = 0; fake->answers != NULL && fake->answers[i].kind != NULL; i++) {

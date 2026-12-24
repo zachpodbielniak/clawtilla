@@ -91,6 +91,27 @@ gboolean clawt_handoff_store_update(ClawtHandoffStore *self,
                                     GError           **error);
 
 /**
+ * clawt_handoff_store_rename_agent:
+ * @self: a #ClawtHandoffStore
+ * @from: the agent's id now
+ * @to: the id it is to have
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Puts @to where a handoff names @from: who gave it, who is to have it,
+ * whose task it was when it was asked for, and a room whose id carries
+ * the agent.  Queued ones and receipts alike, in one transaction, so a
+ * failure leaves them all as they were.
+ *
+ * Returns: how many handoffs changed, or -1 on failure
+ *
+ * Since: 0.102.0
+ */
+gint clawt_handoff_store_rename_agent(ClawtHandoffStore *self,
+                                      const gchar       *from,
+                                      const gchar       *to,
+                                      GError           **error);
+
+/**
  * clawt_handoff_store_get:
  * @self: a #ClawtHandoffStore
  * @id: which handoff

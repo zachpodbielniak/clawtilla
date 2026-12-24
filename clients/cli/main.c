@@ -6202,6 +6202,151 @@ cmd_mute(int argc, char *argv[])
     return EXIT_SUCCESS;
 }
 
+/* One reply of `room.history`, a line or two per message. */
+static void
+print_history(JsonNode *reply, gboolean with_ids)
+{
+    JsonArray *messages = json_object_get_array_member(
+        json_node_get_object(reply), "messages");
+    guint i;
+
+    for (i = 0; i < json_array_get_length(messages); i++) {
+        JsonObject *message = json_array_get_object_element(messages, i);
+        const gchar *change = member_or(message, "change", NULL);
+        ClawtChangeKind kind = CLAWT_CHANGE_SETTING;
+
+        /*
+         * A change note: the kind's icon in the sender's column,
+         * because the daemon wrote it, nobody said it.
+         */
+        if (change != NULL &&
+            clawt_change_kind_from_nick(change, &kind)) {
+            g_auto(GStrv) lines = g_strsplit(
+                member_or(message, "body", ""), "\n", -1);
+            g_autofree gchar *joined = g_strjoinv("; ", lines);
+
+            g_print("%-16s %s\n", clawt_change_kind_icon(kind), joined);
+            continue;
+        }
+
+        if (with_ids)
+            g_print("[%s] ", member_or(message, "id", "?"));
+        g_print("%-16s %s\n", member_or(message, "sender", "?"),
+                member_or(message, "body", ""));
+
+        /* Its reactions, one line under it (0.83.0). */
+        {
+            g_autoptr(GPtrArray) reactions = clawt_reactions_from_json(
+                json_object_get_member(message, "reactions"));
+            g_autofree gchar *line = clawt_reaction_summary(reactions);
+
+            if (line != NULL)
+                g_print("%-16s %s\n", "", line);
+        }
+    }
+}
+
+/*
+ * `room history ROOM`: the end of a conversation, the page before a
+ * message (--before), or all of it (--all), oldest first.
+ */
+static gint
+room_history(ClawtClient *client, int argc, char *argv[])
+{
+    static const gchar usage[] =
+        "Usage: clawtilla room history <room> [--ids] [--limit N] "
+        "[--before MESSAGE-ID]\n"
+        "       clawtilla room history <room> [--ids] --all\n";
+    g_autoptr(GPtrArray) replies = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)json_node_unref);
+    g_autoptr(ClawtHistoryPages) pages = NULL;
+    g_autofree gchar *caveat = NULL;
+    const gchar *limit = NULL;
+    const gchar *before = NULL;
+    gboolean with_ids = FALSE;
+    gboolean all = FALSE;
+    JsonNode *payload;
+    guint i;
+    gint n;
+
+    if (argc < 4) {
+        g_printerr("%s", usage);
+        return EXIT_FAILURE;
+    }
+
+    for (n = 4; n < argc; n++) {
+        if (g_strcmp0(argv[n], "--ids") == 0) {
+            with_ids = TRUE;
+        } else if (g_strcmp0(argv[n], "--all") == 0) {
+            all = TRUE;
+        } else if (g_strcmp0(argv[n], "--before") == 0 && n + 1 < argc) {
+            before = argv[++n];
+        } else if (g_strcmp0(argv[n], "--limit") == 0 && n + 1 < argc &&
+                   g_ascii_string_to_unsigned(argv[n + 1], 10, 1, G_MAXINT,
+                                              NULL, NULL)) {
+            limit = argv[++n];
+        } else {
+            g_printerr("%s", usage);
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (all && (before != NULL || limit != NULL)) {
+        g_printerr("%s", usage);
+        return EXIT_FAILURE;
+    }
+
+    if (!all) {
+        g_autoptr(JsonNode) reply = call(
+            client, "room.history",
+            build_payload("room", argv[3], "limit", limit, "before", before,
+                          NULL));
+        const gchar *next;
+
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        print_history(reply, with_ids);
+
+        /* On stderr, as `task list` says it: stdout is the messages. */
+        next = member_or(json_node_get_object(reply), "next", NULL);
+        if (next != NULL)
+            g_printerr("Older: clawtilla room history %s%s%s%s --before %s "
+                       "(or --all)\n", argv[3], with_ids ? " --ids" : "",
+                       limit != NULL ? " --limit " : "",
+                       limit != NULL ? limit : "", next);
+
+        return EXIT_SUCCESS;
+    }
+
+    pages = clawt_history_pages_new(argv[3], NULL);
+
+    while ((payload = clawt_history_pages_next(pages)) != NULL) {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = clawt_client_request(
+            client, "room.history", payload, &error);
+        guint had = clawt_history_pages_get_messages(pages)->len;
+
+        if (!clawt_history_pages_take(pages, reply, error)) {
+            g_printerr("clawtilla: %s\n", error->message);
+            return EXIT_FAILURE;
+        }
+
+        /* the reply itself: a line shows more than the export's message */
+        if (clawt_history_pages_get_messages(pages)->len > had)
+            g_ptr_array_add(replies, g_steal_pointer(&reply));
+    }
+
+    for (i = replies->len; i > 0; i--)
+        print_history(g_ptr_array_index(replies, i - 1), with_ids);
+
+    caveat = clawt_history_pages_dup_caveat(pages);
+    if (caveat != NULL)
+        g_printerr("clawtilla: %s\n", caveat);
+
+    return EXIT_SUCCESS;
+}
+
 static gint
 cmd_room(int argc, char *argv[])
 {
@@ -6360,61 +6505,8 @@ cmd_room(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
-    if (g_strcmp0(verb, "history") == 0) {
-        JsonArray *messages;
-        gboolean with_ids = (argc == 5 && g_strcmp0(argv[4], "--ids") == 0);
-        guint i;
-
-        if (argc < 4 || (argc == 5 && !with_ids) || argc > 5) {
-            g_printerr("Usage: clawtilla room history <room> [--ids]\n");
-            return EXIT_FAILURE;
-        }
-
-        reply = call(client, "room.history",
-                     build_payload("room", argv[3], NULL));
-        if (reply == NULL)
-            return EXIT_FAILURE;
-
-        messages = json_object_get_array_member(json_node_get_object(reply),
-                                                "messages");
-
-        for (i = 0; i < json_array_get_length(messages); i++) {
-            JsonObject *message = json_array_get_object_element(messages, i);
-            const gchar *change = member_or(message, "change", NULL);
-            ClawtChangeKind kind = CLAWT_CHANGE_SETTING;
-
-            /*
-             * A change note: the kind's icon in the sender's column,
-             * because the daemon wrote it, nobody said it.
-             */
-            if (change != NULL &&
-                clawt_change_kind_from_nick(change, &kind)) {
-                g_auto(GStrv) lines = g_strsplit(
-                    member_or(message, "body", ""), "\n", -1);
-                g_autofree gchar *joined = g_strjoinv("; ", lines);
-
-                g_print("%-16s %s\n", clawt_change_kind_icon(kind), joined);
-                continue;
-            }
-
-            if (with_ids)
-                g_print("[%s] ", member_or(message, "id", "?"));
-            g_print("%-16s %s\n", member_or(message, "sender", "?"),
-                    member_or(message, "body", ""));
-
-            /* Its reactions, one line under it (0.83.0). */
-            {
-                g_autoptr(GPtrArray) reactions = clawt_reactions_from_json(
-                    json_object_get_member(message, "reactions"));
-                g_autofree gchar *line = clawt_reaction_summary(reactions);
-
-                if (line != NULL)
-                    g_print("%-16s %s\n", "", line);
-            }
-        }
-
-        return EXIT_SUCCESS;
-    }
+    if (g_strcmp0(verb, "history") == 0)
+        return room_history(client, argc, argv);
 
     /*
      * Marks a conversation read -- the same `room.read` a client sends

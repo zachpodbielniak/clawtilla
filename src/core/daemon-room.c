@@ -1338,16 +1338,34 @@ clawt_daemon_handle_room(
     if (g_strcmp0(kind, "room.history") == 0) {
         const gchar *room_id = clawt_ipc_payload_string(payload, "room");
         const gchar *viewer = clawt_ipc_payload_string(payload, "as");
+        const gchar *before = clawt_ipc_payload_string(payload, "before");
         ClawtRoom *room = resolve_room(self, room_id, viewer);
         g_autoptr(GPtrArray) history = NULL;
+        gboolean more = FALSE;
         guint i;
 
         if (room == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such room or agent");
 
-        history = clawt_room_get_history(
-            room, (guint)clawt_ipc_payload_int(payload, "limit", 50));
+        /*
+         * One frame does not hold a long conversation, so it is read back
+         * a page at a time, `before` being a message id as it is a task's
+         * in task.list.  An id this room does not hold is refused: the
+         * end of the conversation in its place would be read as the page
+         * before it (VENTURE #1014).
+         */
+        history = clawt_room_get_history_before(
+            room, before, (guint)clawt_ipc_payload_int(payload, "limit", 50),
+            &more);
+
+        if (history == NULL) {
+            g_autofree gchar *why = g_strdup_printf(
+                "%s holds no message %s to read back from",
+                clawt_room_get_id(room), before);
+
+            return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND, why);
+        }
 
         json_builder_begin_object(builder);
 
@@ -1362,6 +1380,13 @@ clawt_daemon_handle_room(
          */
         json_builder_set_member_name(builder, "room");
         json_builder_add_string_value(builder, clawt_room_get_id(room));
+
+        /* The `before` of the page before this one; absent at the first. */
+        if (more && history->len > 0) {
+            json_builder_set_member_name(builder, "next");
+            json_builder_add_string_value(builder, clawt_message_get_id(
+                g_ptr_array_index(history, 0)));
+        }
 
         /*
          * Where the "New messages" rule goes: above the first message

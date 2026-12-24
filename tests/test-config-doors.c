@@ -18,7 +18,8 @@
  *   - a shared folder is not added to an agent whose computer is another
  *     record's;
  *   - a config version put back keeps the secrets the history left out;
- *   - a message nobody's mailbox has room for is refused and not recorded.
+ *   - a message nobody's mailbox has room for is refused and not recorded;
+ *   - work for an agent whose mailbox takes nothing fails, saying why.
  *
  * Hermetic: a scratch daemon, no agent process, no network.
  */
@@ -40,6 +41,22 @@ typedef struct {
 	ClawtDaemon  *daemon;
 	GMainContext *context;
 } Fixture;
+
+/* An agent whose mailbox.db is a directory before the daemon starts. */
+static const gchar *shut_out = NULL;
+
+/* @id's mailbox file is something SQLite cannot open. */
+static void
+block_mailbox(
+	Fixture     *fixture,
+	const gchar *id
+){
+	g_autofree gchar *path = g_build_filename(fixture->dir, "state",
+	                                          "agents", id, "mailbox.db",
+	                                          NULL);
+
+	g_assert_cmpint(g_mkdir_with_parents(path, 0700), ==, 0);
+}
 
 static void
 fixture_setup(
@@ -67,6 +84,9 @@ fixture_setup(
 	g_assert_true(g_file_set_contents(fixture->config_path, yaml, -1,
 	                                  &error));
 	g_assert_no_error(error);
+
+	if (shut_out != NULL)
+		block_mailbox(fixture, shut_out);
 
 	fixture->context = g_main_context_new();
 	g_main_context_push_thread_default(fixture->context);
@@ -562,6 +582,125 @@ test_a_full_mailbox_refuses_the_message(void)
 	fixture_teardown(&fixture);
 }
 
+/* The operator's task and a VENTURE ticket for @agent both fail, with @why. */
+static void
+assert_work_fails(
+	Fixture     *fixture,
+	const gchar *agent,
+	const gchar *why
+){
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"agent\":\"%s\",\"prompt\":\"count the chairs\"}", agent);
+	g_autoptr(JsonNode) reply = ask(fixture, "task.create", payload);
+	g_autofree gchar *text = json_to_string(reply, FALSE);
+	g_autofree gchar *ticket = NULL;
+	g_autoptr(GPtrArray) tasks = NULL;
+	guint i;
+
+	g_test_message("task.create for %s: %s", agent, text);
+	g_assert_true(clawt_ipc_frame_is_error(reply));
+	g_assert_nonnull(strstr(text, agent));
+	g_assert_nonnull(strstr(text, why));
+
+	ticket = clawt_daemon_venture_mirror_intake(fixture->daemon, agent, 70,
+		"New work", "d", "https://venture.test/ticket/70", NULL);
+	g_assert_nonnull(ticket);
+
+	tasks = clawt_task_manager_list(clawt_daemon_get_tasks(fixture->daemon),
+	                                agent, TRUE);
+	g_assert_cmpuint(tasks->len, ==, 2);
+	for (i = 0; i < tasks->len; i++)
+		g_assert_cmpint(clawt_task_get_state(g_ptr_array_index(tasks, i)),
+		                ==, CLAWT_TASK_FAILED);
+}
+
+/*
+ * Work for an agent whose mailbox takes nothing -- full, or a file that
+ * could not be opened, at the daemon's start or when the agent was made
+ * later -- fails with the agent and the reason.  It counted as delivered,
+ * to nobody, and stayed pending (VENTURE #1014).
+ */
+static void
+test_work_no_mailbox_takes_fails(void)
+{
+	Fixture fixture = { 0 };
+	GLogLevelFlags fatal = g_log_set_always_fatal(
+		G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+
+	shut_out = "carol";
+	fixture_setup(&fixture,
+		"orchestration:\n"
+		"  mailbox:\n    max_depth: 1\n    overflow: reject\n"
+		"agents:\n"
+		"  - id: chief\n    computer:\n      type: none\n"
+		"  - id: bob\n    computer:\n      type: none\n"
+		"  - id: carol\n    computer:\n      type: none\n");
+	shut_out = NULL;
+
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_cmpint(say(&fixture, "bob", "chief", "one", &error), ==, 1);
+		g_assert_no_error(error);
+		g_assert_cmpint(say(&fixture, "bob", "user", "two", &error), ==, -1);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_FULL);
+	}
+	assert_work_fails(&fixture, "bob", "mailbox is full");
+
+	/* no mailbox at all */
+	assert_work_fails(&fixture, "carol", "could not be opened");
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_cmpint(say(&fixture, "carol", "user", "two", &error),
+		                ==, -1);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE);
+	}
+
+	/* one whose file is opened behind it, and will not open */
+	block_mailbox(&fixture, "dave");
+	assert_done(&fixture, "agent.create", "{\"id\":\"dave\",\"start\":false}");
+	clawt_store_writer_flush();
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	assert_work_fails(&fixture, "dave", "could not be opened");
+
+	/* a room somebody else in it heard is still a success, and says who not */
+	assert_done(&fixture, "room.create",
+	            "{\"room\":\"ops\",\"members\":\"chief,carol\"}");
+	assert_done(&fixture, "room.set",
+	            "{\"room\":\"ops\",\"require_mention\":false}");
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(GPtrArray) history = NULL;
+		ClawtMessage *last;
+
+		g_assert_cmpint(say(&fixture, "ops", "user", "all hands", &error),
+		                ==, 1);
+		g_assert_no_error(error);
+		history = clawt_room_get_history(clawt_room_manager_get(
+			clawt_daemon_get_rooms(fixture.daemon), "ops"), 0);
+		last = g_ptr_array_index(history, history->len - 1);
+		g_assert_cmpstr(clawt_message_get_skipped(last), ==, "carol");
+		g_assert_nonnull(strstr(clawt_message_get_skip_reason(last),
+		                        "could not be opened"));
+	}
+
+	/* nobody mentioned in a room that asks for it: 0, and no error */
+	assert_done(&fixture, "room.set",
+	            "{\"room\":\"ops\",\"require_mention\":true}");
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_cmpint(say(&fixture, "ops", "chief", "thinking", &error),
+		                ==, 0);
+		g_assert_no_error(error);
+	}
+
+	fixture_teardown(&fixture);
+	g_log_set_always_fatal(fatal);
+}
+
 /* ── A forgotten room ────────────────────────────────────────────── */
 
 static void
@@ -610,6 +749,8 @@ main(
 ){
 	clawt_test_init(&argc, &argv);
 
+	g_test_add_func("/config-doors/work-no-mailbox-takes-fails",
+	                test_work_no_mailbox_takes_fails);
 	g_test_add_func("/config-doors/text-is-judged",
 	                test_text_is_judged_where_it_arrives);
 	g_test_add_func("/config-doors/agent-set-under-an-empty-section",

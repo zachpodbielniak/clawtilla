@@ -793,11 +793,6 @@ test_send_note(void)
 static void
 test_export_and_chips(void)
 {
-    g_autoptr(JsonNode) history = parse(
-        "{\"messages\":[{\"sender\":\"user\",\"body\":\"hi\",\"ts\":100},"
-        "{\"sender\":\"ann\",\"body\":\"hello\",\"ts\":160}]}");
-    g_autoptr(GPtrArray) messages = clawt_lrg_chat_export_messages(history,
-                                                                   "war");
     g_autofree gchar *task = clawt_lrg_task_chip_text("0123456789abcdef");
     g_autofree gchar *hop = clawt_lrg_hop_text(3);
 
@@ -810,9 +805,6 @@ test_export_and_chips(void)
     g_assert_cmpint(clawt_lrg_export_format(NULL), ==,
                     CLAWT_EXPORT_MARKDOWN);
 
-    g_assert_cmpuint(messages->len, ==, 2);
-    g_assert_cmpint(clawt_message_get_timestamp(
-                        g_ptr_array_index(messages, 1)), ==, 160);
 
     g_assert_cmpstr(task, ==, "task 01234567");
     g_assert_null(clawt_lrg_task_chip_text(NULL));

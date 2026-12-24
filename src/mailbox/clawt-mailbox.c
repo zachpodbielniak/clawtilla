@@ -174,6 +174,7 @@ struct _ClawtMailbox {
      * of the file can tell whether the copy moved on while it was taken.
      */
     gboolean      loading;
+    gboolean      unopened;    /* its file would not open: takes nothing */
     gint          writes_pushed;
 
     guint               max_depth;
@@ -2033,6 +2034,7 @@ open_landed(
 
 	if (!open->ok) {
 		self->loading = FALSE;
+		self->unopened = TRUE;
 		g_warning("agent %s: its mailbox could not be opened: %s",
 		          self->agent_id, open->error);
 		g_signal_emit(self, signals[SIGNAL_OPENED], 0, FALSE, open->error);
@@ -2163,6 +2165,17 @@ gboolean
 clawt_mailbox_check_room(ClawtMailbox *self, GError **error)
 {
     g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+
+    /*
+     * What it took would be in memory only, for an agent that is a shadow
+     * until the daemon starts again -- and that restart loses it.
+     */
+    if (self->unopened) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                    "%s's mailbox could not be opened, so the message was "
+                    "not queued; the daemon's log says why", self->agent_id);
+        return FALSE;
+    }
 
     if (self->max_depth == 0)
         return TRUE;

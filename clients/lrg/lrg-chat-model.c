@@ -1461,29 +1461,6 @@ clawt_lrg_export_format(const gchar *action)
     return CLAWT_EXPORT_MARKDOWN;
 }
 
-GPtrArray *
-clawt_lrg_chat_export_messages(JsonNode *history, const gchar *room_id)
-{
-    JsonArray *array = reply_array(history, "messages");
-    GPtrArray *messages = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)clawt_message_free);
-    guint i;
-
-    for (i = 0; array != NULL && i < json_array_get_length(array); i++) {
-        JsonObject *one = array_object(array, i);
-        ClawtMessage *message = clawt_message_new(
-            room_id != NULL ? room_id : "",
-            or_default(clawt_ipc_payload_string(one, "sender"), "?"),
-            or_default(clawt_ipc_payload_string(one, "body"), ""));
-
-        clawt_message_set_timestamp(message,
-                                    clawt_ipc_payload_int(one, "ts", 0));
-        g_ptr_array_add(messages, message);
-    }
-
-    return messages;
-}
-
 gchar *
 clawt_lrg_task_chip_text(const gchar *task)
 {

@@ -25,7 +25,7 @@ Item fields that matter: `from`, `to`, `room`, `task_id`, `reply_to`, `priority`
 | Sweep | once a minute: expire, reclaim abandoned leases, reap `acked` rows older than 24 h. |
 | Backpressure | depth = pending + leased vs `max_depth` (1000). `overflow`: `reject` (`mailbox-full`, do not retry), `drop-oldest` (lowest band first, logged), `block-sender` (`mailbox-busy`, retry later; never blocks a thread). Asked before anything is recorded: all recipients full = the send is refused, not in the history and not counted as a repeat (a turn's closing text, a held line and a task's settle notice are kept in the room, marked not delivered); some full = the others get it and the message is marked not delivered to the rest ("their mailbox is full"). |
 | Idempotency | supported by the store, unused by the router: duplicate sends are duplicate items. |
-| Corruption | a `mailbox.db` SQLite calls damaged (NOTADB/CORRUPT) is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). Any other open failure (disk full, busy, read-only) is refused with the reason and the file left alone (0.96.0). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened"). |
+| Corruption | a `mailbox.db` SQLite calls damaged (NOTADB/CORRUPT) is renamed `mailbox.db.corrupt-<unix-time>` and recreated (its messages are lost to the queue, not the agent). Any other open failure (disk full, busy, read-only) is refused with the reason and the file left alone (0.96.0). If it still cannot be opened the agent becomes a shadow ("its mailbox could not be opened"), and a message or task for it alone is refused with `agent-state` instead of counting as sent. |
 | Paused account | an agent out of session allowance is deliberately not drained (draining would consume the queue unanswered). |
 | Ended task | a pending/leased message to a finished task's assignee is dead-lettered (`the task has ended`) at the drain -- except `clawtilla`'s own notices, and (0.94.0) the operator's (`user`) messages that are not the task's brief, such as a decision answer: those are re-queued without the task, opening with "Task X has already ended". Every drop is logged with the item id. |
 
@@ -78,7 +78,7 @@ rooms:
 clawtilla room list                     # id, message count, members
 clawtilla room create ROOM [--members a,b]
 clawtilla room add ROOM AGENT
-clawtilla room history ROOM             # or dm:a:b
+clawtilla room history ROOM             # or dm:a:b; the last 50, --all for the whole of it
 clawtilla room read AGENT|ROOM ; clawtilla room read --all     # clear unread in every client
 ```
 
@@ -125,7 +125,7 @@ clawtilla attachment get ID [-o FILE|-]
 
 ## Notices (the bell) and mute
 
-The daemon turns error/notice-tier events into rows in `<state_dir>/notices.db`, worded once for every client. Bell = unread conversations + decisions waiting + Grok jobs needing attention + unread alerts, minus muted agents. Pruned by `notices.keep` (500) and `notices.keep_days` (30). "X is degraded" is a notice and a push once per agent per `notices.degraded_cooldown_seconds` (600) and never in the stop drain; a repeat still publishes `agent.state` (with `repeat: true`), so clients redraw the state. An agent leaving the fleet by any route (a reload of a hand-edited config included) dismisses its open notices and publishes `agent.removed` once. There is no rename verb: changing an id in the config is remove + add, and the old id's rooms, tasks and sessions keep the old id.
+The daemon turns error/notice-tier events into rows in `<state_dir>/notices.db`, worded once for every client. Bell = unread conversations + decisions waiting + Grok jobs needing attention + unread alerts, minus muted agents. Pruned by `notices.keep` (500) and `notices.keep_days` (30). "X is degraded" is a notice and a push once per agent per `notices.degraded_cooldown_seconds` (600) and never in the stop drain; a repeat still publishes `agent.state` (with `repeat: true`), so clients redraw the state. An agent leaving the fleet by any route (a reload of a hand-edited config included) dismisses its open notices and publishes `agent.removed` once. To change an id use `clawtilla agent rename` (it moves everything); changing it in the config is remove + add, and the old id's rooms, tasks and sessions keep the old id.
 
 ```bash
 clawtilla notices [--agent A] [--all]       # --all includes dismissed

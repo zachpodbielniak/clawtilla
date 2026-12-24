@@ -1227,6 +1227,8 @@ machine calling tools as another.  On an agent socket (see
 [[*Agent sockets][Agent sockets]]) ~agent~ may be left out: the connection supplies it,
 and the token must then be that agent's.
 
+A ~room~ beside them says which of the agent's running turns the call is part of; left out, or naming a room with none, the call is held to the strictest of them.  An ~mcp.request~ frame on the agent's link is the same call by the older route, and takes the same ~room~ (a string, beside the JSON-RPC members of its payload) since 0.102.0 (VENTURE #1014).  There it is believed only for a room the agent may type in ([[file:security.org][security.org]]); any other counts as none.  libreclaw sends no ~mcp.request~ itself.
+
 *** view.* (since 0.93.0)
 
 Remote view: the agent in one conversation sees, and with Drive acts on, the operator's own machine through tools the client serves ([[file:remote-view.org][remote-view.org]]).
@@ -1328,6 +1330,8 @@ read and post into the operator's private conversation with another.
 ~room.history~ accepts an agent id as well as a room id: an agent id
 means the direct room with that agent, the same way it does for
 ~msg.send~.  Pass ~as~ to say who is asking; it defaults to ~user~.
+
+It answers ~room~, ~read_upto~ and ~messages~, oldest first: the last ~limit~ of the room (50 unless said; 0 is all of it).  ~before~ (a message id, since 0.102.0, VENTURE #1014) gives the messages before that one instead, which is not among them; an id the room does not hold is refused with ~NOT_FOUND~.  ~next~ is the ~before~ of the page before this one, and is there only when there is one, as in ~task.list~: follow it until it is absent to read a conversation whole.  One reply is one frame, so a page too big for it (~PROTOCOL~) is asked for again with a smaller ~limit~.  =ClawtHistoryPages= (=src/chat/clawt-history-pages.h=) is that loop, and what every client's export uses; it also notices a daemon older than ~before~, which gives only the end, and has a sentence for saying so.
 
 **** Reactions: ~message.react~ / ~message.unreact~ (since 0.83.0)
 

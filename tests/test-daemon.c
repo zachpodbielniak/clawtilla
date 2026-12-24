@@ -20355,6 +20355,87 @@ test_a_link_tool_call_waits_for_its_save(void)
 }
 
 /*
+ * A link call says which turn it is of with `room` beside the JSON-RPC
+ * members, as tool.rpc does (VENTURE #1014).  With a read-only turn and
+ * an ordinary one running, only a call naming the ordinary one may act;
+ * another agent's room counts as naming none.
+ */
+static void
+test_a_link_tool_call_names_its_room(void)
+{
+    static const struct {
+        const gchar *member;
+        gboolean     refused;
+    } calls[] = {
+        { "", TRUE },
+        { "\"room\":\"dm:chief:user\",", FALSE },
+        { "\"room\":\"dm:other:user\",", TRUE },
+        { "\"room\":7,", TRUE },
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(GString) pending = g_string_new(NULL);
+    g_autofree gchar *read_only = NULL;
+    ClawtAgent *agent;
+    ClawtRoom *routine;
+    GSource *timer;
+    guint ticks = 0;
+    guint i;
+
+    fixture_setup(&fixture,
+                  "agents:\n  - id: chief\n  - id: other\n"
+                  "routines:\n"
+                  "  - id: watch\n    agent: chief\n"
+                  "    instructions: look\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    routine = clawt_room_manager_get_routine(
+        clawt_daemon_get_rooms(fixture.daemon), "sweep", "chief");
+    read_only = g_strdup(clawt_room_get_id(routine));
+    clawt_mcp_tools_set_room_read_only(
+        clawt_daemon_get_mcp_tools(fixture.daemon), read_only, TRUE);
+
+    connection = link_test_connect(&fixture, "chief");
+    agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "chief");
+    clawt_agent_note_typing(agent, read_only, TRUE);
+    clawt_agent_note_typing(agent, "dm:chief:user", TRUE);
+
+    timer = g_timeout_source_new(50);
+    g_source_set_callback(timer, tick_save_test, &ticks, NULL);
+    g_source_attach(timer, fixture.context);
+
+    for (i = 0; i < G_N_ELEMENTS(calls); i++) {
+        g_autoptr(JsonObject) answer = NULL;
+        g_autofree gchar *line = g_strdup_printf(
+            "{\"v\":1,\"kind\":\"mcp.request\",\"id\":\"r%u\",\"payload\":"
+            "{%s\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"clawtilla_routine_update\","
+            "\"arguments\":{\"id\":\"watch\",\"enabled\":false}}}}",
+            i, calls[i].member);
+        gboolean is_error = FALSE;
+        const gchar *text;
+
+        link_test_send(g_socket_connection_get_socket(connection), line);
+        answer = link_test_read_frame(
+            &fixture, g_socket_connection_get_socket(connection), pending,
+            "mcp.response", &ticks);
+        g_assert_nonnull(answer);
+        text = link_test_result_text(answer, &is_error);
+        g_test_message("%s: %s", calls[i].member, text);
+        g_assert_cmpint(is_error, ==, calls[i].refused);
+        if (calls[i].refused)
+            g_assert_nonnull(strstr(text, "read-only"));
+    }
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
+/*
  * A tool that waits (clawtilla_computer_exec) called over the agent's
  * link is run on a worker and answered when it ends -- it used to be
  * refused there, the link having no way to answer later -- and the loop
@@ -21619,6 +21700,8 @@ main(int argc, char *argv[])
                     test_the_history_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-link-tool-call-waits-for-its-save",
                     test_a_link_tool_call_waits_for_its_save);
+    g_test_add_func("/daemon/a-link-tool-call-names-its-room",
+                    test_a_link_tool_call_names_its_room);
     g_test_add_func("/daemon/a-waiting-tool-is-served-over-the-link",
                     test_a_waiting_tool_is_served_over_the_link);
     g_test_add_func("/daemon/a-reset-does-not-hold-the-loop",

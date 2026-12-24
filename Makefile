@@ -253,6 +253,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/chat/clawt-round.h \
 	$(SRCDIR)/chat/clawt-markdown.h \
 	$(SRCDIR)/chat/clawt-export.h \
+	$(SRCDIR)/chat/clawt-history-pages.h \
 	$(SRCDIR)/chat/clawt-loop-guard.h \
 	$(SRCDIR)/chat/clawt-repeat-watch.h \
 	$(SRCDIR)/chat/clawt-turn-watch.h \
@@ -612,6 +613,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/chat/clawt-round.c \
 	$(SRCDIR)/chat/clawt-markdown.c \
 	$(SRCDIR)/chat/clawt-export.c \
+	$(SRCDIR)/chat/clawt-history-pages.c \
 	$(SRCDIR)/chat/clawt-loop-guard.c \
 	$(SRCDIR)/chat/clawt-repeat-watch.c \
 	$(SRCDIR)/chat/clawt-turn-watch.c \

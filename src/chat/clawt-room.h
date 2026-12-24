@@ -411,6 +411,26 @@ gboolean clawt_room_append(ClawtRoom     *self,
 GPtrArray *clawt_room_get_history(ClawtRoom *self, guint limit);
 
 /**
+ * clawt_room_get_history_before:
+ * @self: a #ClawtRoom
+ * @before: (nullable): a message id; %NULL for the end of the transcript
+ * @limit: how many of the messages before it to return, or 0 for all
+ * @out_more: (out) (optional): whether there are earlier ones still
+ *
+ * One page of the transcript, going back from @before, which is not in
+ * it.
+ *
+ * Returns: (transfer full) (nullable) (element-type ClawtMessage): the
+ *   page, oldest first, or %NULL when the room does not hold @before
+ *
+ * Since: 0.102.0
+ */
+GPtrArray *clawt_room_get_history_before(ClawtRoom   *self,
+                                         const gchar *before,
+                                         guint        limit,
+                                         gboolean    *out_more);
+
+/**
  * clawt_room_count_unread:
  * @self: a #ClawtRoom
  * @last_id: (nullable): the id of the last message the operator read
