@@ -8741,7 +8741,14 @@ clawt_integration_config_get_string(ClawtIntegrationConfig *self,
 
     node = integration_node_for(self, agent_id, key);
 
-    if (node != NULL && yaml_node_get_node_type(node) == YAML_NODE_SCALAR)
+    /*
+     * A key with nothing after it is not a value.  A form that posted
+     * back an empty box had `url: ''` written beside a server's command,
+     * and its presence alone made it a remote server at no address.
+     */
+    if (node != NULL && yaml_node_get_node_type(node) == YAML_NODE_SCALAR &&
+        yaml_node_get_string(node) != NULL &&
+        *yaml_node_get_string(node) != '\0')
         return yaml_node_get_string(node);
 
     {
@@ -9147,7 +9154,15 @@ clawt_integration_config_set_string_list(ClawtIntegrationConfig *self,
     g_return_val_if_fail(self != NULL, FALSE);
     g_return_val_if_fail(key != NULL, FALSE);
 
-    if (values == NULL || values[0] == NULL)
+    schema_key = integration_schema_key(key);
+
+    /*
+     * An empty list is the absence of one, except where the schema has a
+     * default: there, no key means the default, so everything switched
+     * off is written as the empty list it is.
+     */
+    if (values == NULL ||
+        (values[0] == NULL && schema_default_for(schema_key) == NULL))
         return integration_unset(self, agent_id, key);
 
     sequence = yaml_sequence_new();
@@ -9159,7 +9174,6 @@ clawt_integration_config_set_string_list(ClawtIntegrationConfig *self,
     }
 
     node = yaml_node_new_sequence(sequence);
-    schema_key = integration_schema_key(key);
 
     return set_scalar(integration_write_root(self, agent_id), key,
                       node, agent_id == NULL ? schema_key : NULL);

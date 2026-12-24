@@ -17075,11 +17075,19 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
         case CLAWT_SCHEMA_MAPPING:
             break;
 
-        default:
+        default: {
+            const gchar *value = clawt_ipc_payload_string(payload, leaf);
+
+            /*
+             * Empty is not set, here and not only in the forms: every
+             * client has a box for `url` beside the one for `command`,
+             * and one left empty is posted like any other.
+             */
             clawt_integration_config_set_string(
                 instance, agent_id, leaf,
-                clawt_ipc_payload_string(payload, leaf));
+                value != NULL && *value != '\0' ? value : NULL);
             break;
+        }
         }
     }
 
