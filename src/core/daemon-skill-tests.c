@@ -485,8 +485,11 @@ clawt_daemon_skill_tests_sweep(ClawtDaemon *self)
 
 		workspace = g_build_filename(root, entry, NULL);
 		state = g_build_filename(agents_root, entry, NULL);
-		clawt_store_writer_remove_tree(workspace, root, NULL);
-		clawt_store_writer_remove_tree(state, agents_root, NULL);
+
+		/* As one that ended is removed, which keeps what it spent. */
+		clawt_daemon_purge_two_dirs(self, entry, workspace, root,
+		                            "a skill test's workspace", state,
+		                            agents_root, "a skill test's state");
 	}
 }
 

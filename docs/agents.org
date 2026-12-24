@@ -2582,7 +2582,8 @@ id with nothing on disk is refused, and so is a directory that could not be
 moved, saying why. Nothing is
 deleted: this is somebody's agent -- its transcripts, its memories --
 and "I never created this" is a thing people say about directories they
-later want back. Remove the ~.discarded~ ones yourself when you are
+later want back. What it spent stays in the fleet's totals for as long as
+the directory is there. Remove the ~.discarded~ ones yourself when you are
 sure.
 
 * Decisions that nobody answers

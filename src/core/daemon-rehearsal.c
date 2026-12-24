@@ -47,6 +47,7 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 #include "clawt-store-writer.h"
+#include "usage/clawt-usage-private.h"
 
 #define REHEARSAL_DIR       "rehearsals"
 #define REHEARSAL_SENDER    "rehearsal"
@@ -4137,7 +4138,14 @@ sweep(ClawtDaemon *self)
 			    g_str_has_prefix(copy_id, entry)) {
 				g_autofree gchar *state = g_build_filename(agents_root, copy_id,
 				                                           NULL);
+				g_autoptr(GError) unkept = NULL;
 
+				/* It was paid for, as one that ended is (#1023). */
+				if (!clawt_usage_spent_keep(self->state_dir, copy_id, state,
+				                            &unkept))
+					g_warning("rehearsal: what %s spent is not in the "
+					          "totals any more: %s", copy_id,
+					          unkept->message);
 				clawt_remove_tree(state, agents_root, NULL);
 				if (logins_root != NULL) {
 					g_autofree gchar *login = g_build_filename(logins_root,

@@ -19,8 +19,8 @@
  * paid for, which is what tells a second go at one removal (the daemon was
  * killed in the middle) from another agent given the same id later.
  *
- * An agent taken out of the fleet with its files left where they were is
- * counted from those.
+ * An agent taken out of the fleet with its files left where they were, or
+ * put aside by `agent forget`, is counted from those.
  */
 
 #include "clawtilla.h"
@@ -234,6 +234,22 @@ parse_name(const gchar *name, gchar **agent_id, gint64 *last)
 	return TRUE;
 }
 
+/*
+ * Whose files @name holds, below `agents/`, or %NULL: an agent's id, or
+ * what `agent forget` moved it to, `<id>.discarded` or `<id>.2.discarded`.
+ * No id has a dot in it.
+ */
+static gchar *
+owner_of(const gchar *name)
+{
+	g_autofree gchar *id = g_strdup(name);
+
+	if (g_str_has_suffix(id, ".discarded"))
+		*strchr(id, '.') = '\0';
+
+	return clawt_is_valid_id(id) ? (gchar *)g_steal_pointer(&id) : NULL;
+}
+
 /* What was kept, every one of them. */
 static GPtrArray *
 list_kept(const gchar *daemon_dir)
@@ -261,16 +277,21 @@ list_kept(const gchar *daemon_dir)
 	return kept;
 }
 
-/* Whether all @agent_id had paid for by @last is in @kept already. */
+/*
+ * Whether all @agent_id had paid for by @last is in @kept already.  With
+ * @aside the files are ones put aside, and a later agent of that name may
+ * have been kept since: only a copy up to the same moment is of these.
+ */
 static gboolean
-is_kept(GPtrArray *kept, const gchar *agent_id, gint64 last)
+is_kept(GPtrArray *kept, const gchar *agent_id, gint64 last, gboolean aside)
 {
 	guint i;
 
 	for (i = 0; i < kept->len; i++) {
 		ClawtUsageSpent *spent = g_ptr_array_index(kept, i);
 
-		if (spent->last >= last && strcmp(spent->agent_id, agent_id) == 0)
+		if ((aside ? spent->last == last : spent->last >= last) &&
+		    strcmp(spent->agent_id, agent_id) == 0)
 			return TRUE;
 	}
 
@@ -305,7 +326,7 @@ clawt_usage_spent_keep(
 		return TRUE;
 
 	kept = list_kept(daemon_dir);
-	if (is_kept(kept, agent_id, last))
+	if (is_kept(kept, agent_id, last, FALSE))
 		return TRUE;
 
 	name = g_strdup_printf("%s.%" G_GINT64_FORMAT, agent_id, last);
@@ -391,16 +412,17 @@ clawt_usage_spent_list(
 		g_ptr_array_add(found, copy);
 	}
 
-	/* Out of the fleet, with its files left. */
+	/* Out of the fleet, with its files left, or put aside. */
 	agents = g_build_filename(daemon_dir, "agents", NULL);
 	dir = g_dir_open(agents, 0, NULL);
 	while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
 		g_autofree gchar *path = g_build_filename(agents, name, NULL);
+		g_autofree gchar *id = owner_of(name);
 		g_autoptr(GError) error = NULL;
 		ClawtUsageSpent *spent;
 		gint64 last = 0;
 
-		if (!clawt_is_valid_id(name) ||
+		if (id == NULL ||
 		    g_ptr_array_find_with_equal_func(present, path, g_str_equal,
 		                                     NULL))
 			continue;
@@ -413,11 +435,12 @@ clawt_usage_spent_list(
 		}
 
 		/* A removal that kept the figures and could not remove the files. */
-		if (last == 0 || last < since || is_kept(kept, name, last))
+		if (last == 0 || last < since ||
+		    is_kept(kept, id, last, strcmp(id, name) != 0))
 			continue;
 
 		spent = g_new0(ClawtUsageSpent, 1);
-		spent->agent_id = g_strdup(name);
+		spent->agent_id = g_steal_pointer(&id);
 		spent->dir = g_steal_pointer(&path);
 		spent->last = last;
 		g_ptr_array_add(found, spent);

@@ -142,6 +142,10 @@ test_removed_agents_still_count(void)
 {
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-daily-gone-XXXXXX", NULL);
 	g_autofree gchar *alice = g_build_filename(dir, "agents", "alice", NULL);
+	g_autofree gchar *aside = g_strconcat(alice, ".2.discarded", NULL);
+	g_autofree gchar *kept_dir = g_build_filename(dir, "spent", NULL);
+	guint alices = 0;
+	guint i;
 	g_autofree gchar *archive = g_build_filename(alice, "sessions.reset-1",
 	                                             NULL);
 	g_autofree gchar *sessions = g_build_filename(alice, "sessions", NULL);
@@ -168,6 +172,27 @@ test_removed_agents_still_count(void)
 	                                                      &error));
 	add_cost(config, "bob", 1, now);
 	TURN_AWAY(router, "bob", now);
+
+	/* put aside by `agent forget`: still what it spent, under its id */
+	g_assert_cmpint(g_rename(alice, aside), ==, 0);
+	TURN_AWAY(router, "bob", now);
+	spent = clawt_usage_spent_list(dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 2);
+	for (i = 0; i < spent->len; i++)
+		alices += g_strcmp0(((ClawtUsageSpent *)g_ptr_array_index(spent,
+			i))->agent_id, "alice") == 0;
+	g_assert_cmpuint(alices, ==, 1);
+	g_clear_pointer(&spent, g_ptr_array_unref);
+
+	/* and not taken for a later alice's, kept when she was removed */
+	add_cost(config, "alice", 5, now + 60);
+	g_assert_true(clawt_usage_spent_keep(dir, "alice", alice, &error));
+	g_assert_true(clawt_remove_tree(alice, dir, &error));
+	spent = clawt_usage_spent_list(dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 3);
+	g_clear_pointer(&spent, g_ptr_array_unref);
+	g_assert_true(clawt_remove_tree(kept_dir, dir, &error));
+	g_assert_cmpint(g_rename(aside, alice), ==, 0);
 
 	/* its files kept, and not yet removed: once, not twice */
 	g_assert_true(clawt_usage_spent_keep(dir, "alice", alice, &error));

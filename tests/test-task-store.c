@@ -4477,6 +4477,30 @@ test_review_end_to_end(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * One paid turn, @cost_micros at @time, in the usage database of the
+ * agent whose state directory is @state: written as libreclaw writes it,
+ * so what reads it back is the real reader.
+ */
+static void
+add_cost(
+	const gchar *state,
+	gint64       cost_micros,
+	gint64       time
+){
+	g_autofree gchar *path = clawt_usage_database_path(state);
+	g_autofree gchar *sessions = g_path_get_dirname(path);
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+	g_assert_true(lc_database_open(db, path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "s", "clawtilla", "r",
+		"test", "test", 1, 1, cost_micros, time, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+}
+
 /* ── Checkouts (C1) ──────────────────────────────────────────────── */
 
 /* A one-commit repository under @dir, made without the user's config. */
@@ -6519,11 +6543,21 @@ test_skill_history_and_tests(void)
 		g_assert_cmpint(g_mkdir_with_parents(other, 0700), ==, 0);
 		g_autofree gchar *live = g_build_filename(fixture.dir, "state",
 		                                          "scratch", scratch, NULL);
+		g_autofree gchar *dead_state = g_build_filename(
+			fixture.dir, "state", "agents", "skilltest-deadbeef", NULL);
+		g_autoptr(GPtrArray) none = g_ptr_array_new();
+		g_autoptr(GPtrArray) spent = NULL;
 
+		add_cost(dead_state, 30, g_get_real_time() /
+		                                    G_USEC_PER_SEC);
 		clawt_daemon_skill_tests_sweep(fixture.daemon);
 		/* the tree is removed on the store writer (VENTURE #416) */
 		clawt_store_writer_flush();
 		g_assert_false(g_file_test(dead, G_FILE_TEST_EXISTS));
+		g_assert_false(g_file_test(dead_state, G_FILE_TEST_EXISTS));
+		/* and what it spent is still counted (VENTURE #1023) */
+		spent = clawt_usage_spent_list(fixture.daemon->state_dir, none, 0);
+		g_assert_cmpuint(spent->len, ==, 1);
 		g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
 		g_assert_true(g_file_test(live, G_FILE_TEST_IS_DIR));
 	}
