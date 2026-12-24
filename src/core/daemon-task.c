@@ -5624,7 +5624,11 @@ clawt_daemon_tasks_send_rate_held(
 	for (i = live->len; i > 0; i--) {
 		ClawtTask *task = g_ptr_array_index(live, i - 1);
 
-		if (clawt_task_get_state(task) == CLAWT_TASK_PENDING &&
+		/*
+		 * Not only a pending one: whatever else reached its assignee may
+		 * have started it, and the work itself is still to be given.
+		 */
+		if (clawt_task_state_is_active(clawt_task_get_state(task)) &&
 		    clawt_task_store_has_delivery(self->task_store,
 		                                  clawt_task_get_id(task)))
 			g_ptr_array_add(held, g_strdup(clawt_task_get_id(task)));
@@ -5637,7 +5641,8 @@ clawt_daemon_tasks_send_rate_held(
 		g_autoptr(GError) error = NULL;
 		gint64 wait;
 
-		if (task == NULL || clawt_task_get_state(task) != CLAWT_TASK_PENDING)
+		if (task == NULL ||
+		    !clawt_task_state_is_active(clawt_task_get_state(task)))
 			continue;
 
 		wait = held_rate_wait(self, task_id);

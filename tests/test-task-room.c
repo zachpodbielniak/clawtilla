@@ -1140,6 +1140,17 @@ test_a_burst_of_releases_waits_its_turn(void)
 	}
 	assert_nothing_handed(&fixture, "helper", "Mind the tabs.");
 
+	/* Nor is it lost when something else started one of them. */
+	for (i = 0; i < waiting->len; i++) {
+		const gchar *id = clawt_task_get_id(g_ptr_array_index(waiting, i));
+
+		if (clawt_task_store_has_delivery(fixture.daemon->task_store, id)) {
+			clawt_task_manager_start(fixture.daemon->tasks, id);
+			break;
+		}
+	}
+	g_assert_cmpuint(count_held(&fixture, waiting, CLAWT_TASK_RUNNING), ==, 1);
+
 	/* A minute later. */
 	clawt_loop_guard_reset(fixture.daemon->guard);
 	g_assert_cmpint(clawt_daemon_tasks_send_rate_held(fixture.daemon), ==, 0);
