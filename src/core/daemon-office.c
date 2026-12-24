@@ -563,11 +563,13 @@ clawt_daemon_office_teardown(ClawtDaemon *self)
  * #828).
  */
 static gboolean
-read_served_file(const gchar *path, gchar **data, gsize *length, GError **error)
+read_served_file(const gchar *path, gint64 offset, gsize most, gchar **data, gsize *length,
+                 gint64 *size, gchar **version, GError **error)
 {
     struct stat st;
     gssize got;
     gsize done = 0;
+    gsize wanted;
     gchar *bytes;
     gint fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 
@@ -584,16 +586,78 @@ read_served_file(const gchar *path, gchar **data, gsize *length, GError **error)
                     CLAWT_OFFICE_PACK_MAX_ASSET / (1024 * 1024));
         return FALSE;
     }
+    if (offset < 0 || offset > (gint64)st.st_size) {
+        close(fd);
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                            "that offset is outside the file");
+        return FALSE;
+    }
 
-    bytes = g_malloc((gsize)st.st_size + 1);
-    while (done < (gsize)st.st_size &&
-           (got = read(fd, bytes + done, (gsize)st.st_size - done)) > 0)
+    wanted = MIN((gsize)(st.st_size - offset), most);
+    bytes = g_malloc(wanted + 1);
+    while (done < wanted &&
+           (got = pread(fd, bytes + done, wanted - done, (off_t)offset + (off_t)done)) > 0)
         done += (gsize)got;
     close(fd);
     bytes[done] = '\0';
     *data = bytes;
     *length = done;
+    *size = (gint64)st.st_size;
+    /* which writing of the file this is: a pack is rewritten by rename */
+    *version = g_strdup_printf("%" G_GUINT64_FORMAT "-%" G_GINT64_FORMAT ".%09ld",
+                               (guint64)st.st_ino, (gint64)st.st_mtim.tv_sec,
+                               (long)st.st_mtim.tv_nsec);
     return TRUE;
+}
+
+/* The most of a file a whole reply can hold: a frame, less the base64. */
+#define SERVED_WHOLE_MAX (CLAWT_IPC_MAX_FRAME_BYTES / 4 * 3 - 64 * 1024)
+
+/*
+ * office.file's and office.character_file's answer, once @real is known to
+ * be inside its pack or character.  With `offset` in @payload, the piece
+ * from there; without it the whole file, as it always was -- which a frame
+ * cannot hold past about 6 MiB, so a longer one is refused with how to ask
+ * for it.  It was accepted, paid for and never drawn (VENTURE #1001).
+ */
+static JsonNode *
+serve_file(JsonNode *request, JsonObject *payload, const gchar *relative, const gchar *real)
+{
+    gboolean pieces = payload != NULL && json_object_has_member(payload, "offset");
+    gint64 offset = pieces ? clawt_ipc_payload_int(payload, "offset", -1) : 0;
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *data = NULL;
+    g_autofree gchar *encoded = NULL;
+    g_autofree gchar *version = NULL;
+    gsize length = 0;
+    gint64 size = 0;
+
+    if (!read_served_file(real, offset,
+                          pieces ? CLAWT_OFFICE_FILE_PIECE_BYTES : SERVED_WHOLE_MAX,
+                          &data, &length, &size, &version, &error))
+        return clawt_ipc_error_new(request, error->code, error->message);
+    if (!pieces && size > (gint64)SERVED_WHOLE_MAX)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+                                   "that file is too large for one reply; ask for it in "
+                                   "pieces with an offset");
+
+    encoded = g_base64_encode((const guchar *)data, length);
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "path");
+    json_builder_add_string_value(builder, relative);
+    json_builder_set_member_name(builder, "size");
+    json_builder_add_int_value(builder, size);
+    if (pieces) {
+        json_builder_set_member_name(builder, "offset");
+        json_builder_add_int_value(builder, offset);
+        json_builder_set_member_name(builder, "version");
+        json_builder_add_string_value(builder, version);
+    }
+    json_builder_set_member_name(builder, "base64");
+    json_builder_add_string_value(builder, encoded);
+    json_builder_end_object(builder);
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
 }
 
 /* A reload may have turned the office on or off. */
@@ -855,10 +919,7 @@ clawt_daemon_handle_office(ClawtDaemon *self,
         const gchar *relative = clawt_ipc_payload_string(payload, "path");
         g_autofree gchar *full = NULL;
         g_autofree gchar *canonical = NULL;
-        g_autofree gchar *data = NULL;
-        g_autofree gchar *encoded = NULL;
         g_autofree gchar *root = NULL;
-        gsize length = 0;
 
         if (world == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -885,18 +946,7 @@ clawt_daemon_handle_office(ClawtDaemon *self,
         if (root == NULL || !g_str_has_prefix(canonical, root))
             return clawt_ipc_error_new(request, CLAWT_ERROR_PERMISSION_DENIED,
                                        "that path is outside the pack");
-        if (!read_served_file(canonical, &data, &length, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-        encoded = g_base64_encode((const guchar *)data, length);
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "path");
-        json_builder_add_string_value(builder, relative);
-        json_builder_set_member_name(builder, "size");
-        json_builder_add_int_value(builder, (gint64)length);
-        json_builder_set_member_name(builder, "base64");
-        json_builder_add_string_value(builder, encoded);
-        json_builder_end_object(builder);
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return serve_file(request, payload, relative, canonical);
     }
 
     /*
@@ -1076,9 +1126,6 @@ clawt_daemon_handle_office(ClawtDaemon *self,
         g_autofree gchar *real = NULL;
         g_autofree gchar *real_dir = NULL;
         g_autofree gchar *prefix = NULL;
-        g_autofree gchar *data = NULL;
-        g_autofree gchar *encoded = NULL;
-        gsize length = 0;
 
         if (agent == NULL || !clawt_office_pack_path_is_safe(agent) ||
             strchr(agent, '/') != NULL || relative == NULL ||
@@ -1104,18 +1151,7 @@ clawt_daemon_handle_office(ClawtDaemon *self,
         if (!g_str_has_prefix(real, prefix))
             return clawt_ipc_error_new(request, CLAWT_ERROR_PERMISSION_DENIED,
                                        "that path is outside the character");
-        if (!read_served_file(real, &data, &length, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
-        encoded = g_base64_encode((const guchar *)data, length);
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "path");
-        json_builder_add_string_value(builder, relative);
-        json_builder_set_member_name(builder, "size");
-        json_builder_add_int_value(builder, (gint64)length);
-        json_builder_set_member_name(builder, "base64");
-        json_builder_add_string_value(builder, encoded);
-        json_builder_end_object(builder);
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        return serve_file(request, payload, relative, real);
     }
 
     /*

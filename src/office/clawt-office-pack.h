@@ -474,6 +474,39 @@ gboolean clawt_office_png_size(const gchar *path, guint *width, guint *height);
  */
 gchar *clawt_office_file_sha256(const gchar *path, GError **error);
 
+/**
+ * CLAWT_OFFICE_FILE_PIECE_BYTES:
+ *
+ * The most of a file one `office.file` or `office.character_file` reply
+ * carries when it is asked for in pieces: a frame holds 8 MiB and base64
+ * makes three bytes four, so a whole model does not fit in one.
+ */
+#define CLAWT_OFFICE_FILE_PIECE_BYTES (4 * 1024 * 1024)
+
+/**
+ * clawt_office_file_join: (skip)
+ * @into: what has arrived so far, which is also the next `offset` to ask for
+ * @version: (inout): which writing of the file the pieces are of; %NULL at
+ *   the first
+ * @reply: the payload of an `office.file` or `office.character_file` reply
+ * @done: (out): whether that was the last piece
+ * @error: return location for a #GError
+ *
+ * Adds one reply to @into.  Refused when it is not the piece asked for,
+ * when the file was changed between two of them, and past
+ * %CLAWT_OFFICE_PACK_MAX_ASSET.  A reply from a daemon that does not know
+ * pieces is the whole file, and is taken as it.
+ *
+ * Returns: %TRUE when the reply was added
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_office_file_join(GByteArray  *into,
+                                gchar      **version,
+                                JsonObject  *reply,
+                                gboolean    *done,
+                                GError     **error);
+
 G_END_DECLS
 
 #endif /* CLAWT_OFFICE_PACK_H */

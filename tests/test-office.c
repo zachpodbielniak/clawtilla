@@ -573,6 +573,19 @@ test_daemon_office(void)
     clawt_test_remove_tree(dir);
 }
 
+/* office.file's reply for @path of the pack "good", from @offset unless < 0. */
+static JsonNode *
+file_piece(ClawtDaemon *daemon, const gchar *path, gint64 offset)
+{
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new("office.file", "p");
+    JsonNode *payload = clawt_ipc_payload_new("world", "good", "path", path, NULL);
+
+    if (offset >= 0)
+        json_object_set_int_member(json_node_get_object(payload), "offset", offset);
+    clawt_ipc_frame_set_payload(frame, payload);
+    return clawt_daemon_handle_request(daemon, frame);
+}
+
 /*
  * office.file serves a pack's own files and nothing a link in the pack
  * points at: packs are written by agents, and a lexical containment check
@@ -638,6 +651,72 @@ test_daemon_file_stays_in_the_pack(void)
         g_assert_false(clawt_ipc_frame_is_error(reply));
         g_assert_nonnull(json_object_get_string_member(clawt_ipc_frame_get_payload(reply),
                                                        "base64"));
+    }
+    /*
+     * Longer than a frame can hold: refused whole, saying what to do, and
+     * answered in pieces (VENTURE #1001) -- which refuse a file replaced
+     * between two of them.
+     */
+    {
+        g_autofree gchar *model = g_build_filename(pack, "model.glb", NULL);
+        gsize length = 9 * 1024 * 1024 + 7;
+        g_autofree gchar *wrote = g_malloc(length);
+        g_autoptr(GByteArray) got = g_byte_array_new();
+        g_autofree gchar *version = NULL;
+        g_autoptr(JsonNode) whole = NULL;
+        g_autoptr(GError) changed = NULL;
+        gboolean done = FALSE;
+        guint asked = 0;
+        gsize b;
+
+        for (b = 0; b < length; b++)
+            wrote[b] = (gchar)((b * 31 + b / 251) & 0xff);
+        g_assert_true(g_file_set_contents(model, wrote, (gssize)length, NULL));
+
+        whole = file_piece(daemon, "model.glb", -1);
+        g_assert_true(clawt_ipc_frame_is_error(whole));
+        g_assert_nonnull(strstr(json_object_get_string_member(json_node_get_object(whole),
+                                                              "error"), "offset"));
+        while (!done) {
+            g_autoptr(JsonNode) piece = file_piece(daemon, "model.glb", (gint64)got->len);
+            g_autofree gchar *line = NULL;
+
+            g_assert_false(clawt_ipc_frame_is_error(piece));
+            line = json_to_string(piece, FALSE);
+            g_assert_cmpuint(strlen(line), <, CLAWT_IPC_MAX_FRAME_BYTES);
+            g_assert_true(clawt_office_file_join(got, &version,
+                                                 clawt_ipc_frame_get_payload(piece),
+                                                 &done, &error));
+            g_assert_no_error(error);
+            asked++;
+        }
+        g_assert_cmpuint(asked, ==, 3);
+        g_assert_cmpmem(got->data, got->len, wrote, length);
+
+        /* replaced after the first piece: the second is not of the same file */
+        g_byte_array_set_size(got, 0);
+        g_clear_pointer(&version, g_free);
+        {
+            g_autoptr(JsonNode) first = file_piece(daemon, "model.glb", 0);
+            g_autoptr(JsonNode) second = NULL;
+
+            g_assert_true(clawt_office_file_join(got, &version,
+                                                 clawt_ipc_frame_get_payload(first),
+                                                 &done, NULL));
+            g_assert_false(done);
+            g_assert_true(g_file_set_contents(model, wrote, (gssize)length, NULL));
+            second = file_piece(daemon, "model.glb", (gint64)got->len);
+            g_assert_false(clawt_office_file_join(got, &version,
+                                                  clawt_ipc_frame_get_payload(second),
+                                                  &done, &changed));
+            g_assert_nonnull(changed);
+        }
+        {
+            g_autoptr(JsonNode) past = file_piece(daemon, "model.glb",
+                                                  (gint64)length + 1);
+
+            g_assert_true(clawt_ipc_frame_is_error(past));
+        }
     }
     /*
      * Past the import's own limit, refused by its size before it is read
@@ -1146,6 +1225,50 @@ test_peers_follow_a_reload(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * Removed while its leaving is still drawn and made again under the same
+ * id, an agent is somebody new: it was heading out for ever (VENTURE
+ * #1002).
+ */
+static void
+test_daemon_agent_made_again(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-office-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+    g_autofree gchar *yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "office:\n  enabled: true\n"
+        "agents:\n  - id: kudu\n    runtime:\n      autostart: false\n",
+        dir, dir, dir, dir);
+    GMainContext *context = g_main_context_new();
+    ClawtDaemon *daemon;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+
+    g_assert_true(g_file_set_contents(path, yaml, -1, &error));
+    daemon = clawt_daemon_new(path, context);
+    clawt_daemon_start(daemon, &error);
+    g_assert_no_error(error);
+
+    /* as agent.removed leaves it; kudu is in the fleet again since */
+    clawt_office_presence_note_leaving(daemon->office, "kudu", now);
+    g_assert_cmpint(clawt_office_presence_resolve(daemon->office, "kudu", now, NULL, NULL,
+                                                  NULL), ==, CLAWT_OFFICE_LEAVING);
+    clawt_event_bus_emit(daemon->bus, "agent.created", "kudu");
+    g_assert_cmpint(clawt_office_presence_resolve(daemon->office, "kudu", now, NULL, NULL,
+                                                  NULL), !=, CLAWT_OFFICE_LEAVING);
+
+    clawt_daemon_stop(daemon);
+    clawt_test_daemon_stopped();
+    g_object_unref(daemon);
+    while (g_main_context_iteration(context, FALSE))
+        ;
+    g_main_context_unref(context);
+    clawt_test_remove_tree(dir);
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
@@ -1174,6 +1297,7 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/office/shipped-worlds-seat-two-hundred",
                     test_shipped_worlds_seat_two_hundred);
     g_test_add_func("/office/daemon-file-stays-in-the-pack", test_daemon_file_stays_in_the_pack);
+    g_test_add_func("/office/agent-made-again", test_daemon_agent_made_again);
 
     return g_test_run();
 }

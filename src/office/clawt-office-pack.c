@@ -1498,3 +1498,57 @@ clawt_office_character_opaque_bounds(const guint8 *rgba,
     *out_height = bottom - top + 1;
     return TRUE;
 }
+
+/* ── A file in pieces ───────────────────────────────────────────── */
+
+gboolean
+clawt_office_file_join(GByteArray *into, gchar **version, JsonObject *reply,
+                       gboolean *done, GError **error)
+{
+    const gchar *encoded;
+    const gchar *seen;
+    g_autofree guchar *piece = NULL;
+    gsize length = 0;
+    gint64 size;
+
+    g_return_val_if_fail(into != NULL && version != NULL, FALSE);
+    g_return_val_if_fail(reply != NULL && done != NULL, FALSE);
+
+    *done = FALSE;
+    encoded = json_object_get_string_member_with_default(reply, "base64", NULL);
+    if (encoded == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "the daemon's reply holds no file");
+        return FALSE;
+    }
+    piece = g_base64_decode(encoded, &length);
+
+    /* no offset in the reply: an older daemon, which sends the whole file */
+    if (!json_object_has_member(reply, "offset")) {
+        g_byte_array_set_size(into, 0);
+        g_byte_array_append(into, piece, (guint)length);
+        *done = TRUE;
+        return TRUE;
+    }
+
+    seen = json_object_get_string_member_with_default(reply, "version", "");
+    if (json_object_get_int_member_with_default(reply, "offset", -1) != (gint64)into->len ||
+        (*version != NULL && g_strcmp0(*version, seen) != 0)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "the file changed while it was being read");
+        return FALSE;
+    }
+    size = json_object_get_int_member_with_default(reply, "size", -1);
+    if (size < 0 || size > CLAWT_OFFICE_PACK_MAX_ASSET ||
+        (gint64)into->len + (gint64)length > size ||
+        (length == 0 && (gint64)into->len < size)) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "the daemon's reply does not fit the size it gave");
+        return FALSE;
+    }
+    if (*version == NULL)
+        *version = g_strdup(seen);
+    g_byte_array_append(into, piece, (guint)length);
+    *done = (gint64)into->len == size;
+    return TRUE;
+}

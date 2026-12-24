@@ -1872,7 +1872,8 @@ from a scan that found nothing (an empty ~issues~).  See
 ~office.custodians_install~ and ~office.character~ (since 0.58.0),
 ~office.characters~ (the whole characters: ~agent~, ~sheet~,
 ~sheet_sha256~, ~frame~, ~animations~, and ~mesh~, ~mesh_sha256~ and ~background~ when set), ~office.character_file~
-(~agent~, ~path~ → ~path~, ~size~, ~base64~, resolved inside
+(~agent~, ~path~, ~offset~ optional → ~path~, ~size~, ~base64~, and with
+~offset~ also ~offset~ and ~version~, resolved inside
 =<state_dir>/office/characters/<agent>/=) and ~office.api_key~ (since 0.60.0),
 ~office.world.restyle~ (since 0.77.0: ~base~, ~name~, ~style~, ~two_d~, ~three_d~ → ~decision~, the priced card a restyle waits on),
 ~office.peers~ and ~office.peer_pair~ (since 0.64.0: other fleets' people, visiting --
