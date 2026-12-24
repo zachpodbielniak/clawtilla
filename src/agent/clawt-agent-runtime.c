@@ -95,6 +95,27 @@ G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE(ClawtAgentRuntime, clawt_agent_runtime,
      clawt_agent_runtime_get_instance_private(CLAWT_AGENT_RUNTIME(self)))
 
 /*
+ * Whatever restart is waiting out its backoff will not happen.
+ *
+ * The timer borrows the runtime, so it must never be lost track of: a
+ * start by hand left it armed, the next exit wrote a second one over it,
+ * and the first then fired into a runtime that had been freed
+ * (VENTURE #1022).  Every path that starts, stops or schedules comes
+ * through here first.
+ */
+static void
+restart_cancel(ClawtAgentRuntime *self)
+{
+    ClawtAgentRuntimePrivate *priv = PRIV(self);
+
+    if (priv->restart_source == NULL)
+        return;
+
+    g_source_destroy(priv->restart_source);
+    g_clear_pointer(&priv->restart_source, g_source_unref);
+}
+
+/*
  * What a start that succeeded means, whichever way it was made: counted,
  * stamped and announced.
  */
@@ -159,6 +180,7 @@ clawt_agent_runtime_start(ClawtAgentRuntime *self, GError **error)
         return FALSE;
     }
 
+    restart_cancel(self);
     priv->stopping = FALSE;
 
     if (!klass->start(self, &local)) {
@@ -248,6 +270,7 @@ clawt_agent_runtime_start_async(ClawtAgentRuntime   *self,
         return;
     }
 
+    restart_cancel(self);
     priv->stopping = FALSE;
     priv->starting = TRUE;
 
@@ -293,15 +316,65 @@ clawt_agent_runtime_stop(ClawtAgentRuntime *self)
      * crash and answered with a restart.
      */
     priv->stopping = TRUE;
-
-    if (priv->restart_source != NULL) {
-        g_source_destroy(priv->restart_source);
-        g_clear_pointer(&priv->restart_source, g_source_unref);
-    }
+    restart_cancel(self);
 
     klass = CLAWT_AGENT_RUNTIME_GET_CLASS(self);
     if (klass->stop != NULL)
         klass->stop(self);
+}
+
+void
+clawt_agent_runtime_stop_begin(ClawtAgentRuntime *self)
+{
+    ClawtAgentRuntimeClass *klass;
+
+    g_return_if_fail(CLAWT_IS_AGENT_RUNTIME(self));
+
+    /* As in clawt_agent_runtime_stop(): the exit is asked for. */
+    PRIV(self)->stopping = TRUE;
+    restart_cancel(self);
+
+    klass = CLAWT_AGENT_RUNTIME_GET_CLASS(self);
+    if (klass->stop_begin != NULL)
+        klass->stop_begin(self);
+}
+
+void
+clawt_agent_runtime_stop_async(ClawtAgentRuntime   *self,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    ClawtAgentRuntimeClass *klass;
+    GTask *task;
+
+    g_return_if_fail(CLAWT_IS_AGENT_RUNTIME(self));
+
+    PRIV(self)->stopping = TRUE;
+    restart_cancel(self);
+
+    klass = CLAWT_AGENT_RUNTIME_GET_CLASS(self);
+    task = g_task_new(self, NULL, callback, user_data);
+    g_task_set_source_tag(task, clawt_agent_runtime_stop_async);
+
+    if (klass->stop_async != NULL) {
+        klass->stop_async(self, task);
+        return;
+    }
+
+    if (klass->stop != NULL)
+        klass->stop(self);
+    g_task_return_boolean(task, TRUE);
+    g_object_unref(task);
+}
+
+void
+clawt_agent_runtime_stop_finish(ClawtAgentRuntime *self,
+                                GAsyncResult      *result)
+{
+    g_return_if_fail(CLAWT_IS_AGENT_RUNTIME(self));
+    g_return_if_fail(g_task_is_valid(result, self));
+
+    g_task_propagate_boolean(G_TASK(result), NULL);
 }
 
 gboolean
@@ -783,6 +856,7 @@ clawt_agent_runtime_record_exit(ClawtAgentRuntime *self,
      * simply never happens -- the agent stays down for ever while the
      * policy says it should have come back.
      */
+    restart_cancel(self);
     priv->restart_source = clawt_timeout_add_seconds(delay,
                                                      on_restart_timeout,
                                                      self);
@@ -796,11 +870,7 @@ clawt_agent_runtime_dispose(GObject *object)
     ClawtAgentRuntimePrivate *priv = PRIV(object);
 
     priv->stopping = TRUE;
-
-    if (priv->restart_source != NULL) {
-        g_source_destroy(priv->restart_source);
-        g_clear_pointer(&priv->restart_source, g_source_unref);
-    }
+    restart_cancel(CLAWT_AGENT_RUNTIME(object));
 
     g_clear_pointer(&priv->config, clawt_agent_config_unref);
 

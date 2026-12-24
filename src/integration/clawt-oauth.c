@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 #include "clawt-http.h"
 #include "integration/clawt-oauth.h"
+#include "clawt-descriptors.h"
 
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
@@ -1288,7 +1289,7 @@ redirect_wait_settle(RedirectWait *self)
     }
 
     if (self->service != NULL) {
-        g_socket_service_stop(self->service);
+        clawt_accept_stop(self->service);
         g_socket_listener_close(G_SOCKET_LISTENER(self->service));
         g_clear_object(&self->service);
     }
@@ -1343,7 +1344,7 @@ on_redirect_cancelled(GCancellable *cancellable, gpointer user_data)
     if (wait->settled)
         return;
     if (wait->service != NULL) {
-        g_socket_service_stop(wait->service);
+        clawt_accept_stop(wait->service);
         g_socket_listener_close(G_SOCKET_LISTENER(wait->service));
     }
     idle = g_idle_source_new();
@@ -1833,7 +1834,7 @@ clawt_oauth_await_redirect_ex_async(guint               *port,
     wait->expected_state = g_strdup(expected_state);
     wait->code_name = g_strdup(code_query);
     wait->task = g_task_new(NULL, cancellable, callback, user_data);
-    wait->service = g_socket_service_new();
+    wait->service = clawt_accept_service_new();
     wait->reads = g_ptr_array_new();
     /*
      * Before start. An incoming connection can be dispatched during
@@ -1875,7 +1876,7 @@ clawt_oauth_await_redirect_ex_async(guint               *port,
             G_INET_SOCKET_ADDRESS(effective));
 
     g_signal_connect(wait->service, "incoming", G_CALLBACK(on_incoming), wait);
-    g_socket_service_start(wait->service);
+    clawt_accept_start(wait->service, TRUE);
 
     if (cancellable != NULL) {
         wait->cancellable = g_object_ref(cancellable);

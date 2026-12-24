@@ -54,7 +54,8 @@ struct _ClawtConfig {
     GMainContext *save_context;
     gchar        *known_hash;   /* writer thread only */
     guint         save_delay_ms; /* tests: a slow disk */
-    GPtrArray    *capture;      /* ClawtConfigSave *, being collected */
+    /* GPtrArray of ClawtConfigSave, innermost first: being collected */
+    GSList       *captures;
     GPtrArray    *unapplied;    /* ClawtConfigSave *, queued, main thread */
 
     /*
@@ -4467,7 +4468,8 @@ clawt_config_finalize(GObject *object)
 
     g_clear_pointer(&self->save_context, g_main_context_unref);
     g_clear_pointer(&self->known_hash, g_free);
-    g_clear_pointer(&self->capture, g_ptr_array_unref);
+    g_slist_free_full(g_steal_pointer(&self->captures),
+                      (GDestroyNotify)g_ptr_array_unref);
     g_clear_pointer(&self->unapplied, g_ptr_array_unref);
     g_clear_pointer(&self->saved_text, g_free);
     g_clear_pointer(&self->path, g_free);
@@ -5721,8 +5723,8 @@ save_queue(ClawtConfig *self, gchar *text, gboolean force, const gchar *note)
     save->actor = g_strdup(clawt_change_actor_get());
     save->via = g_strdup(clawt_change_actor_get_via());
 
-    if (self->capture != NULL)
-        g_ptr_array_add(self->capture, clawt_config_save_ref(save));
+    if (self->captures != NULL)
+        g_ptr_array_add(self->captures->data, clawt_config_save_ref(save));
 
     if (self->unapplied == NULL)
         self->unapplied = g_ptr_array_new_with_free_func(
@@ -5752,20 +5754,36 @@ clawt_config_capture_saves(ClawtConfig *self)
 {
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
 
-    if (self->writer == NULL || self->capture != NULL)
+    if (self->writer == NULL)
         return FALSE;
 
-    self->capture = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)clawt_config_save_unref);
+    self->captures = g_slist_prepend(self->captures,
+        g_ptr_array_new_with_free_func(
+            (GDestroyNotify)clawt_config_save_unref));
     return TRUE;
+}
+
+gboolean
+clawt_config_is_capturing_saves(ClawtConfig *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+
+    return self->captures != NULL;
 }
 
 GPtrArray *
 clawt_config_take_captured_saves(ClawtConfig *self)
 {
+    GPtrArray *saves;
+
     g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
 
-    return g_steal_pointer(&self->capture);
+    if (self->captures == NULL)
+        return NULL;
+
+    saves = self->captures->data;
+    self->captures = g_slist_delete_link(self->captures, self->captures);
+    return saves;
 }
 
 void

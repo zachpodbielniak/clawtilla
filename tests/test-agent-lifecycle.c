@@ -2984,6 +2984,45 @@ test_no_rebuild_under_a_start(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A reset leaves the machine up for the start that follows.  Stopped
+ * while its files are being cleared, the agent has no process left, and
+ * its machine goes all the same.
+ */
+static void
+test_a_stop_during_a_reset_takes_the_machine(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(TestBox) box = NULL;
+    Ask reset;
+
+    fixture_setup(&fixture, "agents:\n  - id: kudu\n" SLOW_RUNTIME);
+    box = give_box(&fixture, "kudu", 0);
+    start_now(&fixture, "kudu");
+    fixture.daemon->reset_delay_ms = HELD_MS;
+
+    ask_begin(&fixture, &reset, "agent.reset", "{\"agent\":\"kudu\"}");
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STOPPED);
+    while (g_main_context_iteration(fixture.context, FALSE))
+        ;
+    g_assert_false(reset.done);
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+    ask_ok(&fixture, "agent.stop", "{\"agent\":\"kudu\"}");
+    g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 1);
+
+    ask_wait(&fixture, &reset);
+    g_assert_no_error(reset.error);
+    g_assert_false(json_object_get_boolean_member(
+        json_node_get_object(reset.reply), "restarted"));
+    ask_clear(&reset);
+    g_assert_cmpint(clawt_agent_get_state(agent_of(&fixture, "kudu")), ==,
+                    CLAWT_AGENT_STATE_STOPPED);
+    g_assert_cmpint(clawt_computer_get_state(CLAWT_COMPUTER(box)), !=,
+                    CLAWT_COMPUTER_STATE_RUNNING);
+
+    fixture_teardown(&fixture);
+}
+
 /* A daemon that stops waits for it, and starts nothing afterwards. */
 static void
 test_a_stopping_daemon_waits_for_the_machine(void)
@@ -3450,6 +3489,8 @@ main(int argc, char **argv)
                     test_a_removal_waits_for_the_stop);
     g_test_add_func("/agent-lifecycle/machine/no-rebuild-under-a-start",
                     test_no_rebuild_under_a_start);
+    g_test_add_func("/agent-lifecycle/machine/a-stop-during-a-reset",
+                    test_a_stop_during_a_reset_takes_the_machine);
     g_test_add_func("/agent-lifecycle/machine/a-stopping-daemon-waits",
                     test_a_stopping_daemon_waits_for_the_machine);
     g_test_add_func("/agent-lifecycle/reap/has-spent",

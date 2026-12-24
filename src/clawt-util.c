@@ -172,6 +172,7 @@ write_fd_all(gint fd, const gchar *contents, gsize to_write, const gchar *path,
 
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                         "could not write %s: %s", path, g_strerror(saved));
+            errno = saved;
             return FALSE;
         }
 
@@ -220,6 +221,8 @@ clawt_append_line_to_fd(gint fd, const gchar *line, const gchar *path,
     g_string_append_c(text, '\n');
 
     if (!write_fd_all(fd, text->str, text->len, path, error)) {
+        gint why = errno;
+
         /* The part of it that did go in is worth nothing: take it back. */
         if (locked && known && ftruncate(fd, info.st_size) != 0)
             g_debug("%s: a cut line stays: %s", path, g_strerror(errno));
@@ -227,6 +230,7 @@ clawt_append_line_to_fd(gint fd, const gchar *line, const gchar *path,
         if (locked)
             flock(fd, LOCK_UN);
 
+        errno = why;
         return FALSE;
     }
 
@@ -240,6 +244,7 @@ gboolean
 clawt_append_line(const gchar *path, const gchar *line, GError **error)
 {
     gboolean ok;
+    gint why;
     gint fd;
 
     g_return_val_if_fail(path != NULL, FALSE);
@@ -248,13 +253,17 @@ clawt_append_line(const gchar *path, const gchar *line, GError **error)
     fd = g_open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
 
     if (fd < 0) {
+        why = errno;
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "could not open %s: %s", path, g_strerror(errno));
+                    "could not open %s: %s", path, g_strerror(why));
+        errno = why;
         return FALSE;
     }
 
     ok = clawt_append_line_to_fd(fd, line, path, error);
+    why = errno;
     close(fd);
+    errno = why;
     return ok;
 }
 

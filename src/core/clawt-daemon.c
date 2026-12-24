@@ -1057,18 +1057,6 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
     return TRUE;
 }
 
-/* restart_agent, down: up again, unless the daemon went down with it. */
-static void
-on_pod_restart_stopped(ClawtDaemon *self, const gchar *agent_id,
-                       gboolean was_running, gpointer data)
-{
-    (void)was_running;
-    (void)data;
-
-    if (self->running)
-        clawt_daemon_start_agent_then(self, agent_id, NULL, NULL, NULL);
-}
-
 /*
  * Everything a pod is allowed to do.
  *
@@ -1223,8 +1211,7 @@ clawt_daemon_pod_action(const gchar *action, GHashTable *params,
 
         /* Its machine goes down off this loop too (VENTURE #1014). */
         if (g_strcmp0(action, "start_agent") != 0)
-            clawt_daemon_stop_agent_then(self, agent, on_pod_restart_stopped,
-                                         NULL, NULL);
+            clawt_daemon_restart_agent(self, agent);
         else
             clawt_daemon_start_agent_then(self, agent, NULL, NULL, NULL);
         return TRUE;
@@ -7790,6 +7777,10 @@ start_agent_prepare(ClawtDaemon    *self,
         return FALSE;
     }
 
+    /* Nor while a reset is still clearing what it would resume from. */
+    if (clawt_daemon_relaunch_refusal(self, agent_id, error))
+        return FALSE;
+
     /* Nor one on its way out, or whose files a rename is moving. */
     if (clawt_daemon_id_refusal(self, agent_id, error))
         return FALSE;
@@ -8615,6 +8606,7 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
 {
     ClawtAgent *agent;
     gboolean busy = FALSE;
+    gboolean started;
 
     agent = start_agent_launch_prepare(self, agent_id, secrets, config_path,
                                        &busy, error);
@@ -8628,7 +8620,18 @@ start_agent_launch(ClawtDaemon *self, const gchar *agent_id,
     if (busy)
         return TRUE;
 
-    if (!clawt_agent_start(agent, error))
+    /*
+     * The daemon's context, pushed, as the asynchronous launch does: the
+     * child's exit arrives on the one that is thread-default here, and a
+     * stop that answers later waits for it on the loop the daemon runs.
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    started = clawt_agent_start(agent, error);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    if (!started)
         return FALSE;
 
     clawt_event_bus_emit(self->bus, "agent.started", agent_id);
@@ -9523,8 +9526,9 @@ daemon_start_agent_async(ClawtDaemon             *self,
  * refused, from inside the scheduler's tick.
  *
  * Nobody waiting also means nobody to try again, so one that comes while
- * the agent's machine is being rebuilt or stopped is kept until that is
- * over: a refusal then left an agent woken by a message asleep on it.
+ * the agent is still stopping, or its machine is being rebuilt or stopped,
+ * is kept until that is over: a refusal then left an agent woken by a
+ * message asleep on it.
  */
 void
 clawt_daemon_start_agent_background(
@@ -9534,7 +9538,10 @@ clawt_daemon_start_agent_background(
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 	g_return_if_fail(agent_id != NULL);
 
-	if (!clawt_daemon_machine_check_startable(self, agent_id, NULL)) {
+	if (!clawt_daemon_machine_check_startable(self, agent_id, NULL) ||
+		clawt_daemon_relaunch_refusal(self, agent_id, NULL) ||
+		(self->stopping != NULL &&
+		 g_hash_table_contains(self->stopping, agent_id))) {
 		if (self->starts_waiting == NULL)
 			self->starts_waiting = g_hash_table_new_full(
 				g_str_hash, g_str_equal, g_free, NULL);
@@ -9687,27 +9694,6 @@ on_stop_answered(ClawtDaemon *self, const gchar *agent_id,
     answer->pending = NULL;
 }
 
-/* agent.restart, down: up again, answered by the start. */
-static void
-on_restart_stopped(ClawtDaemon *self, const gchar *agent_id,
-                   gboolean was_running, gpointer data)
-{
-    StartAnswer *stopped = data;
-    StartAnswer *answer;
-
-    (void)was_running;
-
-    /* Nothing starts into a stopped daemon; the release answers that. */
-    if (!self->running)
-        return;
-
-    answer = g_new0(StartAnswer, 1);
-
-    answer->pending = g_steal_pointer(&stopped->pending);
-    clawt_daemon_start_agent_then(self, agent_id, on_start_answered, answer,
-                                  start_answer_free);
-}
-
 JsonNode *
 clawt_daemon_stop_agent_answering(ClawtDaemon *self, JsonNode *request,
                                   const gchar *agent_id, gboolean restart)
@@ -9724,12 +9710,15 @@ clawt_daemon_stop_agent_answering(ClawtDaemon *self, JsonNode *request,
      */
     if (self->ipc_server != NULL &&
         clawt_ipc_server_can_defer(self->ipc_server)) {
-        StartAnswer *answer = g_new0(StartAnswer, 1);
+        StartAnswer *answer;
 
+        if (restart)
+            return clawt_daemon_restart_agent_answering(self, request,
+                                                        agent_id);
+
+        answer = g_new0(StartAnswer, 1);
         answer->pending = clawt_ipc_server_defer(self->ipc_server, request);
-        clawt_daemon_stop_agent_then(self, agent_id,
-                                     restart ? on_restart_stopped
-                                             : on_stop_answered,
+        clawt_daemon_stop_agent_then(self, agent_id, on_stop_answered,
                                      answer, start_answer_free);
         return NULL;
     }
@@ -10407,6 +10396,9 @@ clawt_daemon_agent_unsettled(ClawtDaemon *self, const gchar *agent_id,
         return TRUE;
     }
 
+    if (clawt_daemon_relaunch_refusal(self, agent_id, error))
+        return TRUE;
+
     for (i = 0; self->start_jobs != NULL && i < self->start_jobs->len; i++) {
         StartAgentJob *job = g_ptr_array_index(self->start_jobs, i);
 
@@ -10525,42 +10517,87 @@ clawt_daemon_starts_teardown(ClawtDaemon *self, const gchar *agent_id)
     starts_stop(self, agent_id, START_MACHINE_TEARDOWN);
 }
 
-/*
- * @machine: (out) (optional): given, the machine to stop is handed back
- * instead of being stopped here, and the agent stays in self->stopping
- * until the caller has stopped it: clawt_daemon_stop_agent_then().
- */
-static gboolean
-stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
-                    gboolean stop_machine, gboolean requeue,
-                    ClawtComputer **machine)
+typedef struct {
+    gchar                   *agent_id;
+    ClawtDaemonAgentStopped  func;
+    gpointer                 data;
+    GDestroyNotify           destroy;
+    gboolean                 process_only;  /* told before the machine is down */
+} StopThen;
+
+static void
+stop_then_free(gpointer data)
 {
-    g_autoptr(ClawtAgent) agent = NULL;
-    g_autoptr(ClawtComputer) computer = NULL;
-    g_autofree gchar *id = g_strdup(agent_id);
-    g_autofree gchar *shared = NULL;
-    gboolean was_starting;
+    StopThen *stop = data;
 
-    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    if (stop->destroy != NULL)
+        stop->destroy(stop->data);
+    g_free(stop->agent_id);
+    g_free(stop);
+}
 
-    /* Now: a removal served while this waits takes the entry with it. */
-    shared = g_strdup(clawt_daemon_shared_computer_id(self, agent_id));
+/*
+ * One stop of one agent, from its process being asked to go until its
+ * machine is down.
+ *
+ * Everything it needs is held: requests are served while it waits, and
+ * one of them can replace the agent's computer -- an agent.start did,
+ * after an `agent set` had marked it stale, and the stop then stopped a
+ * freed computer (VENTURE #442) -- or drop the agent with a reload.
+ */
+typedef struct {
+    ClawtDaemon   *daemon;     /* owned */
+    gchar         *agent_id;
+    ClawtAgent    *agent;      /* owned */
+    ClawtComputer *computer;   /* owned; NULL for none */
+    gchar         *shared;     /* its computers: entry, or NULL */
+    gchar         *owner;      /* the machine, in machines_busy */
+    gboolean       stop_machine;
+    gboolean       requeue;
+    gboolean       relaunch;   /* only a restart or a reset asked for it */
+    gboolean       in_machine; /* its process has gone */
+    gboolean       machine_only; /* and had, before this was asked for */
+    GPtrArray     *waiting;    /* StopThen */
+} StopRun;
 
-    if (machine != NULL)
-        *machine = NULL;
+static void
+stop_run_free(gpointer data)
+{
+    StopRun *run = data;
 
-    /*
-     * Held, both: the stop waits for the process by iterating the
-     * daemon's context, and a request served in that iteration can
-     * replace the agent's computer -- an agent.start did, after an
-     * `agent set` had marked it stale, and the stop then stopped a freed
-     * computer (VENTURE #442) -- or drop the agent with a reload.
-     * @agent_id may be the agent's own string, so it is copied too.
-     */
-    agent = clawt_agent_manager_get(self->agents, id);
-    if (agent != NULL)
-        g_object_ref(agent);
-    agent_id = id;
+    g_clear_pointer(&run->waiting, g_ptr_array_unref);
+    g_clear_object(&run->agent);
+    g_clear_object(&run->computer);
+    g_free(run->agent_id);
+    g_free(run->shared);
+    g_free(run->owner);
+    g_clear_object(&run->daemon);
+    g_free(run);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(StopRun, stop_run_free)
+
+static StopRun *
+stop_run_get(ClawtDaemon *self, const gchar *agent_id)
+{
+    return (self->stop_runs != NULL && agent_id != NULL)
+        ? g_hash_table_lookup(self->stop_runs, agent_id) : NULL;
+}
+
+/*
+ * What every stop does first, and the run when there is a process or a
+ * machine to stop: %NULL otherwise, with @was_running saying whether a
+ * start on its way was called off.
+ */
+static StopRun *
+stop_run_begin(ClawtDaemon *self, const gchar *agent_id,
+               gboolean stop_machine, gboolean requeue,
+               gboolean *was_running)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+    ClawtComputer *computer;
+    StopRun *run;
+    gboolean machine_only = FALSE;
 
     /*
      * Its own socket closes whatever state it is in: an agent whose
@@ -10573,28 +10610,47 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
      * Whatever its state says: a start on its way leaves it STOPPED
      * until the launch.  Stopping one is stopping the agent.
      */
-    was_starting = starts_stop(self, agent_id, stop_machine
+    *was_running = starts_stop(self, agent_id, stop_machine
                                    ? START_MACHINE_STOP
                                    : START_MACHINE_KEEP) > 0;
 
     /* And one kept until its machine is free: it is not started then. */
-    if (self->starts_waiting != NULL &&
+    if (self->starts_waiting != NULL && agent_id != NULL &&
         g_hash_table_remove(self->starts_waiting, agent_id))
-        was_starting = TRUE;
+        *was_running = TRUE;
 
-    if (agent == NULL ||
-        clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_STOPPED)
-        return was_starting;
+    if (agent == NULL)
+        return NULL;
 
     /*
-     * Read before the agent is stopped, though it survives that -- the
-     * computer is only dropped when the agent object is finalised. Read
-     * here anyway, so the order this function does things in is not a
-     * thing the next reader has to know.
+     * Stopped already, by a reset that left its machine up to start it on
+     * again.  It will not now, and nobody else would take that machine
+     * down: a later stop finds the agent stopped.
      */
+    if (clawt_agent_get_state(agent) == CLAWT_AGENT_STATE_STOPPED) {
+        machine_only = stop_machine &&
+                       clawt_daemon_relaunch_holds_machine(self, agent_id);
+        if (!machine_only)
+            return NULL;
+    }
+
+    *was_running = TRUE;
+
+    run = g_new0(StopRun, 1);
+    run->daemon = g_object_ref(self);
+    run->agent_id = g_strdup(agent_id);
+    run->agent = g_object_ref(agent);
+    run->stop_machine = stop_machine;
+    run->requeue = requeue;
+    run->machine_only = machine_only;
+
+    /* Now: a removal served while this waits takes the entry with it. */
+    run->shared = g_strdup(clawt_daemon_shared_computer_id(self, agent_id));
+    run->owner = clawt_daemon_machine_owner(self, agent_id);
+
     computer = clawt_agent_get_computer(agent);
     if (computer != NULL)
-        g_object_ref(computer);
+        run->computer = g_object_ref(computer);
 
     /*
      * And no start of it until this one is done: start_agent_prepare()
@@ -10606,10 +10662,22 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
                                                g_free, NULL);
     g_hash_table_add(self->stopping, g_strdup(agent_id));
 
-    clawt_agent_stop(agent);
+    return run;
+}
+
+/*
+ * The process has gone.  Returns whether its machine is to be stopped
+ * too, which is whichever caller's own business how.
+ */
+static gboolean
+stop_run_exited(StopRun *run)
+{
+    ClawtDaemon *self = run->daemon;
+    gboolean stop_machine = run->stop_machine && run->computer != NULL;
 
     /* Its asks die with it: the hook that was waiting on each is gone. */
-    clawt_daemon_policy_abandon(self, agent_id);
+    if (!run->machine_only)
+        clawt_daemon_policy_abandon(self, run->agent_id);
 
     /*
      * And its machine, when the caller meant the whole thing.
@@ -10627,29 +10695,19 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
      * still coming up is on it too: its start may have the machine
      * already, and would launch on one that had just been stopped.
      */
-    if (stop_machine && computer != NULL && shared != NULL) {
+    if (stop_machine && run->shared != NULL) {
         g_autoptr(GPtrArray) others = clawt_daemon_shared_in_use(
-            self, shared, agent_id);
+            self, run->shared, run->agent_id);
 
         if (others->len > 0)
             stop_machine = FALSE;
     }
 
-    /*
-     * Off the loop when the caller waits for it later, a shared machine
-     * included: nobody starts on it meanwhile, because it is in
-     * self->machines_busy from here until it is down (VENTURE #1014).
-     */
-    if (stop_machine && computer != NULL && machine != NULL) {
-        *machine = g_steal_pointer(&computer);
-    } else if (stop_machine && computer != NULL) {
-        g_autoptr(GError) local = NULL;
+    /* Said, and its tasks seen to, by the stop that ended its process. */
+    if (run->machine_only)
+        return stop_machine;
 
-        if (!clawt_computer_stop(computer, &local))
-            g_warning("agent %s: its machine did not stop: %s", agent_id,
-                      local != NULL ? local->message : "no reason given");
-    }
-    clawt_event_bus_emit(self->bus, "agent.stopped", agent_id);
+    clawt_event_bus_emit(self->bus, "agent.stopped", run->agent_id);
 
     /*
      * Its tasks wait for it rather than failing (VENTURE #219): `agent
@@ -10659,50 +10717,281 @@ stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
      * handed back when the agent starts; its delegator is told it was
      * re-queued.  orchestration.stopped_assignee_hours fails it if the
      * agent stays stopped (clawt_daemon_stopped_tasks_expire()), and
-     * clawt_daemon_stop_agent_for_good() fails it at once.
+     * clawt_daemon_stop_agent_for_good() fails it at once.  Not from a
+     * daemon that is stopping itself: the next one sorts those out.
      */
-    if (requeue)
-        requeue_for_stop(self, agent_id);
+    if (run->requeue && self->running)
+        requeue_for_stop(self, run->agent_id);
 
-    if (machine == NULL || *machine == NULL)
-        g_hash_table_remove(self->stopping, agent_id);
+    return stop_machine;
+}
+
+/* This machine or the one the agent runs on, which nothing powers off. */
+static gboolean
+stops_at_once(ClawtComputer *computer)
+{
+    ClawtComputerType type = clawt_computer_get_computer_type(computer);
+
+    return type == CLAWT_COMPUTER_NONE || type == CLAWT_COMPUTER_HOST;
+}
+
+static void
+stop_run_machine_here(StopRun *run)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!clawt_computer_stop(run->computer, &error))
+        g_warning("agent %s: its machine did not stop: %s", run->agent_id,
+                  error != NULL ? error->message : "no reason given");
+}
+
+/*
+ * Down, all of it: the agent may start again, and everybody who asked is
+ * told in the order they did.  Takes @run.
+ */
+static void
+stop_run_end(StopRun *run)
+{
+    g_autoptr(StopRun) owned = run;
+    g_autoptr(ClawtDaemon) self = g_object_ref(run->daemon);
+    guint i;
+
+    g_hash_table_remove(self->stopping, run->agent_id);
+    g_hash_table_remove(self->stop_runs, run->agent_id);
+
+    for (i = 0; i < run->waiting->len; i++) {
+        StopThen *stop = g_ptr_array_index(run->waiting, i);
+
+        if (stop->func != NULL)
+            stop->func(self, run->agent_id, TRUE, stop->data);
+    }
+
+    clawt_daemon_start_the_waiting(self);
+}
+
+static void
+on_stop_run_machine_down(ClawtDaemon *self, const GError *error,
+                         gpointer data)
+{
+    StopRun *run = data;
+
+    (void)self;
+
+    if (error != NULL)
+        g_warning("agent %s: its machine did not stop: %s", run->agent_id,
+                  error->message);
+
+    stop_run_end(run);
+}
+
+static void
+on_stop_run_exited(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    StopRun *run = user_data;
+    g_autoptr(ClawtDaemon) self = g_object_ref(run->daemon);
+    g_autoptr(GPtrArray) told = NULL;
+    guint i;
+
+    clawt_agent_stop_finish(CLAWT_AGENT(source), result);
+    self->stops_waiting--;
+    run->in_machine = TRUE;
+
+    if (!stop_run_exited(run)) {
+        stop_run_end(run);
+        return;
+    }
+
+    /* Nothing to power off, so no turn at a machine to wait for. */
+    if (stops_at_once(run->computer)) {
+        stop_run_machine_here(run);
+        stop_run_end(run);
+        return;
+    }
+
+    /*
+     * Off the loop, a shared machine included: nobody starts on it
+     * meanwhile, because it is in self->machines_busy from here until it
+     * is down (VENTURE #1014).
+     *
+     * Whoever asked only about the process is told once the machine is in
+     * that queue, so what they do to it next is behind this.
+     */
+    told = g_ptr_array_new_with_free_func(stop_then_free);
+    for (i = 0; i < run->waiting->len; ) {
+        StopThen *stop = g_ptr_array_index(run->waiting, i);
+
+        if (stop->process_only)
+            g_ptr_array_add(told, g_ptr_array_steal_index(run->waiting, i));
+        else
+            i++;
+    }
+
+    clawt_daemon_computer_down_then(self, run->owner, run->computer, FALSE,
+                                    on_stop_run_machine_down, run, NULL);
+
+    for (i = 0; i < told->len; i++) {
+        StopThen *stop = g_ptr_array_index(told, i);
+
+        stop->func(self, stop->agent_id, TRUE, stop->data);
+    }
+}
+
+/*
+ * The stop everything on the loop makes: nothing here waits.
+ *
+ * It used to wait for the process by iterating the daemon's context from
+ * inside the request, for up to five seconds.  Whatever that iteration
+ * served could be another stop, waiting inside the first, and the first
+ * could not end before it: under load the oldest request was answered
+ * last, or not at all (VENTURE #1023).  A second stop of an agent that
+ * is already going joins the first, and both are told when it is down.
+ */
+static gboolean
+stop_agent_async(ClawtDaemon *self, const gchar *agent_id,
+                 gboolean stop_machine, gboolean requeue, gboolean relaunch,
+                 ClawtDaemonAgentStopped func, gpointer data,
+                 GDestroyNotify destroy)
+{
+    StopThen *stop = g_new0(StopThen, 1);
+    StopRun *run = stop_run_get(self, agent_id);
+    gboolean was_running = TRUE;
+
+    stop->agent_id = g_strdup(agent_id);
+    stop->func = func;
+    stop->data = data;
+    stop->destroy = destroy;
+    stop->process_only = func != NULL && !stop_machine && !relaunch;
+
+    /* Only its machine is left, and that is not what was asked about. */
+    if (run != NULL && run->in_machine && stop->process_only) {
+        func(self, stop->agent_id, TRUE, data);
+        stop_then_free(stop);
+        return TRUE;
+    }
+
+    if (run != NULL) {
+        run->stop_machine |= stop_machine;
+        run->requeue &= requeue;
+        run->relaunch &= relaunch;
+        g_ptr_array_add(run->waiting, stop);
+        if (self->starts_waiting != NULL)
+            g_hash_table_remove(self->starts_waiting, agent_id);
+        return TRUE;
+    }
+
+    run = stop_run_begin(self, stop->agent_id, stop_machine, requeue,
+                         &was_running);
+
+    if (run == NULL) {
+        if (func != NULL)
+            func(self, stop->agent_id, was_running, data);
+        stop_then_free(stop);
+        return was_running;
+    }
+
+    run->relaunch = relaunch;
+    run->waiting = g_ptr_array_new_with_free_func(stop_then_free);
+    g_ptr_array_add(run->waiting, stop);
+
+    if (self->stop_runs == NULL)
+        self->stop_runs = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+    g_hash_table_insert(self->stop_runs, g_strdup(run->agent_id), run);
+    self->stops_waiting++;
+
+    /* Completed on the daemon's context, which is not always pushed. */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    clawt_agent_stop_async(run->agent, on_stop_run_exited, run);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
 
     return TRUE;
 }
 
-typedef struct {
-    gchar                   *agent_id;
-    ClawtDaemonAgentStopped  func;
-    gpointer                 data;
-    GDestroyNotify           destroy;
-} StopThen;
-
+/* clawt_daemon_stop(): what the stops above still had to do, done. */
 static void
-stop_then_free(gpointer data)
+stops_land(ClawtDaemon *self)
 {
-    StopThen *stop = data;
+    GMainContext *context = (self->main_context != NULL)
+        ? self->main_context : g_main_context_default();
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
 
-    if (stop->destroy != NULL)
-        stop->destroy(stop->data);
-    g_free(stop->agent_id);
-    g_free(stop);
+    while (self->stops_waiting > 0 && g_get_monotonic_time() < deadline) {
+        if (!g_main_context_iteration(context, FALSE))
+            g_usleep(10 * 1000);
+    }
 }
 
-static void
-on_stopped_machine_down(ClawtDaemon *self, const GError *error,
-                        gpointer data)
+/*
+ * The stop that waits: for a caller with no loop of its own to serve --
+ * a request made in-process, a test -- and for the reaping of an agent
+ * that is part of something else.
+ *
+ * @machine: (out) (optional): given, the machine to stop is handed back
+ * instead of being stopped here.
+ */
+static gboolean
+stop_agent_internal(ClawtDaemon *self, const gchar *agent_id,
+                    gboolean stop_machine, gboolean requeue,
+                    ClawtComputer **machine)
 {
-    StopThen *stop = data;
+    g_autofree gchar *id = g_strdup(agent_id);
+    g_autoptr(StopRun) run = NULL;
+    StopRun *under_way;
+    gboolean was_running = FALSE;
 
-    if (error != NULL)
-        g_warning("agent %s: its machine did not stop: %s", stop->agent_id,
-                  error->message);
+    if (machine != NULL)
+        *machine = NULL;
 
-    if (self->stopping != NULL)
-        g_hash_table_remove(self->stopping, stop->agent_id);
+    /*
+     * One is on its way already: seen through as far as the process,
+     * whose exit is what the caller waits for, and left the rest.
+     */
+    under_way = stop_run_get(self, id);
+    if (under_way != NULL) {
+        GMainContext *context = (self->main_context != NULL)
+            ? self->main_context : g_main_context_default();
 
-    if (stop->func != NULL)
-        stop->func(self, stop->agent_id, TRUE, stop->data);
+        under_way->stop_machine |= stop_machine;
+        under_way->requeue &= requeue;
+        under_way->relaunch = FALSE;
+
+        while ((under_way = stop_run_get(self, id)) != NULL &&
+               !under_way->in_machine)
+            g_main_context_iteration(context, TRUE);
+        return TRUE;
+    }
+
+    run = stop_run_begin(self, id, stop_machine, requeue, &was_running);
+    if (run == NULL)
+        return was_running;
+
+    clawt_agent_stop(run->agent);
+
+    if (stop_run_exited(run)) {
+        if (machine != NULL)
+            *machine = g_steal_pointer(&run->computer);
+        else
+            stop_run_machine_here(run);
+    }
+
+    /* Unless one that answers later has begun meanwhile: it is its. */
+    if (stop_run_get(self, id) == NULL)
+        g_hash_table_remove(self->stopping, id);
+
+    return TRUE;
+}
+
+gboolean
+clawt_daemon_stop_underway(ClawtDaemon *self, const gchar *agent_id)
+{
+    StopRun *run;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    run = stop_run_get(self, agent_id);
+    return run != NULL && !run->relaunch;
 }
 
 gboolean
@@ -10712,43 +11001,38 @@ clawt_daemon_stop_agent_then(ClawtDaemon             *self,
                              gpointer                 data,
                              GDestroyNotify           destroy)
 {
-    g_autoptr(ClawtComputer) machine = NULL;
-    g_autofree gchar *owner = NULL;
-    StopThen *stop;
-    gboolean was_running;
-
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
-    stop = g_new0(StopThen, 1);
-    stop->agent_id = g_strdup(agent_id);
-    stop->func = func;
-    stop->data = data;
-    stop->destroy = destroy;
+    clawt_daemon_relaunch_call_off(self, agent_id);
+    return stop_agent_async(self, agent_id, TRUE, TRUE, FALSE, func, data,
+                            destroy);
+}
 
-    /* Before the stop, which may serve the agent's removal. */
-    owner = clawt_daemon_machine_owner(self, stop->agent_id);
+gboolean
+clawt_daemon_stop_agent_to_relaunch(ClawtDaemon             *self,
+                                    const gchar             *agent_id,
+                                    gboolean                 stop_machine,
+                                    ClawtDaemonAgentStopped  func,
+                                    gpointer                 data)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
-    was_running = stop_agent_internal(self, agent_id, TRUE, TRUE, &machine);
-
-    if (machine == NULL) {
-        if (func != NULL)
-            func(self, stop->agent_id, was_running, data);
-        stop_then_free(stop);
-        return was_running;
-    }
-
-    clawt_daemon_computer_down_then(self, owner, machine, FALSE,
-                                    on_stopped_machine_down, stop,
-                                    stop_then_free);
-    return was_running;
+    return stop_agent_async(self, agent_id, stop_machine, TRUE, TRUE, func,
+                            data, NULL);
 }
 
 gboolean
 clawt_daemon_stop_agent(ClawtDaemon *self, const gchar *agent_id,
                         gboolean stop_machine)
 {
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    clawt_daemon_relaunch_call_off(self, agent_id);
     return stop_agent_internal(self, agent_id, stop_machine, TRUE, NULL);
 }
+
+static void stopped_for_good(ClawtDaemon *self, const gchar *agent_id,
+                             const gchar *why);
 
 static void
 note_last_machine_down(ClawtDaemon *self, const GError *error, gpointer data)
@@ -10773,15 +11057,76 @@ clawt_daemon_stop_agent_for_good(ClawtDaemon *self, const gchar *agent_id,
 
     owner = clawt_daemon_machine_owner(self, agent_id);
 
+    clawt_daemon_relaunch_call_off(self, agent_id);
     was_running = stop_agent_internal(self, agent_id, stop_machine, FALSE,
                                       &machine);
-    if (machine != NULL) {
+    if (machine != NULL)
         /* Nobody waits for it: a shared machine whose last helper went. */
-        g_hash_table_remove(self->stopping, agent_id);
         clawt_daemon_computer_down_then(self, owner, machine, FALSE,
                                         note_last_machine_down,
                                         g_strdup(agent_id), g_free);
-    }
+    stopped_for_good(self, agent_id, why);
+
+    return was_running;
+}
+
+typedef struct {
+    gchar                   *why;
+    ClawtDaemonAgentStopped  func;
+    gpointer                 data;
+    GDestroyNotify           destroy;
+} ForGood;
+
+static void
+for_good_free(gpointer data)
+{
+    ForGood *end = data;
+
+    if (end->destroy != NULL)
+        end->destroy(end->data);
+    g_free(end->why);
+    g_free(end);
+}
+
+static void
+on_stopped_for_good(ClawtDaemon *self, const gchar *agent_id,
+                    gboolean was_running, gpointer data)
+{
+    ForGood *end = data;
+
+    if (self->running)
+        stopped_for_good(self, agent_id, end->why);
+    end->func(self, agent_id, was_running, end->data);
+}
+
+void
+clawt_daemon_stop_agent_for_good_then(ClawtDaemon             *self,
+                                      const gchar             *agent_id,
+                                      const gchar             *why,
+                                      ClawtDaemonAgentStopped  func,
+                                      gpointer                 data,
+                                      GDestroyNotify           destroy)
+{
+    ForGood *end;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+    g_return_if_fail(why != NULL && func != NULL);
+
+    end = g_new0(ForGood, 1);
+    end->why = g_strdup(why);
+    end->func = func;
+    end->data = data;
+    end->destroy = destroy;
+
+    clawt_daemon_relaunch_call_off(self, agent_id);
+    stop_agent_async(self, agent_id, FALSE, FALSE, FALSE,
+                     on_stopped_for_good, end, for_good_free);
+}
+
+/* What the tasks of an agent that is not coming back are told. */
+static void
+stopped_for_good(ClawtDaemon *self, const gchar *agent_id, const gchar *why)
+{
     if (self->stop_requeued != NULL && self->tasks != NULL) {
         g_autoptr(GPtrArray) tasks = clawt_task_manager_list_involving(
             self->tasks, agent_id, FALSE);
@@ -10805,8 +11150,6 @@ clawt_daemon_stop_agent_for_good(ClawtDaemon *self, const gchar *agent_id,
 
     if (self->incidents != NULL)
         clawt_incident_desk_quiet_end(self->incidents);
-
-    return was_running;
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────── */
@@ -14632,8 +14975,18 @@ clawt_daemon_stop(ClawtDaemon *self)
 
     clawt_daemon_tasks_stop(self);
 
+    /* Whoever is waiting for a restart that will not happen is told. */
+    clawt_daemon_relaunch_teardown(self);
+
     if (self->agents != NULL)
         clawt_agent_manager_stop_all(self->agents);
+
+    /*
+     * The stops that answer later, now that every process has gone: what
+     * each still has to do is on this context, and is what answers the
+     * request that asked for it.
+     */
+    stops_land(self);
 
     clawt_daemon_task_scope_teardown(self);
 
@@ -14706,7 +15059,13 @@ clawt_daemon_stop(ClawtDaemon *self)
      * Then every drain that has run is landed here, so its turns are
      * tagged now -- the tags go to the ledger's writer, flushed next --
      * rather than on a turn of this context that may never come.
+     *
+     * Through the rooms, whose lines that found no descriptor or no room
+     * on the disk get a last try: every agent and client has let go of
+     * its own by now.
      */
+    if (self->rooms != NULL)
+        clawt_room_manager_flush(self->rooms);
     clawt_store_writer_flush();
     if (self->usage != NULL)
         clawt_usage_land_pending(self->usage);
@@ -18661,7 +19020,9 @@ clawt_daemon_saving_begin(ClawtDaemon *self)
      * are already the request's, and with no writer they are written
      * before clawt_config_save() returns.
      */
-    if (self->config != NULL && clawt_config_capture_saves(self->config)) {
+    if (self->config != NULL &&
+        !clawt_config_is_capturing_saves(self->config) &&
+        clawt_config_capture_saves(self->config)) {
         scope->config = g_object_ref(self->config);
         self->save_outcomes = g_ptr_array_new_with_free_func(
             (GDestroyNotify)save_outcome_free);
@@ -19538,6 +19899,8 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->renaming, g_hash_table_unref);
     g_clear_pointer(&self->renames_unfinished, g_ptr_array_unref);
     g_clear_pointer(&self->stopping, g_hash_table_unref);
+    g_clear_pointer(&self->stop_runs, g_hash_table_unref);
+    g_clear_pointer(&self->relaunches, g_hash_table_unref);
     g_clear_pointer(&self->start_jobs, g_ptr_array_unref);
     g_clear_pointer(&self->removing, g_hash_table_unref);
     g_clear_pointer(&self->machines_busy, g_hash_table_unref);

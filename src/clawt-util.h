@@ -123,6 +123,9 @@ gboolean clawt_clock_is_due(gint64 now_us,
  * ended first.  Left where it was, the fragment took the next good record
  * with it, since the two then made one line nobody could read.
  *
+ * On failure `errno` is the reason, for a caller that tries again when
+ * there is room; a second try never leaves the record there twice.
+ *
  * Returns: %TRUE when the whole line is in the file
  */
 gboolean clawt_append_line(const gchar  *path,

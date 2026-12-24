@@ -1446,6 +1446,16 @@ nothing, whoever asked for it is told "stopped before it had started", and a
 machine it had already brought up is taken down again.  A helper stopped
 that way is not tried again, and ~agent reset~ ends such a start too.
 
+*Several at once* (since 0.105.0, VENTURE #1023).  A stop, a restart, a reset and a removal can arrive in any order and close together, from two clients or a button pressed twice, and each is answered:
+
+- a second ~stop~ of an agent already going down is the same stop, and both are answered when its process and its machine are down;
+- a second ~restart~ joins one that has not started the agent again yet, and a second ~reset~ joins a reset; anything else waits its turn, so an agent is never started on sessions a reset is moving, nor stopped by an earlier request just after a later one started it;
+- a ~stop~ has the last word.  A restart it overtakes is answered with an error saying the agent was stopped, and so is a reset whose turn had not come; a reset already under way finishes and answers ~restarted: false~, and the machine it had left up for the agent is stopped with it.  Nor does a session that is due to be dropped (~session.max_age_minutes~, ~session.fresh_on_task~) bring back an agent that is being stopped;
+- a ~start~ while any of this is going on is refused with what the agent is waiting for, as before; a message or a routine that would wake the agent starts it once that is done;
+- a daemon that is stopping tells everybody still waiting so.
+
+An agent that has crashed and is waiting to be started again can be stopped, and reads ~stopped~: it used to stay ~stopping~, which every other verb refused.  A restart by hand in that time replaces the one that was coming.
+
 The other way round, an agent reads ~stopped~ while its machine is still
 going down.  Renaming it and rebuilding its computer are refused in both
 cases, saying which it is, until it has settled.

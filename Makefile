@@ -361,6 +361,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \
 	$(SRCDIR)/clawt-store-writer.c \
+	$(SRCDIR)/clawt-descriptors.c \
 	$(SRCDIR)/clawt-log-queue.c \
 	$(SRCDIR)/clawt-line-reader.c \
 	$(SRCDIR)/clawt-backup.c \
@@ -458,6 +459,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-replay.c \
 	$(SRCDIR)/core/daemon-untaken.c \
 	$(SRCDIR)/core/daemon-rebuild.c \
+	$(SRCDIR)/core/daemon-relaunch.c \
 	$(SRCDIR)/core/daemon-matrix-verify.c \
 	$(SRCDIR)/core/daemon-matrix-tools.c \
 	$(SRCDIR)/core/daemon-tree.c \

@@ -49,6 +49,11 @@ G_DECLARE_DERIVABLE_TYPE(ClawtAgentRuntime, clawt_agent_runtime,
  *   thread; %NULL runs @start where it is called, which is right for a
  *   runtime whose start touches no file and starts no process
  * @start_finish: the result of @start_async
+ * @stop_begin: ask it to go and return at once; %NULL when @stop never
+ *   waits
+ * @stop_async: take it down without waiting on the caller's thread, and
+ *   return %TRUE from the task (transfer full) once it is gone; %NULL runs
+ *   @stop where it is called, which is right for a runtime with no process
  *
  * The vtable a hosting arrangement implements.
  */
@@ -71,9 +76,12 @@ struct _ClawtAgentRuntimeClass {
     gboolean       (*start_finish) (ClawtAgentRuntime   *self,
                                     GAsyncResult        *result,
                                     GError             **error);
+    void           (*stop_begin)   (ClawtAgentRuntime   *self);
+    void           (*stop_async)   (ClawtAgentRuntime   *self,
+                                    GTask               *task);
 
     /*< private >*/
-    gpointer _padding[5];
+    gpointer _padding[3];
 };
 
 /**
@@ -143,9 +151,55 @@ gboolean clawt_agent_runtime_is_starting(ClawtAgentRuntime *self);
  * clawt_agent_runtime_stop:
  * @self: a #ClawtAgentRuntime
  *
- * Takes the agent down, and cancels any pending restart.
+ * Takes the agent down, and cancels any pending restart.  Waits for its
+ * process, iterating the context the exit arrives on: right where nothing
+ * else is served, and never from a request -- see
+ * clawt_agent_runtime_stop_async().
+ *
+ * Only the process that was running when this was called is ever stopped.
+ * One started meanwhile, from something the wait dispatched, is left be.
  */
 void clawt_agent_runtime_stop(ClawtAgentRuntime *self);
+
+/**
+ * clawt_agent_runtime_stop_begin:
+ * @self: a #ClawtAgentRuntime
+ *
+ * Asks the agent to go, and does not wait.  clawt_agent_runtime_stop()
+ * after it waits out what is left of the same grace, so several agents
+ * asked together are all gone in the time the slowest one takes.
+ *
+ * Since: 0.105.0
+ */
+void clawt_agent_runtime_stop_begin(ClawtAgentRuntime *self);
+
+/**
+ * clawt_agent_runtime_stop_async:
+ * @self: a #ClawtAgentRuntime
+ * @callback: (scope async) (nullable): called on the thread-default context
+ *   of the caller once the agent is down
+ * @user_data: data for @callback
+ *
+ * clawt_agent_runtime_stop() without waiting on the caller's stack.  A
+ * wait there serves other requests from inside itself, and the ones that
+ * wait too must all end before it can: under load the first of them was
+ * never answered.  Several calls at once are one stop, answered together.
+ *
+ * Since: 0.105.0
+ */
+void clawt_agent_runtime_stop_async(ClawtAgentRuntime   *self,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data);
+
+/**
+ * clawt_agent_runtime_stop_finish:
+ * @self: a #ClawtAgentRuntime
+ * @result: the #GAsyncResult handed to the callback
+ *
+ * Since: 0.105.0
+ */
+void clawt_agent_runtime_stop_finish(ClawtAgentRuntime *self,
+                                     GAsyncResult      *result);
 
 gboolean       clawt_agent_runtime_is_alive(ClawtAgentRuntime *self);
 GPid           clawt_agent_runtime_get_pid(ClawtAgentRuntime *self);

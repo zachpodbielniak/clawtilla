@@ -3499,26 +3499,109 @@ clawt_agent_start_finish(ClawtAgent    *self,
     return g_task_propagate_boolean(G_TASK(result), error);
 }
 
-void
-clawt_agent_stop(ClawtAgent *self)
+/* STOPPING, its link closed: %FALSE when there is nothing to stop. */
+static gboolean
+stop_enter(ClawtAgent *self)
 {
-    g_return_if_fail(CLAWT_IS_AGENT(self));
-
     if (self->state == CLAWT_AGENT_STATE_STOPPED ||
         self->state == CLAWT_AGENT_STATE_SHADOW)
-        return;
+        return FALSE;
 
-    set_state(self, CLAWT_AGENT_STATE_STOPPING, NULL);
+    if (self->state != CLAWT_AGENT_STATE_STOPPING)
+        set_state(self, CLAWT_AGENT_STATE_STOPPING, NULL);
 
     if (self->link != NULL) {
         clawt_link_close(self->link, "the agent is being stopped");
         g_clear_object(&self->link);
     }
 
+    return TRUE;
+}
+
+/*
+ * The stop is over.  An exit has said STOPPED already, when there was a
+ * process to exit; an agent that had crashed, and was stopped while it
+ * waited to be started again, has none, and stayed "stopping" for ever --
+ * which every verb that wants a stopped agent refuses.  Not one that has
+ * been started again meanwhile.
+ */
+static void
+stop_leave(ClawtAgent *self)
+{
+    if (self->state != CLAWT_AGENT_STATE_STOPPING)
+        return;
+
+    if (self->runtime != NULL &&
+        (clawt_agent_runtime_is_alive(self->runtime) ||
+         clawt_agent_runtime_is_starting(self->runtime)))
+        return;
+
+    set_state(self, CLAWT_AGENT_STATE_STOPPED, NULL);
+}
+
+void
+clawt_agent_stop_begin(ClawtAgent *self)
+{
+    g_return_if_fail(CLAWT_IS_AGENT(self));
+
+    if (stop_enter(self) && self->runtime != NULL)
+        clawt_agent_runtime_stop_begin(self->runtime);
+}
+
+static void
+on_agent_runtime_stopped(GObject *source, GAsyncResult *result,
+                         gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+
+    clawt_agent_runtime_stop_finish(CLAWT_AGENT_RUNTIME(source), result);
+    stop_leave(CLAWT_AGENT(g_task_get_source_object(task)));
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_agent_stop_async(ClawtAgent          *self,
+                       GAsyncReadyCallback  callback,
+                       gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+
+    g_return_if_fail(CLAWT_IS_AGENT(self));
+
+    task = g_task_new(self, NULL, callback, user_data);
+    g_task_set_source_tag(task, clawt_agent_stop_async);
+
+    if (stop_enter(self) && self->runtime != NULL) {
+        clawt_agent_runtime_stop_async(self->runtime,
+                                       on_agent_runtime_stopped,
+                                       g_steal_pointer(&task));
+        return;
+    }
+
+    stop_leave(self);
+    g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_agent_stop_finish(ClawtAgent *self, GAsyncResult *result)
+{
+    g_return_if_fail(CLAWT_IS_AGENT(self));
+    g_return_if_fail(g_task_is_valid(result, self));
+
+    g_task_propagate_boolean(G_TASK(result), NULL);
+}
+
+void
+clawt_agent_stop(ClawtAgent *self)
+{
+    g_return_if_fail(CLAWT_IS_AGENT(self));
+
+    if (!stop_enter(self))
+        return;
+
     if (self->runtime != NULL)
         clawt_agent_runtime_stop(self->runtime);
-    else
-        set_state(self, CLAWT_AGENT_STATE_STOPPED, NULL);
+    stop_leave(self);
 
     /*
      * The mailbox is deliberately untouched.  Messages queued for a stopped

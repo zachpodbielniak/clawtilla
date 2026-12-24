@@ -15,6 +15,14 @@
 
 #include <string.h>
 
+/* A stop that answers later (process_runtime_stop_async()). */
+typedef struct {
+    GPtrArray   *tasks;    /* GTask, owned: everybody who asked */
+    GSubprocess *child;    /* owned; NULL while a start is still landing */
+    GSource     *timer;    /* the grace, then the wait for the kill */
+    gboolean     killed;
+} ProcessStop;
+
 struct _ClawtProcessRuntime {
     ClawtAgentRuntime parent_instance;
 
@@ -85,6 +93,15 @@ struct _ClawtProcessRuntime {
     gboolean          exited;
 
     /*
+     * When this child was sent SIGTERM (monotonic), or 0.  Every stop of
+     * it shares the one grace: see ask_to_go().
+     */
+    gint64            term_sent_at;
+
+    /* The stop somebody is waiting to be told of, or NULL. */
+    ProcessStop      *stop_run;
+
+    /*
      * Guards `exited` for a stop that cannot iterate the context the exit
      * arrives on, because another thread owns it: that stop waits on
      * @exit_cond, which on_process_exited() broadcasts.  See
@@ -121,6 +138,9 @@ struct _ClawtProcessRuntime {
      */
     GTask            *start_task;
     gboolean          start_abandoned;
+
+    /* Or by process_runtime_stop_begin(), whose stop does wait for it. */
+    gboolean          go_when_started;
 };
 
 /*
@@ -143,6 +163,10 @@ G_DEFINE_FINAL_TYPE(ClawtProcessRuntime, clawt_process_runtime,
 static GPid spawned_pid(ClawtProcessRuntime *self);
 static GPid confined_payload(ClawtProcessRuntime *self);
 static void send_term(ClawtProcessRuntime *self);
+static void ask_to_go(ClawtProcessRuntime *self);
+static void stop_run_advance(ClawtProcessRuntime *self);
+static void stop_run_wait(ClawtProcessRuntime *self, gint64 usec);
+static void stop_run_finish(ClawtProcessRuntime *self);
 
 ClawtProcessRuntime *
 clawt_process_runtime_new(ClawtAgentConfig *config, const gchar *config_path)
@@ -436,6 +460,10 @@ on_process_exited(GObject *source, GAsyncResult *result, gpointer user_data)
                                  g_subprocess_get_exit_status(process));
 
     clawt_agent_runtime_record_exit(CLAWT_AGENT_RUNTIME(self), clean, detail);
+
+    /* Told after the exit was: what asked for the stop reads its state. */
+    if (self->stop_run != NULL && self->stop_run->child == process)
+        stop_run_finish(self);
 }
 
 /*
@@ -1147,10 +1175,11 @@ forget_last_child(ClawtProcessRuntime *self)
      * field while it still held the last run's GSubprocess, so a
      * long-lived agent that occasionally crashes leaked one per cycle.
      */
-    g_clear_object(&self->process);
     g_mutex_lock(&self->exit_lock);
+    g_clear_object(&self->process);
     self->exited = FALSE;
     g_mutex_unlock(&self->exit_lock);
+    self->term_sent_at = 0;
 }
 
 static gboolean
@@ -1226,6 +1255,10 @@ start_landed(ClawtProcessRuntime *self, GTask *task, GError *error)
         g_task_return_error(task, error);
     else
         g_task_return_boolean(task, TRUE);
+
+    /* A stop that was waiting for it goes on, after whoever started it. */
+    if (self->stop_run != NULL && self->stop_run->child == NULL)
+        stop_run_advance(self);
 }
 
 /* Forked, on the spawn thread; back here on the runtime's context. */
@@ -1258,13 +1291,15 @@ on_child_spawned(GObject *source, GAsyncResult *result, gpointer user_data)
      * then told to go.
      */
     if (self->start_abandoned) {
-        send_term(self);
+        ask_to_go(self);
         start_landed(self, task, g_error_new_literal(
             CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
             "the agent was stopped while it was starting"));
         return;
     }
 
+    if (self->go_when_started)
+        ask_to_go(self);
     start_landed(self, task, NULL);
 }
 
@@ -1341,6 +1376,7 @@ process_runtime_start_async(ClawtAgentRuntime   *runtime,
     g_clear_pointer(&self->context, g_main_context_unref);
     self->context = g_main_context_ref_thread_default();
     self->start_abandoned = FALSE;
+    self->go_when_started = FALSE;
     self->start_task = g_object_ref(task);
 
     /*
@@ -1380,6 +1416,13 @@ clawt_process_runtime_get_superseded_exits(ClawtProcessRuntime *self)
     return self->superseded_exits;
 }
 
+/* Whether @child has exited: another in its place is only started then. */
+static gboolean
+child_is_gone(ClawtProcessRuntime *self, GSubprocess *child)
+{
+    return self->process != child || self->exited;
+}
+
 /* The ceiling below fired: the iteration it woke has returned. */
 static gboolean
 on_wait_ceiling(gpointer user_data)
@@ -1414,10 +1457,17 @@ on_wait_ceiling(gpointer user_data)
  * on_process_exited() broadcasts @exit_cond, so the wait is on the
  * condition rather than on a context this thread may not iterate.
  *
+ * @child is the process being waited for, and the wait is over when the
+ * runtime holds another: something dispatched in here can start the agent
+ * again, which it may only once @child is gone.  Reading `exited` alone
+ * took that new process for the old one still running, and killed it
+ * (VENTURE #1023).
+ *
  * Returns: whether the child has exited.
  */
 static gboolean
-wait_for_exit(ClawtProcessRuntime *self, gint64 budget_usec)
+wait_for_exit(ClawtProcessRuntime *self, GSubprocess *child,
+              gint64 budget_usec)
 {
     GMainContext *context = self->context;
     gint64 deadline = g_get_monotonic_time() + budget_usec;
@@ -1430,7 +1480,7 @@ wait_for_exit(ClawtProcessRuntime *self, gint64 budget_usec)
         GSource *ceiling = NULL;
         gboolean fired = FALSE;
 
-        while (!self->exited) {
+        while (!child_is_gone(self, child)) {
             gint64 left = deadline - g_get_monotonic_time();
 
             if (left <= 0)
@@ -1458,14 +1508,14 @@ wait_for_exit(ClawtProcessRuntime *self, gint64 budget_usec)
         }
         g_main_context_release(context);
 
-        return self->exited;
+        return child_is_gone(self, child);
     }
 
     g_mutex_lock(&self->exit_lock);
-    while (!self->exited &&
+    while (!child_is_gone(self, child) &&
            g_cond_wait_until(&self->exit_cond, &self->exit_lock, deadline))
         ;
-    exited = self->exited;
+    exited = child_is_gone(self, child);
     g_mutex_unlock(&self->exit_lock);
 
     return exited;
@@ -1484,9 +1534,13 @@ wait_for_start(ClawtProcessRuntime *self, gint64 budget_usec)
     gint64 deadline = g_get_monotonic_time() + budget_usec;
     GSource *ceiling = NULL;
     gboolean fired = FALSE;
+    g_autoptr(GTask) start = NULL;
 
     if (self->start_task == NULL)
         return TRUE;
+
+    /* This start: one made from in here is somebody else's. */
+    start = g_object_ref(self->start_task);
 
     if (context == NULL)
         context = g_main_context_default();
@@ -1494,7 +1548,7 @@ wait_for_start(ClawtProcessRuntime *self, gint64 budget_usec)
     if (!g_main_context_acquire(context))
         return FALSE;
 
-    while (self->start_task != NULL) {
+    while (self->start_task == start) {
         gint64 left = deadline - g_get_monotonic_time();
 
         if (left <= 0)
@@ -1520,13 +1574,197 @@ wait_for_start(ClawtProcessRuntime *self, gint64 budget_usec)
     }
     g_main_context_release(context);
 
-    return self->start_task == NULL;
+    return self->start_task != start;
+}
+
+/*
+ * SIGTERM, not SIGKILL.  libreclaw closes its channels and says goodbye
+ * on SIGTERM, which lets Matrix and the clawtilla daemon see a clean
+ * shutdown rather than a dropped connection to time out.
+ *
+ * Under a sandbox it goes to libreclaw inside, not to bwrap: bwrap
+ * forwards nothing, and killing it takes libreclaw down with SIGKILL
+ * through --die-with-parent.  bwrap exits when its child does, so a wait
+ * still sees the exit it is waiting for.
+ *
+ * Said once to each child, and the time kept: every stop of it, however
+ * many arrive and in whichever form, waits out the one grace.
+ */
+static void
+ask_to_go(ClawtProcessRuntime *self)
+{
+    if (self->process == NULL || self->exited || self->term_sent_at != 0)
+        return;
+
+    send_term(self);
+    self->term_sent_at = g_get_monotonic_time();
+}
+
+/* What is left of the grace the child was given. */
+static gint64
+grace_left(ClawtProcessRuntime *self)
+{
+    if (self->term_sent_at == 0)
+        return STOP_GRACE_USEC;
+
+    return MAX(self->term_sent_at + STOP_GRACE_USEC - g_get_monotonic_time(),
+               0);
+}
+
+static void
+process_runtime_stop_begin(ClawtAgentRuntime *runtime)
+{
+    ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(runtime);
+
+    /* A start on its way is asked as it lands; it did start, so whoever
+     * made it is not told of a failure. */
+    if (self->start_task != NULL)
+        self->go_when_started = TRUE;
+    else if (self->running)
+        ask_to_go(self);
+}
+
+static void
+warn_not_stopping(GSubprocess *child)
+{
+    const gchar *pid = g_subprocess_get_identifier(child);
+
+    g_warning("agent runtime: pid %s did not stop within %d seconds of "
+              "SIGTERM; killing it", pid != NULL ? pid : "?",
+              (gint)(STOP_GRACE_USEC / G_USEC_PER_SEC));
+}
+
+static void
+warn_not_reaped(GSubprocess *child)
+{
+    const gchar *pid = g_subprocess_get_identifier(child);
+
+    g_warning("agent runtime: pid %s has not been reaped after SIGKILL; it "
+              "is probably in uninterruptible sleep",
+              pid != NULL ? pid : "?");
+}
+
+static void
+warn_start_still_coming(void)
+{
+    g_warning("agent runtime: a start was still on its way after %d "
+              "seconds; it will be stopped when it lands",
+              (gint)(STOP_GRACE_USEC / G_USEC_PER_SEC));
+}
+
+/* ── Stopping without waiting on the caller's stack ──────────────── */
+
+/* Over: everybody who asked is told, and the next stop is a new one. */
+static void
+stop_run_finish(ClawtProcessRuntime *self)
+{
+    ProcessStop *run = g_steal_pointer(&self->stop_run);
+    guint i;
+
+    if (run->timer != NULL) {
+        g_source_destroy(run->timer);
+        g_clear_pointer(&run->timer, g_source_unref);
+    }
+
+    /* Unreaped or not, as in process_runtime_stop(). */
+    if (run->child != NULL && self->process == run->child)
+        self->running = FALSE;
+
+    for (i = 0; i < run->tasks->len; i++)
+        g_task_return_boolean(g_ptr_array_index(run->tasks, i), TRUE);
+
+    /* The tasks last: they are what holds the runtime. */
+    g_clear_object(&run->child);
+    g_ptr_array_unref(run->tasks);
+    g_free(run);
+}
+
+static gboolean
+on_stop_run_timeout(gpointer user_data)
+{
+    ClawtProcessRuntime *self = user_data;
+    ProcessStop *run = self->stop_run;
+
+    g_clear_pointer(&run->timer, g_source_unref);
+
+    if (run->child == NULL) {
+        warn_start_still_coming();
+        self->start_abandoned = TRUE;
+        stop_run_finish(self);
+    } else if (!run->killed) {
+        warn_not_stopping(run->child);
+        run->killed = TRUE;
+        g_subprocess_force_exit(run->child);
+        stop_run_wait(self, KILL_REAP_USEC);
+    } else {
+        warn_not_reaped(run->child);
+        stop_run_finish(self);
+    }
+
+    return G_SOURCE_REMOVE;
+}
+
+/* The next step, in @usec, unless the exit or the start comes first. */
+static void
+stop_run_wait(ClawtProcessRuntime *self, gint64 usec)
+{
+    ProcessStop *run = self->stop_run;
+
+    if (run->timer != NULL) {
+        g_source_destroy(run->timer);
+        g_source_unref(run->timer);
+    }
+
+    /* Borrowed: the run's tasks hold the runtime for as long as it lasts. */
+    run->timer = g_timeout_source_new((guint)((usec + 999) / 1000));
+    g_source_set_callback(run->timer, on_stop_run_timeout, self, NULL);
+    g_source_attach(run->timer, self->context);
+}
+
+/* No start is on its way any more: the child, if there is one. */
+static void
+stop_run_advance(ClawtProcessRuntime *self)
+{
+    if (self->process == NULL || self->exited || !self->running) {
+        stop_run_finish(self);
+        return;
+    }
+
+    self->stop_run->child = g_object_ref(self->process);
+    ask_to_go(self);
+    stop_run_wait(self, grace_left(self));
+}
+
+/*
+ * What process_runtime_stop() does, from callbacks: the same grace, the
+ * same kill, and on_process_exited() where the wait would have ended.
+ */
+static void
+process_runtime_stop_async(ClawtAgentRuntime *runtime, GTask *task)
+{
+    ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(runtime);
+
+    if (self->stop_run != NULL) {
+        g_ptr_array_add(self->stop_run->tasks, task);
+        return;
+    }
+
+    self->stop_run = g_new0(ProcessStop, 1);
+    self->stop_run->tasks = g_ptr_array_new_with_free_func(g_object_unref);
+    g_ptr_array_add(self->stop_run->tasks, task);
+
+    /* As there: a start on its way is waited for, then stopped. */
+    if (self->start_task != NULL)
+        stop_run_wait(self, STOP_GRACE_USEC);
+    else
+        stop_run_advance(self);
 }
 
 static void
 process_runtime_stop(ClawtAgentRuntime *runtime)
 {
     ClawtProcessRuntime *self = CLAWT_PROCESS_RUNTIME(runtime);
+    g_autoptr(GSubprocess) child = NULL;
 
     /*
      * A start still on its way is waited for, then stopped like any
@@ -1539,9 +1777,7 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
      * is not taken for a crash.
      */
     if (self->start_task != NULL && !wait_for_start(self, STOP_GRACE_USEC)) {
-        g_warning("agent runtime: a start was still on its way after %d "
-                  "seconds; it will be stopped when it lands",
-                  (gint)(STOP_GRACE_USEC / G_USEC_PER_SEC));
+        warn_start_still_coming();
         self->start_abandoned = TRUE;
         return;
     }
@@ -1555,17 +1791,9 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
     if (self->process == NULL)
         return;
 
-    /*
-     * SIGTERM, not SIGKILL.  libreclaw closes its channels and says goodbye
-     * on SIGTERM, which lets Matrix and the clawtilla daemon see a clean
-     * shutdown rather than a dropped connection to time out.
-     *
-     * Under a sandbox it goes to libreclaw inside, not to bwrap: bwrap
-     * forwards nothing, and killing it takes libreclaw down with SIGKILL
-     * through --die-with-parent.  bwrap exits when its child does, so
-     * the wait below still sees the exit it is waiting for.
-     */
-    send_term(self);
+    /* The one this stop is about, whatever is started while it waits. */
+    child = g_object_ref(self->process);
+    ask_to_go(self);
 
     /*
      * ...and then wait for it, which this did not do.
@@ -1586,19 +1814,14 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
      * sleeps: the poll held the daemon's loop still for 50 ms at a time
      * (wait_for_exit()).
      */
-    wait_for_exit(self, STOP_GRACE_USEC);
-
     /*
      * A child that will not go is killed rather than left.  Leaving it is
      * how the orphans happened, and an agent that ignores SIGTERM is
      * exactly the one that most needs stopping.
      */
-    if (!self->exited) {
-        g_warning("agent runtime: pid %d did not stop within %d seconds of "
-                  "SIGTERM; killing it",
-                  (gint)clawt_agent_runtime_get_pid(runtime),
-                  (gint)(STOP_GRACE_USEC / G_USEC_PER_SEC));
-        g_subprocess_force_exit(self->process);
+    if (!wait_for_exit(self, child, grace_left(self))) {
+        warn_not_stopping(child);
+        g_subprocess_force_exit(child);
 
         /*
          * And then wait for the kill to be *observed*, not merely sent.
@@ -1614,13 +1837,12 @@ process_runtime_stop(ClawtAgentRuntime *runtime)
          * at once; a child stuck in uninterruptible sleep is the kernel's
          * problem and must not become a hung daemon.
          */
-        if (!wait_for_exit(self, KILL_REAP_USEC))
-            g_warning("agent runtime: pid %d has not been reaped after "
-                      "SIGKILL; it is probably in uninterruptible sleep",
-                      (gint)clawt_agent_runtime_get_pid(runtime));
+        if (!wait_for_exit(self, child, KILL_REAP_USEC))
+            warn_not_reaped(child);
     }
 
-    self->running = FALSE;
+    if (self->process == child)
+        self->running = FALSE;
 }
 
 static gboolean
@@ -1941,6 +2163,8 @@ clawt_process_runtime_class_init(ClawtProcessRuntimeClass *klass)
 
     runtime_class->start = process_runtime_start;
     runtime_class->stop = process_runtime_stop;
+    runtime_class->stop_begin = process_runtime_stop_begin;
+    runtime_class->stop_async = process_runtime_stop_async;
     runtime_class->is_alive = process_runtime_is_alive;
     runtime_class->get_pid = process_runtime_get_pid;
     runtime_class->get_caps = process_runtime_get_caps;

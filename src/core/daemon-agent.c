@@ -366,230 +366,6 @@ settle_agent_change(ClawtDaemon *self, const GError *refused, gpointer data)
         clawt_agent_config_commit_change(config);
 }
 
-/* ── agent.reset's disk work, off the main loop (VENTURE #244) ───── */
-
-typedef struct {
-    ClawtDaemon     *daemon;      /* owned */
-    gchar           *agent_id;
-    gchar           *sessions;
-    gchar           *db_path;
-    gchar           *aside;       /* set by the worker */
-    guint            cleared;     /* set by the worker */
-    gboolean         was_running;
-    guint            delay_ms;    /* tests: a slow disk */
-    ClawtIpcPending *pending;     /* nullable */
-} ResetJob;
-
-static void
-reset_job_free(ResetJob *job)
-{
-    g_object_unref(job->daemon);
-    g_free(job->agent_id);
-    g_free(job->sessions);
-    g_free(job->db_path);
-    g_free(job->aside);
-    g_free(job);
-}
-
-/*
- * The sessions moved aside and their rows cleared.  Disk only, and
- * nothing of the daemon's: run on a worker thread, or in-process waited
- * for.
- */
-static void
-reset_files(ResetJob *job)
-{
-    if (job->delay_ms > 0)
-        g_usleep((gulong)job->delay_ms * 1000);
-
-    /*
-     * The tags still queued for this agent's ledger are written first,
-     * into the ledger they describe.  The ledger is renamed with the
-     * directory below, and its writer reopens a ledger by path: a tag
-     * queued before the rename and written after it landed in the new
-     * sessions' ledger, whose row ids start again at 1, so the next
-     * turn inherited the old turn's label and the old row stayed
-     * untagged (VENTURE #907).  On this worker, so the wait holds no
-     * loop.
-     */
-    clawt_usage_ledger_flush();
-
-    /*
-     * Moved aside rather than deleted. A reset is what you reach for
-     * when something is wedged, which is exactly when you might want
-     * to look at what it was doing.
-     */
-    if (g_file_test(job->sessions, G_FILE_TEST_IS_DIR)) {
-        job->aside = g_strdup_printf("%s.reset-%" G_GINT64_FORMAT,
-                                     job->sessions,
-                                     g_get_real_time() / G_USEC_PER_SEC);
-
-        if (g_rename(job->sessions, job->aside) != 0) {
-            g_clear_pointer(&job->aside, g_free);
-        } else {
-            g_autoptr(GError) ledger_error = NULL;
-
-            /* Its rows' labels go with them, wherever the two are kept. */
-            if (!clawt_agent_store_ledger_follow(job->sessions, job->aside,
-                                                 &ledger_error))
-                g_warning("agent %s: its usage labels did not go with its "
-                          "sessions: %s", job->agent_id,
-                          ledger_error->message);
-        }
-    }
-
-    /*
-     * And the database rows, because libreclaw restores a session from
-     * either place -- clearing only the files leaves the agent resuming
-     * the same CLI session from sqlite and looking like the reset did
-     * nothing.  Through libreclaw's own API rather than by opening its
-     * schema: the agent is stopped, so this is the code it would run.
-     * The path is clawt_usage_database_path(), where libreclaw's sqlite
-     * backend puts it.
-     *
-     * Where the database is now (VENTURE #215).  The rename above has
-     * just taken it into the aside directory, so asking at db_path found
-     * no file and reported 0 cleared every time.  The rows are cleared,
-     * and counted, where they went; the agent's next database is a new
-     * one anyway.
-     */
-    {
-        g_autoptr(GError) db_error = NULL;
-        g_autofree gchar *base = g_path_get_basename(job->db_path);
-        g_autofree gchar *moved_db = job->aside != NULL
-            ? g_build_filename(job->aside, base, NULL) : NULL;
-
-        job->cleared = clawt_session_clear_rows(
-            moved_db != NULL ? moved_db : job->db_path, &db_error);
-
-        if (db_error != NULL)
-            g_message("agent %s: could not clear its session rows: %s",
-                      job->agent_id, db_error->message);
-    }
-}
-
-/*
- * The answer, the agent as it was: @start_error says why a restart did
- * not happen, when it was asked for.
- */
-static JsonNode *
-reset_reply(ResetJob *job, JsonNode *request, const GError *start_error)
-{
-    g_autoptr(JsonBuilder) builder = json_builder_new();
-
-    if (start_error != NULL)
-        return clawt_ipc_error_new(request, start_error->code,
-                                   start_error->message);
-
-    json_builder_begin_object(builder);
-    json_builder_set_member_name(builder, "sessions_cleared");
-    json_builder_add_int_value(builder, job->cleared);
-    json_builder_set_member_name(builder, "moved");
-    json_builder_add_string_value(builder,
-                                  job->aside != NULL ? job->aside : "");
-    json_builder_set_member_name(builder, "restarted");
-    json_builder_add_boolean_value(builder, job->was_running);
-    json_builder_end_object(builder);
-
-    return clawt_ipc_response_new(request, json_builder_get_root(builder));
-}
-
-/*
- * The database that comes back is a new one, numbering its rows from 1
- * again.  A watermark from the old one would suppress every row in it,
- * so the agent would appear to spend nothing ever again.
- */
-static void
-reset_forget_usage(ResetJob *job)
-{
-    if (job->daemon->usage != NULL)
-        clawt_usage_forget(job->daemon->usage, job->agent_id);
-}
-
-/* In-process: the agent restarted here, waited for. */
-static JsonNode *
-reset_answer(ResetJob *job, JsonNode *request)
-{
-    g_autoptr(GError) error = NULL;
-
-    reset_forget_usage(job);
-
-    if (job->was_running &&
-        !clawt_daemon_start_agent(job->daemon, job->agent_id, &error))
-        return reset_reply(job, request, error);
-
-    return reset_reply(job, request, NULL);
-}
-
-/* Over a connection: answered once the restart is over (VENTURE #358). */
-static void
-on_reset_restarted(ClawtDaemon  *self,
-                   const gchar  *agent_id,
-                   const GError *error,
-                   gpointer      data)
-{
-    ResetJob *job = data;
-    JsonNode *request = clawt_ipc_pending_get_request(job->pending);
-
-    (void)self;
-    (void)agent_id;
-
-    clawt_ipc_pending_respond(g_steal_pointer(&job->pending),
-                              reset_reply(job, request, error));
-}
-
-static void
-reset_job_release(gpointer data)
-{
-    ResetJob *job = data;
-
-    if (job->pending != NULL) {
-        ClawtIpcPending *pending = g_steal_pointer(&job->pending);
-
-        clawt_ipc_pending_respond(pending,
-            clawt_ipc_error_new(clawt_ipc_pending_get_request(pending),
-                                CLAWT_ERROR_FAILED,
-                                "the daemon stopped before the agent "
-                                "restarted"));
-    }
-    reset_job_free(job);
-}
-
-static void
-reset_thread(GTask *task, gpointer source, gpointer data,
-             GCancellable *cancellable)
-{
-    (void)source;
-    (void)cancellable;
-
-    reset_files(data);
-    g_task_return_boolean(task, TRUE);
-}
-
-static void
-on_reset_done(GObject *source, GAsyncResult *result, gpointer data)
-{
-    ResetJob *job = data;
-    JsonNode *answer;
-
-    (void)source;
-    (void)result;
-
-    reset_forget_usage(job);
-
-    if (!job->was_running) {
-        answer = reset_reply(job, clawt_ipc_pending_get_request(job->pending),
-                             NULL);
-        clawt_ipc_pending_respond(g_steal_pointer(&job->pending), answer);
-        reset_job_free(job);
-        return;
-    }
-
-    /* Started again without holding the loop, and answered from there. */
-    clawt_daemon_start_agent_then(job->daemon, job->agent_id,
-                                  on_reset_restarted, job, reset_job_release);
-}
-
 /* agent.create's answer, made once the agent exists (VENTURE #251). */
 typedef struct {
     JsonNode *request;
@@ -2135,6 +1911,9 @@ on_removal_computer_down(ClawtDaemon *self, const GError *error,
     agent_removal_files(removal);
 }
 
+static void on_removal_stopped(ClawtDaemon *self, const gchar *agent_id,
+                               gboolean was_running, gpointer data);
+
 static void
 on_removal_saved(ClawtDaemon *self, const GError *refused, gpointer data)
 {
@@ -2173,8 +1952,37 @@ on_removal_saved(ClawtDaemon *self, const GError *refused, gpointer data)
     clawt_daemon_matrix_forget_async(
         self, (const gchar *const *)removal->matrix_paths);
 
+    /*
+     * Over a connection nothing here waits for the process: what waits
+     * inside a request can only be answered after everything it served
+     * meanwhile (VENTURE #1023).
+     */
+    if (removal->pending != NULL) {
+        clawt_daemon_stop_agent_for_good_then(
+            self, removal->agent_id, "the agent handling this was removed",
+            on_removal_stopped, g_rc_box_acquire(removal),
+            agent_removal_release);
+        return;
+    }
+
     clawt_daemon_stop_agent_for_good(self, removal->agent_id, FALSE,
                                      "the agent handling this was removed");
+    on_removal_stopped(self, removal->agent_id, FALSE, removal);
+}
+
+/* The agent has stopped: out of the fleet, then its machine and files. */
+static void
+on_removal_stopped(ClawtDaemon *self, const gchar *agent_id,
+                   gboolean was_running, gpointer data)
+{
+    AgentRemoval *removal = data;
+
+    (void)agent_id;
+    (void)was_running;
+
+    /* The next daemon finishes it, from what was recorded before. */
+    if (!self->running)
+        return;
 
     /* A start still on its way brings no machine up behind this. */
     if (removal->computer != NULL)
@@ -3034,71 +2842,12 @@ clawt_daemon_handle_agent(
         ClawtAgent *agent = (agent_id != NULL)
                             ? clawt_agent_manager_get(self->agents, agent_id)
                             : NULL;
-        g_autofree gchar *state_dir = NULL;
-        gboolean was_running;
 
         if (agent == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
-        /*
-         * Stopped first, and not only to be tidy: the agent holds its
-         * own session files and its own sqlite connection open, and
-         * clearing either underneath a running process is how you get a
-         * half-reset session that resumes anyway.  Whatever its state
-         * says: a start on its way leaves it STOPPED, and would come up
-         * on the sessions being cleared (VENTURE #1001).
-         */
-        was_running = clawt_daemon_stop_agent(self, agent_id, FALSE);
-
-        /* Every conversation ends here, and so do its directories (#213). */
-        clawt_daemon_session_dirs_release_agent(self, agent_id);
-
-        state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-
-        /*
-         * The rename and the row clearing are disk work: done on a worker
-         * thread (VENTURE #244) while the request is deferred, and the
-         * agent started again, and the request answered, once they are.
-         * An in-process request has nobody to answer later and waits.
-         */
-        {
-            ResetJob *job = g_new0(ResetJob, 1);
-            g_autoptr(GTask) task = NULL;
-
-            job->daemon = g_object_ref(self);
-            job->agent_id = g_strdup(agent_id);
-            job->sessions = g_build_filename(state_dir, "sessions", NULL);
-            job->db_path = clawt_usage_database_path(state_dir);
-            job->was_running = was_running;
-            job->delay_ms = self->reset_delay_ms;
-
-            if (self->ipc_server != NULL &&
-                clawt_ipc_server_can_defer(self->ipc_server))
-                job->pending = clawt_ipc_server_defer(self->ipc_server,
-                                                      request);
-
-            if (job->pending == NULL) {
-                JsonNode *answer;
-
-                reset_files(job);
-                answer = reset_answer(job, request);
-                reset_job_free(job);
-                return answer;
-            }
-
-            if (self->main_context != NULL)
-                g_main_context_push_thread_default(self->main_context);
-
-            task = g_task_new(NULL, NULL, on_reset_done, job);
-
-            if (self->main_context != NULL)
-                g_main_context_pop_thread_default(self->main_context);
-
-            g_task_set_task_data(task, job, NULL);
-            g_task_run_in_thread(task, reset_thread);
-            return NULL;
-        }
+        return clawt_daemon_reset_agent_answering(self, request, agent_id);
     }
 
     if (g_strcmp0(kind, "agent.discover") == 0) {

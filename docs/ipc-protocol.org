@@ -44,6 +44,15 @@ request and is reported as =ClawtClient::resync=.  The connection stays open in
 each case.  A request over the cap is refused before it is sent, naming its
 size.
 
+Text is UTF-8 in both directions (since 0.105.0, VENTURE #1023).  A request
+holding any that is not -- an argument, a file, a form field in another
+encoding -- is refused by the client before it is sent, with
+~CLAWT_ERROR_INVALID_ARGUMENT~: the daemon could only refuse the whole frame,
+without naming the request, and the caller waited out its timeout.  An error
+that names no request ends every outstanding one.  In what the daemon sends, a
+byte that is not UTF-8 is replaced with U+FFFD, since there is nobody to hand it
+back to.
+
 A network connection that has not proved who it is -- ~control.hello~ with
 a token, ~device.redeem~ or ~fed.hello~ -- has ten seconds to do so, and at
 most 64 may be waiting at once; past that the one that has waited longest

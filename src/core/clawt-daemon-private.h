@@ -193,8 +193,14 @@ struct _ClawtDaemon {
     /* Renames an earlier daemon did not finish, between their files and
      * their stores (daemon-rename.c); NULL when there are none. */
     GPtrArray          *renames_unfinished;
-    /* agent ids stop_agent_internal() is stopping now (VENTURE #442) */
+    /* agent ids being stopped now: no start of one until it is (#442) */
     GHashTable         *stopping;
+    /* agent id -> StopRun: the stops that answer later (VENTURE #1023) */
+    GHashTable         *stop_runs;
+    /* how many of them, and of fresh sessions', await a process's exit */
+    guint               stops_waiting;
+    /* agent id -> GQueue of Relaunch (daemon-relaunch.c), one at a time */
+    GHashTable         *relaunches;
     /*
      * StartAgentJob, borrowed: the starts still on their way, where a
      * stop finds them (VENTURE #1001).
@@ -1592,9 +1598,11 @@ typedef void (*ClawtDaemonAgentStopped)(ClawtDaemon *self,
                                         gpointer     data);
 
 /*
- * clawt_daemon_stop_agent() with its machine, which is stopped on a
- * worker; a start of the agent is refused until @func has been called.
- * With no machine to stop, @func is called before this returns.
+ * clawt_daemon_stop_agent() with its machine, waiting for neither: a
+ * start of the agent is refused until @func has been called.  An agent
+ * already on its way down is stopped once, and every @func told then.
+ * With nothing running, @func is called before this returns.  The last
+ * word: a restart or a reset of the agent under way comes to nothing.
  *
  * What everything on the daemon's loop stops an agent with.
  *
@@ -1605,6 +1613,63 @@ gboolean clawt_daemon_stop_agent_then(ClawtDaemon             *self,
                                   ClawtDaemonAgentStopped  func,
                                   gpointer                 data,
                                   GDestroyNotify           destroy);
+
+/*
+ * clawt_daemon_stop_agent_for_good(), without its machine, waiting for
+ * nothing.  @func as in clawt_daemon_stop_agent_then().
+ */
+void clawt_daemon_stop_agent_for_good_then(
+                                  ClawtDaemon             *self,
+                                  const gchar             *agent_id,
+                                  const gchar             *why,
+                                  ClawtDaemonAgentStopped  func,
+                                  gpointer                 data,
+                                  GDestroyNotify           destroy);
+
+/* The first half of a restart or a reset: daemon-relaunch.c alone. */
+gboolean clawt_daemon_stop_agent_to_relaunch(
+                                  ClawtDaemon             *self,
+                                  const gchar             *agent_id,
+                                  gboolean                 stop_machine,
+                                  ClawtDaemonAgentStopped  func,
+                                  gpointer                 data);
+
+/* Whether @agent_id is on its way down, and not to come up again. */
+gboolean clawt_daemon_stop_underway(ClawtDaemon *self, const gchar *agent_id);
+
+/* agent.restart over a connection: deferred, so always %NULL. */
+JsonNode *clawt_daemon_restart_agent_answering(ClawtDaemon *self,
+                                               JsonNode    *request,
+                                               const gchar *agent_id);
+
+/* The same with nobody told: a failure is warned about. */
+void clawt_daemon_restart_agent(ClawtDaemon *self, const gchar *agent_id);
+
+/* agent.reset: %NULL when it is answered later. */
+JsonNode *clawt_daemon_reset_agent_answering(ClawtDaemon *self,
+                                             JsonNode    *request,
+                                             const gchar *agent_id);
+
+/*
+ * @agent_id has been stopped, or is going: a restart or a reset of it
+ * under way ends with it down, and one waiting its turn does not happen.
+ */
+void clawt_daemon_relaunch_call_off(ClawtDaemon *self, const gchar *agent_id);
+
+/* %TRUE with @error set while one of them is not ready for a start. */
+gboolean clawt_daemon_relaunch_refusal(ClawtDaemon  *self,
+                                       const gchar  *agent_id,
+                                       GError      **error);
+
+/*
+ * Whether a reset has stopped @agent_id and is clearing its files, with
+ * the machine it was running on left up for the start that follows.
+ */
+gboolean clawt_daemon_relaunch_holds_machine(ClawtDaemon *self,
+                                             const gchar *agent_id);
+
+/* The daemon is stopping: everybody waiting on one is told so. */
+void clawt_daemon_relaunch_teardown(ClawtDaemon *self);
 
 /* agent.stop, and agent.restart when @restart: answered once it is so. */
 JsonNode *clawt_daemon_stop_agent_answering(ClawtDaemon *self,
@@ -5577,6 +5642,9 @@ void clawt_daemon_task_scope_setup(ClawtDaemon *self);
  * per router, after it is made.
  */
 void clawt_daemon_fresh_setup(ClawtDaemon *self);
+
+/* Drops @agent_id's session, from an idle, as the router asks for it. */
+void clawt_daemon_fresh_session(ClawtDaemon *self, const gchar *agent_id);
 void clawt_daemon_task_scope_teardown(ClawtDaemon *self);
 void clawt_daemon_task_scope_sweep(ClawtDaemon *self);
 

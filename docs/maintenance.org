@@ -419,6 +419,8 @@ and an upgrade send -- and ~control.shutdown~ start a *drain*:
 | the same over IPC                 | ~control.shutdown~ drains; ~{"now": true}~ stops at once  |
 | the old behaviour everywhere      | ~orchestration.restart_drain_seconds: 0~                  |
 
+*Open files.*  Every client, agent, transcript and database is an open file, and the usual limit of 1024 is a few dozen agents.  Since 0.105.0 (VENTURE #1023) ~clawtillad~ raises its own soft limit to the hard one, 65536 at most, and what it starts -- an agent, a display server, a command on the host computer -- gets the limit the daemon was started with.  The generated unit sets no limit of its own, since systemd's hard limit is 524288 and a unit that named another would lower it for the agents too; where a system's own is too low, add ~LimitNOFILE=1024:65536~ to the unit with ~systemctl --user edit clawtilla~.  Close to the limit, new connections are turned away except on the operator's own socket.  At it, the daemon tries again to accept once a second and says so once, instead of spinning, and a transcript line that cannot be written -- for want of a descriptor, or of room on the disk -- is kept and written, in order, when it can be: it is tried again every quarter of a second, up to 20000 lines are kept, and one that still has no room when the daemon stops is lost.
+
 *TimeoutStopSec must cover the drain.*  systemd kills a service still
 stopping after ~TimeoutStopSec=~, which would cut exactly the turns the
 drain is waiting for.  The unit sets it to the drain plus 60 seconds for

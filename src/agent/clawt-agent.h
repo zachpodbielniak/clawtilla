@@ -1466,6 +1466,43 @@ gboolean clawt_agent_start_finish(ClawtAgent    *self,
 void clawt_agent_stop(ClawtAgent *self);
 
 /**
+ * clawt_agent_stop_begin:
+ * @self: a #ClawtAgent
+ *
+ * Asks the agent to go and does not wait: clawt_agent_stop() does, after
+ * every agent of a fleet has been asked.  Its state is
+ * %CLAWT_AGENT_STATE_STOPPING until then.
+ *
+ * Since: 0.105.0
+ */
+void clawt_agent_stop_begin(ClawtAgent *self);
+
+/**
+ * clawt_agent_stop_async:
+ * @self: a #ClawtAgent
+ * @callback: (scope async) (nullable): called on the caller's thread-default
+ *   context once the agent's process has gone
+ * @user_data: data for @callback
+ *
+ * clawt_agent_stop() without waiting on the caller's stack, which is what
+ * anything serving a request needs: see clawt_agent_runtime_stop_async().
+ *
+ * Since: 0.105.0
+ */
+void clawt_agent_stop_async(ClawtAgent          *self,
+                            GAsyncReadyCallback  callback,
+                            gpointer             user_data);
+
+/**
+ * clawt_agent_stop_finish:
+ * @self: a #ClawtAgent
+ * @result: the #GAsyncResult handed to the callback
+ *
+ * Since: 0.105.0
+ */
+void clawt_agent_stop_finish(ClawtAgent *self, GAsyncResult *result);
+
+/**
  * clawt_agent_mark_shadow:
  * @self: a #ClawtAgent
  * @reason: why it cannot run

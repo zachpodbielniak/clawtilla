@@ -470,6 +470,22 @@ send_frame(ClawtClient *self, JsonNode *frame, GError **error)
     }
 
     /*
+     * Nor text the daemon cannot read.  JSON is UTF-8, and an argument, a
+     * file or a form field in another encoding made a frame that was
+     * refused whole, naming no request, so this one waited out its two
+     * minutes (VENTURE #1023).  Refused, not mended: what would be stored
+     * is not what the person wrote.
+     */
+    if (!g_utf8_validate(line, (gssize)length, NULL)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "this %s request holds text that is not UTF-8; convert "
+                    "it first (iconv -t UTF-8)",
+                    clawt_ipc_frame_get_kind(frame));
+        wipe_line(line, length);
+        return FALSE;
+    }
+
+    /*
      * Straight out when the socket will take it, which is nearly always:
      * the frame is then on its way before this returns, as it was when
      * the write blocked, so a caller that sends and disconnects at once
@@ -859,6 +875,9 @@ reply_node(JsonNode *frame)
     return json_node_init_object(json_node_alloc(), payload);
 }
 
+static void fail_all_pending(ClawtClient *self, gint code,
+                             const gchar *reason);
+
 /*
  * Hands a reply to whoever is waiting for it.
  *
@@ -870,6 +889,18 @@ complete_pending(ClawtClient *self, JsonNode *frame)
 {
     const gchar *id = clawt_ipc_frame_get_id(frame);
     Pending *pending;
+
+    /*
+     * A refusal of a frame the daemon could not read names no request, and
+     * any that is waiting may be the one: all of them end, as they do for
+     * a reply that cannot be read here (refuse_frame()).
+     */
+    if (id == NULL && clawt_ipc_frame_is_error(frame)) {
+        g_autoptr(GError) refusal = clawt_ipc_frame_to_error(frame);
+
+        fail_all_pending(self, refusal->code, refusal->message);
+        return;
+    }
 
     if (id == NULL)
         return;
