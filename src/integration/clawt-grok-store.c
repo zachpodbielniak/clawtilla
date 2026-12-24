@@ -771,6 +771,19 @@ clawt_grok_store_prune(ClawtGrokStore *self, gint64 before)
         sqlite3_finalize(stmt);
     }
 
+    /*
+     * The replies a bot has read, whole message bodies, which nothing
+     * reads again.  An unread one stays: the bot has yet to ask for it.
+     */
+    if (self->db != NULL &&
+        sqlite3_prepare_v2(self->db, "DELETE FROM replies WHERE read = 1"
+                           " AND created_at < ?", -1, &stmt,
+                           NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, before);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+
     g_mutex_unlock(&self->lock);
 
     return removed;

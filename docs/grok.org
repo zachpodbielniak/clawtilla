@@ -311,7 +311,7 @@ Three windows, each about a different stage of a job's life (configurable since 
 |-----+-------------+-----------|
 | =grok.job_ttl_minutes= | the job is sent | an *open* job given up as *No answer*, its agent told |
 | =grok.attention_days= | a job *settles* needing somebody (failed, has a question, no answer, not started) | the job no longer counting on the badge -- still listed |
-| =grok.retention_days= | a job *settles*, any outcome | the job pruned from =grok-jobs.db= and every list |
+| =grok.retention_days= | a job *settles*, any outcome | the job pruned from =grok-jobs.db= and every list; an agent's reply the bot has read goes at the same age, an unread one waits for it |
 
 They run one after another, never at once: an open job is never pruned whatever its age -- it expires through =job_ttl_minutes= first, its agent is told, and only then do the other two windows start.  A *Done* job never counts on the badge at all; it is only kept.
 
