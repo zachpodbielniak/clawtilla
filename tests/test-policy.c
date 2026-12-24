@@ -1133,6 +1133,7 @@ test_review_withdrawn_when_turn_ends(void)
     g_assert_cmpuint(open->len, ==, 0);
 
     clawt_daemon_stop(fixture.daemon);
+    clawt_test_daemon_stopped();
     g_assert_true(replies[3].replied);
     g_assert_false(replies[3].allowed);
     slow_decider_answer(reviewer, 3, "0.10");
@@ -1141,6 +1142,8 @@ test_review_withdrawn_when_turn_ends(void)
 
     for (i = 0; i < G_N_ELEMENTS(replies); i++)
         g_free(replies[i].refusal);
+    /* each task holds the reviewer that keeps it */
+    g_ptr_array_set_size(reviewer->asked, 0);
     g_object_unref(reviewer);
     daemon_teardown(&fixture);
 }
