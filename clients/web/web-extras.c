@@ -1501,32 +1501,38 @@ on_matrix_login(HtmxRequest *request, GHashTable *params, gpointer user_data)
     return back_to_integration(request, name, NULL);
 }
 
+/* The sign-in ended, or did not: @data is the integration's name. */
+static HtmxResponse *
+matrix_login_answered(ClawtWebApp *app, HtmxRequest *request, JsonNode *reply,
+                      const GError *error, gpointer data)
+{
+    (void)app;
+    (void)reply;
+
+    return back_to_integration(request, data,
+                               error != NULL ? error->message : NULL);
+}
+
 static HtmxResponse *
 on_matrix_login_await(HtmxRequest *request, GHashTable *params,
                       gpointer user_data)
 {
     ClawtWebApp *app = user_data;
-    g_autofree gchar *name = clawt_web_param(params, "integration");
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(GError) error = NULL;
 
     clawt_web_payload_set(payload, "flow",
                           clawt_web_form_value(request, "flow"));
 
     /*
      * Ten minutes: the person is in the homeserver's page, and the
-     * daemon's redirect listener gives up at the same bound. This does
-     * not store the reply on the app; nothing here reads it except to
-     * know the sign-in finished. The token stays on the daemon.
+     * daemon's redirect listener gives up at the same bound.  The token
+     * stays on the daemon.
      */
-    reply = clawt_web_app_request_timeout(
-        app, "integration.matrix_login_await",
-        clawt_web_payload_take(g_steal_pointer(&payload)), 600, &error);
-    (void)reply;
-
-    return back_to_integration(request, name,
-                               error != NULL ? error->message : NULL);
+    return clawt_web_app_call_deferred(
+        app, request, "integration.matrix_login_await",
+        clawt_web_payload_take(g_steal_pointer(&payload)), 600,
+        matrix_login_answered, clawt_web_param(params, "integration"),
+        g_free);
 }
 
 static HtmxResponse *

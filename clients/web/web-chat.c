@@ -4190,6 +4190,41 @@ on_app_page(HtmxRequest *request, GHashTable *params, gpointer user_data)
     return clawt_web_html_response(html);
 }
 
+/* A JSON-RPC answer for an app's view.  Always 200: the view reads it. */
+static HtmxResponse *
+app_call_response(const gchar *answer)
+{
+    HtmxResponse *response = htmx_response_new_with_content(answer);
+
+    htmx_response_set_content_type(response, "application/json");
+    htmx_response_add_header(response, "Cache-Control", "no-store");
+
+    return response;
+}
+
+/* @data is the view's own JSON-RPC id, or %NULL when it sent none. */
+static HtmxResponse *
+app_call_answered(ClawtWebApp *app, HtmxRequest *request, JsonNode *reply,
+                  const GError *error, gpointer data)
+{
+    JsonObject *root = clawt_web_root(reply);
+    g_autofree gchar *answer = NULL;
+
+    (void)app;
+    (void)request;
+
+    if (root != NULL && json_object_has_member(root, "result") &&
+        JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "result")))
+        answer = clawt_web_app_bridge_response(
+            data, json_object_get_object_member(root, "result"), NULL);
+    else
+        answer = clawt_web_app_bridge_response(
+            data, NULL,
+            error != NULL ? error->message : "the daemon did not answer");
+
+    return app_call_response(answer);
+}
+
 /*
  * An app's own tools/call, forwarded by the page's bridge.  The body is
  * the view's message as it posted it; the answer is the JSON-RPC
@@ -4204,58 +4239,39 @@ on_app_call(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autofree gchar *app_id = clawt_web_param(params, "app");
     g_autofree gchar *tool = NULL;
     g_autofree gchar *refusal = NULL;
-    g_autofree gchar *answer = NULL;
     g_autoptr(JsonNode) arguments = NULL;
     g_autoptr(JsonNode) id = NULL;
-    g_autoptr(JsonNode) reply = NULL;
-    g_autoptr(GError) error = NULL;
-    HtmxResponse *response;
+    g_autoptr(JsonBuilder) builder = NULL;
 
     if (!clawt_web_app_bridge_parse(htmx_request_get_body(request), &tool,
-                                    &arguments, &id, &refusal)) {
-        answer = g_steal_pointer(&refusal);
-    } else {
-        g_autoptr(JsonBuilder) builder = json_builder_new();
-        JsonObject *root;
+                                    &arguments, &id, &refusal))
+        return app_call_response(refusal);
 
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "agent");
-        json_builder_add_string_value(builder, agent_id);
-        json_builder_set_member_name(builder, "app");
-        json_builder_add_string_value(builder, app_id);
-        json_builder_set_member_name(builder, "tool");
-        json_builder_add_string_value(builder, tool);
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "agent");
+    json_builder_add_string_value(builder, agent_id);
+    json_builder_set_member_name(builder, "app");
+    json_builder_add_string_value(builder, app_id);
+    json_builder_set_member_name(builder, "tool");
+    json_builder_add_string_value(builder, tool);
 
-        if (arguments != NULL) {
-            json_builder_set_member_name(builder, "arguments");
-            json_builder_add_value(builder, json_node_copy(arguments));
-        }
-
-        json_builder_end_object(builder);
-
-        /*
-         * Longer than the daemon's own limit on the call, so the
-         * daemon's sentence arrives rather than this client's timeout.
-         */
-        reply = clawt_web_app_request_timeout(app, "connector.app_call",
-            json_builder_get_root(builder),
-            CLAWT_MCP_APP_CALL_TIMEOUT_SECONDS + 30, &error);
-        root = clawt_web_root(reply);
-
-        if (root != NULL && json_object_has_member(root, "result") &&
-            JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "result")))
-            answer = clawt_web_app_bridge_response(id,
-                json_object_get_object_member(root, "result"), NULL);
-        else
-            answer = clawt_web_app_bridge_response(id, NULL,
-                error != NULL ? error->message : "the daemon did not answer");
+    if (arguments != NULL) {
+        json_builder_set_member_name(builder, "arguments");
+        json_builder_add_value(builder, json_node_copy(arguments));
     }
 
-    response = htmx_response_new_with_content(answer);
-    htmx_response_set_content_type(response, "application/json");
-    htmx_response_add_header(response, "Cache-Control", "no-store");
+    json_builder_end_object(builder);
 
-    return response;
+    /*
+     * Longer than the daemon's own limit on the call, so the daemon's
+     * sentence arrives rather than this client's timeout.  And deferred:
+     * the call may be waiting on a person's approval.
+     */
+    return clawt_web_app_call_deferred(
+        app, request, "connector.app_call", json_builder_get_root(builder),
+        CLAWT_MCP_APP_CALL_TIMEOUT_SECONDS + 30, app_call_answered,
+        g_steal_pointer(&id), (GDestroyNotify)json_node_unref);
 }
 
 /* The web app manifest; see clawt_web_manifest_json(). */

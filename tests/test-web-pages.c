@@ -39,18 +39,55 @@ typedef struct {
 	GHashTable        *replies;     /* kind -> payload JSON */
 	GHashTable        *refusals;    /* kind -> message */
 	GHashTable        *asked;       /* kind -> its last payload JSON */
+	GHashTable        *held;        /* kind -> its frame; "" until asked */
+	gchar             *freed_by;    /* asking this ... */
+	gchar             *frees;       /* ... answers that one */
 	GSocketConnection *connection;  /* the client talking now */
 } FakeDaemon;
+
+/* Answers one frame.  With the lock held: two threads may answer. */
+static void
+reply_to(FakeDaemon *daemon, GSocketConnection *connection, JsonNode *frame)
+{
+	const gchar *kind = clawt_ipc_frame_get_kind(frame);
+	const gchar *refusal = g_hash_table_lookup(daemon->refusals, kind);
+	const gchar *payload = g_hash_table_lookup(daemon->replies, kind);
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *text = NULL;
+
+	if (refusal != NULL)
+		reply = clawt_ipc_error_new(frame, CLAWT_ERROR_INVALID_ARGUMENT,
+		                            refusal);
+	else
+		reply = clawt_ipc_response_new(
+			frame, json_from_string(payload != NULL ? payload : "{}",
+			                        NULL));
+
+	text = clawt_ipc_frame_to_line(reply);
+	g_output_stream_write_all(
+		g_io_stream_get_output_stream(G_IO_STREAM(connection)), text,
+		strlen(text), NULL, NULL, NULL);
+}
+
+/* Answers the @kind that was kept waiting, if one was.  Lock held. */
+static void
+release_locked(FakeDaemon *daemon, const gchar *kind)
+{
+	const gchar *line = g_hash_table_lookup(daemon->held, kind);
+
+	if (line != NULL && *line != '\0' && daemon->connection != NULL) {
+		g_autoptr(JsonNode) frame = clawt_ipc_frame_from_line(line, NULL);
+
+		reply_to(daemon, daemon->connection, frame);
+	}
+	g_hash_table_remove(daemon->held, kind);
+}
 
 static void
 answer(FakeDaemon *daemon, GSocketConnection *connection, const gchar *line)
 {
 	g_autoptr(JsonNode) frame = clawt_ipc_frame_from_line(line, NULL);
-	g_autoptr(JsonNode) reply = NULL;
-	g_autofree gchar *text = NULL;
 	const gchar *kind;
-	const gchar *refusal;
-	const gchar *payload;
 	JsonObject *asked;
 
 	g_assert_nonnull(frame);
@@ -70,23 +107,16 @@ answer(FakeDaemon *daemon, GSocketConnection *connection, const gchar *line)
 		                     g_strdup("{}"));
 	}
 
-	refusal = g_hash_table_lookup(daemon->refusals, kind);
-	payload = g_hash_table_lookup(daemon->replies, kind);
-
-	if (refusal != NULL)
-		reply = clawt_ipc_error_new(frame, CLAWT_ERROR_INVALID_ARGUMENT,
-		                            refusal);
+	if (g_hash_table_contains(daemon->held, kind))
+		g_hash_table_replace(daemon->held, g_strdup(kind),
+		                     g_strdup(line));
 	else
-		reply = clawt_ipc_response_new(
-			frame, json_from_string(payload != NULL ? payload : "{}",
-			                        NULL));
+		reply_to(daemon, connection, frame);
+
+	if (daemon->frees != NULL && g_strcmp0(kind, daemon->freed_by) == 0)
+		release_locked(daemon, daemon->frees);
 
 	g_mutex_unlock(&daemon->lock);
-
-	text = clawt_ipc_frame_to_line(reply);
-	g_output_stream_write_all(
-		g_io_stream_get_output_stream(G_IO_STREAM(connection)), text,
-		strlen(text), NULL, NULL, NULL);
 }
 
 /* One client at a time, until the listener is closed. */
@@ -134,6 +164,8 @@ fake_daemon_new(const gchar *path)
 	                                         g_free, g_free);
 	daemon->asked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                      g_free);
+	daemon->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                     g_free);
 	daemon->stop = g_cancellable_new();
 	daemon->listener = g_socket_listener_new();
 	g_socket_listener_add_address(daemon->listener, address,
@@ -172,6 +204,9 @@ fake_daemon_free(FakeDaemon *daemon)
 	g_hash_table_unref(daemon->replies);
 	g_hash_table_unref(daemon->refusals);
 	g_hash_table_unref(daemon->asked);
+	g_hash_table_unref(daemon->held);
+	g_free(daemon->freed_by);
+	g_free(daemon->frees);
 	g_mutex_clear(&daemon->lock);
 	g_free(daemon);
 }
@@ -191,6 +226,23 @@ refuses(FakeDaemon *daemon, const gchar *kind, const gchar *message)
 	g_mutex_lock(&daemon->lock);
 	g_hash_table_replace(daemon->refusals, g_strdup(kind),
 	                     g_strdup(message));
+	g_mutex_unlock(&daemon->lock);
+}
+
+/* @kind is not answered until release(). */
+static void
+holds(FakeDaemon *daemon, const gchar *kind)
+{
+	g_mutex_lock(&daemon->lock);
+	g_hash_table_replace(daemon->held, g_strdup(kind), g_strdup(""));
+	g_mutex_unlock(&daemon->lock);
+}
+
+static void
+release(FakeDaemon *daemon, const gchar *kind)
+{
+	g_mutex_lock(&daemon->lock);
+	release_locked(daemon, kind);
 	g_mutex_unlock(&daemon->lock);
 }
 
@@ -361,12 +413,12 @@ read_until(Fixture *fixture, GSocketConnection *connection,
 	return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
-/* One whole answer.  @extra is further headers, each ending in CRLF. */
-static gchar *
-fetch(Fixture *fixture, const gchar *method, const gchar *path,
-      const gchar *host, const gchar *extra, const gchar *form)
+/* Sends one request and does not wait. */
+static GSocketConnection *
+ask_for(Fixture *fixture, const gchar *method, const gchar *path,
+        const gchar *host, const gchar *extra, const gchar *form)
 {
-	g_autoptr(GSocketConnection) connection = dial(fixture);
+	GSocketConnection *connection = dial(fixture);
 	g_autofree gchar *request = g_strdup_printf(
 		"%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s"
 		"Content-Type: application/x-www-form-urlencoded\r\n"
@@ -376,6 +428,17 @@ fetch(Fixture *fixture, const gchar *method, const gchar *path,
 		form != NULL ? form : "");
 
 	send_text(connection, request);
+	return connection;
+}
+
+/* One whole answer.  @extra is further headers, each ending in CRLF. */
+static gchar *
+fetch(Fixture *fixture, const gchar *method, const gchar *path,
+      const gchar *host, const gchar *extra, const gchar *form)
+{
+	g_autoptr(GSocketConnection) connection =
+		ask_for(fixture, method, path, host, extra, form);
+
 	return read_until(fixture, connection, NULL);
 }
 
@@ -860,7 +923,210 @@ test_an_export_keeps_the_dates(void)
 	fixture_teardown(&fixture);
 }
 
+
 /* ── The connection ──────────────────────────────────────────────── */
+
+/* A second profile by a name in use is refused, and no port is ours. */
+static void
+test_a_profile_name_is_used_once(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *path = clawt_connection_list_default_path();
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *wrong = NULL;
+	g_autoptr(GPtrArray) list = NULL;
+	ClawtConnection *saved;
+
+	fixture_setup(&fixture);
+	first = post(&fixture, "/settings/connections/add",
+	             "name=two&host=192.0.2.1&port=&token=");
+	g_assert_nonnull(strstr(first, "Saved."));
+	second = post(&fixture, "/settings/connections/add",
+	              "name=two&host=192.0.2.9&port=9000&token=");
+	g_assert_nonnull(strstr(second, "already a profile by that name"));
+	wrong = post(&fixture, "/settings/connections/add",
+	             "name=three&host=192.0.2.9&port=70000&token=");
+	g_assert_nonnull(strstr(wrong, "That is not a port."));
+
+	list = clawt_connection_list_load(path, NULL);
+	g_assert_nonnull(list);
+	g_assert_cmpuint(list->len, ==, 1);
+	saved = g_ptr_array_index(list, 0);
+	g_assert_cmpstr(clawt_connection_get_host(saved), ==, "192.0.2.1");
+	g_assert_cmpuint(clawt_connection_get_port(saved), ==,
+	                 CLAWT_DEFAULT_TCP_PORT);
+
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	fixture_teardown(&fixture);
+}
+
+/* ── Waiting ─────────────────────────────────────────────────────── */
+
+typedef struct {
+	FakeDaemon  *daemon;
+	const gchar *kind;
+	GSocket     *peer;      /* or: this is closed */
+	GMutex       lock;
+	GCond        cond;
+	gboolean     done;
+	gboolean     fired;
+} Watchdog;
+
+/* Ends the wait after ten seconds, so a page held by it fails, not hangs. */
+static gpointer
+watchdog_thread(gpointer data)
+{
+	Watchdog *dog = data;
+	gint64 end = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	g_mutex_lock(&dog->lock);
+	while (!dog->done && g_cond_wait_until(&dog->cond, &dog->lock, end))
+		;
+	dog->fired = !dog->done;
+	g_mutex_unlock(&dog->lock);
+
+	if (dog->fired && dog->kind != NULL)
+		release(dog->daemon, dog->kind);
+	if (dog->fired && dog->peer != NULL)
+		g_socket_close(dog->peer, NULL);
+
+	return NULL;
+}
+
+static gboolean
+watchdog_stop(Watchdog *dog, GThread *thread)
+{
+	g_mutex_lock(&dog->lock);
+	dog->done = TRUE;
+	g_cond_signal(&dog->cond);
+	g_mutex_unlock(&dog->lock);
+	g_thread_join(thread);
+	g_mutex_clear(&dog->lock);
+	g_cond_clear(&dog->cond);
+
+	return dog->fired;
+}
+
+/*
+ * A page that was already waiting on the daemon is answered while a
+ * sign-in, an app's call or a new link is still waited for.
+ */
+static void
+test_a_long_wait_holds_no_other_page(void)
+{
+	static const struct {
+		const gchar *kind;
+		const gchar *path;
+		const gchar *form;
+	} cases[] = {
+		{ "integration.matrix_login_await",
+		  "/settings/integrations/mail/matrix-login-await", "flow=f1" },
+		{ "connector.await", "/settings/connectors/f1/await", "" },
+		{ "federation.invite.accept",
+		  "/settings/federation/accept", "invite=x&tier=chat" },
+		{ "connector.app_call", "/a/beta/app/a1/call",
+		  "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
+		  "\"params\":{\"name\":\"add\",\"arguments\":{}}}" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fixture fixture = { 0 };
+		Watchdog dog = { 0 };
+		GThread *thread;
+		g_autoptr(GSocketConnection) page = NULL;
+		g_autoptr(GSocketConnection) wait = NULL;
+		g_autofree gchar *shown = NULL;
+		g_autofree gchar *waited = NULL;
+		g_autoptr(JsonNode) both = NULL;
+
+		fixture_setup(&fixture);
+		says(fixture.daemon, "integration.list", an_inbox);
+		holds(fixture.daemon, "integration.matrix_rooms");
+		holds(fixture.daemon, cases[i].kind);
+		fixture.daemon->freed_by = g_strdup(cases[i].kind);
+		fixture.daemon->frees = g_strdup("integration.matrix_rooms");
+
+		g_mutex_init(&dog.lock);
+		g_cond_init(&dog.cond);
+		dog.daemon = fixture.daemon;
+		dog.kind = cases[i].kind;
+		thread = g_thread_new("watchdog", watchdog_thread, &dog);
+
+		page = ask_for(&fixture, "POST",
+		               "/settings/integrations/mail/matrix-rooms",
+		               "127.0.0.1", "Sec-Fetch-Site: same-origin\r\n",
+		               "");
+		wait = ask_for(&fixture, "POST", cases[i].path, "127.0.0.1",
+		               "Sec-Fetch-Site: same-origin\r\n",
+		               cases[i].form);
+		shown = read_until(&fixture, page, NULL);
+		both = asked(fixture.daemon, cases[i].kind);
+		g_assert_nonnull(both);
+
+		if (watchdog_stop(&dog, thread))
+			g_error("%s held a page that was not its own",
+			        cases[i].kind);
+		g_assert_true(status_is(shown, 200));
+
+		release(fixture.daemon, cases[i].kind);
+		waited = read_until(&fixture, wait, NULL);
+		g_assert_true(status_is(waited, 200) || status_is(waited, 303));
+		fixture_teardown(&fixture);
+	}
+}
+
+/* Checking a daemon that never answers holds nothing but its own page. */
+static void
+test_a_check_holds_no_other_page(void)
+{
+	Fixture fixture = { 0 };
+	Watchdog dog = { 0 };
+	GThread *thread;
+	g_autofree gchar *path = clawt_connection_list_default_path();
+	g_autofree gchar *asleep = NULL;
+	g_autofree gchar *form = NULL;
+	g_autofree gchar *added = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *checked = NULL;
+	g_autoptr(GSocketConnection) check = NULL;
+	g_autoptr(GSocket) listener = NULL;
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(GError) error = NULL;
+
+	fixture_setup(&fixture);
+	asleep = g_build_filename(fixture.dir, "z.sock", NULL);
+	address = g_unix_socket_address_new(asleep);
+	listener = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
+	                        G_SOCKET_PROTOCOL_DEFAULT, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_socket_bind(listener, address, TRUE, &error));
+	g_assert_true(g_socket_listen(listener, &error));
+
+	form = g_strdup_printf("name=asleep&socket=%s", asleep);
+	added = post(&fixture, "/settings/connections/add", form);
+	g_assert_nonnull(strstr(added, "Saved."));
+
+	g_mutex_init(&dog.lock);
+	g_cond_init(&dog.cond);
+	dog.peer = listener;
+	thread = g_thread_new("watchdog", watchdog_thread, &dog);
+
+	check = ask_for(&fixture, "POST", "/settings/connections/asleep/check",
+	                "127.0.0.1", "Sec-Fetch-Site: same-origin\r\n", "");
+	other = get(&fixture, "/f/sidebar");
+	if (watchdog_stop(&dog, thread))
+		g_error("the check held another page");
+	g_assert_true(status_is(other, 200));
+
+	g_socket_close(listener, NULL);
+	checked = read_until(&fixture, check, NULL);
+	g_assert_nonnull(strstr(checked, "asleep is "));
+
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	fixture_teardown(&fixture);
+}
 
 /* The daemon somebody switched to is watched as the first one was. */
 static void
@@ -924,6 +1190,12 @@ main(int argc, char *argv[])
 	g_test_add_func("/web-pages/export/dates", test_an_export_keeps_the_dates);
 	g_test_add_func("/web-pages/integration/every-secret",
 	                test_every_secret_is_sent);
+	g_test_add_func("/web-pages/connection/one-name",
+	                test_a_profile_name_is_used_once);
+	g_test_add_func("/web-pages/wait/daemon",
+	                test_a_long_wait_holds_no_other_page);
+	g_test_add_func("/web-pages/wait/check",
+	                test_a_check_holds_no_other_page);
 	g_test_add_func("/web-pages/connection/switched",
 	                test_a_switched_daemon_is_watched);
 

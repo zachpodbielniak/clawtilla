@@ -1014,7 +1014,8 @@ One at a time, and only when asked.  Probing the list while rendering the
 page would multiply that page's latency by the number of saved daemons
 and stall on every sleeping one for its full timeout --- which is the
 same reason the GTK client probes on a worker thread rather than on its
-main loop.
+main loop.  The probe runs on a worker here too (since 0.102.0), so a
+machine that is asleep holds the page that asked and no other.
 
 *** When the connection to the daemon goes
 
@@ -1064,6 +1065,13 @@ another machine that is not running is the ordinary case, and releasing
 the working connection first would leave every open page connected to
 nothing because of a typo in a port.
 
+A request the daemon answers late -- a Matrix or connector sign-in the
+operator has to finish elsewhere, an app's tool call, accepting a
+federation invite -- goes through =clawt_web_app_call_deferred()= (since
+0.102.0).  An ordinary =clawt_web_app_call()= waits inside the server's
+loop, and nested waits finish in the wrong order: a page that was already
+waiting could not be answered until the newer, longer wait ended.
+
 Afterwards every page is sent to the fleet index rather than left where
 it was.  Agent ids, room ids and message ids are all per-daemon, so a
 page still showing the previous fleet is showing another machine's.
@@ -1077,11 +1085,13 @@ to ~/settings/connections/pair~, which calls
 ~clawt_connection_new_paired()~ -- the code's shape is checked before
 anything is dialled -- and saves the paired profile, holding a token of
 this server's own, to ~connections.yaml~ (0600).  The token is never
-drawn.  Like *Check*, the request blocks for as long as the far end
-takes, on a context of its own.
+drawn.  Like *Check*, it runs on a worker, and only the page that asked
+waits for the far end.
 
 *Or add one by hand* below it is the old form: a socket path, or a host
-and the owner's token from ~clawtilla daemon token~.
+and the owner's token from ~clawtilla daemon token~.  An empty port is
+8792, one that is not a port is refused, and so is a name another profile
+has: every action on a profile finds it by its name.
 
 ** Devices
 

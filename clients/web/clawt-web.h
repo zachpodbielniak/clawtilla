@@ -110,24 +110,53 @@ JsonNode *clawt_web_app_call(ClawtWebApp *self,
                              JsonNode    *payload);
 
 /**
- * clawt_web_app_request_timeout:
+ * ClawtWebAnswerFunc:
+ * @app: the app
+ * @request: the request being answered
+ * @reply: (nullable): the daemon's reply, or %NULL when it failed
+ * @error: (nullable): why it failed
+ * @data: (closure): what was passed with the function
+ *
+ * Draws the page for a clawt_web_app_call_deferred().
+ *
+ * Returns: (transfer full): the final response
+ */
+typedef HtmxResponse *(*ClawtWebAnswerFunc)(ClawtWebApp  *app,
+                                            HtmxRequest  *request,
+                                            JsonNode     *reply,
+                                            const GError *error,
+                                            gpointer      data);
+
+/**
+ * clawt_web_app_call_deferred:
  * @self: a #ClawtWebApp
+ * @request: the request to answer
  * @kind: an IPC frame kind
  * @payload: (nullable) (transfer full): the request payload
- * @timeout_seconds: how long to wait for the answer
- * @error: (out) (optional): return location for a #GError
+ * @timeout_seconds: how long to wait for the daemon
+ * @answer: (scope async): draws the page once it has answered
+ * @data: (nullable) (transfer full): data for @answer
+ * @destroy: (nullable): frees @data
  *
- * A request that may legitimately take minutes -- an MCP app's call,
- * which can wait on a person's approval.  The wait iterates the loop, so
- * the rest of the web client goes on answering meanwhile.
+ * A request that may legitimately take minutes: a sign-in somebody has
+ * to finish in another tab, an MCP app's call waiting on an approval.
  *
- * Returns: (transfer full) (nullable): the reply, or %NULL
+ * Nothing waits here.  The calls above iterate the loop until the reply
+ * comes, so another page's wait that began first is underneath theirs
+ * and cannot return before they do; for a call answered in milliseconds
+ * that is nothing, and for a sign-in it held every such page until it
+ * ended (VENTURE #1002).
+ *
+ * Returns: (transfer full): what the route handler returns
  */
-JsonNode *clawt_web_app_request_timeout(ClawtWebApp  *self,
-                                        const gchar  *kind,
-                                        JsonNode     *payload,
-                                        gint          timeout_seconds,
-                                        GError      **error);
+HtmxResponse *clawt_web_app_call_deferred(ClawtWebApp        *self,
+                                          HtmxRequest        *request,
+                                          const gchar        *kind,
+                                          JsonNode           *payload,
+                                          guint               timeout_seconds,
+                                          ClawtWebAnswerFunc  answer,
+                                          gpointer            data,
+                                          GDestroyNotify      destroy);
 
 /**
  * clawt_web_app_notices:

@@ -262,18 +262,69 @@ clawt_web_app_request(ClawtWebApp  *self,
     return reply;
 }
 
-JsonNode *
-clawt_web_app_request_timeout(ClawtWebApp  *self,
-                              const gchar  *kind,
-                              JsonNode     *payload,
-                              gint          timeout_seconds,
-                              GError      **error)
-{
-    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), NULL);
-    g_return_val_if_fail(kind != NULL, NULL);
+/* One clawt_web_app_call_deferred() waiting on the daemon. */
+typedef struct {
+    ClawtWebApp        *app;        /* reffed */
+    HtmxRequest        *request;    /* reffed */
+    HtmxResponse       *deferred;   /* reffed */
+    ClawtWebAnswerFunc  answer;
+    gpointer            data;
+    GDestroyNotify      destroy;
+} DeferredCall;
 
-    return clawt_client_request_full(self->client, kind, payload,
-                                     timeout_seconds, error);
+static void
+on_deferred_answered(GObject *source, GAsyncResult *result,
+                     gpointer user_data)
+{
+    DeferredCall *call = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxResponse) final = NULL;
+
+    reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
+
+    if (reply == NULL && error == NULL)
+        g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the daemon did not answer");
+
+    final = call->answer(call->app, call->request, reply, error, call->data);
+    htmx_response_complete(call->deferred, final);
+
+    if (call->destroy != NULL)
+        call->destroy(call->data);
+
+    g_object_unref(call->app);
+    g_object_unref(call->request);
+    g_object_unref(call->deferred);
+    g_free(call);
+}
+
+HtmxResponse *
+clawt_web_app_call_deferred(ClawtWebApp *self, HtmxRequest *request,
+                            const gchar *kind, JsonNode *payload,
+                            guint timeout_seconds, ClawtWebAnswerFunc answer,
+                            gpointer data, GDestroyNotify destroy)
+{
+    DeferredCall *call;
+    HtmxResponse *deferred;
+
+    g_return_val_if_fail(CLAWT_IS_WEB_APP(self), NULL);
+    g_return_val_if_fail(kind != NULL && answer != NULL, NULL);
+
+    deferred = htmx_response_new_deferred();
+    call = g_new0(DeferredCall, 1);
+    call->app = g_object_ref(self);
+    call->request = g_object_ref(request);
+    call->deferred = g_object_ref(deferred);
+    call->answer = answer;
+    call->data = data;
+    call->destroy = destroy;
+
+    clawt_client_request_async_full(self->client, kind, payload,
+                                    timeout_seconds, NULL,
+                                    on_deferred_answered, call);
+
+    return deferred;
 }
 
 JsonNode *
