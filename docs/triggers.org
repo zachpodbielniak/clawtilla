@@ -477,9 +477,10 @@ Once the capture is done the trigger is disabled *and verified*, and
 from that moment it answers 404 like any other switched-off trigger --
 until you enable it.
 
-~clawtilla trigger rotate~ puts it back to pending, because a rotation
-gives the trigger a new address as well as a new secret, and the next
-delivery comes from a registration nobody has yet seen work.
+~clawtilla trigger rotate~ switches it off and puts it back to pending,
+because a rotation gives the trigger a new address as well as a new
+secret, and the next delivery comes from a registration nobody has yet
+seen work.
 
 ** What it acts on
 
@@ -1066,7 +1067,16 @@ where to knock, and knocking is free.
 
 The trigger goes back to pending, so the next delivery is captured
 rather than run: the webhook registration has changed and nobody has
-yet seen the new one work.
+yet seen the new one work.  It is switched off as well, as a new one is:
+read the capture and enable it again.
+
+*** Removing
+
+~clawtilla trigger rm~ takes the address, the handshake it passed and the
+secret clawtilla minted with it.  A trigger added later under the same
+name gets an address and a secret of its own and has its first delivery
+captured like any other.  A secret file you named yourself is yours and
+stays; the receipts stay too.
 
 ** From the CLI
 
@@ -1325,7 +1335,7 @@ receipt.
 - =captured= -- *it is still pending verification.*  The first
   authenticated delivery is always held.  ~clawtilla trigger capture
   <id>~ prints it and ~clawtilla trigger set <id> enabled=true~ ends
-  it.  A rotation puts a working trigger back into this state.
+  it.  A rotation puts a working trigger back into this state, off.
 - =ignored= -- *a filter declined it.*  The detail names which filter
   and what the delivery said, e.g. =it names branch 'topic/x', and this
   trigger only acts on 'master'=.  The usual case is =triggers.branch=

@@ -807,6 +807,32 @@ clawt_trigger_store_reset_verification(ClawtTriggerStore *self,
     sqlite3_finalize(stmt);
 }
 
+void
+clawt_trigger_store_forget_endpoint(ClawtTriggerStore *self,
+                                    const gchar       *trigger_id)
+{
+    sqlite3_stmt *stmt = NULL;
+
+    g_return_if_fail(CLAWT_IS_TRIGGER_STORE(self));
+    g_return_if_fail(trigger_id != NULL);
+
+    if (sqlite3_prepare_v2(self->db,
+                           "DELETE FROM endpoints WHERE trigger_id = ?",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        g_warning("trigger %s: its endpoint was not forgotten: %s", trigger_id,
+                  sqlite3_errmsg(self->db));
+        return;
+    }
+
+    sqlite3_bind_text(stmt, 1, trigger_id, -1, SQLITE_TRANSIENT);
+
+    if (sqlite3_step(stmt) != SQLITE_DONE)
+        g_warning("trigger %s: its endpoint was not forgotten: %s", trigger_id,
+                  sqlite3_errmsg(self->db));
+
+    sqlite3_finalize(stmt);
+}
+
 /* ── Deliveries ──────────────────────────────────────────────────── */
 
 gboolean

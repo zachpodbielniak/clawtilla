@@ -283,6 +283,20 @@ void clawt_trigger_store_reset_verification(ClawtTriggerStore *self,
                                             const gchar       *trigger_id);
 
 /**
+ * clawt_trigger_store_forget_endpoint:
+ * @self: a #ClawtTriggerStore
+ * @trigger_id: a trigger that has been removed
+ *
+ * Forgets the trigger's address, its handshake and the captured body, so
+ * a trigger added later under the same id gets an address of its own and
+ * is unverified like any new one.  Its receipts stay.
+ *
+ * Since: 0.102.0
+ */
+void clawt_trigger_store_forget_endpoint(ClawtTriggerStore *self,
+                                         const gchar       *trigger_id);
+
+/**
  * clawt_trigger_store_seen_delivery:
  * @self: a #ClawtTriggerStore
  * @trigger_id: which trigger

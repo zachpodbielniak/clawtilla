@@ -176,7 +176,7 @@ clawtilla trigger list                       # state: NO KEY > unverified > off 
 clawtilla trigger add <id> <agent> [key=value ...]   # prints endpoint + secret ONCE
 clawtilla trigger set <id> [key=value ...]
 clawtilla trigger rm <id>
-clawtilla trigger rotate <id>                # new secret AND new endpoint; back to pending
+clawtilla trigger rotate <id>                # new secret AND new endpoint; switched off, back to pending
 clawtilla trigger capture <id>               # the handshake body
 clawtilla trigger test <id> [--run]          # preview expanded prompt / send synthetic
 clawtilla trigger check <id> [path=value ...]  # try a match filter on newest body, list fields

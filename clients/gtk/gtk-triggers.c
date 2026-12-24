@@ -664,7 +664,8 @@ on_trigger_rotated(GtkButton *button, gpointer user_data)
     show_secret_once(dialog->window, clawt_payload_of(reply),
                      "The old secret and the old address stopped working "
                      "just now. The webhook needs both of these before it "
-                     "will be accepted again.");
+                     "will be accepted again. The trigger is off until its "
+                     "next delivery has been captured and you switch it on.");
 
     clawt_gtk_refresh_triggers(dialog->window);
     adw_dialog_close(dialog->dialog);

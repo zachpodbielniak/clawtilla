@@ -18215,6 +18215,121 @@ test_rotating_changes_the_secret_and_the_address(void)
     fixture_teardown(&fixture);
 }
 
+/* What the first authenticated delivery does. */
+static void
+pass_the_handshake(Fixture *fixture, const gchar *id)
+{
+    g_autoptr(ClawtTriggerEvent) event = clawt_trigger_event_new(
+        CLAWT_TRIGGER_PROVIDER_FORGEJO, "push", "d-1");
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_trigger_store_capture(fixture->daemon->trigger_store,
+                                              id, event, &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * A rotated trigger is off, as well as waiting for its first delivery.
+ * It stayed on, which is the state every other door refuses: the listing
+ * said it was running while the next delivery was only captured, and an
+ * edit of anything else was refused for being enabled (#1002).
+ */
+static void
+test_rotating_switches_the_trigger_off(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) enabled = NULL;
+    g_autoptr(JsonNode) rotated = NULL;
+    g_autoptr(JsonNode) edited = NULL;
+    g_autoptr(JsonNode) too_soon = NULL;
+    ClawtTrigger *trigger;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_false(clawt_ipc_frame_is_error(added));
+    pass_the_handshake(&fixture, "ci");
+    enabled = request(&fixture, "trigger.update",
+                      "{\"id\": \"ci\", \"enabled\": true}");
+    g_assert_false(clawt_ipc_frame_is_error(enabled));
+
+    rotated = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
+    g_assert_false(clawt_ipc_frame_is_error(rotated));
+    trigger = clawt_config_get_trigger(fixture.daemon->config, "ci");
+    g_assert_false(clawt_trigger_get_boolean(trigger, "enabled"));
+
+    edited = request(&fixture, "trigger.update",
+                     "{\"id\": \"ci\", \"instructions\": \"go on\"}");
+    g_assert_false(clawt_ipc_frame_is_error(edited));
+    too_soon = request(&fixture, "trigger.update",
+                       "{\"id\": \"ci\", \"enabled\": true}");
+    g_assert_true(clawt_ipc_frame_is_error(too_soon));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Removing a trigger removes its address, its handshake and the secret
+ * minted for it.  They stayed, so a new trigger by the same name was
+ * reached at the old address and never had its first delivery captured
+ * (#1002).  A file the operator named is theirs, and is left alone.
+ */
+static void
+test_a_removed_trigger_leaves_nothing_behind(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) added = NULL;
+    g_autoptr(JsonNode) removed = NULL;
+    g_autoptr(JsonNode) again = NULL;
+    g_autoptr(JsonNode) too_soon = NULL;
+    g_autofree gchar *endpoint = NULL;
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *secret = NULL;
+    g_autofree gchar *own = NULL;
+
+    fixture_setup(&fixture, "agents:\n  - id: builder\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+    secrets_dir = clawt_config_get_path_value(fixture.daemon->config,
+                                              "secrets.dir");
+    secret = clawt_trigger_secret_path(secrets_dir, "ci");
+
+    added = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    endpoint = g_strdup(json_object_get_string_member(payload_of(added),
+                                                      "endpoint"));
+    pass_the_handshake(&fixture, "ci");
+    g_assert_true(g_file_test(secret, G_FILE_TEST_EXISTS));
+
+    own = g_build_filename(secrets_dir, "mine", NULL);
+    g_assert_true(g_file_set_contents(own, "s", -1, NULL));
+
+    removed = request(&fixture, "trigger.remove", "{\"id\": \"ci\"}");
+    g_assert_false(clawt_ipc_frame_is_error(removed));
+    g_assert_false(g_file_test(secret, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(own, G_FILE_TEST_EXISTS));
+
+    again = request(&fixture, "trigger.add",
+                    "{\"id\": \"ci\", \"agent\": \"builder\","
+                    " \"instructions\": \"go\"}");
+    g_assert_false(clawt_ipc_frame_is_error(again));
+    g_assert_cmpstr(json_object_get_string_member(payload_of(again),
+                                                  "endpoint"), !=, endpoint);
+    too_soon = request(&fixture, "trigger.update",
+                       "{\"id\": \"ci\", \"enabled\": true}");
+    g_assert_true(clawt_ipc_frame_is_error(too_soon));
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * `trigger.test` shows the prompt without asking an agent for anything.
  *
@@ -21331,6 +21446,10 @@ main(int argc, char *argv[])
                     test_a_failed_trigger_add_leaves_no_secret);
     g_test_add_func("/daemon/trigger/rotate",
                     test_rotating_changes_the_secret_and_the_address);
+    g_test_add_func("/daemon/trigger/rotate-switches-off",
+                    test_rotating_switches_the_trigger_off);
+    g_test_add_func("/daemon/trigger/remove-leaves-nothing",
+                    test_a_removed_trigger_leaves_nothing_behind);
     g_test_add_func("/daemon/trigger/test-previews",
                     test_testing_a_trigger_previews_rather_than_runs);
     g_test_add_func("/daemon/trigger/replay", test_replay_is_explicit_filtered_and_durable);

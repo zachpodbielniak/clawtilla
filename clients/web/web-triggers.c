@@ -903,7 +903,8 @@ on_trigger_rotate(HtmxRequest *request, GHashTable *params,
         g_autofree gchar *told = g_strdup_printf(
             "Rotated. Path /hooks/%s, secret %s. The old secret and the "
             "old address stopped working just now, so the webhook needs "
-            "both of these.%s",
+            "both of these. The trigger is off until its next delivery "
+            "has been captured and you switch it on.%s",
             clawt_web_member(root, "endpoint", "?"),
             clawt_web_member(root, "secret", "?"),
             clawt_web_member_bool(root, "secret_shown_once", FALSE)

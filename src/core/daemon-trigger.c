@@ -16,6 +16,7 @@
 
 #include "clawtilla.h"
 
+#include <errno.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -401,7 +402,50 @@ mint_secret(ClawtDaemon *self, ClawtTrigger *trigger, GError **error)
     clawt_trigger_set_secret(trigger, "secret", CLAWT_SECRET_BACKEND_FILE,
                              path);
 
+    /*
+     * Same file, another value: the kept copy is dropped, or the secret
+     * this one replaces went on opening the door for the rest of its
+     * minute.
+     */
+    if (self->trigger_secrets != NULL)
+        g_hash_table_remove(self->trigger_secrets,
+                            clawt_trigger_get_id(trigger));
+
     return secret;
+}
+
+/*
+ * What a removed trigger leaves behind goes once its removal is saved:
+ * the secret clawtilla minted, and its address with the handshake it
+ * passed.  Both stayed, so a trigger added later under the same name
+ * answered at the old address and skipped the first-delivery capture.
+ * @data is the trigger's id.  A refused save removed nothing, and a
+ * trigger by that name again means somebody has already added a new one,
+ * whose secret is in the same file.
+ */
+static void
+on_remove_saved(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+    const gchar *id = data;
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *path = NULL;
+
+    if (refused != NULL || clawt_config_get_trigger(self->config, id) != NULL)
+        return;
+
+    if (self->trigger_store != NULL)
+        clawt_trigger_store_forget_endpoint(self->trigger_store, id);
+
+    if (self->trigger_secrets != NULL)
+        g_hash_table_remove(self->trigger_secrets, id);
+
+    /* only the file mint_secret() writes, never one the config named */
+    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
+    path = clawt_trigger_secret_path(secrets_dir, id);
+
+    if (g_unlink(path) != 0 && errno != ENOENT)
+        g_warning("trigger %s: its secret file %s was not removed: %s", id,
+                  path, g_strerror(errno));
 }
 
 /*
@@ -752,7 +796,15 @@ answer_waiter(ClawtDaemon  *self,
     /* Read again: the configuration may have moved on while it waited. */
     trigger = self->config != NULL
         ? clawt_config_get_trigger(self->config, trigger_id) : NULL;
-    if (trigger == NULL)
+    if (self->trigger_store == NULL) {
+        /*
+         * The daemon stopped while the secret resolved.  Nothing can
+         * record this delivery any more, so nothing may act on it, and
+         * the forge shows it as one that failed and can be sent again.
+         */
+        status = 503;
+        text = g_strdup("stopping; try again\n");
+    } else if (trigger == NULL)
         text = g_strdup("no such endpoint\n");
     else
         text = delivery_with_secret(self, trigger, trigger_id, wait->headers,
@@ -1781,10 +1833,14 @@ clawt_daemon_handle_trigger(
          * other changes in memory, saved by whatever saved next
          * (VENTURE #828).
          */
+        /*
+         * Only switching on is refused.  A trigger written by hand is on
+         * and unverified from the start, and refusing every edit to it
+         * for a field nobody sent left it impossible to change.
+         */
         if (!adding &&
-            clawt_ipc_payload_boolean(payload, "enabled",
-                                      clawt_trigger_get_boolean(trigger,
-                                                                "enabled")) &&
+            clawt_ipc_payload_boolean(payload, "enabled", FALSE) &&
+            !clawt_trigger_get_boolean(trigger, "enabled") &&
             self->trigger_store != NULL &&
             clawt_trigger_store_is_pending_verification(self->trigger_store,
                                                         id)) {
@@ -1809,6 +1865,10 @@ clawt_daemon_handle_trigger(
              * what the handshake exists to prevent.
              */
             clawt_trigger_set_boolean(trigger, "enabled", FALSE);
+
+            /* one deleted from the file by hand left its address behind */
+            if (self->trigger_store != NULL)
+                clawt_trigger_store_forget_endpoint(self->trigger_store, id);
 
             secret = mint_secret(self, trigger, &error);
 
@@ -1898,6 +1958,8 @@ clawt_daemon_handle_trigger(
         if (!clawt_config_save(self->config, &error))
             return clawt_ipc_error_new(request, error->code, error->message);
 
+        clawt_daemon_after_save(self, on_remove_saved, g_strdup(id), g_free);
+
         if (!clawt_daemon_reload_after_save_emit(self, "trigger.changed", id,
                                                  &error))
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -1927,7 +1989,13 @@ clawt_daemon_handle_trigger(
          * endpoint in place would mean whoever had it still knows where
          * to knock; and the next delivery is from a registration nobody
          * has yet seen work, which is what the handshake is for.
+         *
+         * And it goes off, as a new one is: on and pending together is a
+         * state every other door refuses, and it read as a trigger that
+         * was running while its next delivery was only captured.
          */
+        clawt_trigger_set_boolean(trigger, "enabled", FALSE);
+
         if (self->trigger_store != NULL)
             endpoint = clawt_trigger_store_rotate_endpoint(self->trigger_store,
                                                            id, NULL);
