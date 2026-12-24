@@ -3,6 +3,9 @@
 #include "backup.h"
 #include <string.h>
 
+/* How many left-out links are named; a node_modules has hundreds. */
+#define LINKS_NAMED (20)
+
 /* Offline verbs never connect to the daemon or initialize its state. */
 gint
 clawt_cli_backup(gint argc, gchar **argv)
@@ -24,8 +27,10 @@ clawt_cli_backup(gint argc, gchar **argv)
 			"  token, tcp-token, sessions, daemon.lock, .git, .env, .ssh, .mcp.json;\n"
 			"  and by path: agents/<id>/config.yaml (generated), mailserver/,\n"
 			"  broker/keys/, agents/<id>/login/.\n"
-			"256 MiB archive / 64 MiB file limits; symlinks refused,\n"
-			"  except an agent imported with --link, which is left out and named. See docs/maintenance.org.\n");
+			"256 MiB archive / 64 MiB file limits; symlinks are never\n"
+			"  followed: under agents/ (assigned skills, an agent imported with --link,\n"
+			"  an agent's own) they are left out and named, anywhere else refused.\n"
+			"  See docs/maintenance.org.\n");
 		return 0;
 	}
 	if (argc == 3 && g_str_equal(argv[2], "--license")) {
@@ -34,12 +39,34 @@ clawt_cli_backup(gint argc, gchar **argv)
 	}
 	if (argc == 5 && g_str_equal(argv[2], "create")) {
 		g_auto(GStrv) links = NULL;
+		guint inside = 0;
 		guint i;
 
 		ok = clawt_backup_create_full(argv[3], argv[4], &links, &error);
-		for (i = 0; links != NULL && links[i] != NULL; i++)
-			g_printerr("backup: %s is a link to an agent imported from "
-				"elsewhere; its files are not in the archive\n", links[i]);
+		for (i = 0; links != NULL && links[i] != NULL; i++) {
+			/* agents/<id> is the agent; anything deeper is a link it has. */
+			if (strchr(links[i] + strlen("agents/"), '/') == NULL)
+				g_printerr("backup: %s is a link to an agent imported from "
+					"elsewhere; its files are not in the archive\n", links[i]);
+			else
+				inside++;
+		}
+		if (inside > 0) {
+			guint said = 0;
+
+			g_printerr("backup: %u link(s) in agents' directories are not in the "
+				"archive, and nothing outside the state directory that they "
+				"lead to is; the links to assigned skills are made again when "
+				"an agent starts:\n", inside);
+			for (i = 0; links[i] != NULL && said < LINKS_NAMED; i++) {
+				if (strchr(links[i] + strlen("agents/"), '/') == NULL)
+					continue;
+				g_printerr("  %s\n", links[i]);
+				said++;
+			}
+			if (inside > said)
+				g_printerr("  and %u more\n", inside - said);
+		}
 	} else if ((argc == 4 && (g_str_equal(argv[2], "verify") || g_str_equal(argv[2], "preview"))) ||
 		(argc == 5 && g_str_equal(argv[2], "restore"))) {
 		manifest = clawt_backup_restore(argv[3], argc == 5 ? argv[4] : NULL, &error);

@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* memmem(), which gnu89 alone does not declare */
+#define _GNU_SOURCE
+
 #include <clawtilla.h>
 #include <glib/gstdio.h>
 #include <sys/file.h>
@@ -150,8 +153,9 @@ test_locked_and_symlink(void)
 }
 
 /*
- * The link `agent import --link` makes is left out and named; its target
- * is not read, and a link anywhere under an agent still refuses.
+ * The link `agent import --link` makes is left out and named, and so is
+ * one inside an agent's directory; the target of neither is read.  A link
+ * in the daemon's own part of the state still refuses, naming itself.
  */
 static void
 test_linked_agent(void)
@@ -166,9 +170,13 @@ test_linked_agent(void)
 	g_autofree gchar *inner = g_build_filename(bot, "inner", NULL);
 	g_autofree gchar *archive = g_build_filename(dir, "a.clawt", NULL);
 	g_autofree gchar *second = g_build_filename(dir, "b.clawt", NULL);
+	g_autofree gchar *agents = g_build_filename(state, "agents", NULL);
+	g_autofree gchar *outside_agents = g_build_filename(dir, "agents", NULL);
 	g_autofree gchar *listed = NULL;
+	g_autofree gchar *bytes = NULL;
 	g_auto(GStrv) links = NULL;
 	g_autoptr(GError) error = NULL;
+	gsize length = 0;
 
 	g_assert_cmpint(g_mkdir_with_parents(bot, 0700), ==, 0);
 	g_assert_cmpint(g_mkdir_with_parents(outside, 0700), ==, 0);
@@ -186,8 +194,111 @@ test_linked_agent(void)
 	g_assert_null(strstr(listed, "linked"));
 
 	g_assert_cmpint(symlink(outside, inner), ==, 0);
+	g_clear_pointer(&links, g_strfreev);
+	g_clear_pointer(&listed, g_free);
+	g_assert_true(clawt_backup_create_full(state, second, &links, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_strv_length(links), ==, 2);
+	g_assert_true(g_strv_contains((const gchar *const *)links, "agents/bot/inner"));
+	/* Neither the listing nor the bytes hold what is on the far side. */
+	listed = clawt_backup_restore(second, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_null(strstr(listed, "notes.org"));
+	g_assert_null(strstr(listed, "inner"));
+	g_assert_true(g_file_get_contents(second, &bytes, &length, NULL));
+	g_assert_null(memmem(bytes, length, "elsewhere", strlen("elsewhere")));
+
+	/* The whole of agents/ moved away is a backup without a fleet. */
+	g_assert_cmpint(g_rename(agents, outside_agents), ==, 0);
+	g_assert_cmpint(symlink(outside_agents, agents), ==, 0);
+	g_assert_cmpint(g_unlink(second), ==, 0);
 	g_assert_false(clawt_backup_create(state, second, &error));
-	g_assert_nonnull(strstr(error->message, "agents/bot/inner"));
+	g_assert_nonnull(strstr(error->message, "agents is one"));
+	g_assert_false(g_file_test(second, G_FILE_TEST_EXISTS));
+	clawt_test_remove_tree(dir);
+}
+
+/* A link at @dir/@name to @target, and the directories above it. */
+static void
+link_at(const gchar *dir, const gchar *name, const gchar *target)
+{
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+	g_autofree gchar *parent = g_path_get_dirname(path);
+
+	g_assert_cmpint(g_mkdir_with_parents(parent, 0700), ==, 0);
+	g_assert_cmpint(symlink(target, path), ==, 0);
+}
+
+/*
+ * A fleet as a daemon leaves it, not as a fixture imagines it (#1020): a
+ * chief of staff is given the bundled skill, by a link in its workspace,
+ * and with the workspaces where they are by default that link refused
+ * every backup.  Beside it, what an agent's own work leaves there.
+ */
+static void
+test_a_fleet_that_ran(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-backup-XXXXXX", NULL);
+	g_autofree gchar *state = g_build_filename(dir, "state", NULL);
+	g_autofree gchar *chief = g_build_filename(state, "agents", "chief", NULL);
+	g_autofree gchar *config = g_build_filename(state, "config.yaml", NULL);
+	g_autofree gchar *archive = g_build_filename(dir, "a.clawt", NULL);
+	g_autofree gchar *huge = g_build_filename(chief, "disk.img", NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *listed = NULL;
+	g_auto(GStrv) links = NULL;
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(ClawtDaemon) daemon = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean skill = FALSE;
+	guint i;
+	gint fd;
+
+	g_assert_cmpint(g_mkdir(state, 0700), ==, 0);
+	yaml = g_strdup_printf(
+		"daemon:\n  tailscale: false\n  state_dir: \"%s\"\n"
+		"  socket: \"%s/daemon.sock\"\n  automation_dir: \"%s/pods\"\n"
+		"secrets:\n  dir: \"%s/secrets\"\n"
+		"skills:\n  dir: \"%s/skills\"\n"
+		"agents:\n  - id: chief\n    chief_of_staff: true\n"
+		"defaults:\n  autostart: false\n  workspace_root: \"%s/agents\"\n",
+		state, state, state, state, state, state);
+	g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
+	daemon = clawt_daemon_new(config, context);
+	g_assert_true(clawt_daemon_start(daemon, &error));
+	g_assert_no_error(error);
+	clawt_daemon_stop(daemon);
+	clawt_test_daemon_stopped();
+	g_clear_object(&daemon);
+	while (g_main_context_iteration(context, FALSE))
+		;
+
+	/* A Python venv, an npm install, and a link that leads nowhere. */
+	link_at(chief, "venv/bin/python", "/usr/bin/python3");
+	link_at(chief, "venv/lib64", "lib");
+	link_at(chief, "web/node_modules/.bin/tsc", "../typescript/bin/tsc");
+	link_at(chief, "latest", "/nowhere/at/all");
+
+	g_assert_true(clawt_backup_create_full(state, archive, &links, &error));
+	g_assert_no_error(error);
+	for (i = 0; links[i] != NULL; i++)
+		skill = skill || g_str_has_suffix(links[i], "/skills/clawtilla");
+	g_assert_true(skill);
+	g_assert_true(g_strv_contains((const gchar *const *)links,
+		"agents/chief/venv/bin/python"));
+	listed = clawt_backup_restore(archive, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(listed, "agents/chief/SOUL.org\n"));
+	g_assert_null(strstr(listed, "venv"));
+
+	/* What is still refused says which file it is. */
+	fd = g_open(huge, O_CREAT | O_WRONLY, 0600);
+	g_assert_cmpint(fd, >=, 0);
+	g_assert_cmpint(ftruncate(fd, 65 * 1024 * 1024), ==, 0);
+	close(fd);
+	g_assert_cmpint(g_unlink(archive), ==, 0);
+	g_assert_false(clawt_backup_create(state, archive, &error));
+	g_assert_nonnull(strstr(error->message, "agents/chief/disk.img: "));
 	clawt_test_remove_tree(dir);
 }
 
@@ -285,10 +396,11 @@ test_cli(void)
 int
 main(int argc, char **argv)
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 	g_test_add_func("/backup/roundtrip", test_roundtrip);
 	g_test_add_func("/backup/locked-symlink", test_locked_and_symlink);
 	g_test_add_func("/backup/linked-agent", test_linked_agent);
+	g_test_add_func("/backup/a-fleet-that-ran", test_a_fleet_that_ran);
 	g_test_add_func("/backup/hostile-manifest", test_hostile_manifest);
 	g_test_add_func("/backup/cli", test_cli);
 	return g_test_run();

@@ -135,15 +135,35 @@ read_file(gint parent, const gchar *name, gsize limit, GError **error)
 	return g_bytes_new_take(data, offset);
 }
 
+/* A refusal that says which entry it is about: a tree has thousands. */
+static gboolean
+fail_at(GError **error, const gchar *path, const gchar *message)
+{
+	g_autofree gchar *shown = *path == '\0' ? g_strdup("the state directory")
+		: safe_path(path) ? g_strdup(path) : g_strescape(path, NULL);
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "%s: %s", shown, message);
+	return FALSE;
+}
+
 /*
- * agents/<id> itself: where `agent import --link` puts a link to the
- * directory the agent was imported from.  The one link clawtilla makes.
+ * A link in what agents write, rather than in what the daemon keeps.
+ *
+ * clawtilla makes agents/<id> itself (`agent import --link`) and
+ * agents/<id>/.claude/skills/<name> and its like, one for every assigned
+ * skill, so an ordinary fleet has some; and an agent's own work is full
+ * of them -- a Python venv's bin/python, node_modules/.bin -- which it
+ * can neither do without nor keep elsewhere.  They are left out and
+ * named, never followed: where one leads is not read, so an agent that
+ * links to a file outside its directory puts nothing of it in an archive.
+ *
+ * Anywhere else a link is somebody's having moved a part of the state
+ * away, and an archive without it would pass for a whole one.
  */
 static gboolean
-imported_agent_link(const gchar *path)
+agents_link(const gchar *path)
 {
-	return g_str_has_prefix(path, "agents/") &&
-		strchr(path + strlen("agents/"), '/') == NULL;
+	return g_str_has_prefix(path, "agents/");
 }
 
 /* Descriptor-relative traversal prevents symlinks from escaping the state tree. */
@@ -157,10 +177,10 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 	const gchar *name;
 
 	if (depth > 64)
-		return fail(error, "Backup directory nesting exceeds 64 levels");
+		return fail_at(error, prefix, "Backup directory nesting exceeds 64 levels");
 	dir = g_dir_open(proc, 0, &io_error);
 	if (dir == NULL)
-		return fail(error, io_error->message);
+		return fail_at(error, prefix, io_error->message);
 	while ((name = g_dir_read_name(dir)) != NULL) {
 		struct stat st;
 		g_autofree gchar *path = NULL;
@@ -176,14 +196,13 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 		if (generated_config(path) || credential_path(path))
 			continue;
 		if (!safe_path(path))
-			return fail(error, "Backup filenames must be safe UTF-8 relative paths without control characters");
+			return fail_at(error, path, "Backup filenames must be safe UTF-8 relative paths without control characters");
 		if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
-			return fail(error, g_strerror(errno));
+			return fail_at(error, path, g_strerror(errno));
 		if (S_ISLNK(st.st_mode)) {
 			g_autofree gchar *message = NULL;
 
-			/* The agent's files are the operator's own, elsewhere: named, not followed. */
-			if (imported_agent_link(path)) {
+			if (agents_link(path)) {
 				g_ptr_array_add(links, g_strdup(path));
 				continue;
 			}
@@ -194,7 +213,7 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 		if (S_ISDIR(st.st_mode)) {
 			child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			if (child < 0)
-				return fail(error, g_strerror(errno));
+				return fail_at(error, path, g_strerror(errno));
 			if (!collect(child, path, builder, total, entries, depth + 1, links, error)) {
 				close(child);
 				return FALSE;
@@ -205,8 +224,10 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 		if (!S_ISREG(st.st_mode))
 			continue;
 		bytes = read_file(fd, name, MIN((gsize)FILE_LIMIT, ARCHIVE_LIMIT - *total), error);
-		if (bytes == NULL)
+		if (bytes == NULL) {
+			g_prefix_error(error, "%s: ", path);
 			return FALSE;
+		}
 		*total += g_bytes_get_size(bytes) + strlen(path) + 128;
 		if (*total > ARCHIVE_LIMIT)
 			return fail(error, "Backup exceeds archive size or entry limit");
