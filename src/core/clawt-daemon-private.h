@@ -2199,6 +2199,18 @@ guint clawt_daemon_matrix_sweep_temporaries(const gchar *secrets_dir);
  */
 void clawt_daemon_matrix_start(ClawtDaemon *self);
 
+/*
+ * clawt_daemon_matrix_wait_swept: (skip)
+ * @timeout_usec: the longest to wait
+ *
+ * Test only.  Waits for the sweep clawt_daemon_matrix_start() leaves on a
+ * thread: a daemon stopped at once leaves it reading the secrets directory
+ * the test is about to remove.
+ *
+ * Returns: %TRUE when none is running
+ */
+gboolean clawt_daemon_matrix_wait_swept(gint64 timeout_usec);
+
 JsonNode *clawt_daemon_matrix_flows(ClawtDaemon *self,
                                     JsonNode    *request,
                                     JsonObject  *payload);
@@ -5287,6 +5299,15 @@ JsonNode *clawt_daemon_start_agent_answering(ClawtDaemon *self,
                                              JsonNode    *request,
                                              const gchar *agent_id,
                                              JsonNode    *payload);
+
+/*
+ * Whether @agent_id cannot start only because of something that ends by
+ * itself: its process is still stopping, its machine is busy, or a reset
+ * is clearing its session.  clawt_daemon_start_agent_background() keeps
+ * such a start until then.
+ */
+gboolean clawt_daemon_start_must_wait(ClawtDaemon *self,
+                                      const gchar *agent_id);
 
 /* clawt-daemon.c: an agent start that does not hold the main loop. */
 void clawt_daemon_start_agent_background(

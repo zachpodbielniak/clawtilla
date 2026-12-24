@@ -773,6 +773,7 @@ static const gchar GIT_BLOCK[] =
     "agents/*.discarded/\n"
     "sessions.reset-*/\n"
     "spent/\n"
+    "renames/\n"
     "\n"
     "*.sock\n"
     "daemon.lock\n"
@@ -9592,6 +9593,17 @@ daemon_start_agent_async(ClawtDaemon             *self,
     g_task_run_in_thread(probe, start_agent_probe_thread);
 }
 
+gboolean
+clawt_daemon_start_must_wait(ClawtDaemon *self, const gchar *agent_id)
+{
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	return !clawt_daemon_machine_check_startable(self, agent_id, NULL) ||
+	       clawt_daemon_relaunch_refusal(self, agent_id, NULL) ||
+	       (self->stopping != NULL &&
+	        g_hash_table_contains(self->stopping, agent_id));
+}
+
 /*
  * daemon_start_agent_async() for the rest of the daemon, with nobody
  * waiting on it: the routine guard restarting an agent whose computer
@@ -9610,10 +9622,7 @@ clawt_daemon_start_agent_background(
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 	g_return_if_fail(agent_id != NULL);
 
-	if (!clawt_daemon_machine_check_startable(self, agent_id, NULL) ||
-		clawt_daemon_relaunch_refusal(self, agent_id, NULL) ||
-		(self->stopping != NULL &&
-		 g_hash_table_contains(self->stopping, agent_id))) {
+	if (clawt_daemon_start_must_wait(self, agent_id)) {
 		if (self->starts_waiting == NULL)
 			self->starts_waiting = g_hash_table_new_full(
 				g_str_hash, g_str_equal, g_free, NULL);

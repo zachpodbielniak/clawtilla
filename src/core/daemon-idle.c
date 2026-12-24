@@ -294,11 +294,11 @@ on_wake(gpointer user_data)
     Wake *wake = user_data;
 
     /*
-     * Its machine is still going down from the idle stop, or is being
-     * rebuilt: this start is kept until that is over.
+     * Its process or its machine is still going down from the idle stop,
+     * or is being rebuilt: this start is kept until that is over.  Refused
+     * instead, nothing would wake it for the message that is waiting.
      */
-    if (!clawt_daemon_machine_check_startable(wake->daemon, wake->agent_id,
-                                              NULL)) {
+    if (clawt_daemon_start_must_wait(wake->daemon, wake->agent_id)) {
         clawt_daemon_start_agent_background(wake->daemon, wake->agent_id);
         return G_SOURCE_REMOVE;
     }

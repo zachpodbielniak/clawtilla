@@ -2884,20 +2884,55 @@ clawt_daemon_matrix_sweep_temporaries(const gchar *secrets_dir)
     return removed;
 }
 
-static void
-sweep_thread(GTask *task, gpointer source, gpointer data,
-             GCancellable *cancellable)
+/* Start's sweeps still on their threads (clawt_daemon_matrix_wait_swept()). */
+static GMutex sweeps_lock;
+static GCond  sweeps_cond;
+static guint  sweeps_running = 0;
+
+/*
+ * A thread and not a GTask: nobody wants its answer, and a task's comes
+ * back to the daemon's context, which a stopped daemon no longer runs.
+ */
+static gpointer
+sweep_thread(gpointer data)
 {
-    (void)source;
-    (void)cancellable;
-    clawt_daemon_matrix_sweep_temporaries((const gchar *)data);
-    g_task_return_boolean(task, TRUE);
+    g_autofree gchar *secrets = data;
+
+    clawt_daemon_matrix_sweep_temporaries(secrets);
+    g_clear_pointer(&secrets, g_free);
+
+    g_mutex_lock(&sweeps_lock);
+    sweeps_running--;
+    g_cond_broadcast(&sweeps_cond);
+    g_mutex_unlock(&sweeps_lock);
+
+    return NULL;
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+gboolean
+clawt_daemon_matrix_wait_swept(gint64 timeout_usec)
+{
+    gint64 deadline = g_get_monotonic_time() + timeout_usec;
+    gboolean done;
+
+    g_mutex_lock(&sweeps_lock);
+
+    while (sweeps_running > 0 &&
+           g_cond_wait_until(&sweeps_cond, &sweeps_lock, deadline))
+        ;
+
+    done = sweeps_running == 0;
+    g_mutex_unlock(&sweeps_lock);
+
+    return done;
 }
 
 void
 clawt_daemon_matrix_start(ClawtDaemon *self)
 {
-    GTask *task;
+    g_autoptr(GError) error = NULL;
+    GThread *thread;
     gchar *secrets;
 
     if (self == NULL || self->config == NULL)
@@ -2910,10 +2945,25 @@ clawt_daemon_matrix_start(ClawtDaemon *self)
         return;
     }
 
-    task = g_task_new(NULL, NULL, NULL, NULL);
-    g_task_set_task_data(task, secrets, g_free);
-    g_task_run_in_thread(task, sweep_thread);
-    g_object_unref(task);
+    g_mutex_lock(&sweeps_lock);
+    sweeps_running++;
+    g_mutex_unlock(&sweeps_lock);
+
+    thread = g_thread_try_new("clawt-matrix-sweep", sweep_thread, secrets,
+                              &error);
+
+    if (thread != NULL) {
+        g_thread_unref(thread);
+        return;
+    }
+
+    /* The next start sweeps them. */
+    g_mutex_lock(&sweeps_lock);
+    sweeps_running--;
+    g_mutex_unlock(&sweeps_lock);
+    g_warning("matrix: stray credential files were not looked for: %s",
+              error->message);
+    g_free(secrets);
 }
 
 void
