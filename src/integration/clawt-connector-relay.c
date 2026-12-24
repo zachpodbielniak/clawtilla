@@ -590,8 +590,12 @@ clawt_connector_relay_failure_reply(const gchar *line,
 
     request = json_node_get_object(json_parser_get_root(parser));
 
-    /* A notification has nothing to answer into. */
-    if (!json_object_has_member(request, "id"))
+    /*
+     * A notification has nothing to answer into, and neither has the
+     * client's own answer to something the server asked it.
+     */
+    if (!json_object_has_member(request, "id") ||
+        !json_object_has_member(request, "method"))
         return NULL;
 
     method = json_object_get_string_member_with_default(request, "method",
@@ -695,9 +699,6 @@ typedef struct {
      */
     guint                      depth;
 
-    /* Messages read off responses so far, so a broken body is noticed. */
-    guint                      delivered;
-
     /*
      * The client's own `initialize`, to open a second session with when
      * the server has forgotten the first.  @reopening is while the
@@ -766,6 +767,79 @@ deliver_one(HttpBridge *bridge, const gchar *data)
 }
 
 /*
+ * Tells the client, on the bridge's own account, that @reply is what its
+ * request came to.
+ *
+ * A request the relay made itself -- the next page of a tool list, a
+ * view's source -- carries an id the client never saw.  Its failure goes
+ * back through the policy, which knows whose request it was made for.
+ */
+static void
+answer_client(HttpBridge *bridge, const gchar *reply)
+{
+    g_autofree gchar *to_client = NULL;
+    g_autofree gchar *to_server = NULL;
+
+    if (reply == NULL)
+        return;
+
+    if (bridge->depth == 0) {
+        write_line(bridge->out, reply);
+        return;
+    }
+
+    clawt_mcp_relay_policy_inbound(bridge->policy, reply, &to_client,
+                                   &to_server);
+
+    if (to_client != NULL)
+        write_line(bridge->out, to_client);
+}
+
+/* One response being read, and whether it has answered its request yet. */
+typedef struct {
+    HttpBridge  *bridge;
+    const gchar *id;         /* NULL when no answer is owed */
+    gboolean     answered;
+    gchar       *refusal;    /* what an error naming no request said */
+} HttpAnswer;
+
+/* Notes what @message says about the request it came back for. */
+static void
+note_answer(HttpAnswer *answer, const gchar *message)
+{
+    g_autoptr(JsonNode) node = NULL;
+    JsonObject *object;
+
+    if (answer->id == NULL || answer->answered)
+        return;
+
+    if (clawt_mcp_relay_line_answers(message, answer->id)) {
+        answer->answered = TRUE;
+        return;
+    }
+
+    /*
+     * An error with a null id: a server that refuses before it reads the
+     * request, a session it does not know for one.  The client cannot
+     * tell which of its requests that was; here it is known.
+     */
+    node = json_from_string(message, NULL);
+
+    if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+        return;
+
+    object = json_node_get_object(node);
+
+    if (json_object_has_member(object, "error") &&
+        JSON_NODE_HOLDS_OBJECT(json_object_get_member(object, "error"))) {
+        g_free(answer->refusal);
+        answer->refusal = g_strdup(json_object_get_string_member_with_default(
+            json_object_get_object_member(object, "error"), "message",
+            "it gave no reason"));
+    }
+}
+
+/*
  * One message read off a response, whole or described.  A message too
  * big to hold becomes the budget's reply, which then goes through the
  * policy like any other.
@@ -776,24 +850,25 @@ on_response_message(const gchar             *message,
                     const ClawtMcpOversized *oversized,
                     gpointer                 user_data)
 {
-    HttpBridge *bridge = user_data;
+    HttpAnswer *answer = user_data;
     g_autofree gchar *line = NULL;
 
     (void)length;
 
-    if (message != NULL) {
-        if (*message != '\0') {
-            bridge->delivered++;
-            deliver_one(bridge, message);
-        }
+    /*
+     * One line, whatever the server's layout: a body may be printed over
+     * several, and the client reads each line as a message.  A newline in
+     * JSON is only ever between tokens, so a space is the same document.
+     */
+    line = (message != NULL)
+        ? g_strdelimit(g_strdup(message), "\r\n", ' ')
+        : clawt_mcp_relay_oversized_line(answer->bridge->policy, oversized);
+
+    if (line == NULL || line[strspn(line, " \t")] == '\0')
         return;
-    }
 
-    line = clawt_mcp_relay_oversized_line(bridge->policy, oversized);
-    bridge->delivered++;
-
-    if (line != NULL)
-        deliver_one(bridge, line);
+    note_answer(answer, line);
+    deliver_one(answer->bridge, line);
 }
 
 /*
@@ -816,7 +891,8 @@ deliver_stream(HttpBridge *bridge, const gchar *line,
     g_autoptr(ClawtMcpReader) reader = NULL;
     g_autofree gchar *chunk = g_malloc(RELAY_BUFFER_BYTES);
     ClawtMcpFraming framing = CLAWT_MCP_FRAMING_WHOLE;
-    guint before = bridge->delivered;
+    g_autofree gchar *id = clawt_mcp_relay_request_id(line);
+    HttpAnswer answer = { bridge, id, FALSE, NULL };
     gboolean failed = FALSE;
 
     if (content_type != NULL && strstr(content_type, "text/event-stream"))
@@ -827,7 +903,7 @@ deliver_stream(HttpBridge *bridge, const gchar *line,
         (bridge->policy->results != NULL)
             ? clawt_mcp_results_get_spill_dir(bridge->policy->results)
             : NULL,
-        on_response_message, bridge);
+        on_response_message, &answer);
 
     /* What was already read to judge the answer goes first. */
     if (head != NULL && head_length > 0)
@@ -851,26 +927,42 @@ deliver_stream(HttpBridge *bridge, const gchar *line,
         clawt_mcp_reader_feed(reader, chunk, (gsize)got);
     }
 
-    clawt_mcp_reader_finish(reader);
+    if (!clawt_mcp_reader_finish(reader))
+        failed = TRUE;
 
     /*
-     * Every request is answered.  A body that broke off before any
-     * message in it was whole leaves the client waiting on an id
-     * nothing will answer -- an agent sees a tool that hangs -- so it
-     * gets the same tool error a request that never arrived does.
+     * Every request is answered.  What counts is an answer to this one:
+     * a progress note, a blank body or half a message leaves the client
+     * waiting on an id nothing will answer -- an agent sees a tool that
+     * hangs -- so it gets the same tool error a request that never
+     * arrived does.
      */
-    if (failed && bridge->delivered == before) {
-        g_autofree gchar *said = g_strdup_printf(
-            "The connector '%s' tool server's answer broke off before it "
-            "was complete, so nothing it said can be trusted to have run "
-            "or not.",
-            bridge->plan->name != NULL ? bridge->plan->name : "?");
-        g_autofree gchar *reply =
-            clawt_connector_relay_failure_reply(line, said);
+    if (id != NULL && !answer.answered) {
+        const gchar *name =
+            bridge->plan->name != NULL ? bridge->plan->name : "?";
+        g_autofree gchar *said = NULL;
+        g_autofree gchar *reply = NULL;
 
-        if (reply != NULL)
-            write_line(bridge->out, reply);
+        if (answer.refusal != NULL)
+            said = g_strdup_printf(
+                "The connector '%s' tool server refused the request: %s",
+                name, answer.refusal);
+        else if (failed)
+            said = g_strdup_printf(
+                "The connector '%s' tool server's answer broke off before "
+                "it was complete, so nothing it said can be trusted to "
+                "have run or not.", name);
+        else
+            said = g_strdup_printf(
+                "The connector '%s' tool server ended its response without "
+                "answering this request, so whether it was done is not "
+                "known.", name);
+
+        reply = clawt_connector_relay_failure_reply(line, said);
+        answer_client(bridge, reply);
     }
+
+    g_free(answer.refusal);
 }
 
 /*
@@ -1075,8 +1167,7 @@ forward_one(HttpBridge *bridge, const gchar *line)
             clawt_connector_relay_failure_reply(line, said);
 
         /* Answered, or the client waits on its initialize for ever. */
-        if (reply != NULL)
-            write_line(bridge->out, reply);
+        answer_client(bridge, reply);
 
         g_printerr("clawtilla: '%s' is not a URL that can be dialled\n",
                    bridge->plan->url);
@@ -1106,8 +1197,7 @@ forward_one(HttpBridge *bridge, const gchar *line)
                 bridge->plan->name != NULL ? bridge->plan->name : "?", 0,
                 error->message);
 
-            if (reply != NULL)
-                write_line(bridge->out, reply);
+            answer_client(bridge, reply);
         } else {
             g_autofree gchar *said = g_strdup_printf(
                 "The connector '%s' could not reach its tool server at "
@@ -1123,8 +1213,7 @@ forward_one(HttpBridge *bridge, const gchar *line)
             g_autofree gchar *reply =
                 clawt_connector_relay_failure_reply(line, said);
 
-            if (reply != NULL)
-                write_line(bridge->out, reply);
+            answer_client(bridge, reply);
         }
 
         g_printerr("clawtilla: the request to the tool server failed: %s\n",
@@ -1153,8 +1242,7 @@ forward_one(HttpBridge *bridge, const gchar *line)
             g_autofree gchar *reply =
                 clawt_connector_relay_failure_reply(line, said);
 
-            if (reply != NULL)
-                write_line(bridge->out, reply);
+            answer_client(bridge, reply);
         }
 
         bridge->reopening = FALSE;
@@ -1187,8 +1275,7 @@ forward_one(HttpBridge *bridge, const gchar *line)
             bridge->plan->name != NULL ? bridge->plan->name : "?",
             soup_message_get_status(message), reason);
 
-        if (reply != NULL)
-            write_line(bridge->out, reply);
+        answer_client(bridge, reply);
 
         g_printerr("clawtilla: %s answered %u for connector '%s'\n",
                    bridge->plan->gateway, soup_message_get_status(message),
@@ -1212,8 +1299,7 @@ forward_one(HttpBridge *bridge, const gchar *line)
             line, bridge->plan->name != NULL ? bridge->plan->name : "?",
             bridge->plan->header_value != NULL);
 
-        if (reply != NULL)
-            write_line(bridge->out, reply);
+        answer_client(bridge, reply);
 
         if (bridge->plan->unauthorized != NULL)
             bridge->plan->unauthorized(bridge->plan->name, challenge,
@@ -1288,8 +1374,7 @@ forward_one(HttpBridge *bridge, const gchar *line)
 
         reply = clawt_connector_relay_failure_reply(line, said);
 
-        if (reply != NULL)
-            write_line(bridge->out, reply);
+        answer_client(bridge, reply);
 
         g_printerr("clawtilla: %s answered %u for connector '%s'%s%s\n",
                    bridge->plan->url, soup_message_get_status(message),

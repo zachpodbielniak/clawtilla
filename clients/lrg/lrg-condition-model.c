@@ -1773,10 +1773,7 @@ value_brief(JsonNode *node)
 			*cursor = ' ';
 	}
 
-	if (strlen(text) > 80)
-		text[80] = '\0';
-
-	return g_steal_pointer(&text);
+	return clawt_utf8_cap(text, 80);
 }
 
 static JsonObject *

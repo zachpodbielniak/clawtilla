@@ -2671,17 +2671,42 @@ clawt_mcp_reader_feed(
 	}
 }
 
-void
+gboolean
 clawt_mcp_reader_finish(ClawtMcpReader *self)
 {
-	g_return_if_fail(self != NULL);
+	gboolean broken;
 
-	if (self->framing == CLAWT_MCP_FRAMING_WHOLE) {
-		deliver(self);
-		return;
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	/*
+	 * A message whose braces are still open is the front of one: the
+	 * server died or the connection dropped.  Passed on, it is a line the
+	 * client cannot parse, and what is worse it counts as an answer.
+	 */
+	broken = self->total > 0 && !self->skipping &&
+	         (self->depth > 0 || self->in_string);
+
+	if (broken) {
+		if (self->spill != NULL) {
+			fclose(self->spill);
+			self->spill = NULL;
+			remove_held(self->spill_dir, self->spill_id);
+		}
+
+		g_byte_array_set_size(self->buffer, 0);
+		g_clear_pointer(&self->spill_id, g_free);
+		self->total = 0;
+		self->over = FALSE;
+		scan_reset(self);
+		return FALSE;
 	}
 
-	end_line(self);
+	if (self->framing == CLAWT_MCP_FRAMING_WHOLE)
+		deliver(self);
+	else
+		end_line(self);
+
+	return TRUE;
 }
 
 void

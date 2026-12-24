@@ -462,8 +462,9 @@ on_http_sent(GObject *source, GAsyncResult *result, gpointer user_data)
     if (status < 200 || status >= 300) {
         gsize size = 0;
         const gchar *data = g_bytes_get_data(body, &size);
-        g_autofree gchar *text = g_strndup(data != NULL ? data : "",
-                                           MIN(size, 200));
+        g_autofree gchar *whole = clawt_utf8_from_bytes(
+            data != NULL ? data : "", size);
+        g_autofree gchar *text = clawt_utf8_cap(whole, 200);
 
         g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
                                 "the server answered %u: %s", status, text);

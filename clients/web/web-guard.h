@@ -39,7 +39,9 @@ G_BEGIN_DECLS
  *
  * A request carrying none of the three is allowed: that is `curl`, not a
  * browser, and a browser cannot be persuaded to omit them on a
- * cross-origin write.
+ * cross-origin write.  One that is there and names no host -- `null`, an
+ * empty value, anything that does not parse -- is a browser declining to
+ * say, and is refused.
  *
  * Returns: %TRUE when the request must be refused
  */
@@ -89,7 +91,11 @@ gboolean clawt_web_host_is_ours(const gchar        *host,
  * Puts the three rules every request is held to in front of the routes:
  * it was addressed to us (clawt_web_host_is_ours()), a write came from
  * our own page (clawt_web_write_is_cross_site()), and nobody else's page
- * may draw ours inside it.
+ * may draw ours inside it.  It also has our pages send their origin when
+ * they post to us, which the second rule depends on.
+ *
+ * The second rule is about methods, so a route that changes something is
+ * a POST.  A GET that acts is behind none of this.
  *
  * One gate, rather than a check in each of the sixty handlers that
  * change something -- the count is why: a rule applied at sixty call

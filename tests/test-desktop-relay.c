@@ -589,6 +589,25 @@ test_a_dead_server_answers_what_it_owed(void)
     g_assert_true(json_object_has_member(second, "error"));
 }
 
+/*
+ * A server that dies in the middle of its answer: the call is answered
+ * with an error, and the half that was written is not passed on, since a
+ * client reads each line as a message.
+ */
+static void
+test_half_an_answer_is_not_passed_on(void)
+{
+    g_autoptr(GPtrArray) lines = relay_until_closed(
+        "read a; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"resu'; exit 3",
+        CALL("1"));
+    g_autoptr(JsonObject) only = NULL;
+
+    g_assert_cmpuint(lines->len, ==, 1);
+    only = parse(g_ptr_array_index(lines, 0));
+    g_assert_cmpint(json_object_get_int_member(only, "id"), ==, 1);
+    g_assert_true(json_object_has_member(only, "error"));
+}
+
 /* The CLI closing first still gets the answer the server was writing. */
 static void
 test_a_closing_client_still_gets_its_answer(void)
@@ -618,6 +637,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/desktop-relay/a-dead-server-answers-what-it-owed",
                     test_a_dead_server_answers_what_it_owed);
+    g_test_add_func("/desktop-relay/half-an-answer-is-not-passed-on",
+                    test_half_an_answer_is_not_passed_on);
     g_test_add_func("/desktop-relay/a-closing-client-still-gets-its-answer",
                     test_a_closing_client_still_gets_its_answer);
 

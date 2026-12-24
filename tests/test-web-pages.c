@@ -594,6 +594,117 @@ test_a_cross_site_post_is_refused(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A write from an origin that names nobody is refused wherever it is
+ * sent, before the daemon hears of it; the same write from our own page
+ * and from a client that is no browser goes through.
+ */
+static void
+test_an_unnamed_origin_writes_nothing(void)
+{
+	Fixture fixture = { 0 };
+	static const struct {
+		const gchar *path;
+		const gchar *form;
+		const gchar *kind;
+	} writes[] = {
+		{ "/new-room", "id=war&name=War", "room.create" },
+		{ "/a/beta/start", "", "agent.start" },
+		{ "/a/beta/exec", "command=id", "computer.exec" },
+		{ "/settings/connectors/forge/authorize", "", "connector.begin" },
+		{ "/tasks/t1/cancel", "", "task.cancel" },
+	};
+	static const gchar *const unnamed[] = {
+		"Origin: null\r\n",
+		"Origin: null\r\nSec-Fetch-Site: none\r\n",
+		"Origin: null\r\nSec-Fetch-Site: cross-site\r\n",
+		"Origin: null\r\nReferer: http://127.0.0.1:8790/a/beta/chat\r\n",
+		"Origin: null\r\nHX-Request: true\r\n",
+	};
+	g_autofree gchar *htmx = NULL;
+	g_autofree gchar *form = NULL;
+	g_autofree gchar *curl = NULL;
+	g_autoptr(JsonNode) now = NULL;
+	guint i;
+	guint k;
+
+	fixture_setup(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(writes); i++) {
+		g_autoptr(JsonNode) sent = NULL;
+
+		for (k = 0; k < G_N_ELEMENTS(unnamed); k++) {
+			g_autofree gchar *reply =
+				fetch(&fixture, "POST", writes[i].path,
+				      "127.0.0.1:8790", unnamed[k], writes[i].form);
+
+			if (!status_is(reply, 403))
+				g_error("%s took a write with %s", writes[i].path,
+				        unnamed[k]);
+		}
+
+		sent = asked(fixture.daemon, writes[i].kind);
+		g_assert_null(sent);
+	}
+
+	/* htmx in our page, on plain http: an Origin and no Sec-Fetch-Site */
+	htmx = fetch(&fixture, "POST", "/new-room", "127.0.0.1:8790",
+	             "Origin: http://127.0.0.1:8790\r\nHX-Request: true\r\n",
+	             a_room);
+	g_assert_false(status_is(htmx, 403));
+	form = post(&fixture, "/new-room", a_room);
+	g_assert_false(status_is(form, 403));
+	curl = fetch(&fixture, "POST", "/new-room", "127.0.0.1:8790", NULL,
+	             a_room);
+	g_assert_false(status_is(curl, 403));
+	now = asked(fixture.daemon, "room.create");
+	g_assert_nonnull(now);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * What keeps the rule above from refusing our own forms: a page that
+ * sent no referrer would have its browser send "Origin: null" with them.
+ */
+static void
+test_our_pages_say_whose_they_are(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+	g_autofree gchar *policy = NULL;
+
+	fixture_setup(&fixture);
+	reply = get(&fixture, "/a/beta/chat");
+	policy = header(reply, "Referrer-Policy");
+	g_assert_cmpstr(policy, ==, "same-origin");
+	g_assert_null(strstr(reply, "no-referrer"));
+	fixture_teardown(&fixture);
+}
+
+/* Starting a sign-in is a write, so following a link never starts one. */
+static void
+test_a_link_starts_no_sign_in(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *followed = NULL;
+	g_autofree gchar *pressed = NULL;
+	g_autoptr(JsonNode) before = NULL;
+	g_autoptr(JsonNode) after = NULL;
+
+	fixture_setup(&fixture);
+	followed = get(&fixture, "/settings/connectors/forge/authorize");
+	g_assert_false(status_is(followed, 200));
+	before = asked(fixture.daemon, "connector.begin");
+	g_assert_null(before);
+
+	pressed = post(&fixture, "/settings/connectors/forge/authorize", "");
+	g_assert_true(status_is(pressed, 200));
+	after = asked(fixture.daemon, "connector.begin");
+	g_assert_nonnull(after);
+	fixture_teardown(&fixture);
+}
+
 /* Nobody else's page may draw one of ours inside it. */
 static void
 test_no_page_can_be_framed(void)
@@ -659,6 +770,145 @@ test_an_empty_number_is_not_zero(void)
 	g_assert_cmpstr(json_object_get_string_member(
 	                        json_node_get_object(after), "imap_host"),
 	                ==, "imap.example.org");
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A list is one line of text in the form, so an item with a comma in it
+ * has to survive being shown and saved: opening an integration and
+ * pressing Save used to turn one argument into two.
+ */
+static void
+test_an_unchanged_list_is_saved_as_it_was(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *value = NULL;
+	g_autofree gchar *form = NULL;
+	g_autofree gchar *saved = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	JsonArray *args;
+	const gchar *at;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "integration.list",
+	     "{\"integrations\":[{\"name\":\"files\",\"type\":\"mcp\","
+	     "\"command\":\"serve\",\"args\":[\"--only=a,b\",\"/srv\"]}]}");
+
+	page = get(&fixture, "/settings/integrations/files");
+	at = strstr(page, "name=\"args\"");
+	g_assert_nonnull(at);
+	while (at > page && *at != '<')
+		at--;
+	at = strstr(at, "value=\"");
+	g_assert_nonnull(at);
+	at += strlen("value=\"");
+	value = g_strndup(at, strcspn(at, "\""));
+
+	/* sent back exactly as the form showed it */
+	{
+		g_autofree gchar *encoded = g_uri_escape_string(value, NULL, FALSE);
+
+		form = g_strdup_printf("command=serve&args=%s", encoded);
+	}
+	saved = post(&fixture, "/settings/integrations/files/save", form);
+	g_assert_true(status_is(saved, 303));
+
+	sent = asked(fixture.daemon, "integration.update");
+	g_assert_nonnull(sent);
+	args = json_object_get_array_member(json_node_get_object(sent), "args");
+	g_assert_cmpuint(json_array_get_length(args), ==, 2);
+	g_assert_cmpstr(json_array_get_string_element(args, 0), ==,
+	                "--only=a,b");
+	g_assert_cmpstr(json_array_get_string_element(args, 1), ==, "/srv");
+	fixture_teardown(&fixture);
+}
+
+/* ── What the daemon said, still there when it is drawn ──────────── */
+
+/*
+ * A page asks the daemon more questions on its way to being drawn, and
+ * each one frees the reason the last was refused with.  The reason is
+ * shown all the same.
+ */
+static void
+test_a_refused_action_says_why(void)
+{
+	Fixture fixture = { 0 };
+	static const struct {
+		const gchar *path;
+		const gchar *form;
+		const gchar *kind;
+	} actions[] = {
+		{ "/routines/add", "id=daily&agent=beta&prompt=x&schedule=0+9+*+*+*",
+		  "routine.add" },
+		{ "/routines/daily/run", "", "routine.run" },
+		{ "/tasks/t1/comment", "text=hello", "task.comment" },
+		{ "/tasks/t1/cancel", "", "task.cancel" },
+		{ "/tasks/t1/link", "to=t2&kind=blocks", "task.link" },
+	};
+	g_autoptr(GString) silent = g_string_new(NULL);
+	guint i;
+
+	fixture_setup(&fixture);
+	clawt_web_register_work(htmx_server_get_router(fixture.server),
+	                        fixture.app);
+	says(fixture.daemon, "task.show",
+	     "{\"task\":{\"id\":\"t1\",\"title\":\"One\","
+	     "\"state\":\"running\",\"assignee\":\"beta\"}}");
+
+	for (i = 0; i < G_N_ELEMENTS(actions); i++) {
+		g_autofree gchar *reason = g_strdup_printf(
+			"because the %s moon is in the wrong house tonight",
+			actions[i].kind);
+		g_autofree gchar *reply = NULL;
+		g_autoptr(JsonNode) sent = NULL;
+
+		refuses(fixture.daemon, actions[i].kind, reason);
+		reply = post(&fixture, actions[i].path, actions[i].form);
+		sent = asked(fixture.daemon, actions[i].kind);
+		if (sent == NULL)
+			g_error("%s asked no %s", actions[i].path, actions[i].kind);
+		if (strstr(reply, reason) == NULL)
+			g_string_append_printf(silent, " %s", actions[i].path);
+	}
+
+	/* every one of them, not only the first */
+	g_assert_cmpstr(silent->str, ==, "");
+
+	fixture_teardown(&fixture);
+}
+
+/* A save that was taken with something refused says the something. */
+static void
+test_a_routine_saved_in_part_says_so(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+
+	fixture_setup(&fixture);
+	clawt_web_register_work(htmx_server_get_router(fixture.server),
+	                        fixture.app);
+	says(fixture.daemon, "routine.add",
+	     "{\"ok\":true,\"refused\":[{\"agent\":\"beta\","
+	     "\"message\":\"its computer cannot be confined\"}]}");
+	reply = post(&fixture, "/routines/add",
+	             "id=daily&agent=beta&prompt=x&schedule=0+9+*+*+*");
+	g_assert_nonnull(strstr(reply, "its computer cannot be confined"));
+	fixture_teardown(&fixture);
+}
+
+/* The sidebar names what the daemon refused the fleet with. */
+static void
+test_the_sidebar_says_why_it_is_empty(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *reply = NULL;
+
+	fixture_setup(&fixture);
+	refuses(fixture.daemon, "agent.list", "the fleet is being moved");
+	reply = get(&fixture, "/f/sidebar");
+	g_assert_nonnull(strstr(reply, "the fleet is being moved"));
 	fixture_teardown(&fixture);
 }
 
@@ -1502,6 +1752,20 @@ main(int argc, char *argv[])
 	                test_a_foreign_name_reaches_nothing);
 	g_test_add_func("/web-pages/gate/cross-site",
 	                test_a_cross_site_post_is_refused);
+	g_test_add_func("/web-pages/gate/unnamed-origin",
+	                test_an_unnamed_origin_writes_nothing);
+	g_test_add_func("/web-pages/gate/referrer-policy",
+	                test_our_pages_say_whose_they_are);
+	g_test_add_func("/web-pages/gate/sign-in-is-a-write",
+	                test_a_link_starts_no_sign_in);
+	g_test_add_func("/web-pages/integration/list",
+	                test_an_unchanged_list_is_saved_as_it_was);
+	g_test_add_func("/web-pages/said/refused-action",
+	                test_a_refused_action_says_why);
+	g_test_add_func("/web-pages/said/routine-in-part",
+	                test_a_routine_saved_in_part_says_so);
+	g_test_add_func("/web-pages/said/sidebar",
+	                test_the_sidebar_says_why_it_is_empty);
 	g_test_add_func("/web-pages/gate/not-framed",
 	                test_no_page_can_be_framed);
 	g_test_add_func("/web-pages/integration/empty-number",

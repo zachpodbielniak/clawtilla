@@ -157,32 +157,18 @@ join_strings(JsonObject *object, const gchar *member, const gchar *separator)
     return g_string_free(out, FALSE);
 }
 
-/*
- * Adds a comma-separated entry as a JSON array.
- *
- * The separator is a comma because these are ids and room addresses,
- * which never contain one, and a person editing three rooms in a text
- * field should not have to think about quoting.
- */
+/* Adds a comma-separated entry as a JSON array, by the library's rule. */
 static void
 add_list_member(JsonBuilder *builder, const gchar *member, const gchar *text)
 {
-    g_auto(GStrv) parts = NULL;
+    g_auto(GStrv) parts = clawt_integration_field_split_list(text);
     guint i;
 
     json_builder_set_member_name(builder, member);
     json_builder_begin_array(builder);
 
-    if (text != NULL && *text != '\0') {
-        parts = g_strsplit(text, ",", -1);
-
-        for (i = 0; parts[i] != NULL; i++) {
-            g_strstrip(parts[i]);
-
-            if (*parts[i] != '\0')
-                json_builder_add_string_value(builder, parts[i]);
-        }
-    }
+    for (i = 0; parts[i] != NULL; i++)
+        json_builder_add_string_value(builder, parts[i]);
 
     json_builder_end_array(builder);
 }
@@ -1490,7 +1476,7 @@ build_type_rows(IntegrationDialog *dialog, GtkWidget *group,
 
         case CLAWT_FIELD_LIST: {
             g_autofree gchar *joined =
-                join_strings(integration, field->key, ", ");
+                clawt_integration_field_list_text(integration, field->key);
 
             row = clawt_gtk_add_entry(group, field->label, joined);
             break;

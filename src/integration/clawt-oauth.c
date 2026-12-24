@@ -2170,10 +2170,12 @@ clawt_oauth_parse_revocation(guint status, const gchar *body, gssize length,
         g_strcmp0(code, "invalid_token") == 0)
         return TRUE;
 
-    if (code != NULL)
+    if (code != NULL) {
+        g_autofree gchar *said = clawt_utf8_cap(code, 64);
+
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "the provider answered %u: %.64s", status, code);
-    else
+                    "the provider answered %u: %s", status, said);
+    } else
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "the provider answered %u", status);
 

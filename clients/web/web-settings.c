@@ -1808,13 +1808,11 @@ connectors_content(ClawtWebApp *app)
         {
             g_autofree gchar *begin = g_strdup_printf(
                 "/settings/connectors/%s/authorize", escaped);
-            g_autoptr(HtmxA) link = htmx_a_new_with_href(begin);
 
-            htmx_element_add_class(HTMX_ELEMENT(link), "btn");
-            htmx_element_add_class(HTMX_ELEMENT(link), "btn-primary");
-            htmx_node_set_text_content(HTMX_NODE(link),
-                                       sign_in ? sign_in_label : "Authorize");
-            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(link));
+            /* a POST: it opens a sign-in, and may register a client */
+            clawt_web_add(row, clawt_web_post_button(
+                sign_in ? sign_in_label : "Authorize", begin, "primary",
+                NULL));
         }
 
         clawt_web_add(row, clawt_web_post_button("Refresh", refresh,
@@ -5660,8 +5658,8 @@ clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app)
                      on_connector_budget, app);
     htmx_router_post(router, "/settings/connectors/:connector/apps",
                      on_connector_apps, app);
-    htmx_router_get(router, "/settings/connectors/:connector/authorize",
-                    on_connector_authorize, app);
+    htmx_router_post(router, "/settings/connectors/:connector/authorize",
+                     on_connector_authorize, app);
     htmx_router_post(router, "/settings/connectors/:connector/await",
                      on_connector_await, app);
     htmx_router_post(router, "/settings/connectors/:connector/refresh",

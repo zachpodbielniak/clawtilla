@@ -2340,6 +2340,64 @@ test_a_run_is_opened_and_closed(Fixture *fixture, gconstpointer data)
                      ==, 1);
 }
 
+/* @count bytes of "a", then characters of three bytes each. */
+static gchar *
+straddling(guint count)
+{
+    g_autoptr(GString) text = g_string_new(NULL);
+    guint i;
+
+    for (i = 0; i < count; i++)
+        g_string_append_c(text, 'a');
+    for (i = 0; i < 100; i++)
+        g_string_append(text, "\xe2\x82\xac");
+
+    return g_string_free(g_steal_pointer(&text), FALSE);
+}
+
+/*
+ * Long text is cut to its limit between characters.  Half of one is not
+ * JSON, so the server refused the whole request, and the same bytes were
+ * refused again on every retry.
+ */
+static void
+test_a_cut_lands_between_characters(Fixture *fixture, gconstpointer data)
+{
+    g_autofree gchar *prompt = straddling(8191);
+    g_autofree gchar *note = straddling(16383);
+    g_autofree gchar *result = straddling(499);
+    g_autoptr(ClawtTask) task = clawt_task_new("lead", "scout", prompt);
+    gboolean summed = FALSE;
+    guint i;
+
+    (void)data;
+    clawt_venture_mirror_set_cost_func(fixture->mirror, fake_cost, NULL, NULL);
+    clawt_task_set_state(task, CLAWT_TASK_RUNNING);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+    g_assert_cmpint(clawt_task_store_add_note(fixture->store,
+        clawt_task_get_id(task), "scout", "comment", note, NULL), >, 0);
+    clawt_task_set_result(task, result);
+    clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    g_assert_nonnull(find_sent(fixture, "POST", "/api/v1/ticket_comment"));
+
+    for (i = 0; i < fixture->sent->len; i++) {
+        Sent *sent = g_ptr_array_index(fixture->sent, i);
+
+        if (sent->body == NULL)
+            continue;
+        if (!g_utf8_validate(sent->body, -1, NULL))
+            g_error("%s %s is not UTF-8", sent->method, sent->url);
+        if (strstr(sent->body, "\"summary\"") != NULL)
+            summed = TRUE;
+    }
+
+    g_assert_true(summed);
+}
+
 /*
  * A budget that says no is said once and not asked again; the ticket
  * itself is still kept current.
@@ -4416,6 +4474,8 @@ main(int argc, char *argv[])
         test_a_stopped_mirror_sends_nothing_more);
     ADD("files-then-updates-as-each-agent",
         test_files_then_updates_as_each_agent);
+    ADD("a-cut-lands-between-characters",
+        test_a_cut_lands_between_characters);
     ADD("a-row-saved-before-the-read-is-due",
         test_a_row_saved_before_the_read_is_due);
     ADD("unmatched-is-skipped", test_unmatched_is_skipped);

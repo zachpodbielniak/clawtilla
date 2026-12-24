@@ -928,10 +928,11 @@ scalar_text(JsonNode *node)
 	}
 
 	if (strlen(text) > CLAWT_CLI_VALUE_CAP) {
-		text[CLAWT_CLI_VALUE_CAP - 3] = '.';
-		text[CLAWT_CLI_VALUE_CAP - 2] = '.';
-		text[CLAWT_CLI_VALUE_CAP - 1] = '.';
-		text[CLAWT_CLI_VALUE_CAP] = '\0';
+		g_autofree gchar *head = clawt_utf8_cap(text,
+		                                        CLAWT_CLI_VALUE_CAP - 3);
+
+		g_free(text);
+		text = g_strconcat(head, "...", NULL);
 	}
 
 	return text;

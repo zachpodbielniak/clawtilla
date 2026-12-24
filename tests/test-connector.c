@@ -492,6 +492,9 @@ typedef struct {
     gint                done;
 } RelayRun;
 
+/* The directory the bridge is given, for the test that sets one. */
+static ClawtMcpDirectory *relay_directory = NULL;
+
 /*
  * The relay is synchronous, so it runs here, off the thread whose loop
  * serves the fake server -- with a context of its own pushed before the
@@ -515,7 +518,8 @@ relay_thread(gpointer data)
     out = g_memory_output_stream_new_resizable();
 
     run->status = clawt_connector_relay_run_http_on(run->plan, NULL, NULL,
-                                                    NULL, session, in, out);
+                                                    relay_directory, session,
+                                                    in, out);
 
     g_output_stream_write_all(out, "", 1, NULL, NULL, NULL);
     g_output_stream_close(out, NULL, NULL);
@@ -777,6 +781,226 @@ test_the_bridge_opens_a_new_session(void)
 
     g_string_free(again.methods, TRUE);
     g_string_free(never.methods, TRUE);
+}
+
+/* What the server below answers with, the initialize aside. */
+typedef struct {
+    const gchar *type;
+    const gchar *body;
+    guint        length;    /* what it claims, 0 for an honest answer */
+} OddAnswer;
+
+/*
+ * Answers `initialize` properly and everything else with @user_data's
+ * answer.  One that claims more than it sends is written to the socket
+ * by hand and hung up on: a body that broke off.
+ */
+static void
+odd_handler(SoupServer        *server,
+            SoupServerMessage *message,
+            const char        *path,
+            GHashTable        *query,
+            gpointer           user_data)
+{
+    const OddAnswer *odd = user_data;
+    g_autoptr(GBytes) body = soup_message_body_flatten(
+        soup_server_message_get_request_body(message));
+    g_autofree gchar *text = g_strndup(g_bytes_get_data(body, NULL),
+                                       g_bytes_get_size(body));
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    if (strstr(text, "\"initialize\"") != NULL) {
+        static const gchar hello[] =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+
+        soup_server_message_set_status(message, 200, NULL);
+        soup_server_message_set_response(message, "application/json",
+                                         SOUP_MEMORY_STATIC, hello,
+                                         strlen(hello));
+        return;
+    }
+
+    /* the client's own answer to the server, which it cannot take */
+    if (strstr(text, "\"method\"") == NULL) {
+        soup_server_message_set_status(message, 500, NULL);
+        return;
+    }
+
+    if (odd->length > 0) {
+        g_autoptr(GIOStream) stream =
+            soup_server_message_steal_connection(message);
+        g_autofree gchar *raw = g_strdup_printf(
+            "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
+            "Content-Length: %u\r\n\r\n%s",
+            odd->type, odd->length, odd->body);
+
+        g_output_stream_write_all(g_io_stream_get_output_stream(stream),
+                                  raw, strlen(raw), NULL, NULL, NULL);
+        g_io_stream_close(stream, NULL, NULL);
+        return;
+    }
+
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, odd->type, SOUP_MEMORY_COPY,
+                                     odd->body, strlen(odd->body));
+}
+
+#define ODD_HELLO \
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"," \
+    "\"params\":{}}\n"
+#define ODD_CALL \
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"," \
+    "\"params\":{\"name\":\"look\",\"arguments\":{}}}\n"
+#define ODD_PROGRESS \
+    "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"," \
+    "\"params\":{\"progress\":1}}\n\n"
+
+/*
+ * A tool call is answered exactly once, whatever came back for it: a
+ * progress note is not an answer, nor is a blank body or half of one,
+ * and an agent holding an unanswered call hangs on it for good.  Every
+ * line the client is given is a whole message.
+ */
+static void
+test_every_call_is_answered_once(void)
+{
+    static const gchar whole[] =
+        "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"in\":9}}\n\n";
+    static const struct {
+        OddAnswer    answer;
+        const gchar *says;      /* in the answer the client gets */
+    } cases[] = {
+        { { "text/event-stream", ODD_PROGRESS, 0 }, "without" },
+        { { "text/event-stream", ODD_PROGRESS, 4000 }, "broke off" },
+        { { "text/event-stream",
+            ODD_PROGRESS "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"resu", 0 },
+          "broke off" },
+        { { "text/event-stream", "", 0 }, "without" },
+        { { "application/json", "", 0 }, "without" },
+        { { "application/json", " \n", 0 }, "without" },
+        { { "application/json", "{\"jsonrpc\":\"2.0\",\"id\":7,\"res", 0 },
+          "broke off" },
+        { { "application/json", "{\"jsonrpc\":\"2.0\",\"id\":7,\"res", 900 },
+          "broke off" },
+        { { "application/json",
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-1,"
+            "\"message\":\"closed on Sundays\"}}", 0 },
+          "closed on Sundays" },
+        /* and one that did answer is not answered again */
+        { { "application/json",
+            "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 7,\n"
+            "  \"result\": {\"in\": 9}\n}\n", 0 }, "\"in\"" },
+        { { "text/event-stream", whole, 4000 }, "\"in\"" },
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *output = relay_over(
+            odd_handler, (gpointer)&cases[i].answer, "http://mcp.test/mcp",
+            ODD_HELLO ODD_CALL);
+        g_auto(GStrv) lines = g_strsplit(output, "\n", -1);
+        guint answers = 0;
+        guint n;
+
+        for (n = 0; lines[n] != NULL; n++) {
+            g_autoptr(JsonNode) node = NULL;
+            JsonObject *object;
+
+            if (*lines[n] == '\0')
+                continue;
+
+            node = json_from_string(lines[n], NULL);
+            if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+                g_error("case %u: not a message: %s", (guint)i, lines[n]);
+
+            object = json_node_get_object(node);
+            if (json_object_has_member(object, "method") ||
+                json_object_get_null_member(object, "id") ||
+                json_object_get_int_member(object, "id") != 7)
+                continue;
+
+            answers++;
+            if (strstr(lines[n], cases[i].says) == NULL)
+                g_error("case %u: %s", (guint)i, lines[n]);
+        }
+
+        if (answers != 1)
+            g_error("case %u: %u answers in: %s", (guint)i, answers, output);
+    }
+}
+
+/*
+ * The client's own answer to a question from the server is owed nothing,
+ * even when it could not be delivered: an error under the server's id is
+ * one the client never asked for.
+ */
+static void
+test_an_answer_is_not_answered(void)
+{
+    OddAnswer odd = { "application/json", "", 0 };
+    g_autofree gchar *output = relay_over(
+        odd_handler, &odd, "http://mcp.test/mcp",
+        ODD_HELLO "{\"jsonrpc\":\"2.0\",\"id\":\"s-1\",\"result\":{}}\n");
+
+    g_assert_cmpstr(g_strchomp(output), ==,
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+}
+
+/* First page of a tool list, then nothing at all. */
+static void
+half_a_list_handler(SoupServer        *server,
+                    SoupServerMessage *message,
+                    const char        *path,
+                    GHashTable        *query,
+                    gpointer           user_data)
+{
+    static const gchar page[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tools\":["
+        "{\"name\":\"a\",\"inputSchema\":{\"type\":\"object\"}}],"
+        "\"nextCursor\":\"more\"}}";
+    guint *asked = user_data;
+    gboolean first = (*asked)++ == 0;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                     SOUP_MEMORY_STATIC, page,
+                                     first ? strlen(page) : 0);
+}
+
+/*
+ * The relay asks for the further pages of a list itself, under ids the
+ * client never saw.  When one fails it is the client's own request that
+ * is answered.
+ */
+static void
+test_a_lost_page_answers_the_clients_request(void)
+{
+    guint asked = 0;
+    g_autofree gchar *output = NULL;
+    g_autoptr(JsonNode) node = NULL;
+    JsonObject *object;
+
+    relay_directory = clawt_mcp_directory_new(
+        "fake", CLAWT_TOOL_DIRECTORY_ALWAYS, FALSE, 1, 1);
+    output = relay_over(half_a_list_handler, &asked, "http://mcp.test/mcp",
+                        "{\"jsonrpc\":\"2.0\",\"id\":5,"
+                        "\"method\":\"tools/list\"}\n");
+    g_clear_object(&relay_directory);
+
+    g_assert_cmpuint(asked, ==, 2);
+    g_assert_null(strstr(output, "clawtilla-directory"));
+    node = json_from_string(output, NULL);
+    g_assert_nonnull(node);
+    object = json_node_get_object(node);
+    g_assert_cmpint(json_object_get_int_member(object, "id"), ==, 5);
+    g_assert_true(json_object_has_member(object, "error"));
 }
 
 /*
@@ -2285,6 +2509,12 @@ main(int argc, char *argv[])
                     test_a_wrapped_page_parses_the_same);
     g_test_add_func("/connector/registry-page-parses",
                     test_a_page_parses_into_catalog_entries);
+    g_test_add_func("/connector/relay/every-call-is-answered-once",
+                    test_every_call_is_answered_once);
+    g_test_add_func("/connector/relay/an-answer-is-not-answered",
+                    test_an_answer_is_not_answered);
+    g_test_add_func("/connector/relay/a-lost-page-answers-the-client",
+                    test_a_lost_page_answers_the_clients_request);
     g_test_add_func("/connector/http-bridge-opens-a-new-session",
                     test_the_bridge_opens_a_new_session);
     g_test_add_func("/connector/undialable-url-still-answers",

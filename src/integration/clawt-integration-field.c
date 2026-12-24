@@ -546,7 +546,8 @@ static const ClawtIntegrationField fields[] = {
       CLAWT_FIELD_TEXT, NULL, NULL, NULL, NULL, FALSE },
 
     { "mcp", "args", "Arguments",
-      "One per comma. Only used with a command.",
+      "Separated by commas; write \\, for a comma inside one. Only used "
+      "with a command.",
       "-y, @modelcontextprotocol/server-filesystem, /srv/shared",
       CLAWT_FIELD_LIST, NULL, NULL, NULL, NULL, FALSE },
 
@@ -700,8 +701,9 @@ static const ClawtIntegrationField fields[] = {
       CLAWT_FIELD_TEXT, NULL, NULL, "backend", "apprise", FALSE },
 
     { "notify", "args", "Arguments",
-      "One per comma. {{title}} and {{body}} are replaced; with neither, "
-      "the two are appended as the last arguments.",
+      "Separated by commas; write \\, for a comma inside one. {{title}} and "
+      "{{body}} are replaced; with neither, the two are appended as the "
+      "last arguments.",
       "-u, critical, {{title}}, {{body}}",
       CLAWT_FIELD_LIST, NULL, NULL, "backend", "command", FALSE },
 
@@ -971,6 +973,108 @@ clawt_integration_field_add_secret(const ClawtIntegrationField *field,
     json_array_add_object_element(secrets, one);
 
     return TRUE;
+}
+
+/* One item of a list as it is typed, so a split gives it back whole. */
+static void
+append_list_item(GString *out, const gchar *item)
+{
+    const gchar *p;
+
+    for (p = item; *p != '\0'; p++) {
+        gboolean edge = p == item || p[1] == '\0';
+
+        /*
+         * Escaped only where a split would read it: a regular expression
+         * or a path with backslashes of its own looks as it was written.
+         */
+        if (*p == ',' || (*p == ' ' && edge) ||
+            (*p == '\\' && (p[1] == '\\' || p[1] == ',' || p[1] == ' ' ||
+                            p[1] == '\0')))
+            g_string_append_c(out, '\\');
+
+        g_string_append_c(out, *p);
+    }
+}
+
+gchar *
+clawt_integration_field_list_text(JsonObject *values, const gchar *key)
+{
+    g_autoptr(GString) out = g_string_new(NULL);
+    JsonNode *member;
+    JsonArray *array;
+    guint i;
+
+    g_return_val_if_fail(key != NULL, NULL);
+
+    member = (values != NULL) ? json_object_get_member(values, key) : NULL;
+
+    if (member == NULL || !JSON_NODE_HOLDS_ARRAY(member))
+        return g_strdup("");
+
+    array = json_node_get_array(member);
+
+    for (i = 0; i < json_array_get_length(array); i++) {
+        JsonNode *item = json_array_get_element(array, i);
+
+        if (!JSON_NODE_HOLDS_VALUE(item) ||
+            json_node_get_value_type(item) != G_TYPE_STRING)
+            continue;
+
+        if (out->len > 0)
+            g_string_append(out, ", ");
+
+        append_list_item(out, json_node_get_string(item));
+    }
+
+    return g_string_free(g_steal_pointer(&out), FALSE);
+}
+
+GStrv
+clawt_integration_field_split_list(const gchar *text)
+{
+    g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GString) item = g_string_new(NULL);
+    gsize keep = 0;     /* how much of @item is not trailing space */
+    const gchar *p;
+
+    for (p = (text != NULL) ? text : ""; ; p++) {
+        if (*p == ',' || *p == '\0') {
+            g_string_truncate(item, keep);
+
+            if (item->len > 0)
+                g_ptr_array_add(items, g_strdup(item->str));
+
+            g_string_truncate(item, 0);
+            keep = 0;
+
+            if (*p == '\0')
+                break;
+
+            continue;
+        }
+
+        if (*p == '\\' && (p[1] == ',' || p[1] == '\\' || p[1] == ' ')) {
+            p++;
+            g_string_append_c(item, *p);
+            keep = item->len;
+            continue;
+        }
+
+        if (g_ascii_isspace(*p)) {
+            if (keep > 0)
+                g_string_append_c(item, *p);
+
+            continue;
+        }
+
+        g_string_append_c(item, *p);
+        keep = item->len;
+    }
+
+    g_ptr_array_add(items, NULL);
+
+    return (GStrv)g_ptr_array_free(g_steal_pointer(&items), FALSE);
 }
 
 void

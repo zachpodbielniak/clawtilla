@@ -382,6 +382,30 @@ gint clawt_mcp_relay_run_policy(GStrv                      argv,
                                 const ClawtMcpRelayPolicy *policy);
 
 /**
+ * clawt_mcp_relay_request_id: (skip)
+ * @line: one JSON-RPC message
+ *
+ * The id @line expects an answer under, as text.  A string id and the
+ * number it spells are the same one: some servers answer `"id":"1"` to
+ * `"id":1`.
+ *
+ * Returns: (transfer full) (nullable): the id, or %NULL when nothing is
+ *   owed for @line -- a notification, or an answer to the server
+ */
+gchar *clawt_mcp_relay_request_id(const gchar *line);
+
+/**
+ * clawt_mcp_relay_line_answers: (skip)
+ * @line: one message from the server, or a batch of them
+ * @id: from clawt_mcp_relay_request_id()
+ *
+ * Whether @line is the result or the error of the request @id.
+ *
+ * Returns: %TRUE when the request is answered by it
+ */
+gboolean clawt_mcp_relay_line_answers(const gchar *line, const gchar *id);
+
+/**
  * clawt_mcp_relay_oversized_line: (skip)
  * @policy: what is being enforced
  * @oversized: what a #ClawtMcpReader saw of a message too big to hold

@@ -770,6 +770,12 @@ One or the other, never both: an entry naming a command *and* a URL is
 two different servers and there is no way to tell which was meant, so it
 is refused.
 
+In a client's form, and in =clawtilla integration add ... args=...=, a
+list is one line with commas between its items.  A comma inside an item
+is written ~\,~ -- ~--only=a\,b, /srv~ is two arguments -- and a form
+shows one that way.  Everything else is typed as it is; a backslash
+matters only before a comma, a space or another backslash.
+
 An =env= value may be a literal or a secret reference, told apart by
 shape.  References are resolved when the agent's =.mcp.json= is written,
 because the CLI that reads that file has never heard of clawtilla's

@@ -873,6 +873,62 @@ test_every_reference_is_written(void)
     }
 }
 
+/* A list shown as text and read back is the list it was. */
+static void
+test_a_list_survives_its_form(void)
+{
+    static const gchar *const items[] = {
+        "plain", "--only=a,b", ",", "ends,", "a\\b", "a\\,b", "C:\\",
+        "\\\\host\\share", " led by a space", "trailing ", " ", "two  spaces",
+        "^\\d+$", "a\\ b", "gr\xc3\xbc\xc3\x9f, gott"
+    };
+    g_autoptr(JsonObject) values = json_object_new();
+    JsonArray *array = json_array_new();
+    g_autofree gchar *text = NULL;
+    g_auto(GStrv) back = NULL;
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(items); i++)
+        json_array_add_string_element(array, items[i]);
+    json_object_set_array_member(values, "args", array);
+
+    text = clawt_integration_field_list_text(values, "args");
+    back = clawt_integration_field_split_list(text);
+
+    g_assert_cmpuint(g_strv_length(back), ==, G_N_ELEMENTS(items));
+    for (i = 0; i < G_N_ELEMENTS(items); i++)
+        g_assert_cmpstr(back[i], ==, items[i]);
+}
+
+/* And what a person types still reads as it did, with nothing escaped. */
+static void
+test_a_typed_list_needs_no_quoting(void)
+{
+    g_auto(GStrv) typed = clawt_integration_field_split_list(
+        " -y,  /srv/a b , ,^\\d+$,x\\,y,");
+    g_auto(GStrv) none = clawt_integration_field_split_list(NULL);
+    g_autoptr(JsonObject) values = json_object_new();
+    g_autofree gchar *absent = clawt_integration_field_list_text(values,
+                                                                 "args");
+    JsonArray *array = json_array_new();
+    g_autofree gchar *shown = NULL;
+
+    g_assert_cmpuint(g_strv_length(typed), ==, 4);
+    g_assert_cmpstr(typed[0], ==, "-y");
+    g_assert_cmpstr(typed[1], ==, "/srv/a b");
+    g_assert_cmpstr(typed[2], ==, "^\\d+$");
+    g_assert_cmpstr(typed[3], ==, "x,y");
+    g_assert_cmpuint(g_strv_length(none), ==, 0);
+    g_assert_cmpstr(absent, ==, "");
+
+    json_array_add_string_element(array, "-y");
+    json_array_add_string_element(array, "/srv/a b");
+    json_array_add_string_element(array, "^\\d+$");
+    json_object_set_array_member(values, "args", array);
+    shown = clawt_integration_field_list_text(values, "args");
+    g_assert_cmpstr(shown, ==, "-y, /srv/a b, ^\\d+$");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -908,6 +964,10 @@ main(int argc, char *argv[])
                     test_a_choice_has_a_default);
     g_test_add_func("/integration-field/initial-values-are-choices",
                     test_initial_values_are_choices);
+    g_test_add_func("/integration-field/a-list-survives-its-form",
+                    test_a_list_survives_its_form);
+    g_test_add_func("/integration-field/a-typed-list-needs-no-quoting",
+                    test_a_typed_list_needs_no_quoting);
     g_test_add_func("/integration-field/an-empty-number-is-no-value",
                     test_an_empty_number_is_no_value);
     g_test_add_func("/integration-field/every-reference-is-written",

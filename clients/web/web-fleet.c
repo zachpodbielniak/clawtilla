@@ -1144,6 +1144,7 @@ clawt_web_sidebar(ClawtWebApp *app, const gchar *selected, ClawtPage view,
     g_autoptr(HtmxHeading) wordmark = htmx_heading_new(1);
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(JsonNode) teams_reply = NULL;
+    g_autofree gchar *why = NULL;
     g_autoptr(JsonNode) rooms_reply = NULL;
     JsonArray *agents;
     JsonArray *teams;
@@ -1271,6 +1272,9 @@ clawt_web_sidebar(ClawtWebApp *app, const gchar *selected, ClawtPage view,
     htmx_element_add_class(HTMX_ELEMENT(scroll), "sidebar-scroll");
 
     reply = clawt_web_app_call(app, "agent.list", NULL);
+    /* here, not where it is drawn: the next call replaces it */
+    if (reply == NULL)
+        why = g_strdup(clawt_web_app_last_error(app));
     teams_reply = clawt_web_app_call(app, "team.list", NULL);
 
     /*
@@ -1306,11 +1310,8 @@ clawt_web_sidebar(ClawtWebApp *app, const gchar *selected, ClawtPage view,
     }
 
     if (agents == NULL) {
-        const gchar *why = clawt_web_app_last_error(app);
-
         clawt_web_add(scroll,
-                      clawt_web_empty("The daemon is not answering",
-                                      why != NULL ? why : NULL));
+                      clawt_web_empty("The daemon is not answering", why));
     } else if (json_array_get_length(agents) == 0) {
         clawt_web_add(scroll,
                       clawt_web_empty("No agents yet",

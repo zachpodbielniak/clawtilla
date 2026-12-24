@@ -26,6 +26,7 @@ G_BEGIN_DECLS
  * @CLAWT_FIELD_BOOLEAN: on or off
  * @CLAWT_FIELD_CHOICE: exactly one of @choices
  * @CLAWT_FIELD_LIST: several values, comma separated
+ *   (clawt_integration_field_split_list())
  * @CLAWT_FIELD_FLAGS: any number of @choices, comma separated
  *
  * What kind of control a field wants.
@@ -290,5 +291,33 @@ gchar *clawt_integration_needs_summary(const gchar *type);
  *   a better answer than a blank
  */
 const gchar *clawt_integration_type_label(const gchar *type);
+
+/**
+ * clawt_integration_field_list_text:
+ * @values: (nullable): an entry of `integration.list`
+ * @key: a %CLAWT_FIELD_LIST field's key
+ *
+ * A list as one line of text, its items separated by commas, for a form
+ * to show.  A comma inside an item is written `\,`, so that
+ * clawt_integration_field_split_list() gives the same items back: a form
+ * saved unchanged changes nothing.
+ *
+ * Returns: (transfer full): the text, empty when there is no such list
+ */
+gchar *clawt_integration_field_list_text(JsonObject  *values,
+                                         const gchar *key);
+
+/**
+ * clawt_integration_field_split_list:
+ * @text: (nullable): a list as a person typed it
+ *
+ * The items of a comma-separated line, without the spaces around them;
+ * an item of nothing is left out.  A backslash before a comma, a space
+ * or another backslash keeps that character as it is, and before
+ * anything else is a backslash.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the items
+ */
+GStrv clawt_integration_field_split_list(const gchar *text);
 
 G_END_DECLS

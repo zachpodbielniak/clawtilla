@@ -1145,14 +1145,28 @@ static HtmxResponse *
 routines_page(ClawtWebApp *app, HtmxRequest *request, const gchar *toast,
               gboolean failed)
 {
+    /*
+     * Both copied before the page asks the daemon anything: @toast is
+     * usually clawt_web_app_last_error(), and every call frees that and
+     * the refusal a successful save may have come with.
+     */
+    g_autofree gchar *said = g_strdup(toast);
+    g_autofree gchar *refused = g_strdup(clawt_web_app_last_refusal(app));
     g_autofree gchar *first = clawt_web_first_agent(app);
 
     if (failed)
         return clawt_web_error_page(app, request, first,
-                                    CLAWT_PAGE_ROUTINES, toast);
+                                    CLAWT_PAGE_ROUTINES, said);
+
+    if (refused != NULL) {
+        g_autofree gchar *both = g_strdup_printf("%s\n%s", refused, said);
+
+        return clawt_web_error_page(app, request, first,
+                                    CLAWT_PAGE_ROUTINES, both);
+    }
 
     return clawt_web_after_action(app, request, first,
-                                  CLAWT_PAGE_ROUTINES, toast);
+                                  CLAWT_PAGE_ROUTINES, said);
 }
 
 static HtmxResponse *
@@ -1518,6 +1532,8 @@ task_page_body(ClawtWebApp *app, const gchar *id, const gchar *notice)
 
     if (task == NULL) {
         clawt_web_add(pad, clawt_web_section_title("Task"));
+        if (notice != NULL)
+            clawt_web_add(pad, clawt_web_notice(notice, "info"));
         clawt_web_add(pad, clawt_web_empty("No such task",
             "It may have been removed after the retention window."));
         return (HtmxDiv *)g_steal_pointer(&pad);
@@ -1795,8 +1811,10 @@ static HtmxResponse *
 task_page(ClawtWebApp *app, HtmxRequest *request, const gchar *id,
           const gchar *notice)
 {
+    /* Copied first: the body asks for the task, which frees a refusal. */
+    g_autofree gchar *said = g_strdup(notice);
     g_autoptr(HtmxElement) view = HTMX_ELEMENT(htmx_main_new());
-    g_autoptr(HtmxDiv) body = task_page_body(app, id, notice);
+    g_autoptr(HtmxDiv) body = task_page_body(app, id, said);
     g_autofree gchar *html = NULL;
 
     htmx_element_add_class(view, "view");
@@ -2398,7 +2416,7 @@ on_incidents_configure(HtmxRequest *request, GHashTable *params,
 static RoutineAction *
 routine_action_new(ClawtWebApp *app, const gchar *kind, const gchar *done)
 {
-    RoutineAction *action = g_new0(RoutineAction, 1);
+    RoutineAction *action = clawt_web_app_keep(app, g_new0(RoutineAction, 1));
 
     action->app = app;
     action->kind = kind;

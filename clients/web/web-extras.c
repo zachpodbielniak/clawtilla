@@ -382,40 +382,6 @@ on_attach_remove(HtmxRequest *request, GHashTable *params, gpointer user_data)
 /* ── The integration editor ──────────────────────────────────────── */
 
 /*
- * A string-list member, joined for a text input.
- *
- * The daemon sends these as JSON arrays and a form field holds one
- * line, so the two need a spelling in common -- comma-and-space, which
- * is what clawt_ipc_payload_strv() splits back apart.
- */
-static gchar *
-list_member_joined(JsonObject *values, const gchar *key)
-{
-    JsonArray *array = clawt_web_member_array(values, key);
-    GString *out;
-    guint i;
-
-    if (array == NULL)
-        return g_strdup("");
-
-    out = g_string_new(NULL);
-
-    for (i = 0; i < json_array_get_length(array); i++) {
-        JsonNode *element = json_array_get_element(array, i);
-
-        if (element == NULL || !JSON_NODE_HOLDS_VALUE(element))
-            continue;
-
-        if (out->len > 0)
-            g_string_append(out, ", ");
-
-        g_string_append(out, json_node_get_string(element));
-    }
-
-    return g_string_free(out, FALSE);
-}
-
-/*
  * Whether a string-list member holds one particular value.
  */
 static gboolean
@@ -572,7 +538,7 @@ add_integration_fields(HtmxElement *form, const gchar *type,
 
         case CLAWT_FIELD_LIST: {
             g_autofree gchar *joined =
-                list_member_joined(values, field->key);
+                clawt_integration_field_list_text(values, field->key);
 
             clawt_web_add(form, clawt_web_field(
                 field->label, field->key, joined, field->hint));
@@ -1358,11 +1324,8 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
             }
 
             if (field->kind == CLAWT_FIELD_LIST) {
-                g_auto(GStrv) parts = g_strsplit(value, ",", -1);
-                guint k;
-
-                for (k = 0; parts[k] != NULL; k++)
-                    g_strstrip(parts[k]);
+                g_auto(GStrv) parts =
+                    clawt_integration_field_split_list(value);
 
                 clawt_web_payload_set_list(payload, field->key,
                                            (const gchar *const *)parts);
