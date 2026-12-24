@@ -1427,6 +1427,12 @@ there and not on your desktop, and a person can take it at any time.
 
 What it opens, and to whom:
 
+- *gowl's own tools*, through the desktop relay (~clawtilla computer desktop-mcp~),
+  are passed only the arguments that observe when the tool is one that
+  only looks: the same list the remote view uses
+  ([[file:remote-view.org][remote-view.org]]).  A picture comes back to the
+  agent; it is never written to a file by gowl, which runs outside the
+  box.
 - *The display itself* is reachable by anything running as you that can
   reach its socket: the X server's under ~/tmp/.X11-unix~ (its abstract
   socket too; no TCP), or gowl's in a 0700 directory under

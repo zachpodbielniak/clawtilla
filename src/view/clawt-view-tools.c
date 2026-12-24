@@ -10,6 +10,7 @@
 #include "clawt-view-tools.h"
 #include "../clawt-error.h"
 #include "../computer/clawt-desktop.h"
+#include "../mcp/clawt-tool-arguments-private.h"
 
 #include <string.h>
 
@@ -52,6 +53,36 @@ static const gchar *const cmacs_observe[] = {
     "gowl_workspace_list", "gsurf_current", "gsurf_get_title",
     "gsurf_get_uri", "gsurf_list", "gsurf_extract_text",
     NULL
+};
+
+/*
+ * What an observing cmacs call may carry; a tool with no row takes no
+ * arguments.  From cmacs's frozen wire schema
+ * (test/cmacs/data/mcp-wire-schema.json), less `gowl_screen_text`'s
+ * `copy`, which writes the operator's clipboard and so is not looking.
+ */
+static const ClawtToolArguments cmacs_observe_arguments[] = {
+    { "current_view", "include_content:bool" },
+    { "get_buffer_content", "buffer:string start:int end:int" },
+    { "get_org_content", "buffer:string match:string max_depth:int "
+                         "include_body:bool include_properties:bool" },
+    { "search_buffer", "buffer:string regexp:string" },
+    { "recent_messages", "lines:int" },
+    { "describe_function", "symbol:string" },
+    { "describe_variable", "symbol:string" },
+    { "apropos", "pattern:string" },
+    { "completions", "prefix:string" },
+    { "project_list_files", "directory:string" },
+    { "project_find_files", "pattern:string" },
+    { "project_grep", "regexp:string directory:string file_glob:string" },
+    { "project_read_file", "path:string" },
+    { "gowl_screenshot", "mode:string client:string by:string" },
+    { "gowl_screen_text", "x:int y:int width:int height:int "
+                          "language:string" },
+    { "gsurf_get_title", "buffer:string" },
+    { "gsurf_get_uri", "buffer:string" },
+    { "gsurf_extract_text", "buffer:string" },
+    { NULL, NULL }
 };
 
 guint
@@ -137,6 +168,20 @@ clawt_view_tool_class(const gchar *endpoint, const gchar *tool)
             return CLAWT_VIEW_CLASS_OBSERVE;
     }
     return CLAWT_VIEW_CLASS_DRIVE;
+}
+
+gboolean
+clawt_view_check_observe_arguments(const gchar *endpoint, const gchar *tool,
+                                   JsonObject *arguments, GError **error)
+{
+    if (clawt_view_tool_class(endpoint, tool) != CLAWT_VIEW_CLASS_OBSERVE)
+        return TRUE;
+    if (strcmp(endpoint, CLAWT_VIEW_ENDPOINT_GOWL) == 0)
+        return clawt_desktop_check_observe_arguments(tool, arguments, error);
+    if (strcmp(endpoint, CLAWT_VIEW_ENDPOINT_CMACS) == 0)
+        return clawt_tool_arguments_check(cmacs_observe_arguments, tool,
+                                          arguments, error);
+    return TRUE;
 }
 
 gchar *

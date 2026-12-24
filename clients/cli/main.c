@@ -10454,11 +10454,17 @@ cmd_task(int argc, char *argv[])
 static gboolean relay_policy_gate(const gchar *agent_id, const gchar *tool,
                                   const gchar *klass, gchar **refusal);
 
+typedef struct {
+    const gchar *agent_id;
+    gboolean     gowl;       /* the server is gowl's own, on this machine */
+} DesktopGate;
+
 static gboolean
 desktop_control_gate(const gchar *tool, JsonObject *arguments,
                      gchar **refusal, gpointer user_data)
 {
-    const gchar *agent_id = user_data;
+    const DesktopGate *gate = user_data;
+    const gchar *agent_id = gate->agent_id;
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
@@ -10472,8 +10478,19 @@ desktop_control_gate(const gchar *tool, JsonObject *arguments,
      * can watch can wait usefully, and one that has been blinded as well
      * simply stops.
      */
-    if (!clawt_desktop_tool_is_acting(tool))
-        return TRUE;
+    if (!clawt_desktop_tool_is_acting(tool)) {
+        /*
+         * gowl runs on this machine as the operator, outside whatever box
+         * the agent is in, so a tool that only looks is held to the
+         * arguments that only look (VENTURE #996).  A guest's server is
+         * inside the guest and has its own.
+         */
+        if (!gate->gowl || !clawt_desktop_tool_is_observing(tool) ||
+            clawt_desktop_check_observe_arguments(tool, arguments, &error))
+            return TRUE;
+        *refusal = g_strdup(error->message);
+        return FALSE;
+    }
 
     /* The agent's action rules first: a takeover is about now, a rule always. */
     if (!relay_policy_gate(agent_id, tool, "desktop_input", refusal))
@@ -10640,6 +10657,7 @@ cmd_computer(int argc, char *argv[])
     if (g_strcmp0(verb, "desktop-mcp") == 0) {
         g_auto(GStrv) relay_argv = NULL;
         g_auto(GStrv) tools = NULL;
+        DesktopGate gate = { agent_id, FALSE };
         JsonObject *result;
 
         /*
@@ -10663,11 +10681,18 @@ cmd_computer(int argc, char *argv[])
         result = json_node_get_object(reply);
         relay_argv = string_array_member(result, "argv");
         tools = string_array_member(result, "tools");
-
         if (relay_argv == NULL || relay_argv[0] == NULL) {
             g_printerr("clawtilla: the daemon gave no way to reach that "
                        "agent's desktop\n");
             return EXIT_FAILURE;
+        }
+
+        /* By the bridge it runs, not the backend's name: a guest's desktop
+           is reached over ssh whatever it is called. */
+        {
+            g_autofree gchar *bridge = g_path_get_basename(relay_argv[0]);
+
+            gate.gowl = g_strcmp0(bridge, "gowl-mcp") == 0;
         }
 
         /*
@@ -10684,8 +10709,7 @@ cmd_computer(int argc, char *argv[])
          * one question is a client slot spent on nothing.
          */
         return clawt_desktop_relay_run_gated(relay_argv, tools,
-                                             desktop_control_gate,
-                                             (gpointer)agent_id);
+                                             desktop_control_gate, &gate);
     }
 
     if (g_strcmp0(verb, "screen") == 0 ||

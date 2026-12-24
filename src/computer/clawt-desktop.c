@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "computer/clawt-desktop.h"
+#include "mcp/clawt-tool-arguments-private.h"
 
 #include <gio/gunixsocketaddress.h>
 
@@ -76,6 +77,26 @@ static const gchar *const observing_tools[] = {
      */
     "cleanup_screenshots", "get_enabled", "set_enabled",
     NULL
+};
+
+/*
+ * What an observing call to gowl may carry (VENTURE #996).
+ *
+ * "Only looks" is said of a tool and its arguments together: gowl's
+ * pictures can also be asked to save themselves to a file, which is not
+ * looking.  An allowlist, because the next argument gowl grows is one
+ * this file has never heard of; a tool with no row takes none.  Checked
+ * against gowl's modules/mcp/ registrations.
+ */
+static const ClawtToolArguments observing_arguments[] = {
+    { "find_window", "app_id:string title:string" },
+    { "get_client_process_info", "id:window" },
+    { "screenshot_client", "id:window" },
+    { "screenshot_monitor", "monitor:string" },
+    { "screenshot_region",
+      "x:int y:int width:int height:int monitor:string" },
+    { "pick_color", "x:int y:int" },
+    { NULL, NULL }
 };
 
 /*
@@ -456,6 +477,14 @@ clawt_desktop_tool_is_observing(const gchar *tool_name)
             return TRUE;
     }
     return FALSE;
+}
+
+gboolean
+clawt_desktop_check_observe_arguments(const gchar *tool_name,
+                                      JsonObject *arguments, GError **error)
+{
+    return clawt_tool_arguments_check(observing_arguments, tool_name,
+                                      arguments, error);
 }
 
 gboolean

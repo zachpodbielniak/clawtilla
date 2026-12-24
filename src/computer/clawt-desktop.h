@@ -214,6 +214,26 @@ gboolean clawt_desktop_tool_is_permitted(ClawtDesktop *self,
 gboolean clawt_desktop_tool_is_observing(const gchar *tool_name);
 
 /**
+ * clawt_desktop_check_observe_arguments:
+ * @tool_name: one of gowl's observing tools
+ * @arguments: (nullable): the call's arguments
+ * @error: return location for a #GError
+ *
+ * Whether @arguments are ones an observing call to gowl's own
+ * @tool_name may carry: a tool that only looks is only that with the
+ * arguments that only look.  An argument the table does not name, or one
+ * of another type or out of range, is refused -- a tool with no row takes
+ * none.  gowl's spellings only; a guest's gnome-desktop-mcp has its own.
+ *
+ * Returns: %TRUE when the call may go to gowl as it stands
+ *
+ * Since: 0.102.0
+ */
+gboolean clawt_desktop_check_observe_arguments(const gchar  *tool_name,
+                                               JsonObject   *arguments,
+                                               GError      **error);
+
+/**
  * clawt_desktop_tool_is_acting:
  * @tool_name: a tool name
  *
