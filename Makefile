@@ -513,6 +513,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/memory/clawt-operator-profile.c \
 	$(SRCDIR)/memory/clawt-memory-review.c \
 	$(SRCDIR)/usage/clawt-usage.c \
+	$(SRCDIR)/usage/clawt-agent-db.c \
 	$(SRCDIR)/usage/clawt-provider-usage.c \
 	$(SRCDIR)/usage/clawt-usage-ledger.c \
 	$(SRCDIR)/usage/clawt-usage-trace.c \

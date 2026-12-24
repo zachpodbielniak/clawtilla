@@ -26,6 +26,7 @@
 
 #include "usage/clawt-usage-ledger.h"
 #include "usage/clawt-usage-private.h"
+#include "usage/clawt-agent-db.h"
 
 /* ── Origins ─────────────────────────────────────────────────────── */
 
@@ -1581,88 +1582,6 @@ prov_hit_free(
 	g_free(hit);
 }
 
-/*
- * The rows libreclaw stored.  The column order is lc_db_token_usage_new(),
- * the same list sqlite_query_token_usage() reads, so a libreclaw schema
- * change has to be copied here.  A file with no token_usage table is no
- * history: opening it through lc_database_open() used to create the table.
- */
-static GPtrArray *
-read_token_usage(const gchar *db_path, gint64 since, GError **error)
-{
-	sqlite3 *db = NULL;
-	sqlite3_stmt *stmt = NULL;
-	GPtrArray *rows;
-	const gchar *sql;
-	gint rc;
-
-	if (!g_file_test(db_path, G_FILE_TEST_EXISTS))
-		return g_ptr_array_new_with_free_func(
-			(GDestroyNotify)lc_db_token_usage_free);
-
-	if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-			    "reading %s: %s", db_path,
-			    db != NULL ? sqlite3_errmsg(db) : "cannot open");
-		if (db != NULL)
-			sqlite3_close(db);
-		return NULL;
-	}
-
-	sqlite3_busy_timeout(db, 2000);
-	sql = since > 0
-		? "SELECT id, recorded_at, session_key, channel, room, provider, "
-		  "model, input_tokens, output_tokens, cost_usd_micros "
-		  "FROM token_usage WHERE recorded_at >= ? "
-		  "ORDER BY recorded_at DESC"
-		: "SELECT id, recorded_at, session_key, channel, room, provider, "
-		  "model, input_tokens, output_tokens, cost_usd_micros "
-		  "FROM token_usage ORDER BY recorded_at DESC";
-	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-		if (sqlite3_errcode(db) == SQLITE_ERROR &&
-		    strstr(sqlite3_errmsg(db), "no such table") != NULL) {
-			sqlite3_close(db);
-			return g_ptr_array_new_with_free_func(
-				(GDestroyNotify)lc_db_token_usage_free);
-		}
-
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-			    "reading %s: %s", db_path, sqlite3_errmsg(db));
-		sqlite3_close(db);
-		return NULL;
-	}
-
-	if (since > 0)
-		sqlite3_bind_int64(stmt, 1, since);
-
-	rows = g_ptr_array_new_with_free_func((GDestroyNotify)lc_db_token_usage_free);
-	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
-		g_ptr_array_add(rows, lc_db_token_usage_new(
-			sqlite3_column_int64(stmt, 0),
-			sqlite3_column_int64(stmt, 1),
-			(const gchar *)sqlite3_column_text(stmt, 2),
-			(const gchar *)sqlite3_column_text(stmt, 3),
-			(const gchar *)sqlite3_column_text(stmt, 4),
-			(const gchar *)sqlite3_column_text(stmt, 5),
-			(const gchar *)sqlite3_column_text(stmt, 6),
-			sqlite3_column_int64(stmt, 7),
-			sqlite3_column_int64(stmt, 8),
-			sqlite3_column_int64(stmt, 9)));
-
-	if (rc != SQLITE_DONE) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-			    "reading %s: %s", db_path, sqlite3_errmsg(db));
-		sqlite3_finalize(stmt);
-		sqlite3_close(db);
-		g_ptr_array_unref(rows);
-		return NULL;
-	}
-
-	sqlite3_finalize(stmt);
-	sqlite3_close(db);
-	return rows;
-}
-
 /* One of the agent's databases, read, with the tags in the ledger beside it. */
 typedef struct {
 	GHashTable *tags;
@@ -1699,16 +1618,16 @@ read_database(
 
 	ledger_path = clawt_usage_ledger_path_beside(db_path);
 
-	if (!g_file_test(db_path, G_FILE_TEST_EXISTS))
+	/* The rows first: with no file there is nothing to label. */
+	rows = clawt_agent_db_read_usage(db_path, since, error);
+	if (rows == NULL)
 		return NULL;
 
 	tags = read_tags(ledger_path, since, error);
-	if (tags == NULL)
+	if (tags == NULL) {
+		g_ptr_array_unref(rows);
 		return NULL;
-
-	rows = read_token_usage(db_path, since, error);
-	if (rows == NULL)
-		return NULL;
+	}
 
 	/*
 	 * Read every provenance task before any turn is counted.  A failure

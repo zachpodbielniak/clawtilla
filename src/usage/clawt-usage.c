@@ -11,10 +11,9 @@
  * agent's rows are in its own database, so the fleet's spend is the sum
  * over those files and has been sitting on disk, unread, the whole time.
  *
- * Read through libreclaw's own API rather than by opening its schema, for
- * the same reason `/reset` does: the table belongs to libreclaw, and a
- * copy of its column list here would be a second thing to keep in step
- * with a table we do not own.
+ * Read through clawt-agent-db.h, and never through libreclaw's own API:
+ * that opens the file the ordinary way, and the agent whose file it is
+ * can write it (VENTURE #1021, #1022).
  */
 
 #include <sqlite3.h>
@@ -25,6 +24,7 @@
 
 #include "usage/clawt-usage.h"
 #include "usage/clawt-usage-private.h"
+#include "usage/clawt-agent-db.h"
 #include "clawt-store-writer.h"
 
 /*
@@ -36,14 +36,13 @@
  * already been charged.
  */
 typedef struct {
-    LcDatabase *db;
     gint64      last_recorded_at;
     gint64      last_id;
     gboolean    primed;
 
     /*
-     * A drain is out on the store writer and is using @db (VENTURE
-     * #361).  Nothing else touches @db or moves the watermark meanwhile;
+     * A drain is out on the store writer (VENTURE #361).  Nothing else
+     * moves the watermark meanwhile;
      * clawt_usage_forget() leaves the mark @forgotten for the drain to
      * free when it is done.
      */
@@ -189,33 +188,6 @@ clawt_usage_database_paths(const gchar *state_dir, GError **error)
 /* ── Reading ─────────────────────────────────────────────────────── */
 
 /*
- * Opens an agent's database for reading.
- *
- * Returns NULL without setting @error when the file is simply not there
- * -- an agent that has never started has no history, which the callers
- * report as zero rather than as a failure.  Opening would otherwise
- * *create* the file, leaving an empty database behind every time
- * somebody asked what a stopped agent had spent.
- */
-static LcDatabase *
-open_agent_database(const gchar *db_path, GError **error)
-{
-    LcDatabase *db;
-
-    if (!g_file_test(db_path, G_FILE_TEST_EXISTS))
-        return NULL;
-
-    db = LC_DATABASE(lc_sqlite_database_new());
-
-    if (!lc_database_open(db, db_path, error)) {
-        g_object_unref(db);
-        return NULL;
-    }
-
-    return db;
-}
-
-/*
  * Sums a row array into @out, tracking the highest row seen.
  *
  * @min_id, when positive, skips rows at or below it.  The time filter
@@ -257,28 +229,22 @@ clawt_usage_read_totals(const gchar       *db_path,
                         ClawtUsageTotals  *out,
                         GError           **error)
 {
-    g_autoptr(LcDatabase) db = NULL;
-    GPtrArray *rows;
+    g_autoptr(GError) local = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
 
     g_return_val_if_fail(db_path != NULL, FALSE);
     g_return_val_if_fail(out != NULL, FALSE);
 
     memset(out, 0, sizeof(*out));
 
-    db = open_agent_database(db_path, error);
-    if (db == NULL)
-        return (error == NULL || *error == NULL);
-
-    rows = lc_database_query_token_usage(db, NULL, NULL, since, 0, error);
-    if (rows == NULL) {
-        lc_database_close(db);
+    rows = clawt_agent_db_read_usage(db_path, since, &local);
+    if (local != NULL) {
+        g_propagate_error(error, g_steal_pointer(&local));
         return FALSE;
     }
 
+    /* No such file is an agent that has never started: nothing spent. */
     accumulate_rows(rows, 0, out, NULL, NULL);
-
-    g_ptr_array_unref(rows);
-    lc_database_close(db);
 
     return TRUE;
 }
@@ -322,26 +288,22 @@ add_report(const gchar       *db_path,
            gint64            *daily_micros,
            GError           **error)
 {
-    g_autoptr(LcDatabase) db = NULL;
-    GPtrArray *rows;
+    g_autoptr(GError) local = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
     guint i;
-
-    db = open_agent_database(db_path, error);
-    if (db == NULL)
-        return (error == NULL || *error == NULL);
 
     /*
      * Every row, not only those since @since: the last turn is the last
      * one ever, and an agent idle for longer than the period is exactly
      * the agent this view exists to find.
      */
-    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, error);
-    if (rows == NULL) {
-        lc_database_close(db);
+    rows = clawt_agent_db_read_usage(db_path, 0, &local);
+    if (local != NULL) {
+        g_propagate_error(error, g_steal_pointer(&local));
         return FALSE;
     }
 
-    for (i = 0; i < rows->len; i++) {
+    for (i = 0; rows != NULL && i < rows->len; i++) {
         LcDbTokenUsage *row = g_ptr_array_index(rows, i);
 
         if (last_turn_at != NULL && row->recorded_at > *last_turn_at)
@@ -368,9 +330,6 @@ add_report(const gchar       *db_path,
             }
         }
     }
-
-    g_ptr_array_unref(rows);
-    lc_database_close(db);
 
     return TRUE;
 }
@@ -712,18 +671,6 @@ clawt_usage_fleet_stoppable_count(JsonObject *reply)
 
 /* ── Charging ────────────────────────────────────────────────────── */
 
-/* Frees @mark, closing its database. */
-static void
-agent_watermark_close(AgentWatermark *mark)
-{
-    if (mark->db != NULL) {
-        lc_database_close(mark->db);
-        g_object_unref(mark->db);
-    }
-
-    g_free(mark);
-}
-
 /*
  * The watermark table's free function.  A mark a drain is still using
  * is not freed here but marked forgotten; the drain frees it when it
@@ -739,7 +686,7 @@ agent_watermark_free(gpointer data)
         return;
     }
 
-    agent_watermark_close(mark);
+    g_free(mark);
 }
 
 ClawtUsage *
@@ -778,22 +725,12 @@ clawt_usage_prime(ClawtUsage *self, const gchar *agent_id,
 	 */
 	if (mark->busy)
 		return TRUE;
-	if (mark->db == NULL) {
-		mark->db = open_agent_database(db_path, &local);
-		if (mark->db == NULL) {
-			if (local != NULL) {
-				g_propagate_error(error, g_steal_pointer(&local));
-				return FALSE;
-			}
-			/* Known empty, but leave the handle retryable when the agent
-			 * creates its database and records its first paid turn. */
-			mark->primed = TRUE;
-			return TRUE;
-		}
-	}
-	rows = lc_database_query_token_usage(mark->db, NULL, NULL, 0, 0, error);
-	if (rows == NULL)
+	/* No file is known empty: the agent makes it with its first turn. */
+	rows = clawt_agent_db_read_usage(db_path, 0, &local);
+	if (local != NULL) {
+		g_propagate_error(error, g_steal_pointer(&local));
 		return FALSE;
+	}
 	accumulate_rows(rows, 0, &totals, &mark->last_id, &mark->last_recorded_at);
 	mark->primed = TRUE;
 	return TRUE;
@@ -887,33 +824,20 @@ clawt_usage_drain_tagged(ClawtUsage *self, const gchar *agent_id,
         return 0;
     }
 
-    /*
-     * The handle is kept open across drains.  Charging happens on the
-     * daemon's main context whenever an agent answers, and reopening a
-     * database -- which runs libreclaw's schema check every time -- is
-     * not something to do on that path.
-     *
-     * A database that is not there yet is not cached as a failure: an
-     * agent starting for the first time writes it moments later.
-     */
-    if (mark->db == NULL) {
-        mark->db = open_agent_database(db_path, &error);
-
-        if (mark->db == NULL) {
-            if (error != NULL)
-                g_debug("usage: cannot read %s: %s", db_path, error->message);
-            return 0;
-        }
-    }
-
     max_id   = mark->last_id;
     max_time = mark->last_recorded_at;
 
-    rows = lc_database_query_token_usage(mark->db, NULL, NULL,
-                                         mark->last_recorded_at, 0, &error);
+    /*
+     * Opened for this drain and closed with it.  A handle kept open held
+     * a map of a file the agent can write (VENTURE #1022).
+     *
+     * A database that is not there yet is not a failure: an agent
+     * starting for the first time writes it moments later.
+     */
+    rows = clawt_agent_db_read_usage(db_path, mark->last_recorded_at, &error);
     if (rows == NULL) {
-        g_debug("usage: cannot query %s: %s", db_path,
-                error != NULL ? error->message : "unknown error");
+        if (error != NULL)
+            g_debug("usage: %s", error->message);
         return 0;
     }
 
@@ -1074,7 +998,6 @@ drain_job_run(
 	ClawtUsageTotals totals = { 0, 0, 0, 0 };
 	g_autoptr(GError) error = NULL;
 	AgentWatermark *mark;
-	LcDatabase *db;
 	GPtrArray *rows = NULL;
 	gint64 last_id;
 	gint64 last_time;
@@ -1082,7 +1005,7 @@ drain_job_run(
 	gint64 max_time;
 	gboolean primed;
 
-	/* Claim the mark: nobody moves it, or uses its handle, until we are done. */
+	/* Claim the mark: nobody moves it until we are done. */
 	g_mutex_lock(&self->lock);
 	mark = g_hash_table_lookup(self->watermarks, job->agent_id);
 	if (mark == NULL) {
@@ -1090,38 +1013,26 @@ drain_job_run(
 		g_hash_table_insert(self->watermarks, g_strdup(job->agent_id), mark);
 	}
 	mark->busy = TRUE;
-	db = mark->db;
 	last_id = mark->last_id;
 	last_time = mark->last_recorded_at;
 	primed = mark->primed;
 	g_mutex_unlock(&self->lock);
 
 	/* The query, with no lock held. */
-	if (db == NULL) {
-		db = open_agent_database(job->db_path, &error);
-		if (db == NULL && error != NULL)
-			g_debug("usage: cannot read %s: %s", job->db_path, error->message);
-	}
-
 	max_id = last_id;
 	max_time = last_time;
 
-	if (db != NULL) {
-		rows = lc_database_query_token_usage(db, NULL, NULL, last_time, 0,
-		                                     &error);
-		if (rows == NULL)
-			g_debug("usage: cannot query %s: %s", job->db_path,
-			        error != NULL ? error->message : "unknown error");
-		else
-			accumulate_rows(rows, last_id, &totals, &max_id, &max_time);
-	}
+	rows = clawt_agent_db_read_usage(job->db_path, last_time, &error);
+	if (rows != NULL)
+		accumulate_rows(rows, last_id, &totals, &max_id, &max_time);
+	else if (error != NULL)
+		g_debug("usage: %s", error->message);
 
 	/* Move the watermark, give the mark back. */
 	g_mutex_lock(&self->lock);
-	mark->db = db;
 	mark->busy = FALSE;
 
-	if (db != NULL && rows != NULL) {
+	if (rows != NULL) {
 		mark->last_id = max_id;
 		mark->last_recorded_at = max_time;
 		/*
@@ -1137,7 +1048,7 @@ drain_job_run(
 	}
 
 	if (mark->forgotten)
-		agent_watermark_close(mark);
+		g_free(mark);
 	g_queue_push_tail(&self->landing, job);
 	g_mutex_unlock(&self->lock);
 
@@ -1231,7 +1142,6 @@ prime_job_run(
 	ClawtUsageTotals totals = { 0, 0, 0, 0 };
 	g_autoptr(GError) error = NULL;
 	AgentWatermark *mark;
-	LcDatabase *db;
 	GPtrArray *rows = NULL;
 	gint64 last_id = 0;
 	gint64 last_time = 0;
@@ -1248,24 +1158,17 @@ prime_job_run(
 		return;
 	}
 	mark->busy = TRUE;
-	db = mark->db;
 	g_mutex_unlock(&self->lock);
 
-	if (db == NULL)
-		db = open_agent_database(job->db_path, &error);
-
-	if (db != NULL) {
-		rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, &error);
-		if (rows != NULL)
-			accumulate_rows(rows, 0, &totals, &last_id, &last_time);
-	}
+	rows = clawt_agent_db_read_usage(job->db_path, 0, &error);
+	if (rows != NULL)
+		accumulate_rows(rows, 0, &totals, &last_id, &last_time);
 
 	g_mutex_lock(&self->lock);
 	mark->busy = FALSE;
-	mark->db = db;
 
-	if (db == NULL && error == NULL) {
-		/* Known empty; the handle stays retryable, as in the sync form. */
+	if (rows == NULL && error == NULL) {
+		/* Known empty, as in the sync form. */
 		mark->primed = TRUE;
 	} else if (rows != NULL) {
 		mark->last_id = last_id;
@@ -1274,7 +1177,7 @@ prime_job_run(
 	}
 
 	if (mark->forgotten)
-		agent_watermark_close(mark);
+		g_free(mark);
 	g_mutex_unlock(&self->lock);
 
 	g_clear_pointer(&rows, g_ptr_array_unref);
@@ -1344,7 +1247,7 @@ clawt_usage_task_spend(const gchar  *db_path,
     g_autofree gchar *ledger_path = NULL;
     g_autoptr(GHashTable) usage_task = NULL;
     g_autoptr(GPtrArray) rows = NULL;
-    g_autoptr(LcDatabase) db = NULL;
+    g_autoptr(GError) local = NULL;
     sqlite3 *ledger = NULL;
     sqlite3_stmt *stmt = NULL;
     gint status;
@@ -1362,8 +1265,7 @@ clawt_usage_task_spend(const gchar  *db_path,
     /* Tags still queued for the writer count (VENTURE #212). */
     clawt_usage_ledger_flush();
 
-    if (!g_file_test(ledger_path, G_FILE_TEST_EXISTS) ||
-        !g_file_test(db_path, G_FILE_TEST_EXISTS))
+    if (!g_file_test(ledger_path, G_FILE_TEST_EXISTS))
         return TRUE;
 
     /*
@@ -1434,17 +1336,14 @@ clawt_usage_task_spend(const gchar  *db_path,
         return TRUE;
 
     /* And what those turns cost: the agent's own rows. */
-    db = open_agent_database(db_path, error);
+    rows = clawt_agent_db_read_usage(db_path, 0, &local);
 
-    if (db == NULL)
-        return error == NULL || *error == NULL;
-
-    rows = lc_database_query_token_usage(db, NULL, NULL, 0, 0, error);
-
-    if (rows == NULL)
+    if (local != NULL) {
+        g_propagate_error(error, g_steal_pointer(&local));
         return FALSE;
+    }
 
-    for (i = 0; i < rows->len; i++) {
+    for (i = 0; rows != NULL && i < rows->len; i++) {
         LcDbTokenUsage *row = g_ptr_array_index(rows, i);
         const gchar *task_id;
         gint64 total;
