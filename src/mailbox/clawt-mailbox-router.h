@@ -885,6 +885,23 @@ guint clawt_mailbox_router_count_ack_notes(ClawtMailboxRouter *self,
                                            const gchar        *agent_id);
 
 /**
+ * clawt_mailbox_router_set_renaming:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: an agent, by the id it has now
+ * @renaming: %TRUE while it is being renamed
+ *
+ * While an agent is being renamed, nothing is handed over for a room
+ * whose id carries its own: the room is about to have another, and an
+ * answer to the old one would reach nobody.  It waits in the mailbox, and
+ * every agent is drained when this is over.
+ *
+ * Since: 0.103.1
+ */
+void clawt_mailbox_router_set_renaming(ClawtMailboxRouter *self,
+                                       const gchar        *agent_id,
+                                       gboolean            renaming);
+
+/**
  * clawt_mailbox_router_release_held:
  * @self: a #ClawtMailboxRouter
  *
