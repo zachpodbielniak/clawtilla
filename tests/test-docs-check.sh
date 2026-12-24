@@ -49,4 +49,41 @@ then
 	exit 1
 fi
 grep -qF "config key 'channels.webhook.endpoints'" result.log
+
+# Every command in the CLI's own table has to be in a doc (VENTURE #1002).
+LIBRECLAW_DEFAULTS="${fixture}/external/defaults.yaml"
+mkdir -p clients/cli
+cat > clients/cli/main.c << 'EOT'
+static const ClawtVerb verbs[] = {
+    { "status",  "",         "What is running",
+      cmd_status },
+    { "model",   "<verb>",   "Providers and models",
+      cmd_model },
+    { NULL, NULL, NULL, NULL }
+};
+EOT
+# ~model~ away from the CLI's table is a config key, not the command.
+printf '%s\n' '| ~status~ | version |' > docs/clients.org
+printf '%s\n' '| ~model~ | the model used |' > docs/test.org
+if sh "${checker}" > result.log 2>&1
+then
+	echo 'docs-check test: accepted an undocumented command' >&2
+	exit 1
+fi
+grep -qF "'clawtilla model' is documented nowhere" result.log
+if grep -qF "'clawtilla status'" result.log
+then
+	echo 'docs-check test: a table row did not count as documented' >&2
+	exit 1
+fi
+printf '%s\n' 'Run =clawtilla model=.' > docs/test.org
+sh "${checker}" > result.log 2>&1
+
+# A main.c whose commands cannot be found is not one with none missing.
+: > clients/cli/main.c
+if sh "${checker}" > result.log 2>&1
+then
+	echo 'docs-check test: passed without finding the commands' >&2
+	exit 1
+fi
 echo 'docs-check regression tests passed.'
