@@ -120,7 +120,7 @@ yourself. See [skills-and-teach.md](skills-and-teach.md).
 
 | Tool | Does | Key args (* required) | Gate | Class |
 |---|---|---|---|---|
-| `clawtilla_browser_open` | open a page in a real browser and wait for it; http, https and `about:blank` only (`data:` too when `runtime.network` is `open`), and only what `runtime.network` lets you reach | url* | browser | external |
+| `clawtilla_browser_open` | open a page in a real browser and wait for it; http, https and `about:blank` only (`data:` too when `runtime.network` is `open`), and only what `runtime.network` lets you reach (when `gated`, the page's own requests go through your egress gate too) | url* | browser | external |
 | `clawtilla_browser_read` | the page's text after scripts ran, with links | max_chars, links | browser | read |
 | `clawtilla_browser_html` | HTML of the page or of a selector | selector, max_chars | browser | read |
 | `clawtilla_browser_click` | click by CSS selector or at x,y | selector, x, y, button | browser | desktop_input |

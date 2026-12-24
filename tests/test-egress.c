@@ -443,6 +443,47 @@ parse(
 	return clawt_egress_parse_request(head, strlen(head), error);
 }
 
+/*
+ * WebKit asks a proxy for a plain WebSocket as `GET ws://...`.  It keeps
+ * its upgrade on the way out; without one it is an ordinary request, whose
+ * connection carries no second.
+ */
+static void
+test_parse_websocket(void)
+{
+	g_autoptr(ClawtEgressRequest) request = NULL;
+	g_autoptr(GError) error = NULL;
+
+	request = parse("GET ws://site.example/live?x=1 HTTP/1.1\r\n"
+	                "Host: site.example\r\n"
+	                "Upgrade: websocket\r\n"
+	                "Connection: Upgrade\r\n"
+	                "Proxy-Authorization: Basic x\r\n"
+	                "Sec-WebSocket-Key: abc\r\n\r\n", &error);
+	g_assert_no_error(error);
+	g_assert_false(request->is_connect);
+	g_assert_cmpstr(request->host, ==, "site.example");
+	g_assert_cmpuint(request->port, ==, 80);
+	g_assert_cmpstr(request->forward_head, ==,
+	                "GET /live?x=1 HTTP/1.1\r\n"
+	                "Host: site.example\r\n"
+	                "Upgrade: websocket\r\n"
+	                "Sec-WebSocket-Key: abc\r\n"
+	                "Connection: Upgrade\r\n\r\n");
+	g_clear_pointer(&request, clawt_egress_request_free);
+
+	request = parse("GET ws://10.0.0.1:81/ HTTP/1.1\r\nHost: x\r\n\r\n",
+	                &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(request->host, ==, "10.0.0.1");
+	g_assert_cmpuint(request->port, ==, 81);
+	g_assert_nonnull(strstr(request->forward_head, "Connection: close\r\n"));
+	g_clear_pointer(&request, clawt_egress_request_free);
+
+	g_assert_null(parse("GET wss://site.example/ HTTP/1.1\r\n\r\n", &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL);
+}
+
 static void
 test_parse_connect(void)
 {
@@ -1096,6 +1137,114 @@ test_gate_bounds_idle_connections(void)
 
 	/* ... and with none for the idle bound, it is cut. */
 	g_assert_true(socket_wait(tunnel, NULL));
+
+	clawt_egress_gate_stop(gate);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	dialler_clear(&dialler);
+	clawt_test_remove_tree(dir);
+}
+
+/* ── A plain answer ends its connection (#1014) ──────────────────── */
+
+/* The head the client is given for @head, or @head when it goes as it is. */
+static gchar *
+answer_head(
+	const gchar *head
+){
+	gchar *out = clawt_egress_answer_head(head, strlen(head));
+
+	return out != NULL ? out : g_strdup(head);
+}
+
+static void
+test_answer_head(void)
+{
+	static const struct {
+		const gchar *from;
+		const gchar *to;
+	} cases[] = {
+		{ "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+		  "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" },
+		{ "HTTP/1.0 404 No\r\nconnection: keep-alive\r\n"
+		  "Keep-Alive: timeout=5\r\nX-Connection: a\r\n\r\n",
+		  "HTTP/1.0 404 No\r\nConnection: close\r\nX-Connection: a\r\n\r\n" },
+		{ "HTTP/1.1 200 OK\r\n\r\n",
+		  "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" },
+		/* as they came */
+		{ "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+		  NULL },
+		{ "HTTP/1.1 100 Continue\r\n\r\n", NULL },
+		{ "HTTP/1.1\r\n\r\n", NULL },
+		{ "ICY 200 OK\r\nicy-name: x\r\n\r\n", NULL },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *got = answer_head(cases[i].from);
+
+		g_assert_cmpstr(got, ==, cases[i].to != NULL ? cases[i].to
+		                                             : cases[i].from);
+	}
+}
+
+/* Sends all of @text down @socket. */
+static void
+say(
+	GSocket     *socket,
+	const gchar *text
+){
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(g_socket_send(socket, text, strlen(text), NULL, &error),
+	                ==, (gssize)strlen(text));
+	g_assert_no_error(error);
+}
+
+/*
+ * One plain request is judged and one is carried.  The server is told
+ * `Connection: close` and the client was not, so a browser sent its next
+ * request down the connection it thought was kept -- to a server that had
+ * hung up, and it waited for ever.  The client is told, an interim answer
+ * is not held back for that, and a server that has finished is the end of
+ * the connection whether or not the client has closed.
+ */
+static void
+test_gate_ends_a_plain_answer(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autoptr(ClawtEgressGate) gate = clawt_egress_gate_new(NULL, dir);
+	g_autoptr(GSocket) client = NULL;
+	Dialler dialler = { 0 };
+
+	dialler.tried = g_ptr_array_new_with_free_func(g_free);
+	clawt_egress_gate_set_dial_func(gate, fake_dial, &dialler, NULL);
+
+	client = gate_connect(gate, "kudu");
+	say(client, "POST http://93.184.216.34/ HTTP/1.1\r\n"
+	            "Host: 93.184.216.34\r\nExpect: 100-continue\r\n"
+	            "Content-Length: 5\r\n\r\n");
+	while (dialler.peer == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	g_socket_set_blocking(dialler.peer, FALSE);
+	g_assert_true(socket_wait(dialler.peer, "Connection: close\r\n\r\n"));
+
+	/* The client is waiting for this before it sends its body. */
+	say(dialler.peer, "HTTP/1.1 100 Continue\r\n\r\n");
+	g_assert_true(socket_wait(client, "HTTP/1.1 100 Continue\r\n\r\n"));
+	say(client, "hello");
+	g_assert_true(socket_wait(dialler.peer, "hello"));
+
+	/* The head in two pieces, and the body with the second. */
+	say(dialler.peer, "HTTP/1.1 200 OK\r\nContent-");
+	g_main_context_iteration(NULL, FALSE);
+	say(dialler.peer, "Length: 2\r\n\r\nok");
+	g_assert_true(socket_wait(client,
+		"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n"
+		"\r\nok"));
+
+	g_socket_close(dialler.peer, NULL);
+	g_assert_true(socket_wait(client, NULL));
 
 	clawt_egress_gate_stop(gate);
 	while (g_main_context_iteration(NULL, FALSE))
@@ -2807,6 +2956,10 @@ main(
 	g_test_add_func("/egress/decide-own-and-on-link",
 	                test_decide_own_and_on_link);
 	g_test_add_func("/egress/request/connect", test_parse_connect);
+	g_test_add_func("/egress/request/websocket", test_parse_websocket);
+	g_test_add_func("/egress/answer/head", test_answer_head);
+	g_test_add_func("/egress/gate/ends-a-plain-answer",
+	                test_gate_ends_a_plain_answer);
 	g_test_add_func("/egress/request/plain-http", test_parse_plain_http);
 	g_test_add_func("/egress/request/head-end", test_find_head_end);
 	g_test_add_func("/egress/gate/refusals-per-agent",

@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: software documentation
 #+created: [2026-11-07 Sat]
-#+updated: [2026-11-14 Sat]
+#+updated: [2026-12-24 Thu]
 #+version: 0.1.0
 
 * Browser sessions
@@ -80,6 +80,23 @@ A shared session's keys -- =home=, =allow_scripts=, =idle_minutes=, =width=, =he
 - *It dies with the daemon* (=PR_SET_PDEATHSIG=).  That signal follows the /thread/ that forked, not the process, and an agent's browser tool runs on a thread that ends with the call -- so until 0.32 an agent's browser was killed moments after it started, and its next call found a new one on =about:blank=.  Both children are now forked by one thread that lasts as long as the daemon.  A session stops after =idle_minutes= without a call (checked on the daemon's one-minute tick), stops when its agent stops if it is the agent's own, and stops with the daemon.
 - *One driver at a time on a shared session.*  Two agents clicking in one page undo each other's work and neither can tell, so a call from a second agent is refused, naming the first.  The claim is renewed by every call and lapses after two minutes without one (=CLAWT_BROWSER_DRIVER_LEASE_SECONDS=); =clawtilla_browser_release= gives it up sooner.  A person's click from the Computer page does not take the lease.
 
+** A gated agent's browser
+:PROPERTIES:
+:CUSTOM_ID: gated
+:END:
+
+Since 0.102.0 (VENTURE #1014).  The browser of an agent on =runtime.network: gated= runs in a network namespace of its own with nothing in it but loopback, and its only way out is the agent's egress gate -- the same gate, the same =egress.allow= and the same count of refusals as the agent's own process has.  So everything a page does is judged: what it loads, each hop of a redirect, =fetch=, a form, a WebSocket (=ws:= and =wss:=), a media stream.
+
+- *The namespace is the wall; the proxy setting is only the route.*  bwrap starts gsurf with =--unshare-net=, behind ~clawtilla-relay~, which listens on the namespace's 127.0.0.1:3128 and bridges to the gate's Unix socket.  gsurf is told to use that address as its proxy (~network.proxy~, with nothing exempt, so loopback and private addresses are asked of the gate too).  A request that ignored the setting would have no route rather than a direct one.
+- *Unix sockets are files, and no namespace holds those*, so =/run= and the user's runtime directory are empty inside: no systemd-resolved, no D-Bus system or session bus, no compositor.  The X socket directory holds only the session's own display.
+- *It is not a sandbox for files.*  gsurf still runs as the daemon's user over the whole file system, as every session does; what keeps an agent off =file:= is the address check below.
+- *No gate, no browser.*  Without bubblewrap, ~clawtilla-relay~, the gate's socket or an X socket under =/tmp/.X11-unix=, the call is refused with the reason.  A daemon whose =/tmp= is private and holds no such socket is the last of these.
+- *A shared session is gated when any agent that uses it is*, for all of them: it is one browser with one network.  Its refusals are counted under =browser:<id>= and in the daemon's log, not on an agent's view.
+- *The home page, and what you open in it with ~clawtilla browser~, go through the gate as well.*  A private home page needs its address in =egress.allow=.
+- *A change of network restarts the browser* at its next call.  The profile, and so a login, is kept; the open page is not.
+
+The browser of an agent on =open= starts as before.  So does one on =none=, which may open no host (below); its session is not in a namespace.
+
 ** The tools
 
 Offered only to an agent whose =agents.browser.mode= is not =none=, in a daemon that holds sessions.  Every one runs on a worker thread through the deferred tool path: a page can take seconds and a start longer, and nothing that waits may hold the daemon's main context.
@@ -111,17 +128,19 @@ Click, type, key and fill_secret are =desktop-input= actions to the action rules
 :CUSTOM_ID: urls
 :END:
 
-The browser is a child of the daemon.  It is not in the agent's sandbox and not behind its egress gate, so what those two withhold is withheld here, by one function (=clawt_browser_url_refusal()=):
+The browser is a child of the daemon and not in the agent's sandbox, so what the sandbox and the network setting withhold is withheld here, by one function (=clawt_browser_url_refusal()=).  For a gated agent this is the first of two checks, and the gate (see [[#gated][A gated agent's browser]]) is the one that holds:
 
 - =http= and =https=, =about:blank=, and =data:= for an agent whose network is =open=.  A =data:= page is the agent's own markup and may load anything, so an agent on =gated= or =none= is refused it.  Nothing else: a =file:= address is refused for every agent, confined or not, because the browser would read it as the daemon's user and past =deny_paths=.  To look at a page the agent wrote, serve it on a local port, or open it as a =data:= address, where its network is =open=.
 - An agent on =runtime.network: gated= opens only what its gate would let it reach: public addresses, and a private one -- this machine, the LAN, the tailnet -- only when =egress.allow= names it, judged on every address the host resolves to.
 - An agent on =runtime.network: none= opens no host at all.
 
-=agents.browser.home= is the operator's choice and is not judged.  Neither is anything the operator does with ~clawtilla browser~; the same commands from an agent's shell (=open=, =click=, =screenshot=) are.
+=agents.browser.home= is the operator's choice and is not judged here.  Neither is anything the operator does with ~clawtilla browser~; the same commands from an agent's shell (=open=, =click=, =screenshot=) are.  A gated session's gate judges all of it.
 
 The address is judged when it is opened, and the page the session is *on* is judged before and after every browser tool, and every ~clawtilla browser~ command from an agent's shell.  A redirect, a link, the back button or a script that leaves the session on a refused page gets that page closed (=about:blank=) and the call refused, so it is not read.
 
-*What this does not cover.*  It judges the address of a page, not what the page does.  What a page loads, the requests a redirect passed through, and what a script sends (=fetch=, a WebSocket, a form) all leave from the daemon's own network and are not seen, and a name can resolve to something else a moment after it was judged.  So a page can still send to a private address the agent itself may not open; do not give =agents.browser.mode= to an agent whose gate has to hold, and leave =agents.browser.allow_scripts= off for one that has it.
+*What this does not cover.*  It judges the address of a page, not what the page does.  For a gated agent the gate judges the rest.  For one on =open= or =none= nothing does: what a page loads, the requests a redirect passed through, and what a script sends (=fetch=, a WebSocket, a form) leave from the daemon's own network.  An agent on =none= can open no page that would do it, but a home page of the operator's or a page left open in a shared session can, so do not give a browser to an agent that must reach nothing.
+
+*What the gate does not cover.*  It reaches public addresses, so a page can still send whatever it holds to a public host, as the agent itself can.
 
 ** Secrets the agent never sees
 

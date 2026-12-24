@@ -22,9 +22,15 @@
  *   daemon leaves browsers holding profiles the next one wants.  That
  *   signal follows the thread that forked, so the forking is done by one
  *   thread that lasts as long as the process (spawn_lasting()).
+ * - For an agent on `runtime.network: gated` gsurf runs in a network
+ *   namespace of its own, with clawtilla-relay bridging the agent's egress
+ *   gate into it (clawt_browser_gated_argv()).  gsurf's proxy setting is
+ *   only how it finds the gate; the namespace is what stops anything that
+ *   ignores the setting.
  */
 
 #include "clawtilla.h"
+#include "browser/clawt-browser-private.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -40,6 +46,9 @@
 /* A reply bigger than this is refused while it is read, not after. */
 #define REPLY_MAX_BYTES     (64 * 1024 * 1024)
 #define START_TIMEOUT_MS    (20000)
+
+/* How long a boxed browser has to end before its box is ended round it. */
+#define BOX_STOP_WAIT_MS    (3000)
 
 gboolean
 clawt_browser_build_available(void)
@@ -195,6 +204,23 @@ struct _ClawtBrowser {
     gchar        *dir;
     gchar        *control_name;
 
+    /*
+     * How the next start reaches the network, guarded by state: the
+     * egress gate's socket, or why there is none for a browser that
+     * needs one.  Both NULL is the machine's own network.  `running_gate`
+     * is what the browser running now was started with.
+     */
+    gchar        *gate_socket;
+    gchar        *gate_refusal;
+    gchar        *running_gate;
+    gchar        *run_dir;      /* a gated browser's XDG_RUNTIME_DIR */
+
+    /* Stand-ins for a test (clawt-browser-private.h), NULL otherwise. */
+    gchar        *test_xvfb;
+    gchar        *test_gsurf;
+    gchar        *test_relay;
+    gchar        *test_x11_dir;
+
     /* What the next start uses.  Guarded by lock. */
     gchar        *home;
     gint          width;
@@ -259,6 +285,14 @@ clawt_browser_finalize(GObject *object)
     g_free(self->driver);
     g_free(self->fill_name);
     g_free(self->fill_host);
+    g_free(self->gate_socket);
+    g_free(self->gate_refusal);
+    g_free(self->running_gate);
+    g_free(self->run_dir);
+    g_free(self->test_xvfb);
+    g_free(self->test_gsurf);
+    g_free(self->test_relay);
+    g_free(self->test_x11_dir);
     g_mutex_clear(&self->lock);
     g_mutex_clear(&self->state);
 
@@ -338,6 +372,68 @@ clawt_browser_configure(ClawtBrowser *self, const gchar *home, gint width,
 }
 
 void
+clawt_browser_set_gate(ClawtBrowser *self, const gchar *gate_socket,
+                       const gchar *refusal)
+{
+    g_return_if_fail(CLAWT_IS_BROWSER(self));
+
+    g_mutex_lock(&self->state);
+    g_free(self->gate_socket);
+    self->gate_socket = g_strdup(gate_socket);
+    g_free(self->gate_refusal);
+    self->gate_refusal = g_strdup(refusal);
+    g_mutex_unlock(&self->state);
+}
+
+gchar *
+clawt_browser_dup_gate_socket(ClawtBrowser *self)
+{
+    gchar *out;
+
+    g_return_val_if_fail(CLAWT_IS_BROWSER(self), NULL);
+
+    g_mutex_lock(&self->state);
+    out = g_strdup(self->gate_socket);
+    g_mutex_unlock(&self->state);
+    return out;
+}
+
+void
+clawt_browser_test_set_programs(ClawtBrowser *self, const gchar *xvfb,
+                                const gchar *gsurf, const gchar *relay,
+                                const gchar *x11_dir)
+{
+    g_return_if_fail(CLAWT_IS_BROWSER(self));
+
+    g_free(self->test_xvfb);
+    self->test_xvfb = g_strdup(xvfb);
+    g_free(self->test_gsurf);
+    self->test_gsurf = g_strdup(gsurf);
+    g_free(self->test_relay);
+    self->test_relay = g_strdup(relay);
+    g_free(self->test_x11_dir);
+    self->test_x11_dir = g_strdup(x11_dir);
+}
+
+/* Whether the browser must not run, and why. */
+static gboolean
+gate_refused(ClawtBrowser *self, GError **error)
+{
+    gboolean refused;
+
+    g_mutex_lock(&self->state);
+    refused = self->gate_refusal != NULL;
+    if (refused)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                    "this browser is for an agent on runtime.network: gated "
+                    "and its egress gate could not be opened, so it is not "
+                    "started on an open network instead: %s",
+                    self->gate_refusal);
+    g_mutex_unlock(&self->state);
+    return refused;
+}
+
+void
 clawt_browser_set_transport(ClawtBrowser *self, ClawtBrowserTransport transport,
                             gpointer user_data, GDestroyNotify destroy)
 {
@@ -365,16 +461,51 @@ clawt_browser_is_running(ClawtBrowser *self)
     return running;
 }
 
+/*
+ * Asks a boxed browser to end.  bwrap forwards no signals: SIGTERM to it
+ * SIGKILLs everything inside, with whatever gsurf had not written yet.
+ * The relay does forward them, and the box ends when it does.
+ */
+static void
+end_boxed(GSubprocess *box)
+{
+    const gchar *identifier = box != NULL ? g_subprocess_get_identifier(box) : NULL;
+    g_autoptr(GArray) below = NULL;
+    gint waited;
+    guint i;
+
+    if (identifier == NULL)
+        return;
+    below = clawt_process_descendants((GPid)g_ascii_strtoll(identifier, NULL, 10));
+    for (i = 0; i < below->len; i++) {
+        GPid pid = g_array_index(below, GPid, i);
+        g_autofree gchar *path = g_strdup_printf("/proc/%d/comm", (gint)pid);
+        g_autofree gchar *comm = NULL;
+
+        if (!g_file_get_contents(path, &comm, NULL, NULL) ||
+            g_strcmp0(g_strstrip(comm), "clawtilla-relay") != 0)
+            continue;
+        kill(pid, SIGTERM);
+        for (waited = 0; child_alive(box) && waited < BOX_STOP_WAIT_MS; waited += 50)
+            g_usleep(50 * 1000);
+        return;
+    }
+}
+
 /* Called with lock held. */
 static void
 stop_locked(ClawtBrowser *self)
 {
     GSubprocess *gsurf;
     GSubprocess *xvfb;
+    g_autofree gchar *gate = NULL;
+    g_autofree gchar *run_dir = NULL;
 
     g_mutex_lock(&self->state);
     gsurf = g_steal_pointer(&self->gsurf);
     xvfb = g_steal_pointer(&self->xvfb);
+    gate = g_steal_pointer(&self->running_gate);
+    run_dir = g_steal_pointer(&self->run_dir);
     g_clear_pointer(&self->socket_path, g_free);
     g_clear_pointer(&self->driver, g_free);
     /* A stopped browser has no page left for the secret to be on. */
@@ -382,8 +513,12 @@ stop_locked(ClawtBrowser *self)
     g_mutex_unlock(&self->state);
 
     /* The browser first: it is a client of the X server. */
+    if (gate != NULL)
+        end_boxed(gsurf);
     end_child(gsurf);
     end_child(xvfb);
+    if (run_dir != NULL)
+        clawt_remove_tree(run_dir, g_get_user_runtime_dir(), NULL);
     g_clear_object(&gsurf);
     g_clear_object(&xvfb);
 }
@@ -407,7 +542,7 @@ read_display(GSubprocess *xvfb, GError **error)
 
 /* The gsurf config: its profile, its window and its control socket. */
 static gboolean
-write_config(ClawtBrowser *self, const gchar *path, GError **error)
+write_config(ClawtBrowser *self, const gchar *path, gboolean gated, GError **error)
 {
     g_autofree gchar *data = g_build_filename(self->dir, "data", NULL);
     g_autofree gchar *cache = g_build_filename(self->dir, "cache", NULL);
@@ -415,6 +550,7 @@ write_config(ClawtBrowser *self, const gchar *path, GError **error)
     g_autofree gchar *cookies = g_build_filename(data, "cookies.sqlite", NULL);
     g_autofree gchar *home = NULL;
     g_autofree gchar *text = NULL;
+    g_autofree gchar *network = NULL;
     gint width;
     gint height;
 
@@ -433,6 +569,19 @@ write_config(ClawtBrowser *self, const gchar *path, GError **error)
         return FALSE;
     }
 
+    /*
+     * The way to the gate, for a boxed browser.  No host is exempted, so
+     * loopback and private addresses are the gate's to judge as well; and
+     * a request that went round the setting would find no network.
+     */
+    network = gated
+        ? g_strdup_printf("network:\n"
+                          "  proxy:\n"
+                          "    mode: custom\n"
+                          "    uri: \"http://127.0.0.1:%d\"\n",
+                          CLAWT_EGRESS_PROXY_PORT)
+        : g_strdup("");
+
     /* Strings are escaped and quoted: a home page with a colon or a '#'
      * is otherwise a different YAML document. */
     text = g_strdup_printf(
@@ -449,17 +598,161 @@ write_config(ClawtBrowser *self, const gchar *path, GError **error)
         "  cookie_jar: \"%s\"\n"
         "control:\n"
         "  enabled: true\n"
-        "  name: %s\n",
+        "  name: %s\n"
+        "%s",
         self->id, home, self->id, width, height, cache, data, downloads,
-        cookies, self->control_name);
+        cookies, self->control_name, network);
 
     return g_file_set_contents_full(path, text, -1,
                                     G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
 }
 
-/* Called with lock held. */
+/* A directory to hide in the box, unless one hidden already covers it. */
+static void
+add_hidden(GPtrArray *hidden, const gchar *path)
+{
+    guint i;
+
+    for (i = 0; i < hidden->len; i++)
+        if (clawt_path_is_within(path, g_ptr_array_index(hidden, i)))
+            return;
+    g_ptr_array_add(hidden, g_strdup(path));
+}
+
+GStrv
+clawt_browser_gated_argv(const gchar * const *argv, const gchar *bwrap,
+                         const gchar *relay, const gchar *gate_socket,
+                         const gchar *dir, const gchar *run_dir,
+                         const gchar *x11_dir, gint display)
+{
+    GPtrArray *out;
+    g_autoptr(GPtrArray) hidden = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *runtime = NULL;
+    g_autofree gchar *x11 = NULL;
+    g_autofree gchar *x11_socket = NULL;
+    const gchar *needed[6];
+    guint i;
+    guint j;
+
+    g_return_val_if_fail(argv != NULL && argv[0] != NULL, NULL);
+    g_return_val_if_fail(bwrap != NULL && relay != NULL, NULL);
+    g_return_val_if_fail(gate_socket != NULL && dir != NULL, NULL);
+    g_return_val_if_fail(run_dir != NULL && x11_dir != NULL, NULL);
+
+    runtime = g_path_get_dirname(run_dir);
+    x11 = clawt_canonicalize_missing(x11_dir);
+    x11_socket = g_strdup_printf("%s/X%d", x11, display);
+
+    out = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(out, g_strdup(bwrap));
+    g_ptr_array_add(out, g_strdup("--dev-bind"));
+    g_ptr_array_add(out, g_strdup("/"));
+    g_ptr_array_add(out, g_strdup("/"));
+
+    /*
+     * 1. A network namespace holds no unix socket made in a file, and
+     *    some of them do networking for whoever asks: systemd-resolved
+     *    and nscd look names up -- a page naming a host nobody has is a
+     *    message to that name's server -- and a D-Bus service fetches or
+     *    opens a browser that is not in here.  They live in /run and the
+     *    user's runtime directory, so those are empty.
+     */
+    add_hidden(hidden, "/run");
+    {
+        g_autofree gchar *real = clawt_canonicalize_missing(runtime);
+
+        add_hidden(hidden, real);
+    }
+    for (i = 0; i < hidden->len; i++) {
+        g_ptr_array_add(out, g_strdup("--tmpfs"));
+        g_ptr_array_add(out, g_strdup(g_ptr_array_index(hidden, i)));
+    }
+
+    /* 2. Back on top, what the session needs that is under one of those. */
+    needed[0] = run_dir;
+    needed[1] = dir;
+    needed[2] = gate_socket;
+    needed[3] = relay;
+    needed[4] = argv[0];
+    needed[5] = NULL;
+    for (i = 0; needed[i] != NULL; i++) {
+        g_autofree gchar *real = clawt_canonicalize_missing(needed[i]);
+
+        for (j = 0; j < hidden->len; j++) {
+            if (!clawt_path_is_within(real, g_ptr_array_index(hidden, j)))
+                continue;
+            g_ptr_array_add(out, g_strdup("--bind"));
+            g_ptr_array_add(out, g_strdup(real));
+            g_ptr_array_add(out, g_strdup(real));
+            break;
+        }
+    }
+
+    /*
+     * 3. Its own X server and no other: the abstract sockets stay behind
+     *    with the host's network, and the directory of the others holds
+     *    the operator's.
+     */
+    g_ptr_array_add(out, g_strdup("--tmpfs"));
+    g_ptr_array_add(out, g_strdup(x11));
+    g_ptr_array_add(out, g_strdup("--bind"));
+    g_ptr_array_add(out, g_strdup(x11_socket));
+    g_ptr_array_add(out, g_strdup(x11_socket));
+
+    /*
+     * 4. The wall.  Not --unshare-pid beside it: gsurf asks the kernel who
+     *    is calling its control socket, and a caller outside its process
+     *    namespace has no pid there, which it refuses as another user.
+     */
+    g_ptr_array_add(out, g_strdup("--unshare-net"));
+    g_ptr_array_add(out, g_strdup("--die-with-parent"));
+    g_ptr_array_add(out, g_strdup("--new-session"));
+    g_ptr_array_add(out, g_strdup("--"));
+
+    /* 5. The gate, on the namespace's own loopback, then the browser. */
+    g_ptr_array_add(out, g_strdup(relay));
+    g_ptr_array_add(out, g_strdup("--forward"));
+    g_ptr_array_add(out, g_strdup_printf("127.0.0.1:%d=%s", CLAWT_EGRESS_PROXY_PORT,
+                                         gate_socket));
+    g_ptr_array_add(out, g_strdup("--"));
+    for (i = 0; argv[i] != NULL; i++)
+        g_ptr_array_add(out, g_strdup(argv[i]));
+    g_ptr_array_add(out, NULL);
+
+    return (GStrv)g_ptr_array_free(out, FALSE);
+}
+
+/*
+ * The programs a gated browser is boxed with.  Looked for before anything
+ * is started, and one missing refuses the start: the setting is a promise
+ * about where the browser cannot go.
+ */
 static gboolean
-start_locked(ClawtBrowser *self, GError **error)
+resolve_box(ClawtBrowser *self, gchar **bwrap, gchar **relay, GError **error)
+{
+    *bwrap = g_find_program_in_path("bwrap");
+    if (*bwrap == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                    "the browser of an agent on runtime.network: gated runs in "
+                    "bubblewrap, and bwrap was not found; it is not started on "
+                    "an open network instead -- the Fedora package is bubblewrap");
+        return FALSE;
+    }
+    *relay = clawt_process_runtime_resolve_relay(self->test_relay);
+    if (*relay == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                    "the browser of an agent on runtime.network: gated goes out "
+                    "through clawtilla-relay, which was not found beside the "
+                    "daemon or on PATH; it is not started on an open network "
+                    "instead");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* start_locked() without its tidying up; called with lock held. */
+static gboolean
+start_session(ClawtBrowser *self, GError **error)
 {
     g_autoptr(GSubprocessLauncher) xl = NULL;
     g_autoptr(GSubprocessLauncher) gl = NULL;
@@ -477,24 +770,51 @@ start_locked(ClawtBrowser *self, GError **error)
     g_autofree gchar *socket_path = NULL;
     g_autofree gchar *home = NULL;
     g_autofree gchar *runtime = NULL;
+    g_autofree gchar *gate = NULL;
+    g_autofree gchar *bwrap = NULL;
+    g_autofree gchar *relay = NULL;
+    const gchar *x11_dir = self->test_x11_dir != NULL ? self->test_x11_dir
+                                                      : "/tmp/.X11-unix";
+    gboolean as_asked;
     gint number;
     gint waited;
 
-    if (child_alive(self->gsurf) && child_alive(self->xvfb))
+    /*
+     * Running is only good enough when it is running the way it is asked
+     * for now: a browser started before its agent was gated still has the
+     * whole network.
+     */
+    g_mutex_lock(&self->state);
+    gate = g_strdup(self->gate_socket);
+    as_asked = self->gate_refusal == NULL &&
+               g_strcmp0(self->running_gate, gate) == 0;
+    g_mutex_unlock(&self->state);
+
+    if (as_asked && child_alive(self->gsurf) && child_alive(self->xvfb))
         return TRUE;
+    if (!as_asked && child_alive(self->gsurf))
+        g_message("browser %s: its agent's network changed; starting it again",
+                  self->id);
     stop_locked(self);
 
-    if (!clawt_browser_build_available()) {
+    if (gate_refused(self, error))
+        return FALSE;
+
+    if (self->test_gsurf == NULL && !clawt_browser_build_available()) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
                     "this clawtilla was built without GSURF=1, so it cannot "
                     "start a browser");
         return FALSE;
     }
 
-    xvfb_path = resolve_xvfb(error);
+    if (gate != NULL && !resolve_box(self, &bwrap, &relay, error))
+        return FALSE;
+    xvfb_path = self->test_xvfb != NULL ? g_strdup(self->test_xvfb)
+                                        : resolve_xvfb(error);
     if (xvfb_path == NULL)
         return FALSE;
-    gsurf_path = clawt_browser_resolve_gsurf(error);
+    gsurf_path = self->test_gsurf != NULL ? g_strdup(self->test_gsurf)
+                                          : clawt_browser_resolve_gsurf(error);
     if (gsurf_path == NULL)
         return FALSE;
 
@@ -505,10 +825,18 @@ start_locked(ClawtBrowser *self, GError **error)
     }
 
     config = g_build_filename(self->dir, "gsurf.yaml", NULL);
-    if (!write_config(self, config, error))
+    if (!write_config(self, config, gate != NULL, error))
         return FALSE;
 
-    runtime = g_strdup(g_get_user_runtime_dir());
+    /*
+     * A boxed browser gets a runtime directory of its own: the user's
+     * holds the sockets the box is there to keep it from, and gsurf's
+     * control socket has to be somewhere both sides can see.
+     */
+    runtime = gate != NULL
+        ? g_strdup_printf("%s/clawt-b-%s", g_get_user_runtime_dir(),
+                          strrchr(self->control_name, '-') + 1)
+        : g_strdup(g_get_user_runtime_dir());
     socket_path = g_strdup_printf("%s/gsurf/%s.sock", runtime, self->control_name);
     if (!clawt_check_socket_path(socket_path, error))
         return FALSE;
@@ -523,6 +851,17 @@ start_locked(ClawtBrowser *self, GError **error)
      */
     if (!clawt_remove_stale_socket(socket_path, error))
         return FALSE;
+
+    if (gate != NULL) {
+        if (g_mkdir_with_parents(runtime, 0700) != 0) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
+                        "could not create %s: %s", runtime, g_strerror(errno));
+            return FALSE;
+        }
+        g_mutex_lock(&self->state);
+        self->run_dir = g_strdup(runtime);
+        g_mutex_unlock(&self->state);
+    }
 
     /* The X server: its own display, its stderr kept for the reason it died. */
     g_mutex_lock(&self->state);
@@ -556,6 +895,20 @@ start_locked(ClawtBrowser *self, GError **error)
     }
     display = g_strdup_printf(":%d", number);
 
+    /* In the box the abstract socket is gone, so this one has to be there. */
+    if (gate != NULL) {
+        g_autofree gchar *x11_socket = g_strdup_printf("%s/X%d", x11_dir, number);
+
+        if (!g_file_test(x11_socket, G_FILE_TEST_EXISTS)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_RUNTIME_SPAWN,
+                        "Xvfb made no socket at %s, which is the only way a "
+                        "browser behind the egress gate can reach it (%s)",
+                        x11_socket, xlog);
+            end_child(xvfb);
+            return FALSE;
+        }
+    }
+
     /* The browser. */
     extra = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(extra, g_strdup("DISPLAY"), g_strdup(display));
@@ -568,6 +921,10 @@ start_locked(ClawtBrowser *self, GError **error)
                         g_build_filename(self->dir, "cache", NULL));
     g_hash_table_insert(extra, g_strdup("XDG_CONFIG_HOME"),
                         g_build_filename(self->dir, "config", NULL));
+    /* GLib finds the bus by its usual address when it is only unset. */
+    if (gate != NULL)
+        g_hash_table_insert(extra, g_strdup("DBUS_SESSION_BUS_ADDRESS"),
+                            g_strdup("disabled:"));
     environment = clawt_build_child_environment(extra);
 
     log = g_build_filename(self->dir, "gsurf.log", NULL);
@@ -580,7 +937,14 @@ start_locked(ClawtBrowser *self, GError **error)
         const gchar *argv[] = { gsurf_path, "-c", config, "--no-c-config", "--no-modules",
                                 home, NULL };
 
-        gsurf = spawn_lasting(gl, argv, error);
+        if (gate != NULL) {
+            g_auto(GStrv) boxed = clawt_browser_gated_argv(
+                argv, bwrap, relay, gate, self->dir, runtime, x11_dir, number);
+
+            gsurf = spawn_lasting(gl, (const gchar * const *)boxed, error);
+        } else {
+            gsurf = spawn_lasting(gl, argv, error);
+        }
     }
     if (gsurf == NULL) {
         end_child(xvfb);
@@ -621,10 +985,24 @@ start_locked(ClawtBrowser *self, GError **error)
     g_free(self->socket_path);
     self->socket_path = g_steal_pointer(&socket_path);
     self->last_used = g_get_real_time() / G_USEC_PER_SEC;
+    self->running_gate = g_steal_pointer(&gate);
     g_mutex_unlock(&self->state);
 
-    g_message("browser %s: started gsurf on %s", self->id, display);
+    g_message("browser %s: started gsurf on %s%s", self->id, display,
+              bwrap != NULL ? ", behind the egress gate" : "");
     return TRUE;
+}
+
+/* Called with lock held. */
+static gboolean
+start_locked(ClawtBrowser *self, GError **error)
+{
+    if (start_session(self, error))
+        return TRUE;
+
+    /* What a start that got part of the way had made. */
+    stop_locked(self);
+    return FALSE;
 }
 
 gboolean
@@ -635,7 +1013,7 @@ clawt_browser_start(ClawtBrowser *self, GError **error)
     g_return_val_if_fail(CLAWT_IS_BROWSER(self), FALSE);
 
     if (self->transport != NULL)
-        return TRUE;
+        return !gate_refused(self, error);
     g_mutex_lock(&self->lock);
     ok = start_locked(self, error);
     g_mutex_unlock(&self->lock);
@@ -804,7 +1182,9 @@ clawt_browser_call(ClawtBrowser *self, const gchar *method, JsonNode *params,
     g_mutex_unlock(&self->state);
 
     if (self->transport != NULL)
-        return self->transport(self, method, params, error, self->transport_data);
+        return gate_refused(self, error)
+            ? NULL
+            : self->transport(self, method, params, error, self->transport_data);
 
     g_mutex_lock(&self->lock);
     if (!start_locked(self, error)) {
@@ -1590,6 +1970,8 @@ struct _ClawtBrowserManager {
     GHashTable            *sessions;    /* key -> ClawtBrowser */
     ClawtBrowserTransport  transport;
     gpointer               transport_data;
+    ClawtBrowserPrepareFunc prepare;
+    gpointer               prepare_data;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtBrowserManager, clawt_browser_manager, G_TYPE_OBJECT)
@@ -1680,7 +2062,21 @@ clawt_browser_manager_obtain(ClawtBrowserManager *self, const gchar *key)
     g_object_ref(browser);
     g_mutex_unlock(&self->lock);
 
+    if (self->prepare != NULL)
+        self->prepare(browser, key, self->prepare_data);
+
     return browser;
+}
+
+void
+clawt_browser_manager_set_prepare(ClawtBrowserManager *self,
+                                  ClawtBrowserPrepareFunc prepare,
+                                  gpointer user_data)
+{
+    g_return_if_fail(CLAWT_IS_BROWSER_MANAGER(self));
+
+    self->prepare = prepare;
+    self->prepare_data = user_data;
 }
 
 ClawtBrowser *

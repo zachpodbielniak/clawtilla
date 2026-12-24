@@ -175,6 +175,18 @@ void clawt_process_runtime_set_relay_binary(ClawtProcessRuntime *self,
                                             const gchar         *path);
 
 /**
+ * clawt_process_runtime_resolve_relay:
+ * @configured: (nullable): a path to use and nothing else, or %NULL
+ *
+ * Where clawtilla-relay is: @configured when given, otherwise beside the
+ * running binary, one directory above it, then on PATH.  A gated agent
+ * and its browser both start with it, and neither starts without.
+ *
+ * Returns: (transfer full) (nullable): an executable, or %NULL
+ */
+gchar *clawt_process_runtime_resolve_relay(const gchar *configured);
+
+/**
  * clawt_process_runtime_prepare:
  * @self: a #ClawtProcessRuntime
  * @out_argv: (out) (array zero-terminated=1) (transfer full): the command

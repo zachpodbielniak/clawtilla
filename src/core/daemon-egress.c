@@ -77,6 +77,34 @@ on_refused(
 		clawt_event_bus_emit(self->bus, "egress.refused", agent_id);
 }
 
+/* The gate alone: what a gated browser needs, broker or no broker. */
+static void
+ensure_gate(
+	ClawtDaemon *self
+){
+	g_autofree gchar *dir = egress_dir(self);
+	g_autofree gchar *gate_dir = g_build_filename(dir, "gate", NULL);
+
+	if (self->egress_gate != NULL)
+		return;
+
+	self->egress_gate = clawt_egress_gate_new(self->main_context, gate_dir);
+	g_signal_connect(self->egress_gate, "refused",
+	                 G_CALLBACK(on_refused), self);
+	clawt_daemon_egress_refresh_allowlist(self);
+}
+
+gchar *
+clawt_daemon_egress_open_gate(
+	ClawtDaemon  *self,
+	const gchar  *gate_id,
+	GError      **error
+){
+	ensure_gate(self);
+
+	return clawt_egress_gate_open(self->egress_gate, gate_id, error);
+}
+
 gboolean
 clawt_daemon_egress_ensure(
 	ClawtDaemon  *self,
@@ -84,15 +112,7 @@ clawt_daemon_egress_ensure(
 ){
 	g_autofree gchar *dir = egress_dir(self);
 
-	if (self->egress_gate == NULL) {
-		g_autofree gchar *gate_dir = g_build_filename(dir, "gate", NULL);
-
-		self->egress_gate = clawt_egress_gate_new(self->main_context,
-		                                          gate_dir);
-		g_signal_connect(self->egress_gate, "refused",
-		                 G_CALLBACK(on_refused), self);
-		clawt_daemon_egress_refresh_allowlist(self);
-	}
+	ensure_gate(self);
 
 	if (self->egress_broker == NULL)
 		self->egress_broker = clawt_egress_broker_new(self->main_context);
