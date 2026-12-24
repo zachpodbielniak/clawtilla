@@ -2511,7 +2511,7 @@ arrives from a file somebody edits by hand.
 | ~token~   | the agent's token; required by the Claude hook, absent from the relays (they run on the agent's own socket, whose connection already names the agent, and a check only restricts the caller) |
 | ~tool~    | the tool as the agent called it |
 | ~class~   | optional action class, when the caller knows better than the native table (the relays send ~external~ and ~desktop_input~) |
-| ~summary~ | the call, for a person asked to approve it |
+| ~summary~ | the call, for a person asked to approve it: the tool and its arguments as =clawt_policy_describe_call()= words them, credentials already taken out.  Cut, and said to be, past 4800 bytes |
 | ~origin~  | optional; ~app~ for a call an MCP app's view made (the app-call relay sends it): judged by the same rules, never marked as the agent's turn reaching outward |
 
 Reply: ~allowed~ (boolean) and, when refused, ~reason~. ~allow~ and ~deny~ answer at once; ~ask~, ~review~ and ~hand_back~ are deferred (see [[*Some replies arrive later][Some replies arrive later]]) until a person, a model or the inbox has answered -- up to ~policy.ask_timeout_seconds~. See [[file:security.org][security.org]], "Action policy".

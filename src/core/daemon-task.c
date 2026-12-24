@@ -401,12 +401,29 @@ send_agent_comment(
 }
 
 /*
+ * Whether @task's own hand-over is still kept, for its sender's rate limit.
+ * Said to its assignee now, a comment would start a turn on work it has not
+ * been given; the task is then running, and what was kept is never sent.
+ */
+static gboolean
+waits_for_rate(
+	ClawtDaemon *self,
+	ClawtTask   *task
+){
+	return self->task_store != NULL &&
+	       clawt_task_get_state(task) == CLAWT_TASK_PENDING &&
+	       clawt_task_store_has_delivery(self->task_store,
+	                                     clawt_task_get_id(task));
+}
+
+/*
  * A comment on a task: kept as a note by @author and, while the task is
  * with its assignee, said to it in the conversation the work is in.  The
  * router does what it does with any message for a busy agent -- steers
  * it into the running turn when steering is on, or queues it for the
  * next -- so a comment never starts a turn of its own on a busy agent.
- * A backlog or finished task, or one held for other tasks, only keeps it.
+ * A backlog or finished task, or one held for other tasks or for its
+ * sender's rate limit, only keeps it.
  *
  * A task that waits on somebody is with its assignee too (VENTURE
  * #1013).  A comment by @party, when that is who it waits on, is the
@@ -475,6 +492,7 @@ clawt_daemon_task_comment(
 	} else if (task != NULL &&
 	    (waits_on != NULL ||
 	     clawt_task_state_is_active(clawt_task_get_state(task))) &&
+	    !waits_for_rate(self, task) &&
 	    clawt_task_get_assignee(task) != NULL &&
 	    (agent == NULL ||
 	     g_strcmp0(author, clawt_task_get_assignee(task)) != 0)) {
@@ -3522,6 +3540,18 @@ clawt_daemon_tasks_setup(
 			    clawt_task_get_assignee(task) == NULL)
 				continue;
 
+			/*
+			 * Handed back to its delegator before 0.105: it has no room
+			 * of two any more.  The room is still made this once, for
+			 * mail that was queued in it.
+			 */
+			if (!clawt_task_is_finished(task) &&
+			    g_strcmp0(clawt_task_get_origin(task),
+			              clawt_task_get_assignee(task)) == 0) {
+				clawt_task_set_thread_room(task, NULL);
+				clawt_task_manager_save(self->tasks, task, NULL);
+			}
+
 			clawt_room_manager_get_task(self->rooms, clawt_task_get_id(task),
 			                            clawt_task_get_origin(task),
 			                            clawt_task_get_assignee(task));
@@ -5561,6 +5591,68 @@ clawt_daemon_tasks_stop(
 
 /* ── Blockers ────────────────────────────────────────────────────── */
 
+/*
+ * Where @task's held @delivery goes now, and whose message it is.
+ *
+ * To whoever has the task.  A handoff rewrites what is held, and before
+ * 0.104.0 it did not: a task handed on under one of those still names the
+ * agent that gave it away.  A room is left as it is, but a handoff's
+ * notice goes to the task's own when it has one.
+ */
+static void
+held_route(
+	ClawtDaemon  *self,
+	const gchar  *task_id,
+	JsonObject   *delivery,
+	const gchar **out_target,
+	const gchar **out_sender
+){
+	ClawtTask *task = clawt_task_manager_get(self->tasks, task_id);
+	const gchar *owner = clawt_task_get_assignee(task);
+
+	*out_target = json_object_get_string_member_with_default(delivery,
+	                                                         "target", "");
+	*out_sender = json_object_get_string_member_with_default(delivery,
+	                                                         "from", "user");
+
+	if (owner == NULL ||
+	    clawt_agent_manager_get(self->agents, *out_target) == NULL ||
+	    clawt_agent_manager_get(self->agents, owner) == NULL)
+		return;
+
+	*out_target = owner;
+
+	/* A handoff's notice, whose giver may have been removed since. */
+	if (json_object_get_boolean_member_with_default(delivery, "composed",
+	                                                FALSE))
+		clawt_daemon_task_notice_route(self, task, *out_sender, owner,
+		                               out_target, out_sender);
+}
+
+/*
+ * How long what is held for @task_id has to wait for the rate limit of
+ * whoever it is sent as, which after a handoff is not its delegator.
+ */
+static gint64
+held_rate_wait(
+	ClawtDaemon *self,
+	const gchar *task_id
+){
+	g_autoptr(JsonNode) held = (self->task_store != NULL)
+		? clawt_task_store_peek_delivery(self->task_store, task_id) : NULL;
+	const gchar *target = NULL;
+	const gchar *sender = NULL;
+
+	if (held == NULL || !JSON_NODE_HOLDS_OBJECT(held))
+		return 0;
+
+	held_route(self, task_id, json_node_get_object(held), &target, &sender);
+
+	/* clawtilla's own notices are measured by nobody. */
+	return clawt_sender_kind_of(sender) == CLAWT_SENDER_SYSTEM
+		? 0 : clawt_loop_guard_rate_wait(self->guard, sender);
+}
+
 static gboolean
 send_held_delivery(
 	ClawtDaemon  *self,
@@ -5570,28 +5662,15 @@ send_held_delivery(
 ){
 	g_autoptr(ClawtMessage) message = NULL;
 	JsonObject *delivery;
-	const gchar *target;
-	const gchar *owner;
-	const gchar *from;
+	const gchar *target = NULL;
+	const gchar *from = NULL;
 	gboolean composed;
 
 	if (held == NULL || !JSON_NODE_HOLDS_OBJECT(held))
 		return FALSE;
 
 	delivery = json_node_get_object(held);
-	target = json_object_get_string_member_with_default(delivery, "target",
-	                                                    "");
-
-	/*
-	 * To whoever has the task now.  A handoff rewrites what is held, and
-	 * before 0.104.0 it did not: a task handed on under one of those still
-	 * names the agent that gave it away.  A room is left as it is.
-	 */
-	owner = clawt_task_get_assignee(
-		clawt_task_manager_get(self->tasks, task_id));
-	if (owner != NULL && clawt_agent_manager_get(self->agents, target) != NULL &&
-	    clawt_agent_manager_get(self->agents, owner) != NULL)
-		target = owner;
+	held_route(self, task_id, delivery, &target, &from);
 
 	if (g_strcmp0(json_object_get_string_member_with_default(delivery, "via",
 	                                                         ""), "tool") == 0
@@ -5614,12 +5693,6 @@ send_held_delivery(
 
 	composed = json_object_get_boolean_member_with_default(delivery,
 	                                                       "composed", FALSE);
-	from = json_object_get_string_member_with_default(delivery, "from",
-	                                                  "user");
-	/* A handoff's notice, whose giver may have been removed since. */
-	if (composed && clawt_agent_manager_get(self->agents, from) == NULL)
-		from = CLAWT_SYSTEM_SENDER;
-
 	message = clawt_message_new(
 		target, from,
 		json_object_get_string_member_with_default(delivery, "body", ""));
@@ -5629,6 +5702,9 @@ send_held_delivery(
 	clawt_message_set_hand_over(message, TRUE);
 	/* The daemon's own notice, its quoted parts escaped as it was held. */
 	clawt_message_set_composed(message, composed);
+	if (composed)
+		clawt_message_set_only_for(message, clawt_task_get_assignee(
+			clawt_task_manager_get(self->tasks, task_id)));
 
 	return clawt_mailbox_router_send(self->router, message, error) >= 0;
 }
@@ -5641,6 +5717,7 @@ on_rate_held_tick(
 
 	g_clear_pointer(&self->rate_held, g_source_unref);
 	arm_rate_held(self, clawt_daemon_tasks_send_rate_held(self));
+	clawt_daemon_handoff_pump(self);
 
 	return G_SOURCE_REMOVE;
 }
@@ -5670,6 +5747,16 @@ arm_rate_held(
 		on_rate_held_tick, self);
 }
 
+void
+clawt_daemon_tasks_wait_for_rate(
+	ClawtDaemon *self,
+	gint64       wait
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	arm_rate_held(self, wait);
+}
+
 gboolean
 clawt_daemon_tasks_hold_for_rate(
 	ClawtDaemon  *self,
@@ -5684,8 +5771,9 @@ clawt_daemon_tasks_hold_for_rate(
 	                                      error))
 		return FALSE;
 
-	arm_rate_held(self, clawt_loop_guard_rate_wait(
-		self->guard, clawt_task_get_origin(task)));
+	/* Never 0, which arms nothing: the limit may have cleared just now. */
+	arm_rate_held(self, MAX(held_rate_wait(self, clawt_task_get_id(task)),
+	                        1));
 	return TRUE;
 }
 
@@ -5709,7 +5797,11 @@ clawt_daemon_tasks_send_rate_held(
 	for (i = live->len; i > 0; i--) {
 		ClawtTask *task = g_ptr_array_index(live, i - 1);
 
-		if (clawt_task_get_state(task) == CLAWT_TASK_PENDING &&
+		/*
+		 * Not only a pending one: whatever else reached its assignee may
+		 * have started it, and the work itself is still to be given.
+		 */
+		if (clawt_task_state_is_active(clawt_task_get_state(task)) &&
 		    clawt_task_store_has_delivery(self->task_store,
 		                                  clawt_task_get_id(task)))
 			g_ptr_array_add(held, g_strdup(clawt_task_get_id(task)));
@@ -5722,11 +5814,11 @@ clawt_daemon_tasks_send_rate_held(
 		g_autoptr(GError) error = NULL;
 		gint64 wait;
 
-		if (task == NULL || clawt_task_get_state(task) != CLAWT_TASK_PENDING)
+		if (task == NULL ||
+		    !clawt_task_state_is_active(clawt_task_get_state(task)))
 			continue;
 
-		wait = clawt_loop_guard_rate_wait(self->guard,
-		                                  clawt_task_get_origin(task));
+		wait = held_rate_wait(self, task_id);
 
 		if (wait > 0) {
 			if (soonest == 0 || wait < soonest)
@@ -5768,6 +5860,7 @@ clawt_daemon_tasks_release_ready(
 	g_autoptr(JsonNode) held = NULL;
 	g_autoptr(GError) error = NULL;
 	ClawtTask *task;
+	gint64 wait;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
@@ -5817,6 +5910,19 @@ clawt_daemon_tasks_release_ready(
 
 		clawt_task_manager_unblock(self->tasks, task_id);
 		clawt_task_manager_fail(self->tasks, task_id, error->message);
+		return TRUE;
+	}
+
+	/*
+	 * Several tasks waited for the one that has just ended, and this is
+	 * one more than its sender may send in a minute.  Nothing is looping:
+	 * it was asked for long ago, so it waits its turn, still held, where
+	 * it used to be failed for good (#1024).
+	 */
+	wait = held_rate_wait(self, task_id);
+	if (wait > 0) {
+		clawt_task_manager_unblock(self->tasks, task_id);
+		arm_rate_held(self, wait);
 		return TRUE;
 	}
 

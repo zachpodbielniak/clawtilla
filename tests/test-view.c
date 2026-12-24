@@ -791,6 +791,9 @@ fixture_setup(Fixture *fixture, const gchar *extra)
         "  - id: otter\n"
         "    policy:\n"
         "      rules: [\"view:gowl.close_client=deny\", \"desktop_input=deny\"]\n"
+        "  - id: heron\n"
+        "    policy:\n"
+        "      rules: [\"desktop_input=ask\"]\n"
         "  - id: shy\n"
         "    tools:\n"
         "      remote_view: false\n",
@@ -814,11 +817,12 @@ fixture_setup(Fixture *fixture, const gchar *extra)
     clawt_daemon_render_flush(fixture->daemon);
     clawt_daemon_note_agent_token(fixture->daemon, "kudu", "kudu-token");
     clawt_daemon_note_agent_token(fixture->daemon, "otter", "otter-token");
+    clawt_daemon_note_agent_token(fixture->daemon, "heron", "heron-token");
     clawt_daemon_note_agent_token(fixture->daemon, "shy", "shy-token");
 
     /* Each agent is in a turn in its own DM with the operator. */
     {
-        static const gchar *const agents[] = { "kudu", "otter", "shy" };
+        static const gchar *const agents[] = { "kudu", "otter", "heron", "shy" };
         gsize i;
 
         for (i = 0; i < G_N_ELEMENTS(agents); i++) {
@@ -1158,6 +1162,47 @@ test_daemon_drive_gate_and_policy(void)
         g_assert_null(strstr(line, "from A"));
         g_assert_null(strstr(line, "from B"));
     }
+    fixture_teardown(&fixture);
+}
+
+/* What is put to the operator says what would be done, not only by what. */
+static void
+test_daemon_the_question_shows_the_call(void)
+{
+    Fixture fixture = { 0 };
+    RelayCall call = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) open = NULL;
+    g_autofree gchar *room = direct("heron");
+    g_autofree gchar *lease = NULL;
+    const gchar *question;
+
+    fixture_setup(&fixture, NULL);
+    lease = offer(&fixture.a, "heron", SCREEN_AND_GOWL, TRUE, 600, &error);
+    g_assert_no_error(error);
+    relay_start(&fixture, &call, "heron", room, "view_call",
+                "{\"endpoint\":\"gowl\",\"tool\":\"send_text\","
+                "\"arguments\":{\"text\":\"make release\"}}");
+
+    /* Requests on a connection are taken in order: it is asked by now. */
+    {
+        g_autoptr(JsonNode) agents = clawt_client_request(
+            fixture.relay, "agent.list", NULL, &error);
+
+        g_assert_no_error(error);
+        g_assert_nonnull(agents);
+    }
+    g_assert_false(call.done);
+    open = clawt_decision_store_list(fixture.daemon->decisions, TRUE);
+    g_assert_cmpuint(open->len, ==, 1);
+    question = clawt_decision_get_question(g_ptr_array_index(open, 0));
+    g_assert_nonnull(strstr(question, "gowl.send_text on your machine "
+                                      "{\"text\":\"make release\"}"));
+
+    clawt_daemon_policy_abandon(fixture.daemon, "heron");
+    iterate_until(fixture.context, &call.done, WATCHDOG_MS);
+    relay_call_clear(&call);
+
     fixture_teardown(&fixture);
 }
 
@@ -2025,6 +2070,8 @@ main(int argc, char *argv[])
                     test_desk_timeout_and_expiry);
     g_test_add_func("/view/daemon/off-and-scoping",
                     test_daemon_off_and_scoping);
+    g_test_add_func("/view/daemon/question-shows-the-call",
+                    test_daemon_the_question_shows_the_call);
     g_test_add_func("/view/daemon/drive-gate-and-policy",
                     test_daemon_drive_gate_and_policy);
     g_test_add_func("/view/daemon/drive-ceiling", test_daemon_drive_ceiling);

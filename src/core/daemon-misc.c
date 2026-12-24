@@ -1787,7 +1787,7 @@ clawt_daemon_handle_misc(
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         const gchar *tool = clawt_ipc_payload_string(payload, "tool");
         const gchar *class_nick = clawt_ipc_payload_string(payload, "class");
-        const gchar *summary = clawt_ipc_payload_string(payload, "summary");
+        g_autofree gchar *summary = NULL;
         ClawtAgentConfig *config;
         ClawtActionClass action = CLAWT_ACTION_EXEC;
         ClawtPolicyMode mode;
@@ -1811,6 +1811,24 @@ clawt_daemon_handle_misc(
                                              self))
             return clawt_ipc_error_new(request, CLAWT_ERROR_AUTH,
                                        "that is not this agent's token");
+
+        /*
+         * The asker words it and this keeps it readable: it becomes a
+         * question in the inbox, and one with no end hides its own rule.
+         */
+        if (clawt_ipc_payload_string(payload, "summary") != NULL) {
+            const gchar *said = clawt_ipc_payload_string(payload, "summary");
+
+            summary = clawt_utf8_cap(said, CLAWT_POLICY_CALL_MAX_BYTES * 2);
+            if (strlen(said) > CLAWT_POLICY_CALL_MAX_BYTES * 2) {
+                gchar *cut = g_strdup_printf(
+                    "%s [... %" G_GSIZE_FORMAT " more bytes not shown]",
+                    summary, strlen(said) - strlen(summary));
+
+                g_free(summary);
+                summary = cut;
+            }
+        }
 
         config = clawt_config_get_agent(self->config, agent_id);
 

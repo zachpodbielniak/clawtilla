@@ -1027,6 +1027,10 @@ rule (~policy.check~) and an approval card therefore all see
 ~pulls_merge~, never ~forge_call_tool~.  A search or a describe runs
 nothing on the server and asks nobody.
 
+The card shows the arguments with the tool, credentials taken out and
+long values cut with the cut said (see [[file:security.org][security.org]], "What an
+approval shows").  Rules match the tool and not the arguments.
+
 The same decision is made for a connector reached over HTTP.  Until this
 release the HTTP bridge applied the permitted list and skipped the
 action-rule gate entirely; both transports now go through one function,

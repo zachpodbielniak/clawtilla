@@ -1669,6 +1669,7 @@ test_a_restart_keeps_carried_tasks_and_fails_the_rest(void)
 	g_autofree gchar *child_id = NULL;
 	g_autofree gchar *orphan_id = NULL;
 	g_autofree gchar *done_id = NULL;
+	g_autofree gchar *back_room = NULL;
 	g_autofree gchar *thread_room = NULL;
 	ClawtTask *task;
 
@@ -1708,8 +1709,23 @@ test_a_restart_keeps_carried_tasks_and_fails_the_rest(void)
 		clawt_task_manager_save(fixture.daemon->tasks, parent, NULL);
 	}
 
+	/* and one handed back to its delegator, as 0.104 kept it, must not */
+	{
+		ClawtTask *back = clawt_task_manager_get(fixture.daemon->tasks,
+		                                         child_id);
+
+		back_room = clawt_room_manager_task_room_id(child_id);
+		clawt_task_set_thread_room(back, back_room);
+		clawt_task_manager_save(fixture.daemon->tasks, back, NULL);
+	}
+
 	daemon_stop(&fixture);
 	daemon_start(&fixture);
+
+	task = clawt_task_manager_get(fixture.daemon->tasks, child_id);
+	g_assert_nonnull(task);
+	g_assert_null(clawt_task_get_thread_room(task));
+	g_assert_nonnull(clawt_room_manager_get(fixture.daemon->rooms, back_room));
 
 	task = clawt_task_manager_get(fixture.daemon->tasks, parent_id);
 	g_assert_nonnull(task);

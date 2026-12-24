@@ -4116,23 +4116,77 @@ list_as_text(JsonArray *array, gboolean lines)
 }
 
 /*
- * Makes every list argument of @tool_name's call the shape its tool reads,
- * in place, or returns why one cannot be.
+ * Takes every null out of @arguments.
  *
- * A list is text here, separated by commas or lines, and a model as often
- * sends a JSON array.  Read as a string that is no string at all: `after`
- * was dropped and the work started at once, its caller told only that it
- * had been delegated (#1019).  Done once, at the door, by what the
- * parameter is declared as, so no tool has to remember to.
+ * A model fills the optional arguments it does not mean to use with null,
+ * and a tool that asks whether a member is there read each as a value:
+ * clawtilla_routine_update cleared the instructions and the schedule of a
+ * routine whose jitter was all that was to change (#1023).  A null here is
+ * an argument that was not given, for every tool; "" is how one is cleared.
+ */
+static void
+drop_null_arguments(JsonObject *arguments)
+{
+    g_autoptr(GList) names = json_object_get_members(arguments);
+    GList *link;
+
+    for (link = names; link != NULL; link = link->next) {
+        g_autofree gchar *name = g_strdup(link->data);
+
+        if (JSON_NODE_HOLDS_NULL(json_object_get_member(arguments, name)))
+            json_object_remove_member(arguments, name);
+    }
+}
+
+/* The array @text spells, as in "[]" or "[\"a\"]"; NULL for any other text. */
+static JsonArray *
+array_in_text(const gchar *text)
+{
+    g_autoptr(JsonNode) node = NULL;
+
+    while (g_ascii_isspace(*text))
+        text++;
+    if (*text != '[')
+        return NULL;
+
+    node = json_from_string(text, NULL);
+    return (node != NULL && JSON_NODE_HOLDS_ARRAY(node))
+           ? json_array_ref(json_node_get_array(node)) : NULL;
+}
+
+/* Whether @text is nothing but space. */
+static gboolean
+text_is_blank(const gchar *text)
+{
+    while (g_ascii_isspace(*text))
+        text++;
+
+    return *text == '\0';
+}
+
+/*
+ * Makes the arguments of @tool_name's call the shape its tool reads, in
+ * place, or returns why one cannot be.
+ *
+ * A null is dropped first (drop_null_arguments()).  Then the lists: a list
+ * is text here, separated by commas or lines, and a model as often sends a
+ * JSON array.  Read as a string that is no string at all: `after` was
+ * dropped and the work started at once, its caller told only that it had
+ * been delegated (#1019).  An array may arrive as text too, "[]" and ""
+ * included, which are no files rather than one file of that name (#1024).
+ * Done once, at the door, by what the parameter is declared as, so no tool
+ * has to remember to.
  */
 static gchar *
-settle_list_arguments(const gchar *tool_name, JsonObject *arguments)
+settle_arguments(const gchar *tool_name, JsonObject *arguments)
 {
     const ToolDefinition *tool = find_tool(tool_name);
     gsize i;
 
     if (tool == NULL || arguments == NULL)
         return NULL;
+
+    drop_null_arguments(arguments);
 
     for (i = 0; i < tool->n_params; i++) {
         const ClawtParamInfo *param = &tool->params[i];
@@ -4147,9 +4201,6 @@ settle_list_arguments(const gchar *tool_name, JsonObject *arguments)
             continue;
 
         node = json_object_get_member(arguments, param->name);
-        if (JSON_NODE_HOLDS_NULL(node))
-            continue;
-
         is_text = json_node_get_value_type(node) == G_TYPE_STRING;
 
         if (array) {
@@ -4161,15 +4212,33 @@ settle_list_arguments(const gchar *tool_name, JsonObject *arguments)
                 return g_strdup_printf("%s is a list: send an array. Nothing "
                                        "was done.", param->name);
 
+            if (text_is_blank(json_node_get_string(node))) {
+                json_object_remove_member(arguments, param->name);
+                continue;
+            }
+
             /* One on its own is a list of one. */
-            one = json_array_new();
-            json_array_add_string_element(one, json_node_get_string(node));
+            one = array_in_text(json_node_get_string(node));
+            if (one == NULL) {
+                one = json_array_new();
+                json_array_add_string_element(one,
+                                              json_node_get_string(node));
+            }
             json_object_set_array_member(arguments, param->name, one);
             continue;
         }
 
-        if (is_text)
+        if (is_text) {
+            /* An array written as text; any other text is the list. */
+            g_autoptr(JsonArray) spelled =
+                array_in_text(json_node_get_string(node));
+            g_autofree gchar *text = (spelled != NULL)
+                ? list_as_text(spelled, lines) : NULL;
+
+            if (text != NULL)
+                json_object_set_string_member(arguments, param->name, text);
             continue;
+        }
 
         if (JSON_NODE_HOLDS_ARRAY(node)) {
             g_autofree gchar *text = list_as_text(json_node_get_array(node),
@@ -5368,13 +5437,12 @@ policy_waits(ClawtPolicyMode mode)
     return TRUE;
 }
 
-/* The call, for the person asked to approve it: tool and arguments, bounded. */
+/* The call, for the person asked to approve it. */
 static gchar *
 policy_summary(const gchar *tool, JsonObject *arguments)
 {
-    g_autofree gchar *json = NULL;
-    g_autofree gchar *shown = NULL;
     const gchar *service = clawt_media_service_for_tool(tool);
+    g_autofree gchar *call = clawt_policy_describe_call(tool, arguments);
 
     /*
      * A paid generation says what it costs first: the question a person
@@ -5387,23 +5455,8 @@ policy_summary(const gchar *tool, JsonObject *arguments)
     g_autofree gchar *cost = (service != NULL && g_str_has_suffix(tool, "_generate"))
         ? clawt_media_approval_line(service, arguments) : NULL;
 
-    if (cost != NULL) {
-        g_autofree gchar *rest = NULL;
-
-        json = arguments_json(arguments);
-        shown = clawt_utf8_cap(json, 300);
-        rest = g_strdup_printf("%s\n%s %s", cost, tool, shown);
-        return g_steal_pointer(&rest);
-    }
-
-    /*
-     * Cut on a character: half of one makes the decision's question
-     * invalid UTF-8, and then no client can parse the whole list it is in.
-     */
-    json = arguments_json(arguments);
-    shown = clawt_utf8_cap(json, 400);
-    return g_strdup_printf("%s %s%s", tool, shown,
-                           strlen(json) > 400 ? "..." : "");
+    return cost != NULL ? g_strdup_printf("%s\n%s", cost, call)
+                        : g_steal_pointer(&call);
 }
 
 /*
@@ -7831,7 +7884,8 @@ tool_routine_add(ClawtMcpTools *self, const gchar *agent_id,
     if (agent == NULL)
         return g_strdup("You are not an agent this fleet knows.");
 
-    if (id == NULL || argument_string(arguments, "instructions") == NULL)
+    if (id == NULL || argument_string(arguments, "instructions") == NULL ||
+        text_is_blank(argument_string(arguments, "instructions")))
         return g_strdup("id and instructions are both required.");
 
     if (clawt_config_get_routine(config, id) != NULL)
@@ -7947,6 +8001,14 @@ tool_routine_update(ClawtMcpTools *self, const gchar *agent_id,
         if (refusal != NULL)
             return g_steal_pointer(&refusal);
     }
+
+    /* It would still fire, and wake the agent with nothing to do. */
+    if (argument_string(arguments, "instructions") != NULL &&
+        text_is_blank(argument_string(arguments, "instructions")))
+        return g_strdup("instructions cannot be empty: the routine would "
+                        "wake you with nothing to do. Leave it out to keep "
+                        "what it says, or use clawtilla_routine_remove. "
+                        "Nothing was changed.");
 
     payload = routine_payload(arguments, routine_update_params,
                               G_N_ELEMENTS(routine_update_params));
@@ -9775,6 +9837,7 @@ tool_message_agent(ClawtMcpTools *self,
     g_autofree gchar *refusal = NULL;
     g_autoptr(GError) error = NULL;
 	gboolean one_way = FALSE;
+	gboolean guessed = FALSE;   /* nobody named @about */
 	gboolean consult = FALSE;
 
     /*
@@ -9913,6 +9976,7 @@ tool_message_agent(ClawtMcpTools *self,
             }
         } else if (open != NULL && open->len == 1) {
             about = g_ptr_array_index(open, 0);
+            guessed = TRUE;
             where = task_session_target(self, about, agent_id, target);
             if (where == NULL)
                 about = NULL;
@@ -9945,7 +10009,8 @@ tool_message_agent(ClawtMcpTools *self,
                            outbound_depth(self, agent_id, turn_room),
                            priority, turn_room,
                            (one_way ? CLAWT_MCP_DELIVER_ONE_WAY : 0) |
-                           (consult ? CLAWT_MCP_DELIVER_CONSULT : 0),
+                           (consult ? CLAWT_MCP_DELIVER_CONSULT : 0) |
+                           (guessed ? CLAWT_MCP_DELIVER_GUESSED : 0),
                            &error)) {
             *is_error = TRUE;
             return g_strdup(error->message);
@@ -11510,6 +11575,27 @@ refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
 }
 
 /*
+ * The room something @agent_id sends to @target -- a room or an agent --
+ * would land in, or NULL while there is none.
+ */
+static ClawtRoom *
+room_towards(ClawtMcpTools *self, const gchar *agent_id, const gchar *target)
+{
+    g_autofree gchar *direct = NULL;
+    ClawtRoom *room;
+
+    if (self->room_manager == NULL || target == NULL)
+        return NULL;
+
+    room = clawt_room_manager_get(self->room_manager, target);
+    if (room != NULL)
+        return room;
+
+    direct = clawt_room_manager_direct_id(agent_id, target);
+    return clawt_room_manager_get(self->room_manager, direct);
+}
+
+/*
  * Why a held delegation would be refused on the hop limit when it is
  * released, or %NULL when it would not.
  *
@@ -11527,26 +11613,11 @@ static gchar *
 held_hop_refusal(ClawtMcpTools *self, const gchar *agent_id,
                  const gchar *target, gint depth)
 {
-    g_autofree gchar *direct = NULL;
-    ClawtRoom *room = NULL;
     guint limit = 0;
 
-    if (self->room_manager != NULL && target != NULL) {
-        room = clawt_room_manager_get(self->room_manager, target);
-
-        if (room == NULL) {
-            direct = clawt_room_manager_direct_id(agent_id, target);
-            room = clawt_room_manager_get(self->room_manager, direct);
-        }
-    }
-
-    if (room != NULL)
-        limit = clawt_room_get_max_hops(room);
-
-    if (limit == 0 && self->guard != NULL)
-        limit = clawt_loop_guard_get_max_hops(self->guard);
-
-    if (limit == 0 || depth < (gint)limit)
+    if (!clawt_loop_guard_depth_refused(self->guard,
+                                        room_towards(self, agent_id, target),
+                                        depth, &limit))
         return NULL;
 
     return g_strdup_printf(
@@ -12414,6 +12485,20 @@ tool_handoff(ClawtMcpTools *self,
             clawt_task_is_best_of_group(task) ? "group" : "candidate");
     }
 
+    /*
+     * Its result is with that agent for a verdict, and nobody judges their
+     * own work: owning it, they could neither pass it nor send it back.
+     */
+    if (clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
+        g_strcmp0(clawt_task_get_reviewer(task), target) == 0) {
+        *is_error = TRUE;
+        return g_strdup_printf(
+            "Task %s is finished and %s is reviewing the result, so it "
+            "cannot also be theirs to do. Nothing was changed. If they ask "
+            "for changes it can be handed on then.",
+            task_id, target);
+    }
+
     if (clawt_agent_manager_get(self->agents, target) == NULL) {
         *is_error = TRUE;
         return g_strdup_printf("There is no agent called '%s'. Use "
@@ -12447,11 +12532,21 @@ tool_handoff(ClawtMcpTools *self,
      * an allow list, a session that outlived the gate, or a plugin.  A
      * limit that is only enforced where it is convenient is not a limit.
      */
-    if (self->guard != NULL) {
-        guint limit = clawt_loop_guard_get_max_hops(self->guard);
+    {
+        const gchar *thread = clawt_task_get_thread_room(task);
+        guint limit = 0;
         gint depth = outbound_depth(self, agent_id, turn_room);
 
-        if (limit > 0 && depth > (gint)limit) {
+        /*
+         * By the same rule the delivery is judged by, so what is refused
+         * at the end of the turn is refused here, while this agent can
+         * still do the work (#1023).
+         */
+        if (clawt_loop_guard_depth_refused(
+                self->guard,
+                room_towards(self, agent_id, thread != NULL ? thread
+                                                            : target),
+                depth, &limit)) {
             *is_error = TRUE;
             return g_strdup_printf(
                 "This work is already %d hands from whoever asked for it, "
@@ -16409,7 +16504,7 @@ clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
 
     /* Refused, if it is to be, by whichever route takes the call. */
     {
-        g_autofree gchar *unread = settle_list_arguments(tool_name,
+        g_autofree gchar *unread = settle_arguments(tool_name,
                                                          arguments);
 
         (void)unread;
@@ -17382,7 +17477,7 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
         arguments = json_object_get_object_member(params, "arguments");
 
     {
-        g_autofree gchar *unread = settle_list_arguments(
+        g_autofree gchar *unread = settle_arguments(
             argument_string(params, "name"), arguments);
 
         if (unread != NULL) {
@@ -19789,7 +19884,7 @@ tools_call_run(ClawtMcpTools *self,
         return make_response(request_id, "No tool was named.", TRUE);
 
     /* Before anything reads them, the rules and the record included. */
-    text = settle_list_arguments(tool_name, arguments);
+    text = settle_arguments(tool_name, arguments);
     if (text != NULL)
         return make_response(request_id, text, TRUE);
 

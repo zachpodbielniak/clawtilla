@@ -744,9 +744,11 @@ handle_rpc(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     if (mode == CLAWT_POLICY_ALLOW) {
         view_call_dispatch(call);
     } else {
-        g_autofree gchar *summary = g_strdup_printf(
+        g_autofree gchar *what = g_strdup_printf(
             "Remote view: %s wants to run %s.%s on your machine",
             agent_id, call->endpoint, call->tool);
+        g_autofree gchar *summary = clawt_policy_describe_call(
+            what, call->arguments);
 
         clawt_daemon_policy_request(self, agent_id, policy_tool,
                                     klass == CLAWT_VIEW_CLASS_DRIVE

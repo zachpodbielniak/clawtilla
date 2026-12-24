@@ -358,6 +358,43 @@ derived_room_is_agents(
 }
 
 /*
+ * Whether @agent_id's turn in @room_id is the one it was having on that
+ * room's task when the task was handed on.
+ *
+ * Its delegator can move a task while its assignee is mid-turn, and the
+ * room goes with the task.  The turn is still running, and until it ends
+ * its calls are judged as calls of that turn: refused for the room they
+ * name, it could not even say what it had left undone.
+ */
+static gboolean
+finishing_turn_there(
+    ClawtDaemon *self,
+    const gchar *agent_id,
+    const gchar *room_id
+){
+    ClawtAgent *agent = (self->agents != NULL)
+        ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    ClawtTask *task;
+    GPtrArray *owners;
+    guint i;
+
+    if (agent == NULL || self->tasks == NULL ||
+        !g_str_has_prefix(room_id, "task:") ||
+        !clawt_agent_is_typing_in(agent, room_id))
+        return FALSE;
+
+    task = clawt_task_manager_get(self->tasks, room_id + strlen("task:"));
+    owners = (task != NULL) ? clawt_task_get_owner_history(task) : NULL;
+
+    for (i = 0; owners != NULL && i < owners->len; i++) {
+        if (g_strcmp0(g_ptr_array_index(owners, i), agent_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
  * Whether a request on @agent_id's socket may name the room in @payload
  * (VENTURE #75).  The one room rule, for every verb in agent_verbs[]:
  *
@@ -423,7 +460,9 @@ agent_may_name_room(ClawtDaemon      *self,
         ? clawt_room_manager_get(self->rooms, room_id) : NULL;
 
     if (room != NULL) {
-        if (clawt_room_has_member(room, agent_id))
+        if (clawt_room_has_member(room, agent_id) ||
+            (verb->effect == AGENT_VERB_ACT &&
+             finishing_turn_there(self, agent_id, room_id)))
             return TRUE;
 
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
@@ -493,7 +532,8 @@ clawt_daemon_agent_may_type_in_room(
         ? clawt_room_manager_get(self->rooms, room_id) : NULL;
 
     if (room != NULL)
-        return clawt_room_has_member(room, agent_id);
+        return clawt_room_has_member(room, agent_id) ||
+               finishing_turn_there(self, agent_id, room_id);
 
     /*
      * Not one of ours.  A derived id names somebody's routine, trigger,

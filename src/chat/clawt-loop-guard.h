@@ -149,6 +149,26 @@ void clawt_loop_guard_set_task_budget(ClawtLoopGuard *self,
                                       gdouble         budget_usd);
 
 /**
+ * clawt_loop_guard_depth_refused:
+ * @self: (nullable): a #ClawtLoopGuard
+ * @room: (nullable): the room a message would land in, or %NULL when it
+ *   does not exist yet
+ * @depth: how many hops deep the message would be
+ * @out_limit: (out) (optional): the limit that applies, 0 for none
+ *
+ * Whether a message that deep would be refused in @room: its own
+ * `rooms.max_hops`, the fleet's `orchestration.max_hops` otherwise.  For
+ * work that is kept and sent later, which has to be refused while there is
+ * still somebody to tell.
+ *
+ * Returns: %TRUE when it would be refused
+ */
+gboolean clawt_loop_guard_depth_refused(ClawtLoopGuard *self,
+                                        ClawtRoom      *room,
+                                        gint            depth,
+                                        guint          *out_limit);
+
+/**
  * clawt_loop_guard_rate_wait:
  * @self: a #ClawtLoopGuard
  * @sender: who would send

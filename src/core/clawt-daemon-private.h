@@ -4372,8 +4372,8 @@ gboolean clawt_daemon_payload_text(JsonObject   *payload,
                                    GError      **error);
 
 /*
- * Whether every member of @payload that is a flag or a number under
- * @section of the schema ("routines.") holds one; null and the empty
+ * Whether every member of @payload that is a flag, a number, text or a
+ * tree under @section of the schema ("routines.") holds one; null and the empty
  * string mean "not set" and pass.  Asked before a handler applies
  * anything: the payload readers answer with a fallback for a value they
  * cannot read, so a typo was applied as that fallback.  A flag sent as
@@ -4752,6 +4752,12 @@ void clawt_daemon_tasks_start_pruning(ClawtDaemon *self);
 void clawt_daemon_tasks_stop(ClawtDaemon *self);
 gboolean clawt_daemon_tasks_release_ready(ClawtDaemon *self,
                                           const gchar *task_id);
+/*
+ * Looks again, once @wait microseconds are over, at everything that waits
+ * for a sender's rate limit: held hand-overs, and handoffs left queued.
+ */
+void clawt_daemon_tasks_wait_for_rate(ClawtDaemon *self, gint64 wait);
+
 /*
  * Asks again for the held tasks that waited only for their project's
  * spend to be read.  @read_failed: the read that ended did not answer,
@@ -6204,6 +6210,19 @@ void clawt_daemon_handoff_teardown(ClawtDaemon *self);
  * belongs to a different agent.
  */
 void clawt_daemon_handoff_pump(ClawtDaemon *self);
+
+/*
+ * Where the notice that gives @task to @owner goes and who it is from:
+ * the task's own room, from its delegator, when it has one @owner is in;
+ * otherwise straight to @owner from @giver.  From clawtilla when that
+ * agent is gone.  The strings are the room's, the task's or the caller's.
+ */
+void clawt_daemon_task_notice_route(ClawtDaemon  *self,
+                                    ClawtTask    *task,
+                                    const gchar  *giver,
+                                    const gchar  *owner,
+                                    const gchar **out_target,
+                                    const gchar **out_sender);
 
 /*
  * Ends every handoff an agent had queued, with a receipt each.

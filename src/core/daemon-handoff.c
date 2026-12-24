@@ -286,6 +286,55 @@ handoff_notice(ClawtHandoff *handoff, ClawtTask *task, gboolean held)
         prompt != NULL ? prompt : "(nothing recorded)", guidance);
 }
 
+/*
+ * Makes the room of @task's own, if it has one, its delegator's and @to's.
+ * FALSE when it has none, or when @to is the delegator, who is that room's
+ * other member already and has nobody to share it with.
+ */
+static gboolean
+share_task_room(ClawtDaemon *self, ClawtTask *task, const gchar *to)
+{
+    const gchar *origin = clawt_task_get_origin(task);
+
+    if (self->rooms == NULL || clawt_task_get_thread_room(task) == NULL ||
+        origin == NULL || to == NULL || g_strcmp0(origin, to) == 0)
+        return FALSE;
+
+    clawt_room_manager_get_task(self->rooms, clawt_task_get_id(task), origin,
+                                to);
+    return TRUE;
+}
+
+void
+clawt_daemon_task_notice_route(ClawtDaemon *self, ClawtTask *task,
+                               const gchar *giver, const gchar *owner,
+                               const gchar **out_target,
+                               const gchar **out_sender)
+{
+    const gchar *origin = clawt_task_get_origin(task);
+    const gchar *thread = clawt_task_get_thread_room(task);
+    const gchar *sender = giver;
+    ClawtRoom *room = (thread != NULL && self->rooms != NULL)
+        ? clawt_room_manager_get(self->rooms, thread) : NULL;
+
+    *out_target = owner;
+
+    /*
+     * The session is keyed on who the room is with, so what the new owner
+     * is told first comes from whom every later word there comes from.
+     */
+    if (room != NULL && g_strcmp0(origin, owner) != 0 &&
+        clawt_room_has_member(room, owner)) {
+        *out_target = clawt_room_get_id(room);
+        sender = origin;
+    }
+
+    *out_sender = (sender != NULL && self->agents != NULL &&
+                   g_strcmp0(sender, owner) != 0 &&
+                   clawt_agent_manager_get(self->agents, sender) != NULL)
+        ? sender : CLAWT_SYSTEM_SENDER;
+}
+
 /* Ownership moves, and is written.  See run_one() for when. */
 static void
 move_task(ClawtDaemon *self, ClawtTask *task, const gchar *to)
@@ -294,6 +343,11 @@ move_task(ClawtDaemon *self, ClawtTask *task, const gchar *to)
 
     if (!clawt_task_transfer_owner(task, to))
         return;
+
+    /* Back with its delegator, it is worked on where they talk to it. */
+    if (!share_task_room(self, task, to) &&
+        g_strcmp0(clawt_task_get_origin(task), to) == 0)
+        clawt_task_set_thread_room(task, NULL);
 
     what = g_strdup_printf("handed over to %s", to);
     clawt_task_manager_save(self->tasks, task, what);
@@ -330,6 +384,29 @@ hand_on_held(ClawtDaemon *self, ClawtHandoff *handoff, ClawtTask *task)
     g_autofree gchar *verdict = NULL;
     g_autoptr(JsonNode) held = NULL;
     g_autoptr(GError) error = NULL;
+    guint limit = 0;
+
+    /*
+     * It goes out at this depth when it is released, and is refused then
+     * if it is too deep, with nobody left to do the work: the task failed
+     * and its new owner had never heard of it (#1023).  Refused now, as a
+     * handoff of work that is not held is, it stays where it was.
+     */
+    if (clawt_loop_guard_depth_refused(
+            self->guard,
+            clawt_task_get_thread_room(task) != NULL
+                ? clawt_room_manager_get(self->rooms,
+                                         clawt_task_get_thread_room(task))
+                : clawt_room_manager_get_direct(self->rooms, from, to),
+            clawt_handoff_get_depth(handoff), &limit)) {
+        verdict = g_strdup_printf(
+            "Handing task %s to %s failed: it would be %d hops from the "
+            "original request, and the limit is %u. It is still held, for "
+            "whoever had it.", task_id, to, clawt_handoff_get_depth(handoff),
+            limit);
+        settle(self, handoff, CLAWT_HANDOFF_FAILED, verdict);
+        return;
+    }
 
     held = clawt_task_build_held_delivery("router", from, to, body,
                                           clawt_handoff_get_depth(handoff),
@@ -422,6 +499,21 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
             "cancel it and delegate again.",
             task_id, to,
             clawt_task_is_best_of_group(task) ? "group" : "candidate");
+
+        settle(self, handoff, CLAWT_HANDOFF_DENIED, verdict);
+        return TRUE;
+    }
+
+    /*
+     * Finished since the tool was called, and with this very agent for a
+     * verdict: the owner of a result cannot judge it, so it would wait
+     * for one nobody may give.
+     */
+    if (clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
+        g_strcmp0(clawt_task_get_reviewer(task), to) == 0) {
+        g_autofree gchar *verdict = g_strdup_printf(
+            "Handing task %s to %s was refused: it is finished, and %s is "
+            "reviewing the result.", task_id, to, to);
 
         settle(self, handoff, CLAWT_HANDOFF_DENIED, verdict);
         return TRUE;
@@ -544,13 +636,54 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
 	/* The same refusals clawt_mailbox_router_send_to() made, kept. */
 	if (self->router != NULL && from != NULL && to != NULL) {
 		g_autoptr(ClawtMessage) message = NULL;
+		const gchar *target = NULL;
+		const gchar *sender = NULL;
+		guint limit = 0;
 
-		message = clawt_message_new(to, from, body);
+		/* In first, so what it is told is in the room it answers in. */
+		share_task_room(self, task, to);
+		clawt_daemon_task_notice_route(self, task, from, to, &target,
+		                               &sender);
+
+		/*
+		 * In the task's room it goes out as the delegator's, and what the
+		 * delegator has sent this minute is nothing the giver can help:
+		 * it stays queued until the limit has room.  Refused, the task
+		 * was left with an agent whose turn had ended on handing it over.
+		 */
+		if (g_strcmp0(sender, from) != 0 &&
+			clawt_sender_kind_of(sender) != CLAWT_SENDER_SYSTEM) {
+			gint64 wait = clawt_loop_guard_rate_wait(self->guard, sender);
+
+			if (wait > 0) {
+				share_task_room(self, task, clawt_task_get_assignee(task));
+				clawt_daemon_tasks_wait_for_rate(self, wait);
+				return FALSE;
+			}
+		}
+
+		message = clawt_message_new(target, sender, body);
+		if (g_strcmp0(target, to) != 0)
+			clawt_message_set_only_for(message, to);
 		clawt_message_set_task_id(message, task_id);
 		clawt_message_set_depth(message, clawt_handoff_get_depth(handoff));
 		clawt_message_set_priority(message, CLAWT_PRIORITY_NORMAL);
 		clawt_message_set_composed(message, TRUE);
-		sent = clawt_mailbox_router_send(self->router, message, &error) >= 0;
+
+		/* The router measures no message of clawtilla's own. */
+		if (g_strcmp0(sender, CLAWT_SYSTEM_SENDER) == 0 &&
+			clawt_loop_guard_depth_refused(self->guard,
+				clawt_room_manager_get(self->rooms, target),
+				clawt_handoff_get_depth(handoff), &limit))
+			g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_LOOP_LIMIT,
+			            "it would be %d hops from the original request, "
+			            "and the limit is %u", clawt_handoff_get_depth(
+				            handoff), limit);
+		else
+			sent = clawt_mailbox_router_send(self->router, message,
+			                                 &error) >= 0;
+		if (!sent)
+			share_task_room(self, task, clawt_task_get_assignee(task));
 	}
 
     if (!sent) {

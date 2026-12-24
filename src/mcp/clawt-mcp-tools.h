@@ -138,6 +138,9 @@ void clawt_mcp_tools_set_deliver_turn_func(ClawtMcpTools *self,
  *   acts.  A task's consultation is read off the task instead.
  * @CLAWT_MCP_DELIVER_HELD: not sent now but kept by the daemon and sent
  *   on (clawt_message_set_hand_over()); never set for a tool call
+ * @CLAWT_MCP_DELIVER_GUESSED: the task id was not named by the caller but
+ *   is its only open one with that agent, so the message may be about
+ *   something else: an answer to what the agent asked is that first
  *
  * How a message an agent sends is to be answered.
  */
@@ -145,7 +148,8 @@ typedef enum {
 	CLAWT_MCP_DELIVER_NONE    = 0,
 	CLAWT_MCP_DELIVER_ONE_WAY = 1 << 0,
 	CLAWT_MCP_DELIVER_CONSULT = 1 << 1,
-	CLAWT_MCP_DELIVER_HELD    = 1 << 2
+	CLAWT_MCP_DELIVER_HELD    = 1 << 2,
+	CLAWT_MCP_DELIVER_GUESSED = 1 << 3
 } ClawtMcpDeliverFlags;
 
 /**

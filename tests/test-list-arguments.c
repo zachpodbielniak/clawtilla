@@ -45,6 +45,7 @@ fixture_setup(Fixture *fixture)
         "defaults:\n  workspace_root: \"%s/agents\"\n"
         "agents:\n"
         "  - id: chief\n    chief_of_staff: true\n"
+        "    tools:\n      schedule: true\n"
         "  - id: beta\n"
         "  - id: gamma\n",
         fixture->dir, fixture->dir, fixture->dir, fixture->dir);
@@ -209,6 +210,178 @@ test_the_other_lists(void)
     fixture_teardown(&fixture);
 }
 
+/* A person's room, and how many messages are in it. */
+static guint
+told_the_operator(Fixture *fixture)
+{
+    ClawtRoom *room = clawt_room_manager_get_direct(fixture->daemon->rooms,
+                                                    "chief", "user");
+
+    return (room != NULL) ? clawt_room_get_message_count(room) : 0;
+}
+
+/*
+ * An optional argument nobody meant to use, as models write one, is no
+ * argument: "" and "[]" were each one file of that name, and the message
+ * they came with was not sent.
+ */
+static void
+test_an_empty_array_is_none(void)
+{
+    static const gchar *const empty[] = {
+        "\"\"", "\"  \"", "\"[]\"", "\" [ ] \"", "[]", "null"
+    };
+    Fixture fixture = { 0 };
+    ClawtTaskManager *tasks;
+    ClawtTask *first;
+    g_autoptr(GPtrArray) made = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *arguments = NULL;
+    g_autofree gchar *said = NULL;
+    g_autofree gchar *named = NULL;
+    gboolean is_error = TRUE;
+    guint i;
+
+    fixture_setup(&fixture);
+    for (i = 0; i < G_N_ELEMENTS(empty); i++) {
+        g_autofree gchar *asked = g_strdup_printf(
+            "{\"body\":\"hello %u\",\"attachments\":%s}", i, empty[i]);
+        g_autofree gchar *reply = call(&fixture, "clawtilla_message_user",
+                                       asked, &is_error);
+
+        g_assert_false(is_error);
+        g_assert_cmpuint(told_the_operator(&fixture), ==, i + 1);
+    }
+
+    /* An array written as text is that array, not one file called it. */
+    named = call(&fixture, "clawtilla_message_user",
+                 "{\"body\":\"x\",\"attachments\":"
+                 "\"[\\\"/nonexistent/a.pdf\\\"]\"}", &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(named, "/nonexistent/a.pdf"));
+    g_assert_null(strstr(named, "[\""));
+
+    /* And so is a list. */
+    tasks = clawt_daemon_get_tasks(fixture.daemon);
+    first = clawt_task_manager_create(tasks, "chief", "gamma", "build it",
+                                      NULL, &error);
+    g_assert_no_error(error);
+    arguments = g_strdup_printf(
+        "{\"agent_id\":\"beta\",\"task\":\"ship it\","
+        "\"after\":\"[\\\"%s\\\"]\"}", clawt_task_get_id(first));
+    said = call(&fixture, "clawtilla_delegate", arguments, &is_error);
+    g_assert_false(is_error);
+    made = clawt_task_manager_list(tasks, "beta", FALSE);
+    g_assert_cmpuint(made->len, ==, 1);
+    g_assert_cmpint(clawt_task_get_state(g_ptr_array_index(made, 0)), ==,
+                    CLAWT_TASK_BLOCKED);
+
+    fixture_teardown(&fixture);
+}
+
+static ClawtRoutine *
+routine_called(Fixture *fixture, const gchar *id)
+{
+    return clawt_config_get_routine(clawt_daemon_get_config(fixture->daemon),
+                                    id);
+}
+
+/* That the report is still what it was written as. */
+static void
+assert_the_report(Fixture *fixture)
+{
+    ClawtRoutine *routine = routine_called(fixture, "rep");
+
+    g_assert_nonnull(routine);
+    g_assert_cmpstr(clawt_routine_get_string(routine, "instructions"), ==,
+                    "Write the report");
+    g_assert_cmpstr(clawt_routine_get_string(routine, "at"), ==, "16:30");
+    g_assert_cmpstr(clawt_routine_get_string(routine, "weekday"), ==,
+                    "friday");
+}
+
+/*
+ * A null is an argument that was not given.  An update that changed the
+ * jitter and sent null for the rest erased the brief and moved Friday to
+ * Monday; a field of the wrong type did the same (VENTURE #1023).
+ */
+static void
+test_null_is_not_given(void)
+{
+    static const gchar *const wrong[] = {
+        "\"at\":17", "\"weekday\":5", "\"instructions\":[\"x\"]",
+        "\"instructions\":\"\"", "\"instructions\":\"  \"",
+        "\"model\":true"
+    };
+    Fixture fixture = { 0 };
+    g_autoptr(GPtrArray) made = NULL;
+    g_autofree gchar *added = NULL;
+    g_autofree gchar *changed = NULL;
+    g_autofree gchar *nothing = NULL;
+    g_autofree gchar *delegated = NULL;
+    g_autofree gchar *missing = NULL;
+    gboolean is_error = TRUE;
+    guint i;
+
+    fixture_setup(&fixture);
+    added = call(&fixture, "clawtilla_routine_add",
+                 "{\"id\":\"rep\",\"instructions\":\"Write the report\","
+                 "\"schedule\":\"weekly\",\"weekday\":\"friday\","
+                 "\"at\":\"16:30\",\"cron\":null,\"when\":null,"
+                 "\"kind\":null}", &is_error);
+    g_assert_false(is_error);
+    assert_the_report(&fixture);
+
+    changed = call(&fixture, "clawtilla_routine_update",
+                   "{\"id\":\"rep\",\"jitter_seconds\":60,"
+                   "\"instructions\":null,\"at\":null,\"weekday\":null,"
+                   "\"schedule\":null,\"kind\":null,\"when\":null,"
+                   "\"enabled\":null}", &is_error);
+    g_assert_false(is_error);
+    assert_the_report(&fixture);
+    g_assert_cmpint(clawt_routine_get_int(routine_called(&fixture, "rep"),
+                                          "jitter_seconds"), ==, 60);
+
+    nothing = call(&fixture, "clawtilla_routine_update",
+                   "{\"id\":\"rep\",\"instructions\":null}", &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(nothing, "Nothing to change"));
+
+    for (i = 0; i < G_N_ELEMENTS(wrong); i++) {
+        g_autofree gchar *asked = g_strdup_printf(
+            "{\"id\":\"rep\",\"jitter_seconds\":90,%s}", wrong[i]);
+        g_autofree gchar *why = call(&fixture, "clawtilla_routine_update",
+                                     asked, &is_error);
+
+        g_assert_true(is_error);
+        g_assert_true(strstr(why, "must be text") != NULL ||
+                      strstr(why, "cannot be empty") != NULL);
+        assert_the_report(&fixture);
+        g_assert_cmpint(clawt_routine_get_int(
+                            routine_called(&fixture, "rep"),
+                            "jitter_seconds"), ==, 60);
+    }
+
+    /* An add that is refused leaves no routine behind. */
+    missing = call(&fixture, "clawtilla_routine_add",
+                   "{\"id\":\"other\",\"instructions\":\"x\",\"at\":17}",
+                   &is_error);
+    g_assert_true(is_error);
+    g_assert_null(routine_called(&fixture, "other"));
+
+    /* Every tool, not only these: a delegation with its options null. */
+    delegated = call(&fixture, "clawtilla_delegate",
+                     "{\"agent_id\":\"beta\",\"task\":\"ship it\","
+                     "\"after\":null,\"parent\":null,\"model\":null,"
+                     "\"repo\":null,\"project\":null}", &is_error);
+    g_assert_false(is_error);
+    made = clawt_task_manager_list(clawt_daemon_get_tasks(fixture.daemon),
+                                   "beta", FALSE);
+    g_assert_cmpuint(made->len, ==, 1);
+
+    fixture_teardown(&fixture);
+}
+
 static void
 on_called(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -298,6 +471,8 @@ main(int argc, char **argv)
 
     g_test_add_func("/list-arguments/after", test_after_as_an_array);
     g_test_add_func("/list-arguments/others", test_the_other_lists);
+    g_test_add_func("/list-arguments/empty", test_an_empty_array_is_none);
+    g_test_add_func("/list-arguments/null", test_null_is_not_given);
     g_test_add_func("/list-arguments/deferred", test_the_deferred_route);
     g_test_add_func("/list-arguments/schema",
                     test_the_schema_names_json_types);

@@ -1,0 +1,1267 @@
+/*
+ * test-task-room.c - A task's own room goes where the task goes
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ *
+ * VENTURE #1023, #1024.  A task delegated with `thread: new` has a room
+ * of its own, and handing the task on left that room to the agent that
+ * gave it away: the delegator's corrections and every retry went there.
+ * Covered here:
+ *
+ *   - a handoff makes the room the delegator's and the new owner's, live
+ *     and held, and back with its delegator the task has none;
+ *   - the giver's closing words still reach the delegator;
+ *   - a held task handed on past the hop limit stays where it was;
+ *   - more tasks released at once than the rate limit allows all go out;
+ *   - an answer to what a task's assignee asked is the answer, whichever
+ *     task the tool took the message to be about.
+ *
+ * Every agent is a real link on the daemon's agent socket, writing the
+ * frames libreclaw writes.
+ */
+
+#include <clawtilla.h>
+
+#include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
+#include <glib/gstdio.h>
+#include <string.h>
+
+#include "clawt-test-util.h"
+#include "core/clawt-daemon-private.h"
+
+/* Every wait here gives up after this long rather than hanging. */
+#define WAIT_SECONDS (10)
+
+typedef struct {
+	gchar             *id;
+	GSocketConnection *connection;
+	GDataInputStream  *input;
+	gchar             *line;      /* the line the pending read returned */
+	gboolean           reading;
+	gboolean           closed;
+} Link;
+
+typedef struct {
+	gchar        *dir;
+	gchar        *config_path;
+	ClawtDaemon  *daemon;
+	GMainContext *context;
+} Fixture;
+
+/*
+ * chief is the chief of staff and may delegate to anybody; worker leads
+ * team build, so it may hand work to helper.  @orchestration is more of
+ * that section, indented.  Everything under a temporary directory.
+ */
+static void
+fixture_setup(Fixture *fixture, const gchar *orchestration)
+{
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GError) error = NULL;
+
+	fixture->dir = g_dir_make_tmp("clawt-taskroom-XXXXXX", NULL);
+	fixture->config_path = g_build_filename(fixture->dir, "config.yaml",
+		NULL);
+	yaml = g_strdup_printf(
+		"daemon:\n"
+		"  tailscale: false\n"
+		"  state_dir: \"%s/state\"\n"
+		"  socket: \"%s/daemon.sock\"\n"
+		"  automation_dir: \"%s/pods\"\n"
+		"orchestration:\n"
+		"  turn_reply_settle_ms: 0\n"
+		"%s"
+		"  mailbox:\n    digest_seconds: 0\n"
+		"skills:\n  dir: \"%s/skills\"\n"
+		"teams:\n  - id: build\n"
+		"agents:\n"
+		"  - id: chief\n    chief_of_staff: true\n"
+		"  - id: worker\n    team: build\n    team_role: lead\n"
+		"  - id: helper\n    team: build\n"
+		"defaults:\n  workspace_root: \"%s/agents\"\n",
+		fixture->dir, fixture->dir, fixture->dir,
+		orchestration != NULL ? orchestration : "", fixture->dir,
+		fixture->dir);
+	g_file_set_contents(fixture->config_path, yaml, -1, &error);
+	g_assert_no_error(error);
+
+	/* Thread-default, so the link sockets' sources land on this loop. */
+	fixture->context = g_main_context_new();
+	g_main_context_push_thread_default(fixture->context);
+	fixture->daemon = clawt_daemon_new(fixture->config_path,
+		fixture->context);
+	g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+	clawt_daemon_render_flush(fixture->daemon);
+
+}
+
+static void
+link_close(Link *link)
+{
+	if (link->connection != NULL)
+		g_io_stream_close(G_IO_STREAM(link->connection), NULL, NULL);
+	g_clear_object(&link->input);
+	g_clear_object(&link->connection);
+	g_clear_pointer(&link->line, g_free);
+	g_clear_pointer(&link->id, g_free);
+}
+
+static void
+fixture_teardown(Fixture *fixture)
+{
+	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
+	g_clear_object(&fixture->daemon);
+
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+
+	g_main_context_pop_thread_default(fixture->context);
+	g_clear_pointer(&fixture->context, g_main_context_unref);
+	clawt_test_remove_tree(fixture->dir);
+	g_clear_pointer(&fixture->dir, g_free);
+	g_clear_pointer(&fixture->config_path, g_free);
+}
+
+/* ── Waiting without spinning ────────────────────────────────────── */
+
+static gboolean
+on_watchdog(gpointer user_data)
+{
+	gboolean *expired = user_data;
+
+	*expired = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+typedef gboolean (*Condition)(gpointer data);
+
+/*
+ * Iterates the loop, blocking, until @condition holds or the watchdog
+ * fires.  Each iteration dispatches something -- a socket read, an
+ * idle, the watchdog itself -- so this sleeps while nothing happens.
+ */
+static guint wait_seconds = WAIT_SECONDS;
+
+static gboolean
+wait_until(Fixture *fixture, Condition condition, gpointer data)
+{
+	gboolean expired = FALSE;
+	GSource *watchdog = g_timeout_source_new_seconds(wait_seconds);
+
+	g_source_set_callback(watchdog, on_watchdog, &expired, NULL);
+	g_source_attach(watchdog, fixture->context);
+
+	while (!condition(data) && !expired)
+		g_main_context_iteration(fixture->context, TRUE);
+
+	g_source_destroy(watchdog);
+	g_source_unref(watchdog);
+
+	return condition(data);
+}
+
+/* ── The agents' end of the link ─────────────────────────────────── */
+
+static void
+send_frame(Link *link, const gchar *kind, JsonObject *payload)
+{
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	g_autoptr(JsonGenerator) generator = json_generator_new();
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *framed = NULL;
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "v");
+	json_builder_add_int_value(builder, 1);
+	json_builder_set_member_name(builder, "kind");
+	json_builder_add_string_value(builder, kind);
+	json_builder_set_member_name(builder, "payload");
+	json_builder_add_value(builder, json_node_init_object(
+		json_node_alloc(), payload));
+	json_builder_end_object(builder);
+
+	root = json_builder_get_root(builder);
+	json_generator_set_root(generator, root);
+	line = json_generator_to_data(generator, NULL);
+	framed = g_strconcat(line, "\n", NULL);
+
+	g_assert_true(g_output_stream_write_all(g_io_stream_get_output_stream(
+		G_IO_STREAM(link->connection)), framed, strlen(framed), NULL,
+		NULL, &error));
+	g_assert_no_error(error);
+	json_object_unref(payload);
+}
+
+typedef struct {
+	Fixture     *fixture;
+	const gchar *agent_id;
+} LinkedWait;
+
+static gboolean
+is_linked(gpointer data)
+{
+	LinkedWait *wait = data;
+	ClawtAgent *agent = clawt_agent_manager_get(
+		wait->fixture->daemon->agents, wait->agent_id);
+
+	return agent != NULL && clawt_agent_get_link(agent) != NULL;
+}
+
+/*
+ * Dials the daemon's agent socket as @agent_id with a token the daemon
+ * knows, and says hello, as libreclaw does; returns once the daemon has
+ * the link.
+ */
+static void
+link_open(Fixture *fixture, Link *link, const gchar *agent_id)
+{
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = g_strdup_printf("%s-token", agent_id);
+	LinkedWait wait = { fixture, agent_id };
+	JsonObject *hello = json_object_new();
+
+	clawt_daemon_note_agent_token(fixture->daemon, agent_id, token);
+
+	address = g_unix_socket_address_new(fixture->daemon->link_socket);
+	link->connection = g_socket_client_connect(client,
+		G_SOCKET_CONNECTABLE(address), NULL, &error);
+	g_assert_no_error(error);
+	link->input = g_data_input_stream_new(g_io_stream_get_input_stream(
+		G_IO_STREAM(link->connection)));
+	link->id = g_strdup(agent_id);
+
+	json_object_set_string_member(hello, "agent_id", agent_id);
+	json_object_set_string_member(hello, "token", token);
+	send_frame(link, "control.hello", hello);
+
+	g_assert_true(wait_until(fixture, is_linked, &wait));
+}
+
+static void
+on_line(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	Link *link = user_data;
+	g_autoptr(GError) error = NULL;
+
+	link->reading = FALSE;
+	link->line = g_data_input_stream_read_line_finish(
+		G_DATA_INPUT_STREAM(source), result, NULL, &error);
+	if (link->line == NULL)
+		link->closed = TRUE;
+}
+
+static gboolean
+has_line(gpointer data)
+{
+	Link *link = data;
+
+	return link->line != NULL || link->closed;
+}
+
+/*
+ * The next frame of @kind the daemon sends @link, or NULL when none
+ * arrives in time.  Frames of other kinds are skipped.
+ */
+static JsonObject *
+link_expect(Fixture *fixture, Link *link, const gchar *kind)
+{
+	for (;;) {
+		g_autoptr(JsonParser) parser = json_parser_new();
+		g_autofree gchar *line = NULL;
+		JsonObject *frame;
+
+		if (!link->reading && link->line == NULL && !link->closed) {
+			link->reading = TRUE;
+			g_data_input_stream_read_line_async(link->input,
+				G_PRIORITY_DEFAULT, NULL, on_line, link);
+		}
+
+		if (!wait_until(fixture, has_line, link) || link->line == NULL)
+			return NULL;
+
+		line = g_steal_pointer(&link->line);
+		if (!json_parser_load_from_data(parser, line, -1, NULL))
+			continue;
+
+		frame = json_node_get_object(json_parser_get_root(parser));
+		if (g_strcmp0(json_object_get_string_member_with_default(frame,
+			"kind", NULL), kind) == 0)
+			return json_object_ref(frame);
+	}
+}
+
+/*
+ * The next chat.message_in for @link whose body contains @needle; its
+ * payload.  Waits through earlier deliveries.
+ */
+static JsonObject *
+link_expect_message(Fixture *fixture, Link *link, const gchar *needle)
+{
+	for (;;) {
+		g_autoptr(JsonObject) frame = link_expect(fixture, link,
+			"chat.message_in");
+		JsonObject *payload;
+
+		if (frame == NULL)
+			return NULL;
+
+		payload = json_object_get_object_member(frame, "payload");
+		if (strstr(json_object_get_string_member_with_default(payload,
+			"body", ""), needle) != NULL)
+			return json_object_ref(payload);
+	}
+}
+
+static void
+link_typing(Link *link, const gchar *room, gboolean on)
+{
+	JsonObject *payload = json_object_new();
+
+	json_object_set_string_member(payload, "room_id", room);
+	json_object_set_string_member(payload, "sender", link->id);
+	json_object_set_boolean_member(payload, "typing", on);
+	send_frame(link, "chat.typing", payload);
+}
+
+/* ── Tools and requests ──────────────────────────────────────────── */
+
+/* A clawtilla_* call as @agent_id in its turn in @room; the text. */
+static gchar *
+call_tool(Fixture *fixture, const gchar *agent_id, const gchar *room,
+          const gchar *name, const gchar *arguments_json,
+          gboolean *out_is_error)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(JsonNode) response = NULL;
+	g_autofree gchar *request = g_strdup_printf(
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+		"\"params\":{\"name\":\"%s\",\"arguments\":%s}}",
+		name, arguments_json);
+	JsonObject *result;
+	JsonArray *content;
+
+	g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
+	response = clawt_mcp_tools_call(clawt_daemon_get_mcp_tools(
+		fixture->daemon), agent_id, room, json_parser_get_root(parser));
+	result = json_object_get_object_member(json_node_get_object(response),
+		"result");
+	content = json_object_get_array_member(result, "content");
+
+	if (out_is_error != NULL)
+		*out_is_error = json_object_get_boolean_member(result, "isError");
+
+	return g_strdup(json_object_get_string_member(
+		json_array_get_object_element(content, 0), "text"));
+}
+
+typedef struct {
+	ClawtTask      *task;
+	ClawtTaskState  state;
+} StateWait;
+
+static gboolean
+is_in_state(gpointer data)
+{
+	StateWait *wait = data;
+
+	return clawt_task_get_state(wait->task) == wait->state;
+}
+
+static void
+wait_for_state(Fixture *fixture, ClawtTask *task, ClawtTaskState state)
+{
+	StateWait wait = { task, state };
+
+	wait_until(fixture, is_in_state, &wait);
+	g_assert_cmpint(clawt_task_get_state(task), ==, state);
+}
+
+/*
+ * The work @to was given, as it arrived on its link: the room it is in
+ * and the task it is.  Returns the task.
+ */
+static ClawtTask *
+receive_work(Fixture *fixture, Link *to, const gchar *needle, gchar **room)
+{
+	g_autoptr(JsonObject) in = link_expect_message(fixture, to, needle);
+	const gchar *task_id;
+	ClawtTask *task;
+
+	g_assert_nonnull(in);
+	task_id = json_object_get_string_member_with_default(in, "task_id",
+		NULL);
+	g_assert_nonnull(task_id);
+	*room = g_strdup(json_object_get_string_member(in, "room_id"));
+	task = clawt_task_manager_get(fixture->daemon->tasks, task_id);
+	g_assert_nonnull(task);
+
+	return task;
+}
+
+/* chief delegates @work to worker; worker's link receives it. */
+static ClawtTask *
+chief_delegates(Fixture *fixture, Link *worker, const gchar *work,
+                const gchar *extra, gchar **room)
+{
+	g_autofree gchar *args = g_strdup_printf(
+		"{\"agent_id\":\"worker\",\"task\":\"%s\"%s}", work,
+		extra != NULL ? extra : "");
+	gboolean is_error = TRUE;
+	g_autofree gchar *said = call_tool(fixture, "chief", NULL,
+		"clawtilla_delegate", args, &is_error);
+
+	g_assert_false(is_error);
+	(void)said;
+
+	return receive_work(fixture, worker, work, room);
+}
+
+/* ── Turns that end, and what was said about them ────────────────── */
+
+/* A chat.typing FALSE, with `ended` as @ended when it is not NULL. */
+static void
+link_end(Link *link, const gchar *room, const gchar *ended)
+{
+	JsonObject *payload = json_object_new();
+
+	json_object_set_string_member(payload, "room_id", room);
+	json_object_set_string_member(payload, "sender", link->id);
+	json_object_set_boolean_member(payload, "typing", FALSE);
+	if (ended != NULL)
+		json_object_set_string_member(payload, "ended", ended);
+	send_frame(link, "chat.typing", payload);
+}
+
+static void
+link_says(Link *link, const gchar *room, const gchar *body)
+{
+	JsonObject *payload = json_object_new();
+
+	json_object_set_string_member(payload, "room_id", room);
+	json_object_set_string_member(payload, "sender", link->id);
+	json_object_set_string_member(payload, "body", body);
+	send_frame(link, "chat.message_out", payload);
+}
+
+/* link_says(), on the thread of @task as libreclaw answers a task. */
+static void
+link_closes(Link *link, const gchar *room, ClawtTask *task, const gchar *body)
+{
+	JsonObject *payload = json_object_new();
+
+	json_object_set_string_member(payload, "room_id", room);
+	json_object_set_string_member(payload, "sender", link->id);
+	json_object_set_string_member(payload, "body", body);
+	json_object_set_string_member(payload, "thread_id",
+		clawt_task_get_id(task));
+	send_frame(link, "chat.message_out", payload);
+}
+
+static const gchar *
+room_of(Fixture *fixture, const gchar *a, const gchar *b)
+{
+	return clawt_room_get_id(clawt_room_manager_get_direct(
+		fixture->daemon->rooms, a, b));
+}
+
+/* How many messages of @sender's in @room_id contain @needle. */
+static guint
+count_said(Fixture *fixture, const gchar *room_id, const gchar *sender,
+           const gchar *needle)
+{
+	ClawtRoom *room = clawt_room_manager_get(fixture->daemon->rooms,
+		room_id);
+	g_autoptr(GPtrArray) history = NULL;
+	guint found = 0;
+	guint i;
+
+	g_assert_nonnull(room);
+	history = clawt_room_get_history(room, 0);
+
+	for (i = 0; i < history->len; i++) {
+		ClawtMessage *message = g_ptr_array_index(history, i);
+
+		found += g_strcmp0(clawt_message_get_sender_id(message),
+			sender) == 0 &&
+			strstr(clawt_message_get_body(message), needle) != NULL;
+	}
+
+	return found;
+}
+
+/* Everything @id has been handed whose text contains @needle. */
+static GPtrArray *
+handed_to(Fixture *fixture, const gchar *id, const gchar *needle)
+{
+	ClawtMailboxFilter all_items = { -1, 0, TRUE };
+	ClawtAgent *agent = clawt_agent_manager_get(fixture->daemon->agents, id);
+	GPtrArray *items = clawt_mailbox_list(clawt_agent_get_mailbox(agent),
+		&all_items);
+	guint i = 0;
+
+	while (i < items->len) {
+		if (strstr(clawt_mailbox_item_get_body(
+			g_ptr_array_index(items, i)), needle) == NULL)
+			g_ptr_array_remove_index(items, i);
+		else
+			i++;
+	}
+
+	return items;
+}
+
+typedef struct {
+	Fixture     *fixture;
+	const gchar *room;
+	const gchar *sender;
+	const gchar *text;
+} SaidWait;
+
+static gboolean
+is_said(gpointer data)
+{
+	SaidWait *wait = data;
+
+	return count_said(wait->fixture, wait->room, wait->sender,
+		wait->text) > 0;
+}
+
+static void
+wait_for_said(Fixture *fixture, const gchar *room, const gchar *sender,
+              const gchar *text)
+{
+	SaidWait wait = { fixture, room, sender, text };
+
+	g_assert_true(wait_until(fixture, is_said, &wait));
+}
+
+/*
+ * Everything @link has written is dealt with.  Frames on one link are
+ * handled in order, so once a turn sent now has its answer in @link's
+ * operator chat, whatever the earlier frames were going to cause has
+ * been caused -- which is how "nothing was said" is tested without a
+ * clock.
+ */
+static void
+link_flush(Fixture *fixture, Link *link)
+{
+	static guint serial = 0;
+	const gchar *chat = room_of(fixture, link->id, "user");
+	g_autofree gchar *marker = g_strdup_printf("marker %u.", ++serial);
+
+	link_typing(link, chat, TRUE);
+	link_end(link, chat, NULL);
+	link_says(link, chat, marker);
+	wait_for_said(fixture, chat, link->id, marker);
+}
+
+
+/* ── Handing a task on ───────────────────────────────────────────── */
+
+typedef struct {
+	Fixture     *fixture;
+	const gchar *agent_id;
+	const gchar *room;
+	gboolean     typing;
+} TypingWait;
+
+static gboolean
+is_typing_as(gpointer data)
+{
+	TypingWait *wait = data;
+
+	return clawt_agent_is_typing_in(clawt_agent_manager_get(
+		wait->fixture->daemon->agents, wait->agent_id),
+		wait->room) == wait->typing;
+}
+
+/* @link's turn in @room begins, or ends, and the daemon knows. */
+static void
+turn(Fixture *fixture, Link *link, const gchar *room, gboolean on)
+{
+	TypingWait wait = { fixture, link->id, room, on };
+
+	link_typing(link, room, on);
+	g_assert_true(wait_until(fixture, is_typing_as, &wait));
+}
+
+static gchar *
+tool_ok(Fixture *fixture, const gchar *agent_id, const gchar *room,
+        const gchar *name, gchar *arguments_json)
+{
+	g_autofree gchar *owned = arguments_json;
+	gboolean is_error = TRUE;
+	gchar *said = call_tool(fixture, agent_id, room, name, owned, &is_error);
+
+	if (is_error)
+		g_test_message("%s: %s", name, said);
+	g_assert_false(is_error);
+
+	return said;
+}
+
+static void
+hand_on(Fixture *fixture, const gchar *agent_id, const gchar *room,
+        ClawtTask *task, const gchar *to)
+{
+	g_autofree gchar *said = tool_ok(fixture, agent_id, room,
+		"clawtilla_handoff", g_strdup_printf(
+			"{\"task_id\":\"%s\",\"agent_id\":\"%s\","
+			"\"reason\":\"It is in your files.\"}",
+			clawt_task_get_id(task), to));
+
+	g_assert_nonnull(said);
+}
+
+static void
+assert_members(Fixture *fixture, const gchar *room_id, const gchar *one,
+               const gchar *other)
+{
+	ClawtRoom *room = clawt_room_manager_get(fixture->daemon->rooms, room_id);
+
+	g_assert_nonnull(room);
+	g_assert_cmpuint(clawt_room_get_members(room)->len, ==, 2);
+	g_assert_true(clawt_room_has_member(room, one));
+	g_assert_true(clawt_room_has_member(room, other));
+}
+
+static void
+assert_nothing_handed(Fixture *fixture, const gchar *id, const gchar *needle)
+{
+	g_autoptr(GPtrArray) items = handed_to(fixture, id, needle);
+
+	g_assert_cmpuint(items->len, ==, 0);
+}
+
+/* @link is handed @needle in @room; the sender it is from is @sender. */
+static void
+assert_heard(Fixture *fixture, Link *link, const gchar *needle,
+             const gchar *room, const gchar *sender)
+{
+	g_autoptr(JsonObject) in = link_expect_message(fixture, link, needle);
+
+	g_assert_nonnull(in);
+	g_assert_cmpstr(json_object_get_string_member(in, "room_id"), ==, room);
+	g_assert_cmpstr(json_object_get_string_member(in, "sender"), ==, sender);
+}
+
+/*
+ * The whole life of a task handed on in a room of its own: the new owner
+ * hears of it there from its delegator, so does the delegator's
+ * correction, the giver hears nothing more, and the giver's closing line
+ * is the delegator's to read.
+ */
+static void
+test_the_room_goes_with_the_task(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *said = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	task = chief_delegates(&fixture, &worker, "Build the parser.",
+		",\"thread\":\"new\"", &room);
+	g_assert_cmpstr(clawt_task_get_thread_room(task), ==, room);
+
+	turn(&fixture, &worker, room, TRUE);
+	hand_on(&fixture, "worker", room, task, "helper");
+	turn(&fixture, &worker, room, FALSE);
+
+	assert_heard(&fixture, &helper, "It is in your files.", room, "chief");
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "helper");
+	assert_members(&fixture, room, "chief", "helper");
+
+	/* libreclaw posts the closing line after the turn has settled. */
+	link_closes(&worker, room, task, "Handed the parser on.");
+	wait_for_said(&fixture, room_of(&fixture, "chief", "worker"), "worker",
+		"Handed the parser on.");
+
+	/* The delegator's correction, in the task's own session. */
+	said = tool_ok(&fixture, "chief", NULL, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"helper\","
+		         "\"body\":\"Mind the tabs.\"}"));
+	assert_heard(&fixture, &helper, "Mind the tabs.", room, "chief");
+	link_flush(&fixture, &worker);
+	assert_nothing_handed(&fixture, "worker", "Mind the tabs.");
+
+	/* A turn that just ends is the new owner's result, for review. */
+	turn(&fixture, &helper, room, TRUE);
+	turn(&fixture, &helper, room, FALSE);
+	link_closes(&helper, room, task, "The parser is built.");
+	wait_for_state(&fixture, task, CLAWT_TASK_REVIEW);
+
+	link_close(&chief);
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The delegator moves a task whose assignee is in the middle of a turn:
+ * that turn still ends, and what it calls until then is still judged.
+ */
+static void
+test_a_turn_running_when_it_moved_still_ends(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	const gchar *chat;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	task = chief_delegates(&fixture, &worker, "Build the lexer.",
+		",\"thread\":\"new\"", &room);
+	turn(&fixture, &worker, room, TRUE);
+
+	chat = room_of(&fixture, "chief", "user");
+	turn(&fixture, &chief, chat, TRUE);
+	hand_on(&fixture, "chief", chat, task, "helper");
+	turn(&fixture, &chief, chat, FALSE);
+	assert_heard(&fixture, &helper, "It is in your files.", room, "chief");
+	assert_members(&fixture, room, "chief", "helper");
+
+	g_assert_true(clawt_daemon_agent_may_type_in_room(fixture.daemon,
+		"worker", room));
+	turn(&fixture, &worker, room, FALSE);
+	g_assert_false(clawt_daemon_agent_may_type_in_room(fixture.daemon,
+		"worker", room));
+
+	link_close(&chief);
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The notice goes out as the delegator's.  While the delegator is over its
+ * rate the handoff waits, and one the room refuses leaves the task and its
+ * room with whoever had them.
+ */
+static void
+test_a_notice_that_cannot_go_out_moves_nothing(void)
+{
+	Fixture fixture = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *second = NULL;
+	g_autoptr(ClawtHandoff) deep = NULL;
+	g_autoptr(ClawtHandoff) settled = NULL;
+	ClawtTask *task;
+	ClawtTask *stopped;
+
+	fixture_setup(&fixture, "  rate_limit_per_minute: 1\n");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	/* Its one message this minute. */
+	task = chief_delegates(&fixture, &worker, "Build the parser.",
+		",\"thread\":\"new\"", &room);
+	turn(&fixture, &worker, room, TRUE);
+	hand_on(&fixture, "worker", room, task, "helper");
+	turn(&fixture, &worker, room, FALSE);
+	link_flush(&fixture, &worker);
+
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
+	assert_members(&fixture, room, "chief", "worker");
+	assert_nothing_handed(&fixture, "helper", "It is in your files.");
+	g_assert_nonnull(fixture.daemon->rate_held);
+
+	/* A minute later. */
+	clawt_loop_guard_reset(fixture.daemon->guard);
+	clawt_daemon_handoff_pump(fixture.daemon);
+	assert_heard(&fixture, &helper, "It is in your files.", room, "chief");
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "helper");
+	assert_members(&fixture, room, "chief", "helper");
+
+	/* One busy with what it was just given would be waited for. */
+	turn(&fixture, &helper, room, TRUE);
+	turn(&fixture, &helper, room, FALSE);
+	clawt_loop_guard_reset(fixture.daemon->guard);
+	stopped = chief_delegates(&fixture, &worker, "Build the printer.",
+		",\"thread\":\"new\"", &second);
+	clawt_loop_guard_reset(fixture.daemon->guard);
+	turn(&fixture, &worker, second, TRUE);
+	deep = clawt_handoff_new(clawt_task_get_id(stopped), "worker", "helper",
+		"Yours.");
+	clawt_handoff_set_depth(deep, 99);
+	g_assert_true(clawt_handoff_store_queue(fixture.daemon->handoffs, deep,
+		NULL));
+	turn(&fixture, &worker, second, FALSE);
+	clawt_daemon_handoff_pump(fixture.daemon);
+	settled = clawt_handoff_store_get(fixture.daemon->handoffs,
+		clawt_handoff_get_id(deep));
+	g_assert_cmpint(clawt_handoff_get_state(settled), ==,
+		CLAWT_HANDOFF_FAILED);
+	g_assert_cmpstr(clawt_task_get_assignee(stopped), ==, "worker");
+	assert_members(&fixture, second, "chief", "worker");
+
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/* Held for another task, handed on, then released: the same room. */
+static void
+test_a_held_task_takes_its_room_along(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *held_room = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *done = NULL;
+	g_autoptr(GPtrArray) live = NULL;
+	const gchar *chat;
+	ClawtTask *first;
+	ClawtTask *held = NULL;
+	guint i;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	first = chief_delegates(&fixture, &worker, "Write the grammar.", NULL,
+		&room);
+	said = tool_ok(&fixture, "chief", NULL, "clawtilla_delegate",
+		g_strdup_printf("{\"agent_id\":\"worker\","
+		                "\"task\":\"Test the grammar.\","
+		                "\"thread\":\"new\",\"after\":[\"%s\"]}",
+		                clawt_task_get_id(first)));
+	live = clawt_task_manager_list(fixture.daemon->tasks, NULL, FALSE);
+	for (i = 0; i < live->len; i++)
+		if (g_ptr_array_index(live, i) != first)
+			held = g_ptr_array_index(live, i);
+	g_assert_nonnull(held);
+	g_assert_cmpint(clawt_task_get_state(held), ==, CLAWT_TASK_BLOCKED);
+	held_room = g_strdup(clawt_task_get_thread_room(held));
+	g_assert_nonnull(held_room);
+
+	chat = room_of(&fixture, "chief", "user");
+	turn(&fixture, &chief, chat, TRUE);
+	hand_on(&fixture, "chief", chat, held, "helper");
+	turn(&fixture, &chief, chat, FALSE);
+	g_assert_cmpstr(clawt_task_get_assignee(held), ==, "helper");
+	g_assert_cmpint(clawt_task_get_state(held), ==, CLAWT_TASK_BLOCKED);
+	assert_members(&fixture, held_room, "chief", "helper");
+	assert_nothing_handed(&fixture, "helper", "Test the grammar.");
+
+	turn(&fixture, &worker, room, TRUE);
+	done = tool_ok(&fixture, "worker", room, "clawtilla_task_complete",
+		g_strdup_printf("{\"task_id\":\"%s\",\"result\":\"Written.\"}",
+		                clawt_task_get_id(first)));
+	turn(&fixture, &worker, room, FALSE);
+	assert_heard(&fixture, &helper, "Test the grammar.", held_room, "chief");
+	link_flush(&fixture, &worker);
+	assert_nothing_handed(&fixture, "worker", "Test the grammar.");
+
+	link_close(&chief);
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/* Its delegator is the room's other half, so there is no room of two. */
+static void
+test_back_with_its_delegator_it_has_no_room(void)
+{
+	Fixture fixture = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *said = NULL;
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	said = tool_ok(&fixture, "worker", NULL, "clawtilla_delegate",
+		g_strdup("{\"agent_id\":\"helper\",\"task\":\"Read the spec.\","
+		         "\"thread\":\"new\"}"));
+	task = receive_work(&fixture, &helper, "Read the spec.", &room);
+	g_assert_cmpstr(clawt_task_get_thread_room(task), ==, room);
+
+	/* From chief, since an agent does not assign to its own lead. */
+	handoff = clawt_handoff_new(clawt_task_get_id(task), "chief", "worker",
+		"It needs your keys.");
+	g_assert_true(clawt_handoff_store_queue(fixture.daemon->handoffs, handoff,
+		&error));
+	g_assert_no_error(error);
+	clawt_daemon_handoff_pump(fixture.daemon);
+
+	assert_heard(&fixture, &worker, "It needs your keys.",
+		room_of(&fixture, "chief", "worker"), "chief");
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
+	g_assert_null(clawt_task_get_thread_room(task));
+
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/* A handoff that would be refused at release is refused before it moves. */
+static void
+test_a_held_task_too_deep_stays_put(void)
+{
+	Fixture fixture = { 0 };
+	Link worker = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *chat = NULL;
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	g_autoptr(ClawtHandoff) settled = NULL;
+	g_autoptr(GPtrArray) live = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *agent;
+	ClawtTask *first;
+	ClawtTask *held = NULL;
+	gboolean is_error = FALSE;
+	guint i;
+
+	fixture_setup(&fixture, "  max_hops: 3\n");
+	link_open(&fixture, &worker, "worker");
+	first = chief_delegates(&fixture, &worker, "Write the grammar.", NULL,
+		&room);
+	said = tool_ok(&fixture, "chief", NULL, "clawtilla_delegate",
+		g_strdup_printf("{\"agent_id\":\"worker\","
+		                "\"task\":\"Test the grammar.\","
+		                "\"after\":[\"%s\"]}", clawt_task_get_id(first)));
+	live = clawt_task_manager_list(fixture.daemon->tasks, NULL, FALSE);
+	for (i = 0; i < live->len; i++)
+		if (g_ptr_array_index(live, i) != first)
+			held = g_ptr_array_index(live, i);
+	g_assert_nonnull(held);
+
+	/* A turn two hands from whoever asked: what it sends is the third. */
+	agent = clawt_agent_manager_get(fixture.daemon->agents, "worker");
+	chat = g_strdup(room_of(&fixture, "worker", "user"));
+	clawt_agent_deliver_turn(agent, chat, 2, TRUE, "user", NULL);
+	turn(&fixture, &worker, chat, TRUE);
+	args = g_strdup_printf("{\"task_id\":\"%s\",\"agent_id\":\"helper\","
+		"\"reason\":\"Yours.\"}", clawt_task_get_id(held));
+	refused = call_tool(&fixture, "worker", chat, "clawtilla_handoff", args,
+		&is_error);
+	g_test_message("%s", refused);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(refused, "limited to 3"));
+	turn(&fixture, &worker, chat, FALSE);
+
+	/* One queued before the limit was lowered is judged when it runs. */
+	handoff = clawt_handoff_new(clawt_task_get_id(held), "worker", "helper",
+		"Yours.");
+	clawt_handoff_set_depth(handoff, 3);
+	g_assert_true(clawt_handoff_store_queue(fixture.daemon->handoffs, handoff,
+		&error));
+	g_assert_no_error(error);
+	clawt_daemon_handoff_pump(fixture.daemon);
+
+	settled = clawt_handoff_store_get(fixture.daemon->handoffs,
+		clawt_handoff_get_id(handoff));
+	g_assert_nonnull(settled);
+	g_assert_cmpint(clawt_handoff_get_state(settled), ==,
+		CLAWT_HANDOFF_FAILED);
+	g_assert_cmpstr(clawt_task_get_assignee(held), ==, "worker");
+	g_assert_cmpint(clawt_task_get_state(held), ==, CLAWT_TASK_BLOCKED);
+	g_assert_true(clawt_task_store_has_delivery(fixture.daemon->task_store,
+		clawt_task_get_id(held)));
+
+	link_close(&worker);
+	fixture_teardown(&fixture);
+}
+
+/* A finished task is not handed to the agent judging it. */
+static void
+test_a_result_is_not_handed_to_its_reviewer(void)
+{
+	Fixture fixture = { 0 };
+	Link worker = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *args = NULL;
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	g_autoptr(ClawtHandoff) settled = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task;
+	gboolean is_error = FALSE;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &worker, "worker");
+	task = chief_delegates(&fixture, &worker, "Write the grammar.",
+		",\"review\":\"helper\"", &room);
+	turn(&fixture, &worker, room, TRUE);
+	said = tool_ok(&fixture, "worker", room, "clawtilla_task_complete",
+		g_strdup_printf("{\"task_id\":\"%s\",\"result\":\"Written.\"}",
+		                clawt_task_get_id(task)));
+	wait_for_state(&fixture, task, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_reviewer(task), ==, "helper");
+
+	args = g_strdup_printf("{\"task_id\":\"%s\",\"agent_id\":\"helper\","
+		"\"reason\":\"Yours.\"}", clawt_task_get_id(task));
+	refused = call_tool(&fixture, "worker", room, "clawtilla_handoff", args,
+		&is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(refused, "reviewing the result"));
+
+	/* Asked for while it was still being done, and run after. */
+	handoff = clawt_handoff_new(clawt_task_get_id(task), "worker", "helper",
+		"Yours.");
+	g_assert_true(clawt_handoff_store_queue(fixture.daemon->handoffs, handoff,
+		&error));
+	g_assert_no_error(error);
+	turn(&fixture, &worker, room, FALSE);
+	clawt_daemon_handoff_pump(fixture.daemon);
+
+	settled = clawt_handoff_store_get(fixture.daemon->handoffs,
+		clawt_handoff_get_id(handoff));
+	g_assert_cmpint(clawt_handoff_get_state(settled), ==,
+		CLAWT_HANDOFF_DENIED);
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+
+	link_close(&worker);
+	fixture_teardown(&fixture);
+}
+
+/* ── More released than may be sent in a minute ──────────────────── */
+
+static guint
+count_held(Fixture *fixture, GPtrArray *tasks, ClawtTaskState state)
+{
+	guint found = 0;
+	guint i;
+
+	for (i = 0; i < tasks->len; i++) {
+		ClawtTask *task = g_ptr_array_index(tasks, i);
+
+		g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_FAILED);
+		found += clawt_task_get_state(task) == state &&
+			clawt_task_store_has_delivery(fixture->daemon->task_store,
+				clawt_task_get_id(task));
+	}
+
+	return found;
+}
+
+static void
+test_a_burst_of_releases_waits_its_turn(void)
+{
+	Fixture fixture = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *done = NULL;
+	g_autoptr(GPtrArray) waiting = NULL;
+	g_autoptr(GPtrArray) handed = NULL;
+	ClawtTask *first;
+	guint i;
+
+	/* The board's own limits are not what this is about. */
+	fixture_setup(&fixture, "  rate_limit_per_minute: 3\n"
+		"  tree_message_budget: 0\n  pair_message_budget: 0\n");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+	first = chief_delegates(&fixture, &worker, "Write the grammar.", NULL,
+		&room);
+
+	for (i = 0; i < 5; i++) {
+		g_autofree gchar *said = tool_ok(&fixture, "chief", NULL,
+			"clawtilla_delegate", g_strdup_printf(
+				"{\"agent_id\":\"helper\",\"task\":\"Burst %u.\","
+				"\"after\":[\"%s\"]}", i, clawt_task_get_id(first)));
+
+		g_assert_nonnull(said);
+	}
+	waiting = clawt_task_manager_list(fixture.daemon->tasks, NULL, FALSE);
+	g_ptr_array_remove(waiting, first);
+	g_assert_cmpuint(waiting->len, ==, 5);
+
+	/* What chief sent so far is not part of the burst. */
+	clawt_loop_guard_reset(fixture.daemon->guard);
+
+	turn(&fixture, &worker, room, TRUE);
+	done = tool_ok(&fixture, "worker", room, "clawtilla_task_complete",
+		g_strdup_printf("{\"task_id\":\"%s\",\"result\":\"Written.\"}",
+		                clawt_task_get_id(first)));
+	turn(&fixture, &worker, room, FALSE);
+
+	g_assert_cmpuint(count_held(&fixture, waiting, CLAWT_TASK_PENDING), ==, 2);
+	g_assert_nonnull(fixture.daemon->rate_held);
+	g_assert_cmpint(clawt_daemon_tasks_send_rate_held(fixture.daemon), >, 0);
+
+	/*
+	 * A comment on one that waits is kept and not said: it would start a
+	 * turn on work nobody has been given, and the work would never go.
+	 */
+	for (i = 0; i < waiting->len; i++) {
+		ClawtTask *late = g_ptr_array_index(waiting, i);
+		gboolean told = TRUE;
+
+		if (!clawt_task_store_has_delivery(fixture.daemon->task_store,
+		                                   clawt_task_get_id(late)))
+			continue;
+
+		g_assert_cmpint(clawt_daemon_task_comment(fixture.daemon,
+			clawt_task_get_id(late), "user", "operator", NULL,
+			"Mind the tabs.", &told, NULL), >, 0);
+		g_assert_false(told);
+	}
+	assert_nothing_handed(&fixture, "helper", "Mind the tabs.");
+
+	/* Nor is it lost when something else started one of them. */
+	for (i = 0; i < waiting->len; i++) {
+		const gchar *id = clawt_task_get_id(g_ptr_array_index(waiting, i));
+
+		if (clawt_task_store_has_delivery(fixture.daemon->task_store, id)) {
+			clawt_task_manager_start(fixture.daemon->tasks, id);
+			break;
+		}
+	}
+	g_assert_cmpuint(count_held(&fixture, waiting, CLAWT_TASK_RUNNING), ==, 1);
+
+	/* A minute later. */
+	clawt_loop_guard_reset(fixture.daemon->guard);
+	g_assert_cmpint(clawt_daemon_tasks_send_rate_held(fixture.daemon), ==, 0);
+	g_assert_cmpuint(count_held(&fixture, waiting, CLAWT_TASK_PENDING), ==, 0);
+	handed = handed_to(&fixture, "helper", "Burst ");
+	g_assert_cmpuint(handed->len, ==, 5);
+
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/* ── Answering the assignee ──────────────────────────────────────── */
+
+/*
+ * chief gave worker one task, and worker asks chief something from it,
+ * in a turn that is over or not when the answer comes.
+ * What chief sends worker in the turn that question started is the
+ * answer: once, in the session that asked, and with nothing after it.
+ */
+static void
+answers_the_assignee(const gchar *extra, gboolean still_working)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *asked = NULL;
+	g_autofree gchar *said = NULL;
+	g_autoptr(JsonObject) question = NULL;
+	g_autoptr(JsonObject) answer = NULL;
+	g_autoptr(GPtrArray) got = NULL;
+	const gchar *pair;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	chief_delegates(&fixture, &worker, "Write the grammar.", extra, &room);
+
+	turn(&fixture, &worker, room, TRUE);
+	asked = tool_ok(&fixture, "worker", room, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"chief\",\"body\":\"LL or LR?\"}"));
+	if (!still_working)
+		turn(&fixture, &worker, room, FALSE);
+
+	question = link_expect_message(&fixture, &chief, "LL or LR?");
+	g_assert_nonnull(question);
+	pair = json_object_get_string_member(question, "room_id");
+
+	turn(&fixture, &chief, pair, TRUE);
+	said = tool_ok(&fixture, "chief", pair, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"worker\",\"body\":\"LR, please.\"}"));
+	turn(&fixture, &chief, pair, FALSE);
+	link_says(&chief, pair, "Told them.");
+	link_flush(&fixture, &chief);
+	if (still_working)
+		turn(&fixture, &worker, room, FALSE);
+
+	answer = link_expect_message(&fixture, &worker, "LR, please.");
+	g_assert_nonnull(answer);
+	g_assert_cmpstr(json_object_get_string_member(answer, "room_id"), ==,
+		room);
+
+	link_flush(&fixture, &chief);
+	link_flush(&fixture, &worker);
+	assert_nothing_handed(&fixture, "worker", "Told them.");
+	got = handed_to(&fixture, "worker", "LR, please.");
+	g_assert_cmpuint(got->len, ==, 1);
+	g_assert_false(clawt_mailbox_item_get_invites_reply(
+		g_ptr_array_index(got, 0)));
+
+	link_close(&chief);
+	link_close(&worker);
+	fixture_teardown(&fixture);
+}
+
+static void
+test_an_answer_to_the_assignee(void)
+{
+	answers_the_assignee(NULL, TRUE);
+}
+
+static void
+test_an_answer_into_the_task_room(void)
+{
+	answers_the_assignee(",\"thread\":\"new\"", FALSE);
+	answers_the_assignee(",\"thread\":\"new\"", TRUE);
+}
+
+int
+main(int argc, char *argv[])
+{
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/task-room/goes-with-the-task",
+		test_the_room_goes_with_the_task);
+	g_test_add_func("/task-room/a-running-turn-still-ends",
+		test_a_turn_running_when_it_moved_still_ends);
+	g_test_add_func("/task-room/cannot-go-out",
+		test_a_notice_that_cannot_go_out_moves_nothing);
+	g_test_add_func("/task-room/held", test_a_held_task_takes_its_room_along);
+	g_test_add_func("/task-room/back-with-its-delegator",
+		test_back_with_its_delegator_it_has_no_room);
+	g_test_add_func("/task-room/held-too-deep",
+		test_a_held_task_too_deep_stays_put);
+	g_test_add_func("/task-room/not-to-the-reviewer",
+		test_a_result_is_not_handed_to_its_reviewer);
+	g_test_add_func("/task-room/burst", test_a_burst_of_releases_waits_its_turn);
+	g_test_add_func("/task-room/answer", test_an_answer_to_the_assignee);
+	g_test_add_func("/task-room/answer-in-thread",
+		test_an_answer_into_the_task_room);
+
+	return g_test_run();
+}

@@ -677,6 +677,50 @@ account_exempt(const ClawtMcpRelayPolicy *policy, const gchar *out[4])
     out[2] = clawt_mcp_directory_get_call_name(policy->directory);
 }
 
+/*
+ * Why the gate cannot vouch for @line, which was read as @object; NULL
+ * when it can.
+ *
+ * The line itself is what the server gets, so it has to have one reading;
+ * and a tools/call has to name its tool as text and give its arguments as
+ * an object, which is what the gate is told and an approval shows.  One
+ * that did not went out unasked, or was approved with nothing said about
+ * what it carried.
+ */
+static gchar *
+unjudgeable(const gchar *line, JsonObject *object)
+{
+    g_autoptr(GError) unsure = NULL;
+    g_autofree gchar *tool = NULL;
+    JsonObject *params = NULL;
+    JsonNode *node;
+
+    if (!clawt_policy_call_is_exact(line, &unsure))
+        return g_strdup_printf(
+            "clawtilla did not relay that call: %s, so what runs might "
+            "not be what was checked. Send it again without that.",
+            unsure->message);
+
+    if (g_strcmp0(json_object_get_string_member_with_default(object, "method",
+                                                             ""),
+                  "tools/call") != 0)
+        return NULL;
+
+    tool = clawt_mcp_relay_call_name(line);
+    if (tool == NULL)
+        return g_strdup("clawtilla did not relay that call: it does not name "
+                        "its tool as text, so it cannot be checked.");
+
+    params = json_object_get_object_member(object, "params");
+    node = json_object_get_member(params, "arguments");
+    if (node != NULL && !JSON_NODE_HOLDS_NULL(node) &&
+        !JSON_NODE_HOLDS_OBJECT(node))
+        return g_strdup("clawtilla did not relay that call: its arguments are "
+                        "not an object, so nobody could be shown them.");
+
+    return NULL;
+}
+
 void
 clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
                                 const gchar                *line,
@@ -734,6 +778,22 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
                 *to_client = build_parse_refusal();
 
             return;
+        }
+
+        /*
+         * The gate judges, and a person may approve, what was read here,
+         * and the server is sent the line.  A line that could be read as
+         * another call is not one anybody approved.  Asked of every line
+         * and before anything asks which kind it is: whether it is a call
+         * at all is one of the things two readers can differ about.
+         */
+        if (policy->gate != NULL) {
+            g_autofree gchar *why = unjudgeable(line, object);
+
+            if (why != NULL) {
+                *to_client = clawt_mcp_relay_build_refusal(line, why);
+                return;
+            }
         }
     }
 
