@@ -867,10 +867,29 @@ clawt_integration_field_applies(const ClawtIntegrationField *field,
 const gchar *
 clawt_integration_field_default(const ClawtIntegrationField *field)
 {
+    g_autofree gchar *key = NULL;
+    const ClawtSchemaEntry *entry;
+    gsize i;
+
     g_return_val_if_fail(field != NULL, NULL);
 
     if (field->kind != CLAWT_FIELD_CHOICE || field->choices == NULL)
         return NULL;
+
+    /*
+     * What the daemon reads for an unwritten key, which need not be the
+     * first shown: a notifier's `priority` is `normal` and the list runs
+     * from `low`.  `backend` is one key with two types' values and its
+     * schema default is notify's, so for Matrix it is no choice and the
+     * first stands.
+     */
+    key = g_strdup_printf("integrations.%s", field->key);
+    entry = clawt_config_schema_lookup(key);
+
+    for (i = 0; entry != NULL && field->choices[i] != NULL; i++) {
+        if (g_strcmp0(field->choices[i], entry->default_value) == 0)
+            return field->choices[i];
+    }
 
     return field->choices[0];
 }

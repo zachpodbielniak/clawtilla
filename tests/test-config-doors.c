@@ -16,6 +16,7 @@
  *     true and false are;
  *   - a name the fleet does not have is refused by a request that would
  *     otherwise do nothing for it, or save it for nobody;
+ *   - what an integration does not write is not reported as if it did;
  *   - a value set under a section the file left empty is really set, and
  *     one that has nowhere to go is refused;
  *   - room.set judges everything before it applies any of it, and its
@@ -662,6 +663,86 @@ test_a_name_already_there_may_stay(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── What an integration reports ─────────────────────────────────── */
+
+/*
+ * `integration.list` reports what is written, and the form's default for
+ * the rest is what the daemon reads (VENTURE #1020): an editor saves every
+ * choice it draws, so a wrong value for a missing key is a change nobody
+ * made.  A Matrix integration with no `backend` was reported on
+ * `desktop`, notify's.
+ */
+static void
+test_an_unwritten_choice_is_not_reported(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) reply = NULL;
+	JsonArray *list;
+	guint i;
+	guint choices = 0;
+
+	fixture_setup(&fixture,
+		"agents:\n  - id: chief\n    computer:\n      type: none\n"
+		"integrations:\n"
+		"  - name: home\n    type: matrix\n    scope: none\n"
+		"  - name: alerts\n    type: notify\n    scope: none\n"
+		"  - name: mail\n    type: agentmail\n    scope: none\n"
+		"  - name: books\n    type: connector\n    scope: none\n"
+		"  - name: loud\n    type: notify\n    scope: none\n"
+		"    backend: ntfy\n    priority: high\n");
+
+	reply = ask(&fixture, "integration.list", "{}");
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	list = json_object_get_array_member(
+		clawt_ipc_frame_get_payload(reply), "integrations");
+	g_assert_cmpuint(json_array_get_length(list), ==, 5);
+
+	for (i = 0; i < json_array_get_length(list); i++) {
+		JsonObject *one = json_array_get_object_element(list, i);
+		const gchar *name = json_object_get_string_member(one, "name");
+		ClawtIntegrationConfig *instance = clawt_config_get_integration(
+			clawt_daemon_get_config(fixture.daemon), name);
+		const ClawtIntegrationField *fields;
+		gsize n = 0;
+		gsize f;
+
+		if (g_strcmp0(name, "loud") == 0) {
+			g_assert_cmpstr(json_object_get_string_member(one, "backend"),
+			                ==, "ntfy");
+			g_assert_cmpstr(json_object_get_string_member(one, "priority"),
+			                ==, "high");
+			continue;
+		}
+
+		fields = clawt_integration_fields(
+			json_object_get_string_member(one, "type"), &n);
+
+		for (f = 0; f < n; f++) {
+			const gchar *stands_for =
+				clawt_integration_field_default(&fields[f]);
+
+			if (fields[f].kind != CLAWT_FIELD_CHOICE)
+				continue;
+
+			choices++;
+			g_test_message("%s.%s", name, fields[f].key);
+			g_assert_false(json_object_has_member(one, fields[f].key));
+
+			if (g_strcmp0(name, "home") == 0 &&
+			    g_strcmp0(fields[f].key, "backend") == 0)
+				g_assert_cmpstr(stands_for, ==, "libsoup");
+			else
+				g_assert_cmpstr(stands_for, ==,
+				                clawt_integration_config_get_string(
+				                    instance, NULL, fields[f].key));
+		}
+	}
+
+	g_assert_cmpuint(choices, >=, 7);
+
+	fixture_teardown(&fixture);
+}
+
 /* ── A section the file left empty ───────────────────────────────── */
 
 static void
@@ -1173,6 +1254,9 @@ main(
 	                test_an_unknown_name_is_refused);
 	g_test_add_func("/config-doors/a-name-already-there-may-stay",
 	                test_a_name_already_there_may_stay);
+
+	g_test_add_func("/config-doors/an-unwritten-choice-is-not-reported",
+	                test_an_unwritten_choice_is_not_reported);
 
 	return g_test_run();
 }

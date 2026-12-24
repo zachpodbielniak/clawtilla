@@ -572,7 +572,9 @@ test_the_notify_backends_are_the_real_ones(void)
 }
 
 /*
- * The default of a choice is its first value.
+ * The default of a choice is what the daemon reads when the key is not
+ * written: the schema's, or the first value when the schema's belongs to
+ * another type (matrix's `backend`).
  *
  * A client has to resolve `when_key` the same way the daemon will, and
  * an instance that has never had a backend written is on the schema
@@ -593,6 +595,11 @@ test_a_choice_has_a_default(void)
             g_assert_cmpstr(clawt_integration_field_default(&list[i]), ==,
                             "desktop");
         }
+
+        /* Shown from low up, and normal is what an unset one sends at. */
+        if (g_strcmp0(list[i].key, "priority") == 0)
+            g_assert_cmpstr(clawt_integration_field_default(&list[i]), ==,
+                            "normal");
 
         /* Only a choice has one; a text field would be inventing it. */
         if (list[i].kind == CLAWT_FIELD_TEXT)

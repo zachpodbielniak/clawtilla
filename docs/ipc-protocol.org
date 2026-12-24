@@ -2331,6 +2331,8 @@ Integrations: ~integration.types~ (the kinds, with the keys each needs);
 ~integration.matrix_flows~, ~integration.matrix_login_await~,
 ~integration.matrix_rooms~.
 
+Each instance in the list carries only the settings written for it.  A key that is absent is on its default, which for a field a form draws is =clawt_integration_field_default()= -- a key two types share has one schema default and it fits only one of them, so reporting it told an editor something the file does not say.
+
 Connectors: ~connector.catalog~ (the services clawtilla knows how to
 connect, with the auth kind each uses); ~connector.list~ (the ones you
 have, with whether each is live, when it expires and whether it can renew

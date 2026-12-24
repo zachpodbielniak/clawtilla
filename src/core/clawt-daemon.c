@@ -16736,8 +16736,23 @@ add_integration_values(JsonBuilder            *builder,
             break;
 
         default: {
-            const gchar *value =
-                clawt_integration_config_get_string(instance, agent_id, leaf);
+            const gchar *value;
+
+            /*
+             * Written, as the kinds above ask: the schema has one default
+             * for a key several types share, and `backend`'s is notify's
+             * `desktop`.  A Matrix integration made before 0.94.0 was
+             * reported with it, no choice of the form's matched, and the
+             * next save of the unchanged form wrote whichever one the
+             * client had fallen back to.  A client that needs the value a
+             * missing one stands for asks its own type's field
+             * (clawt_integration_field_default()).
+             */
+            if (!clawt_integration_config_has_key(instance, agent_id, leaf))
+                break;
+
+            value = clawt_integration_config_get_string(instance, agent_id,
+                                                        leaf);
 
             if (value == NULL)
                 break;
