@@ -11,8 +11,10 @@
 #include "skill/clawt-skill-provision.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <libreclaw.h>
@@ -97,6 +99,9 @@ static const struct {
  * marker because where it *points* already says who made it.
  */
 #define COMMAND_MARKER "clawtilla-skill"
+
+/* The most of a command file or a skills.json that is read. */
+#define PROVISION_FILE_MAX (4 * 1024 * 1024)
 
 const gchar *
 clawt_skill_provider_origin(const gchar *provider)
@@ -264,6 +269,19 @@ clawt_skill_provision_paths(ClawtAgentConfig *agent, gboolean kind_commands)
                      kind_commands ? AI_RESOURCE_COMMAND : AI_RESOURCE_SKILL);
 }
 
+/* ── The whole pass, as it is carried ────────────────────────────── */
+
+struct _ClawtSkillProvisionJob {
+    gchar     *workspace;     /* NULL: nothing to do */
+    gboolean   follow;        /* links the operator made are his */
+    GStrv      roots;         /* every directory a skill may live in */
+    gboolean   manifest;      /* the provider reads a manifest, not links */
+    GStrv      skill_dirs;
+    GStrv      command_dirs;
+    GPtrArray *entries;       /* ProvisionEntry, owned; active only */
+    GPtrArray *found;         /* warnings so far, owned */
+};
+
 /* ── Symlinks ────────────────────────────────────────────────────── */
 
 /*
@@ -346,6 +364,91 @@ points_into_library(const gchar *target, const gchar *const *roots)
 }
 
 /*
+ * A directory of the workspace's that provisioning keeps files in.
+ *
+ * The agent can write there, so the directory is made and opened by
+ * clawt_beneath_*, and every link is read, made and removed relative to
+ * the descriptor: a directory on the way that is a link would otherwise
+ * have the daemon write, and prune, wherever it leads (VENTURE #1021).
+ */
+typedef struct {
+    const gchar *workspace;
+    const gchar *directory;    /* below @workspace, absolute */
+    gboolean     follow;       /* clawt_agent_config_follows_links() */
+    gint         fd;
+} Place;
+
+static gboolean
+place_open(Place *place, const ClawtSkillProvisionJob *job,
+           const gchar *directory, GError **error)
+{
+    place->workspace = job->workspace;
+    place->directory = directory;
+    place->follow = job->follow;
+
+    /* the root itself, which clawt_beneath_mkdir() wants to be there */
+    if (!clawt_ensure_dir(job->workspace, 0700, error) ||
+        !clawt_beneath_mkdir(job->workspace, directory, job->follow, 0700,
+                             error))
+        return FALSE;
+
+    place->fd = clawt_beneath_open_dir(job->workspace, directory,
+                                       job->follow, error);
+
+    return place->fd >= 0;
+}
+
+static void
+place_close(Place *place)
+{
+    if (place->fd >= 0)
+        close(place->fd);
+    place->fd = -1;
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(Place, place_close)
+
+#define PLACE_INIT { NULL, NULL, FALSE, -1 }
+
+/* The names in it, "." and ".." left out. */
+static GPtrArray *
+place_names(const Place *place)
+{
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *held = g_strdup_printf("/proc/self/fd/%d", place->fd);
+    g_autoptr(GDir) dir = g_dir_open(held, 0, NULL);
+    const gchar *name;
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL)
+        g_ptr_array_add(names, g_strdup(name));
+
+    return names;
+}
+
+/* Whether anything has the name, a link counting as itself. */
+static gboolean
+place_holds(const Place *place, const gchar *name)
+{
+    struct stat st;
+
+    return fstatat(place->fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+/* What the link @name says, or NULL when it is not one. */
+static gchar *
+place_link(const Place *place, const gchar *name)
+{
+    gchar target[4097];
+    gssize length = readlinkat(place->fd, name, target, sizeof target - 1);
+
+    if (length < 0)
+        return NULL;
+    target[length] = '\0';
+
+    return g_strdup(target);
+}
+
+/*
  * Is this entry one clawtilla made?
  *
  * Decided by where it points, and deliberately not by a manifest.  A
@@ -361,14 +464,10 @@ points_into_library(const gchar *target, const gchar *const *roots)
  * and loads nothing.
  */
 static gboolean
-link_is_ours(const gchar *path, const gchar *const *skills_dir)
+link_is_ours(const Place *place, const gchar *name,
+             const gchar *const *skills_dir)
 {
-    g_autofree gchar *target = NULL;
-
-    if (!g_file_test(path, G_FILE_TEST_IS_SYMLINK))
-        return FALSE;
-
-    target = g_file_read_link(path, NULL);
+    g_autofree gchar *target = place_link(place, name);
 
     if (target == NULL)
         return FALSE;
@@ -379,8 +478,7 @@ link_is_ours(const gchar *path, const gchar *const *skills_dir)
      * canonicalising it straight would get wrong.
      */
     if (!g_path_is_absolute(target)) {
-        g_autofree gchar *dir = g_path_get_dirname(path);
-        gchar *joined = g_build_filename(dir, target, NULL);
+        gchar *joined = g_build_filename(place->directory, target, NULL);
 
         g_free(target);
         target = joined;
@@ -390,38 +488,37 @@ link_is_ours(const gchar *path, const gchar *const *skills_dir)
 }
 
 /*
- * Make @path a link to @target, replacing whatever we own there.
+ * Make @name a link to @target, replacing whatever we own there.
  *
- * The unlink-then-symlink is not laziness about atomicity: the case it
- * has to handle is a link that already exists and points at the right
- * place, which must not be recreated -- provisioning twice has to leave
- * the workspace byte-identical, or every daemon start would look like
- * an edit to whatever is watching the directory.
+ * A link that already exists and points at the right place must not be
+ * recreated: provisioning twice has to leave the workspace
+ * byte-identical, or every daemon start would look like an edit to
+ * whatever is watching the directory.
  */
 static gboolean
-ensure_link(const gchar  *path,
+ensure_link(const Place  *place,
+            const gchar  *name,
             const gchar  *target,
             GError      **error)
 {
-    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
-        g_autofree gchar *existing = g_file_read_link(path, NULL);
+    g_autofree gchar *existing = place_link(place, name);
 
-        if (g_strcmp0(existing, target) == 0 &&
-            g_file_test(path, G_FILE_TEST_EXISTS))
+    if (existing != NULL) {
+        if (g_strcmp0(existing, target) == 0)
             return TRUE;
 
-        if (g_unlink(path) != 0 && errno != ENOENT) {
+        if (unlinkat(place->fd, name, 0) != 0 && errno != ENOENT) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                        "could not replace the link at %s: %s",
-                        path, g_strerror(errno));
+                        "could not replace the link at %s/%s: %s",
+                        place->directory, name, g_strerror(errno));
             return FALSE;
         }
     }
 
-    if (symlink(target, path) != 0) {
+    if (symlinkat(target, place->fd, name) != 0) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "could not link %s to %s: %s", path, target,
-                    g_strerror(errno));
+                    "could not link %s/%s to %s: %s", place->directory, name,
+                    target, g_strerror(errno));
         return FALSE;
     }
 
@@ -437,23 +534,20 @@ ensure_link(const gchar  *path,
  * a list would be destroying work nobody asked us to manage.
  */
 static void
-prune_links(const gchar        *directory,
+prune_links(const Place        *place,
             const gchar *const *skills_dir,
             GHashTable  *wanted,
             GPtrArray   *warnings)
 {
-    g_autoptr(GDir) dir = NULL;
-    const gchar *entry;
+    g_autoptr(GPtrArray) names = place_names(place);
+    guint i;
 
-    dir = g_dir_open(directory, 0, NULL);
+    for (i = 0; i < names->len; i++) {
+        const gchar *entry = g_ptr_array_index(names, i);
+        g_autofree gchar *path = g_build_filename(place->directory, entry,
+                                                  NULL);
 
-    if (dir == NULL)
-        return;
-
-    while ((entry = g_dir_read_name(dir)) != NULL) {
-        g_autofree gchar *path = g_build_filename(directory, entry, NULL);
-
-        if (!link_is_ours(path, skills_dir)) {
+        if (!link_is_ours(place, entry, skills_dir)) {
             if (g_hash_table_contains(wanted, entry) && warnings != NULL)
                 g_ptr_array_add(warnings, g_strdup_printf(
                     "%s already exists and is not a link clawtilla made, so "
@@ -467,7 +561,7 @@ prune_links(const gchar        *directory,
         if (g_hash_table_contains(wanted, entry))
             continue;
 
-        if (g_unlink(path) != 0 && warnings != NULL)
+        if (unlinkat(place->fd, entry, 0) != 0 && warnings != NULL)
             g_ptr_array_add(warnings, g_strdup_printf(
                 "could not remove the stale skill link %s: %s",
                 path, g_strerror(errno)));
@@ -528,12 +622,13 @@ render_command(const ProvisionEntry *entry)
 }
 
 static gboolean
-command_is_ours(const gchar *path)
+command_is_ours(const Place *place, const gchar *path)
 {
     g_autofree gchar *contents = NULL;
     g_autofree gchar *needle = NULL;
 
-    if (!g_file_get_contents(path, &contents, NULL, NULL))
+    if (!clawt_beneath_read(place->workspace, path, place->follow,
+                            PROVISION_FILE_MAX, &contents, NULL, NULL))
         return FALSE;
 
     needle = g_strconcat("\n", COMMAND_MARKER, ":", NULL);
@@ -542,17 +637,18 @@ command_is_ours(const gchar *path)
 }
 
 static gboolean
-write_commands(const gchar  *directory,
+write_commands(const ClawtSkillProvisionJob *job,
+               const gchar  *directory,
                GPtrArray    *entries,
                GPtrArray    *warnings,
                GError      **error)
 {
     g_autoptr(GHashTable) wanted = NULL;
-    g_autoptr(GDir) dir = NULL;
-    const gchar *entry;
+    g_autoptr(GPtrArray) names = NULL;
+    g_auto(Place) place = PLACE_INIT;
     guint i;
 
-    if (!clawt_ensure_dir(directory, 0700, error))
+    if (!place_open(&place, job, directory, error))
         return FALSE;
 
     wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -568,7 +664,7 @@ write_commands(const gchar  *directory,
         path = g_build_filename(directory, basename, NULL);
         g_hash_table_add(wanted, g_strdup(basename));
 
-        if (g_file_test(path, G_FILE_TEST_EXISTS) && !command_is_ours(path)) {
+        if (place_holds(&place, basename) && !command_is_ours(&place, path)) {
             if (warnings != NULL)
                 g_ptr_array_add(warnings, g_strdup_printf(
                     "%s already exists and clawtilla did not write it, so "
@@ -585,17 +681,20 @@ write_commands(const gchar  *directory,
          * nothing.  A harness watching this directory would otherwise
          * see a change on every daemon start.
          */
-        if (g_file_get_contents(path, &existing, NULL, NULL) &&
+        if (clawt_beneath_read(place.workspace, path, place.follow,
+                               PROVISION_FILE_MAX, &existing, NULL, NULL) &&
             g_strcmp0(existing, text) == 0)
             continue;
 
-        if (!clawt_write_file_atomic(path, text, -1, 0600, FALSE, error))
+        if (!clawt_beneath_write(place.workspace, path, place.follow, text,
+                                 -1, 0600, error))
             return FALSE;
     }
 
-    dir = g_dir_open(directory, 0, NULL);
+    names = place_names(&place);
 
-    while (dir != NULL && (entry = g_dir_read_name(dir)) != NULL) {
+    for (i = 0; i < names->len; i++) {
+        const gchar *entry = g_ptr_array_index(names, i);
         g_autofree gchar *path = NULL;
 
         if (g_hash_table_contains(wanted, entry))
@@ -603,10 +702,10 @@ write_commands(const gchar  *directory,
 
         path = g_build_filename(directory, entry, NULL);
 
-        if (!command_is_ours(path))
+        if (!command_is_ours(&place, path))
             continue;
 
-        g_unlink(path);
+        unlinkat(place.fd, entry, 0);
     }
 
     return TRUE;
@@ -622,7 +721,8 @@ write_commands(const gchar  *directory,
  * is a file a person may also have written in.
  */
 static gboolean
-write_manifest(const gchar        *directory,
+write_manifest(const ClawtSkillProvisionJob *job,
+               const gchar        *directory,
                const gchar *const *skills_dir,
                GPtrArray    *entries,
                GError      **error)
@@ -633,16 +733,19 @@ write_manifest(const gchar        *directory,
     g_autoptr(JsonGenerator) generator = NULL;
     g_autofree gchar *text = NULL;
     g_autofree gchar *existing = NULL;
+    g_auto(Place) place = PLACE_INIT;
     JsonArray *carried = NULL;
     guint i;
 
-    if (!clawt_ensure_dir(directory, 0700, error))
+    if (!place_open(&place, job, directory, error))
         return FALSE;
 
     path = g_build_filename(directory, "skills.json", NULL);
     parser = json_parser_new();
 
-    if (json_parser_load_from_file(parser, path, NULL)) {
+    if (clawt_beneath_read(place.workspace, path, place.follow,
+                           PROVISION_FILE_MAX, &existing, NULL, NULL) &&
+        json_parser_load_from_data(parser, existing, -1, NULL)) {
         JsonNode *root = json_parser_get_root(parser);
 
         if (root != NULL && JSON_NODE_HOLDS_OBJECT(root)) {
@@ -718,24 +821,14 @@ write_manifest(const gchar        *directory,
     json_generator_set_pretty(generator, TRUE);
     text = json_generator_to_data(generator, NULL);
 
-    if (g_file_get_contents(path, &existing, NULL, NULL) &&
-        g_strcmp0(existing, text) == 0)
+    if (g_strcmp0(existing, text) == 0)
         return TRUE;
 
-    return clawt_write_file_atomic(path, text, -1, 0600, FALSE, error);
+    return clawt_beneath_write(place.workspace, path, place.follow, text, -1,
+                               0600, error);
 }
 
 /* ── The whole pass ──────────────────────────────────────────────── */
-
-struct _ClawtSkillProvisionJob {
-    gchar     *workspace;     /* NULL: nothing to do */
-    GStrv      roots;         /* every directory a skill may live in */
-    gboolean   manifest;      /* the provider reads a manifest, not links */
-    GStrv      skill_dirs;
-    GStrv      command_dirs;
-    GPtrArray *entries;       /* ProvisionEntry, owned; active only */
-    GPtrArray *found;         /* warnings so far, owned */
-};
 
 void
 clawt_skill_provision_job_free(ClawtSkillProvisionJob *self)
@@ -771,6 +864,7 @@ clawt_skill_provision_prepare(ClawtConfig        *config,
 
     skills_dir = clawt_skill_library_get_directory(library);
     job->workspace = clawt_agent_config_get_workspace(agent);
+    job->follow = clawt_agent_config_follows_links(agent);
     job->roots = clawt_skill_library_get_roots(library);
 
     if (job->workspace == NULL || skills_dir == NULL) {
@@ -834,6 +928,7 @@ clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
                           GError                 **error)
 {
     g_autoptr(GHashTable) wanted = NULL;
+    g_auto(Place) place = PLACE_INIT;
     const gchar *const *roots;
     guint i;
 
@@ -853,41 +948,39 @@ clawt_skill_provision_run(ClawtSkillProvisionJob  *job,
          */
         g_autofree gchar *parent = g_path_get_dirname(job->skill_dirs[0]);
 
-        if (!write_manifest(parent, roots, job->entries, error))
+        if (!write_manifest(job, parent, roots, job->entries, error))
             return FALSE;
 
         goto done;
     }
 
-    if (!clawt_ensure_dir(job->skill_dirs[0], 0700, error))
+    if (!place_open(&place, job, job->skill_dirs[0], error))
         return FALSE;
 
     wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
     for (i = 0; i < job->entries->len; i++) {
         const ProvisionEntry *item = g_ptr_array_index(job->entries, i);
-        g_autofree gchar *path = NULL;
 
         g_hash_table_add(wanted, g_strdup(item->name));
-        path = g_build_filename(job->skill_dirs[0], item->name, NULL);
 
         /*
          * A real directory here is somebody's work and is never
          * replaced.  prune_links() reports it; this only has to not
          * clobber it.
          */
-        if (g_file_test(path, G_FILE_TEST_EXISTS) &&
-            !link_is_ours(path, roots))
+        if (place_holds(&place, item->name) &&
+            !link_is_ours(&place, item->name, roots))
             continue;
 
-        if (!ensure_link(path, item->directory, error))
+        if (!ensure_link(&place, item->name, item->directory, error))
             return FALSE;
     }
 
-    prune_links(job->skill_dirs[0], roots, wanted, job->found);
+    prune_links(&place, roots, wanted, job->found);
 
     if (job->command_dirs != NULL && job->command_dirs[0] != NULL) {
-        if (!write_commands(job->command_dirs[0], job->entries, job->found,
+        if (!write_commands(job, job->command_dirs[0], job->entries, job->found,
                             error))
             return FALSE;
     }
