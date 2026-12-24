@@ -135,6 +135,7 @@ typedef struct {
     GSource      *ticker;
     guint         ticks;
     const gchar  *pod;       /* a pod file's text, set before the setup */
+    const gchar   *resuming;    /* must be on its way out once started */
 } Fixture;
 
 static gboolean
@@ -157,6 +158,13 @@ fixture_up(Fixture *fixture)
                                        fixture->context);
     g_assert_true(clawt_daemon_start(fixture->daemon, &error));
     g_assert_no_error(error);
+
+    /* Before the loop runs, which is where a removal ends: asked over the
+     * socket, a quick one was over first on a loaded machine. */
+    if (fixture->resuming != NULL)
+        g_assert_true(fixture->daemon->removing != NULL &&
+                      g_hash_table_contains(fixture->daemon->removing,
+                                            fixture->resuming));
     clawt_daemon_render_flush(fixture->daemon);
     clawt_store_writer_flush();
 
@@ -595,9 +603,8 @@ test_a_cut_short_removal_is_finished(void)
     write_file(file, "left\n");
     write_file(state, "left\n");
     write_file(disk, "left\n");
+    fixture.resuming = "kudu";
     fixture_up(&fixture);
-    ask_refused(&fixture, "agent.create",
-                "{\"id\":\"kudu\",\"start\":false}", "still being removed");
     wait_removed(&fixture);
 
     g_assert_false(g_file_test(disk, G_FILE_TEST_EXISTS));
