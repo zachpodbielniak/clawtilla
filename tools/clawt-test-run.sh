@@ -472,6 +472,18 @@ main () {
 
 	while [[ $# -gt 0 ]]
 	do
+		# `shift 2` with one word left shifts nothing and fails, so an
+		# option that came last without its value span this loop for
+		# ever (VENTURE #1002).
+		case "${1}" in
+			-j|--jobs|-t|--timeout|-l|--log-dir|-b|--build-dir|-p|--pod-modules)
+				if [[ $# -lt 2 ]]
+				then
+					echo "clawt-test-run.sh: ${1} takes a value" >&2
+					exit 1
+				fi
+				;;
+		esac
 		case "${1}" in
 			-j|--jobs)
 				jobs="${2:-}"
