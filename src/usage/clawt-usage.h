@@ -351,8 +351,13 @@ JsonNode *clawt_usage_fleet_payload(gint64 since, guint days);
  * clawt_usage_fleet_summary:
  * @reply: a `usage.summary` reply object
  *
- * Returns: (transfer full): "$3.20 across 41 turns", or "Nothing spent
- *   in this period"
+ * The line every client puts above the fleet's agents.  What agents that
+ * are gone spent is in the total and in no agent's row, so it says how
+ * much that is.
+ *
+ * Returns: (transfer full): "$3.20 across 41 turns", "$3.20 across 41
+ *   turns, $1.10 of it by agents since removed", or "Nothing spent in this
+ *   period"
  */
 gchar *clawt_usage_fleet_summary(JsonObject *reply);
 

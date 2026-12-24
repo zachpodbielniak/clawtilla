@@ -740,7 +740,7 @@ gchar **clawt_usage_provenance_paths(const gchar  *provenance_path,
 
 /**
  * clawt_usage_turn_cost:
- * @ledger_path: one agent's `clawtilla-ledger.db`
+ * @ledger_path: one agent's ledger, clawt_usage_ledger_path()
  * @db_path: that agent's libreclaw database
  * @turn_id: a turn id
  * @cost_micros: (out): the priced cost of the rows that name @turn_id
@@ -783,7 +783,7 @@ gchar *clawt_usage_why_cost_line(gint64   cost_micros,
 
 /**
  * clawt_usage_task_totals:
- * @ledger_path: one agent's `clawtilla-ledger.db`
+ * @ledger_path: one agent's ledger, clawt_usage_ledger_path()
  * @db_path: that agent's libreclaw database
  * @provenance_path: (nullable): the fleet `provenance.db` (since 0.85.0).
  *   %NULL counts only rows whose stored task id is @task_id

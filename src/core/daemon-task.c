@@ -3656,7 +3656,7 @@ clawt_daemon_tasks_setup(
 				continue;
 
 			/*
-			 * Handed back to its delegator before 0.105: it has no room
+			 * Handed back to its delegator before 0.105.0: it has no room
 			 * of two any more.  The room is still made this once, for
 			 * mail that was queued in it.
 			 */

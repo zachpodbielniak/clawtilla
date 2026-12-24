@@ -614,6 +614,37 @@ clawt_agent_store_ready(
 	return ok;
 }
 
+gboolean
+clawt_agent_store_adopt(
+	const gchar *agent_state_dir,
+	GError     **error
+){
+	g_autofree gchar *store = NULL;
+	g_autofree gchar *old = NULL;
+	gboolean ok = TRUE;
+
+	g_return_val_if_fail(agent_state_dir != NULL, FALSE);
+
+	store = across(agent_state_dir, AGENTS, STORES);
+	if (store == NULL)
+		return TRUE;
+
+	/*
+	 * Looked for under the lock.  A removal takes the old files into the
+	 * store before it deletes either, so one going on meanwhile is seen
+	 * with nothing left to take, and its store is not made again.
+	 */
+	g_mutex_lock(&store_lock);
+	if (!g_file_test(store, G_FILE_TEST_EXISTS)) {
+		old = first_old_file(agent_state_dir);
+		if (old != NULL)
+			ok = make_store(store, agent_state_dir, error);
+	}
+	g_mutex_unlock(&store_lock);
+
+	return ok;
+}
+
 /* ── The ledgers ─────────────────────────────────────────────────── */
 
 gboolean

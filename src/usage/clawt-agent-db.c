@@ -947,3 +947,43 @@ clawt_agent_db_read_usage(const gchar *db_path, gint64 since, GError **error)
 
 	return g_steal_pointer(&rows);
 }
+
+gboolean
+clawt_agent_db_last_turn(const gchar *db_path, gint64 *last, GError **error)
+{
+	g_autoptr(GError) local = NULL;
+	sqlite3_stmt *stmt = NULL;
+	sqlite3 *db;
+	gint kind;
+	gboolean ok = FALSE;
+
+	*last = 0;
+
+	db = clawt_agent_db_open(db_path, FALSE, &local);
+	if (db == NULL) {
+		if (local == NULL)
+			return TRUE;
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+
+	kind = usage_table_kind(db, db_path, error);
+	if (kind < 0) {
+		clawt_agent_db_close(db);
+		return kind == -1;
+	}
+
+	if (sqlite3_prepare_v2(db, "SELECT MAX(recorded_at) FROM token_usage",
+	                       -1, &stmt, NULL) == SQLITE_OK &&
+	    sqlite3_step(stmt) == SQLITE_ROW) {
+		*last = sqlite3_column_int64(stmt, 0);
+		ok = TRUE;
+	} else {
+		set_db_error(error, db_path, db);
+	}
+
+	sqlite3_finalize(stmt);
+	clawt_agent_db_close(db);
+
+	return ok;
+}

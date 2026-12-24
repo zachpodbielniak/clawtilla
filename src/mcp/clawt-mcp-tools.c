@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "usage/clawt-usage-private.h"
 #include "mcp/clawt-mcp-tools.h"
 #include "mcp/clawt-mcp-tools-private.h"
 #include "integration/clawt-grok.h"
@@ -7269,6 +7270,7 @@ typedef struct {
 
 typedef struct {
     GArray   *rows;         /* FleetCostRow; NULL without a configuration */
+    gchar    *daemon_dir;   /* where agents that are gone are counted from */
     gdouble   budget;       /* orchestration.task_budget_usd */
     gchar    *text;         /* the deferred route's answer */
     JsonNode *request_id;   /* owned, nullable: the deferred route's */
@@ -7292,6 +7294,7 @@ fleet_cost_free(gpointer data)
     g_clear_pointer(&cost->rows, g_array_unref);
     g_clear_pointer(&cost->request_id, json_node_unref);
     g_clear_object(&cost->outer);
+    g_free(cost->daemon_dir);
     g_free(cost->text);
     g_free(cost);
 }
@@ -7311,6 +7314,7 @@ fleet_cost_prepare(ClawtMcpTools *self)
 
     cost->budget = clawt_config_get_double(config,
                                            "orchestration.task_budget_usd");
+    cost->daemon_dir = clawt_config_get_path_value(config, "daemon.state_dir");
     cost->rows = g_array_new(FALSE, TRUE, sizeof(FleetCostRow));
     g_array_set_clear_func(cost->rows, fleet_cost_row_clear);
     agents = clawt_agent_manager_list(self->agents);
@@ -7328,6 +7332,41 @@ fleet_cost_prepare(ClawtMcpTools *self)
     }
 
     return cost;
+}
+
+/* What agents since removed spent: in the total, and in nobody's line. */
+static void
+fleet_cost_add_removed(FleetCost *cost, ClawtUsageTotals *fleet, GString *out)
+{
+    g_autoptr(GPtrArray) present = g_ptr_array_new();
+    g_autoptr(GPtrArray) spent = NULL;
+    ClawtUsageTotals removed = { 0, 0, 0, 0 };
+    g_autofree gchar *money = NULL;
+    guint i;
+
+    for (i = 0; i < cost->rows->len; i++)
+        g_ptr_array_add(present, g_array_index(cost->rows, FleetCostRow,
+                                               i).state_dir);
+
+    spent = clawt_usage_spent_list(cost->daemon_dir, present, 0);
+
+    for (i = 0; i < spent->len; i++) {
+        ClawtUsageSpent *one = g_ptr_array_index(spent, i);
+        ClawtUsageTotals totals = { 0, 0, 0, 0 };
+
+        clawt_usage_read_agent_report(one->dir, 0, NULL, 0, &totals, NULL,
+                                      NULL, NULL);
+        clawt_usage_totals_add(&removed, &totals);
+    }
+
+    if (removed.turns == 0)
+        return;
+
+    clawt_usage_totals_add(fleet, &removed);
+    money = clawt_usage_format_cost(removed.cost_micros);
+    g_string_append_printf(out, "(agents since removed): %s over %"
+                                G_GINT64_FORMAT " turns\n", money,
+                           removed.turns);
 }
 
 /*
@@ -7359,6 +7398,8 @@ fleet_cost_read(FleetCost *cost)
                                     " turns\n", row->agent_id, spent,
                                row->totals.turns);
     }
+
+    fleet_cost_add_removed(cost, &fleet, out);
 
     {
         g_autofree gchar *spent = clawt_usage_format_cost(fleet.cost_micros);

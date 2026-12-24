@@ -404,21 +404,10 @@ clawt_usage_read_last_turn(const gchar *state_dir)
     paths = clawt_usage_database_paths(state_dir, NULL);
 
     for (i = 0; paths != NULL && i < paths->len; i++) {
-        g_autoptr(LcDatabase) db =
-            open_agent_database(g_ptr_array_index(paths, i), NULL);
-        g_autoptr(GPtrArray) rows = NULL;
+        gint64 one = 0;
 
-        if (db == NULL)
-            continue;
-
-        /* Newest first, so one row is the answer. */
-        rows = lc_database_query_token_usage(db, NULL, NULL, 0, 1, NULL);
-        if (rows != NULL && rows->len > 0) {
-            LcDbTokenUsage *row = g_ptr_array_index(rows, 0);
-
-            last = MAX(last, row->recorded_at);
-        }
-        lc_database_close(db);
+        if (clawt_agent_db_last_turn(g_ptr_array_index(paths, i), &one, NULL))
+            last = MAX(last, one);
     }
 
     return last;

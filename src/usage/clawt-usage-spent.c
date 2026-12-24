@@ -31,6 +31,8 @@
 #include <sqlite3.h>
 #include <sys/stat.h>
 
+#include "agent/clawt-agent-store.h"
+#include "usage/clawt-agent-db.h"
 #include "usage/clawt-usage-private.h"
 
 void
@@ -62,40 +64,27 @@ open_database(
 	return FALSE;
 }
 
-/* When the newest turn in @path was, 0 for none. */
-static gboolean
-last_turn(const gchar *path, gint64 *last, GError **error)
+/* The first of several failures is the one that is told. */
+static void
+note_failure(GError **first, GError *error)
 {
-	sqlite3 *db = NULL;
-	sqlite3_stmt *stmt = NULL;
-	gint status;
-
-	*last = 0;
-	if (!open_database(path, SQLITE_OPEN_READONLY, &db, error))
-		return FALSE;
-
-	/* SQLITE_ERROR: no such table, a database that never saw a turn */
-	status = sqlite3_prepare_v2(db, "SELECT MAX(recorded_at) FROM token_usage",
-	                            -1, &stmt, NULL);
-	if (status == SQLITE_OK && (status = sqlite3_step(stmt)) == SQLITE_ROW) {
-		*last = sqlite3_column_int64(stmt, 0);
-		status = SQLITE_DONE;
-	}
-	if (status != SQLITE_DONE && status != SQLITE_ERROR)
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "reading %s: %s",
-		            path, sqlite3_errmsg(db));
-
-	sqlite3_finalize(stmt);
-	sqlite3_close(db);
-	return status == SQLITE_DONE || status == SQLITE_ERROR;
+	if (first != NULL && *first == NULL)
+		*first = error;
+	else
+		g_error_free(error);
 }
 
-/* When anything below @state_dir was last paid for, 0 for never. */
+/*
+ * When anything below @state_dir was last paid for, 0 for never.  One
+ * history that cannot be read leaves the others counted: @error is then
+ * set and the answer FALSE, and @last is what the rest say.
+ */
 static gboolean
 last_spent(const gchar *state_dir, gint64 *last, GError **error)
 {
 	g_autoptr(GPtrArray) paths = clawt_usage_database_paths(state_dir, error);
 	g_autofree gchar *media = clawt_media_spend_path(state_dir);
+	GError *first = NULL;
 	GStatBuf info;
 	guint i;
 
@@ -104,40 +93,25 @@ last_spent(const gchar *state_dir, gint64 *last, GError **error)
 		return FALSE;
 
 	for (i = 0; i < paths->len; i++) {
-		const gchar *path = g_ptr_array_index(paths, i);
+		GError *local = NULL;
 		gint64 one = 0;
 
-		if (!g_file_test(path, G_FILE_TEST_IS_REGULAR))
-			continue;
-		if (!last_turn(path, &one, error))
-			return FALSE;
-		*last = MAX(*last, one);
+		if (clawt_agent_db_last_turn(g_ptr_array_index(paths, i), &one,
+		                             &local))
+			*last = MAX(*last, one);
+		else
+			note_failure(&first, local);
 	}
 
 	/* A line file, only ever added to: its age is its last line's. */
 	if (g_stat(media, &info) == 0 && info.st_size > 0)
 		*last = MAX(*last, (gint64)info.st_mtime);
 
-	return TRUE;
-}
+	if (first == NULL)
+		return TRUE;
 
-/* The columns of token_usage both databases have, as an SQL list. */
-static gchar *
-shared_columns(sqlite3 *db)
-{
-	sqlite3_stmt *stmt = NULL;
-	gchar *columns = NULL;
-
-	if (sqlite3_prepare_v2(db,
-	        "SELECT group_concat('\"' || name || '\"') FROM "
-	        "pragma_table_info('token_usage', 'main') WHERE name IN "
-	        "(SELECT name FROM pragma_table_info('token_usage', 'old'))",
-	        -1, &stmt, NULL) == SQLITE_OK &&
-	    sqlite3_step(stmt) == SQLITE_ROW)
-		columns = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
-
-	sqlite3_finalize(stmt);
-	return columns;
+	g_propagate_error(error, first);
+	return FALSE;
 }
 
 static gboolean
@@ -154,13 +128,39 @@ run_sql(sqlite3 *db, const gchar *sql, const gchar *path, GError **error)
 	return FALSE;
 }
 
-/* The usage rows of @from, ids and all, in a new database @to. */
+static void
+bind_text(sqlite3_stmt *stmt, gint at, const gchar *text)
+{
+	if (text != NULL)
+		sqlite3_bind_text(stmt, at, text, -1, SQLITE_TRANSIENT);
+	else
+		sqlite3_bind_null(stmt, at);
+}
+
+/*
+ * The usage rows of @from, ids and all, in a new database @to.
+ *
+ * Read as every other reader reads a file the agent can write
+ * (clawt-agent-db.h), and written row by row: attaching it would have
+ * opened it with SQLite's own file layer, links and mappings included.
+ */
 static gboolean
 keep_turns(const gchar *from, const gchar *to, GError **error)
 {
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) local = NULL;
+	sqlite3_stmt *stmt = NULL;
 	sqlite3 *db = NULL;
 	gboolean ok;
-	gchar *attach;
+	guint i;
+
+	rows = clawt_agent_db_read_usage(from, 0, &local);
+	if (rows == NULL) {
+		if (local == NULL)
+			return TRUE;
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
 
 	/* libreclaw makes its own table, so its reader finds what it expects */
 	{
@@ -174,23 +174,48 @@ keep_turns(const gchar *from, const gchar *to, GError **error)
 	if (!open_database(to, SQLITE_OPEN_READWRITE, &db, error))
 		return FALSE;
 
-	attach = sqlite3_mprintf("ATTACH %Q AS old", from);
-	ok = run_sql(db, attach, from, error);
-	sqlite3_free(attach);
-
-	if (ok) {
-		g_autofree gchar *columns = shared_columns(db);
-
-		/* none: it never saw a turn, and has no such table */
-		if (columns != NULL) {
-			g_autofree gchar *copy = g_strdup_printf(
-				"INSERT INTO main.token_usage (%s) SELECT %s FROM "
-				"old.token_usage", columns, columns);
-
-			ok = run_sql(db, copy, from, error);
-		}
+	ok = run_sql(db, "BEGIN", to, error);
+	if (ok && sqlite3_prepare_v2(db,
+	        "INSERT INTO token_usage (id, recorded_at, session_key, channel, "
+	        "room, provider, model, input_tokens, output_tokens, "
+	        "cost_usd_micros, provider_session, provider_total_micros) "
+	        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+	        -1, &stmt, NULL) != SQLITE_OK) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "copying %s: %s",
+		            from, sqlite3_errmsg(db));
+		ok = FALSE;
 	}
 
+	for (i = 0; ok && i < rows->len; i++) {
+		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
+
+		sqlite3_bind_int64(stmt, 1, row->id);
+		sqlite3_bind_int64(stmt, 2, row->recorded_at);
+		bind_text(stmt, 3, row->session_key);
+		bind_text(stmt, 4, row->channel);
+		bind_text(stmt, 5, row->room);
+		bind_text(stmt, 6, row->provider);
+		bind_text(stmt, 7, row->model);
+		sqlite3_bind_int64(stmt, 8, row->input_tokens);
+		sqlite3_bind_int64(stmt, 9, row->output_tokens);
+		sqlite3_bind_int64(stmt, 10, row->cost_usd_micros);
+		bind_text(stmt, 11, row->provider_session);
+		/* -1 is what a row that never had one is read as */
+		if (row->provider_total_micros >= 0)
+			sqlite3_bind_int64(stmt, 12, row->provider_total_micros);
+		else
+			sqlite3_bind_null(stmt, 12);
+
+		if (sqlite3_step(stmt) != SQLITE_DONE) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+			            "copying %s: %s", from, sqlite3_errmsg(db));
+			ok = FALSE;
+		}
+		sqlite3_reset(stmt);
+	}
+
+	sqlite3_finalize(stmt);
+	ok = ok && run_sql(db, "COMMIT", to, error);
 	sqlite3_close(db);
 	return ok;
 }
@@ -312,6 +337,8 @@ clawt_usage_spent_keep(
 	g_autofree gchar *final = NULL;
 	g_autofree gchar *partial = NULL;
 	g_autofree gchar *media = clawt_media_spend_path(state_dir);
+	GError *first = NULL;
+	GError *local = NULL;
 	gint64 last = 0;
 	guint i;
 
@@ -320,27 +347,37 @@ clawt_usage_spent_keep(
 
 	if (!g_file_test(state_dir, G_FILE_TEST_IS_DIR))
 		return TRUE;
-	if (!last_spent(state_dir, &last, error))
-		return FALSE;
-	if (last == 0)
-		return TRUE;
+
+	/*
+	 * From here one part that cannot be read is told of at the end, and
+	 * costs only itself: the files are about to go, so what is not taken
+	 * now is not taken.
+	 */
+	if (!clawt_agent_store_adopt(state_dir, &local))
+		note_failure(&first, g_steal_pointer(&local));
+	if (!last_spent(state_dir, &last, &local))
+		note_failure(&first, g_steal_pointer(&local));
 
 	kept = list_kept(daemon_dir);
-	if (is_kept(kept, agent_id, last, FALSE))
-		return TRUE;
+	if (last == 0 || is_kept(kept, agent_id, last, FALSE)) {
+		if (first == NULL)
+			return TRUE;
+		g_propagate_error(error, first);
+		return FALSE;
+	}
 
 	name = g_strdup_printf("%s.%" G_GINT64_FORMAT, agent_id, last);
 	final = g_build_filename(root, name, NULL);
 	partial = g_strconcat(final, ".partial", NULL);
 
-	if (!clawt_ensure_dir(root, 0700, error) ||
-	    !clawt_remove_tree(partial, root, error) ||
-	    !clawt_ensure_dir(partial, 0700, error))
+	if (!clawt_ensure_dir(root, 0700, &local) ||
+	    !clawt_remove_tree(partial, root, &local) ||
+	    !clawt_ensure_dir(partial, 0700, &local) ||
+	    (paths = clawt_usage_database_paths(state_dir, &local)) == NULL) {
+		g_clear_error(&first);
+		g_propagate_error(error, local);
 		return FALSE;
-
-	paths = clawt_usage_database_paths(state_dir, error);
-	if (paths == NULL)
-		return FALSE;
+	}
 
 	for (i = 0; i < paths->len; i++) {
 		const gchar *from = g_ptr_array_index(paths, i);
@@ -351,12 +388,16 @@ clawt_usage_spent_keep(
 		g_autofree gchar *from_tags = clawt_usage_ledger_path_beside(from);
 		g_autofree gchar *to_tags = clawt_usage_ledger_path_beside(to);
 
-		if (!g_file_test(from, G_FILE_TEST_IS_REGULAR))
+		if (!g_file_test(from, G_FILE_TEST_EXISTS))
 			continue;
-		if (!clawt_ensure_dir(to_dir, 0700, error) ||
-		    !keep_turns(from, to, error) ||
-		    !keep_tags(from_tags, to_tags, error))
-			return FALSE;
+		if (!clawt_ensure_dir(to_dir, 0700, &local) ||
+		    !keep_turns(from, to, &local)) {
+			note_failure(&first, g_steal_pointer(&local));
+			continue;
+		}
+		/* A turn whose work is not known is still a turn. */
+		if (!keep_tags(from_tags, to_tags, &local))
+			note_failure(&first, g_steal_pointer(&local));
 	}
 
 	if (g_file_test(media, G_FILE_TEST_IS_REGULAR)) {
@@ -364,21 +405,27 @@ clawt_usage_spent_keep(
 		g_autofree gchar *text = NULL;
 		gsize length = 0;
 
-		if (!g_file_get_contents(media, &text, &length, error) ||
+		if (!g_file_get_contents(media, &text, &length, &local) ||
 		    !g_file_set_contents_full(to, text, length,
 		                              G_FILE_SET_CONTENTS_CONSISTENT, 0600,
-		                              error))
-			return FALSE;
+		                              &local))
+			note_failure(&first, g_steal_pointer(&local));
 	}
 
 	/* Whole or not at all: a reader never finds half of it. */
 	if (g_rename(partial, final) != 0) {
+		gint saved = errno;
+
+		g_clear_error(&first);
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED, "%s: %s", final,
-		            g_strerror(errno));
+		            g_strerror(saved));
 		return FALSE;
 	}
 
-	return TRUE;
+	if (first == NULL)
+		return TRUE;
+	g_propagate_error(error, first);
+	return FALSE;
 }
 
 GPtrArray *
@@ -427,12 +474,22 @@ clawt_usage_spent_list(
 		                                     NULL))
 			continue;
 
-		/* Nobody runs it, so nobody would mend it: not a reason to stop. */
-		if (!last_spent(path, &last, &error)) {
-			g_info("usage: what %s spent before it was removed is not "
+		/*
+		 * One taken out of the fleet before 0.105.0 has its ledgers and
+		 * its media spend in its state directory still, and no start of
+		 * its own will ever move them.
+		 *
+		 * Nobody runs it, so nobody would mend it: what cannot be read is
+		 * not a reason to stop, nor to leave out the rest.
+		 */
+		if (!clawt_agent_store_adopt(path, &error)) {
+			g_info("usage: the media spend and the tags of %s are not "
 			       "counted: %s", name, error->message);
-			continue;
+			g_clear_error(&error);
 		}
+		if (!last_spent(path, &last, &error))
+			g_info("usage: not all %s spent before it was removed is "
+			       "counted: %s", name, error->message);
 
 		/* A removal that kept the figures and could not remove the files. */
 		if (last == 0 || last < since ||

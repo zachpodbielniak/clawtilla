@@ -111,6 +111,23 @@ gchar *clawt_agent_store_ledger_path(const gchar *db_path);
 gboolean clawt_agent_store_ready(const gchar *path, GError **error);
 
 /**
+ * clawt_agent_store_adopt:
+ * @agent_state_dir: the state directory of an agent nobody runs
+ * @error: (nullable): return location for a #GError
+ *
+ * For an agent that was taken out of the fleet, or put aside, before the
+ * stores were made: moves what @agent_state_dir still holds into a store,
+ * as clawt_agent_store_ready() does.  Makes none for a directory with
+ * nothing of the kind in it, or with a store already.
+ *
+ * Returns: %FALSE when there was something and it was not taken
+ *
+ * Since: 0.105.0
+ */
+gboolean clawt_agent_store_adopt(const gchar  *agent_state_dir,
+                                 GError      **error);
+
+/**
  * clawt_agent_store_ledger_ready:
  * @ledger_path: from clawt_agent_store_ledger_path()
  * @error: (nullable): return location for a #GError

@@ -16931,6 +16931,9 @@ test_fleet_cost_reads_no_history_on_the_loop(void)
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     record_turn(&fixture, "scribe", 1500000,
                 g_get_real_time() / G_USEC_PER_SEC);
+    /* No agent of the fleet's any more; its money was spent all the same. */
+    record_turn(&fixture, "departed", 500000,
+                g_get_real_time() / G_USEC_PER_SEC);
     tools = fixture.daemon->mcp_tools;
     request_node = json_from_string(
         "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\","
@@ -16951,7 +16954,11 @@ test_fleet_cost_reads_no_history_on_the_loop(void)
     g_assert_nonnull(answer);
     text = json_to_string(answer, FALSE);
     g_assert_nonnull(strstr(text, "scribe: $1.50 over 1 turns"));
-    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 2);
+    g_assert_nonnull(strstr(text,
+                            "(agents since removed): $0.50 over 1 turns"));
+    g_assert_nonnull(strstr(text, "Fleet total: $2.00 over 2 turns"));
+    /* one each, and one more to learn that the departed spent anything */
+    g_assert_cmpint(g_atomic_int_get(&history_reads), ==, 4);
     g_assert_cmpint(g_atomic_int_get(&history_reads_on_main), ==, 0);
 
     clawt_usage_set_scan_hook(NULL, NULL);

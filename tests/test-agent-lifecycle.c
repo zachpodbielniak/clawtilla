@@ -989,6 +989,22 @@ test_forget_names_one_directory(void)
     g_assert_false(g_file_test(stray, G_FILE_TEST_EXISTS));
     g_assert_true(g_file_test(second, G_FILE_TEST_IS_DIR));
 
+    /*
+     * One name for all of it: the store of `.3.discarded` is found by that
+     * name, and `.2.discarded` was free for this one, there being no store
+     * the last time.
+     */
+    g_free(put_file(&fixture, "stray"));
+    g_assert_cmpint(g_mkdir_with_parents(store, 0700), ==, 0);
+    ask_ok(&fixture, "agent.forget", "{\"id\":\"stray\"}");
+    {
+        g_autofree gchar *third = g_strconcat(stray, ".3.discarded", NULL);
+        g_autofree gchar *kept = g_strconcat(store, ".3.discarded", NULL);
+
+        g_assert_true(g_file_test(third, G_FILE_TEST_IS_DIR));
+        g_assert_true(g_file_test(kept, G_FILE_TEST_IS_DIR));
+    }
+
     fixture_teardown(&fixture);
 }
 
@@ -1246,6 +1262,76 @@ test_a_rename_takes_what_was_said(void)
 
 static void wait_machines_down(Fixture *fixture);
 
+/* What is left of @word in the names below the state directory. */
+static gboolean
+state_names(Fixture *fixture, const gchar *where, const gchar *word)
+{
+    g_autofree gchar *path = g_build_filename(fixture->dir, "state", where,
+                                              NULL);
+    g_autoptr(GDir) dir = g_dir_open(path, 0, NULL);
+    const gchar *name;
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL)
+        if (strstr(name, word) != NULL)
+            return TRUE;
+
+    return FALSE;
+}
+
+/*
+ * A line the disk had no room for is written to its transcript later, so a
+ * rename that copied the file without it would lose it and bring the old
+ * conversation back.  It is refused instead, and nothing has moved.
+ */
+static void
+test_a_rename_waits_for_unwritten_lines(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *aside = NULL;
+    g_autofree gchar *room_id = clawt_room_manager_direct_id("user", "zebra");
+    g_autofree gchar *now = NULL;
+    g_autofree gchar *text = NULL;
+    GLogLevelFlags fatal;
+
+    if (!g_file_test("/dev/full", G_FILE_TEST_EXISTS)) {
+        g_test_skip("no /dev/full");
+        return;
+    }
+
+    fixture_setup(&fixture, ONE_AGENT);
+    path = say(&fixture, "kudu", "the aubergine plan");
+    clawt_store_writer_flush();
+    aside = g_strconcat(path, ".real", NULL);
+    g_assert_cmpint(g_rename(path, aside), ==, 0);
+    g_assert_cmpint(symlink("/dev/full", path), ==, 0);
+
+    fatal = g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR);
+    g_free(say(&fixture, "kudu", "the marmalade plan"));
+    clawt_store_writer_flush();
+    ask_refused(&fixture, "agent.rename", RENAME, "no room to write");
+    g_log_set_always_fatal(fatal);
+    g_assert_nonnull(agent_of(&fixture, "kudu"));
+    g_assert_false(state_names(&fixture, "transcripts", "zebra"));
+    g_assert_false(state_names(&fixture, "renames", "kudu.yaml"));
+
+    /* Room again: nobody has to say anything for it to go through. */
+    g_assert_cmpint(g_rename(aside, path), ==, 0);
+    ask_ok(&fixture, "agent.rename", RENAME);
+    clawt_store_writer_flush();
+
+    now = clawt_room_manager_get_transcript_path(
+        clawt_daemon_get_rooms(fixture.daemon), room_id);
+    g_assert_true(g_file_get_contents(now, &text, NULL, NULL));
+    g_assert_cmpuint(clawt_test_count_substrings(text, "the aubergine plan"),
+                     ==, 1);
+    g_assert_cmpuint(clawt_test_count_substrings(text, "the marmalade plan"),
+                     ==, 1);
+    g_assert_false(state_names(&fixture, "transcripts", "kudu"));
+
+    fixture_teardown(&fixture);
+}
+
 /* ── A rename the daemon did not live to finish (VENTURE #1023) ──── */
 
 static const gchar *cut_step;
@@ -1295,22 +1381,6 @@ wait_for_no_record(Fixture *fixture)
         g_main_context_iteration(fixture->context, TRUE);
     }
     wait_machines_down(fixture);
-}
-
-/* What is left of @word in the names below the state directory. */
-static gboolean
-state_names(Fixture *fixture, const gchar *where, const gchar *word)
-{
-    g_autofree gchar *path = g_build_filename(fixture->dir, "state", where,
-                                              NULL);
-    g_autoptr(GDir) dir = g_dir_open(path, 0, NULL);
-    const gchar *name;
-
-    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL)
-        if (strstr(name, word) != NULL)
-            return TRUE;
-
-    return FALSE;
 }
 
 /*
@@ -2785,6 +2855,9 @@ test_an_idle_stop_keeps_the_loop(void)
     ask_ok(&fixture, "msg.send",
            "{\"target\":\"kudu\",\"body\":\"are you there?\"}");
     g_assert_cmpint(g_atomic_int_get(&box->stops), ==, 0);
+    /* its process is ending first, and the message has come already */
+    while (clawt_daemon_stop_underway(fixture.daemon, "kudu"))
+        g_main_context_iteration(fixture.context, TRUE);
     wait_machines_down(&fixture);
     g_assert_cmpuint(fixture.ticks - before, >=, MIN_TICKS);
     g_assert_cmpint(g_atomic_int_get(&box->on_main), ==, 0);
@@ -3443,6 +3516,8 @@ main(int argc, char **argv)
                     test_a_refused_rename_is_undone);
     g_test_add_func("/agent-lifecycle/rename/leaves-the-writer-free",
                     test_a_rename_leaves_the_writer_free);
+    g_test_add_func("/agent-lifecycle/rename/waits-for-unwritten-lines",
+                    test_a_rename_waits_for_unwritten_lines);
     g_test_add_func("/agent-lifecycle/rename/cut-short",
                     test_a_cut_rename_is_taken_up);
     g_test_add_func("/agent-lifecycle/rename/cut-short/subprocess/cut",

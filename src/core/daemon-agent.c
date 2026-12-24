@@ -2158,23 +2158,36 @@ agent_remove(ClawtDaemon *self, JsonNode *request, const gchar *agent_id,
 }
 
 /*
- * Where a forgotten directory goes: the first free name ending in
- * `.discarded`, which agent.discover leaves out.  The plain one may be
- * taken by an earlier agent of the same name, and rename() then refuses.
+ * What the directories of a forgotten agent are called from now on: the
+ * first ending in `.discarded`, which agent.discover leaves out, that is
+ * free beside every one of @paths.  One for them all: its store is found
+ * from its state directory by name (clawt_agent_store_dir_beside()), so
+ * `x.2.discarded` with a store called `x.discarded` would have been read
+ * with another agent's.
  */
 static gchar *
-discarded_path(const gchar *path)
+discarded_suffix(const gchar *const *paths, gsize n_paths)
 {
-    gchar *aside = g_strconcat(path, ".discarded", NULL);
-    guint n;
+    gchar *suffix = g_strdup(".discarded");
+    guint n = 2;
+    gsize i = 0;
 
-    for (n = 2; g_file_test(aside, G_FILE_TEST_EXISTS) ||
-                g_file_test(aside, G_FILE_TEST_IS_SYMLINK); n++) {
-        g_free(aside);
-        aside = g_strdup_printf("%s.%u.discarded", path, n);
+    while (i < n_paths) {
+        g_autofree gchar *aside = (paths[i] != NULL)
+            ? g_strconcat(paths[i], suffix, NULL) : NULL;
+
+        if (aside == NULL || (!g_file_test(aside, G_FILE_TEST_EXISTS) &&
+                              !g_file_test(aside, G_FILE_TEST_IS_SYMLINK))) {
+            i++;
+            continue;
+        }
+
+        g_free(suffix);
+        suffix = g_strdup_printf(".%u.discarded", n++);
+        i = 0;
     }
 
-    return aside;
+    return suffix;
 }
 
 JsonNode *
@@ -3094,6 +3107,8 @@ clawt_daemon_handle_agent(
                 self->state_dir, agent_id);
             const gchar *paths[] = { state_path, workspace_path,
                                      login_path, store_path };
+            g_autofree gchar *suffix = discarded_suffix(
+                paths, G_N_ELEMENTS(paths));
             gsize i;
 
             for (i = 0; i < G_N_ELEMENTS(paths); i++) {
@@ -3103,7 +3118,7 @@ clawt_daemon_handle_agent(
                     !g_file_test(paths[i], G_FILE_TEST_IS_DIR))
                     continue;
 
-                aside = discarded_path(paths[i]);
+                aside = g_strconcat(paths[i], suffix, NULL);
 
                 if (g_rename(paths[i], aside) == 0) {
                     if (moved->len > 0)

@@ -72,6 +72,21 @@ GPtrArray *clawt_agent_db_read_usage(const gchar  *db_path,
                                      GError      **error);
 
 /*
+ * clawt_agent_db_last_turn:
+ * @db_path: as for clawt_agent_db_open()
+ * @last: (out): when its newest turn was recorded, in Unix seconds; 0 for
+ *   no such file, no such table or no turn
+ * @error: (out) (optional): return location for a #GError
+ *
+ * One row, whatever the history holds.
+ *
+ * Returns: %FALSE when the file is there and could not be read
+ */
+gboolean clawt_agent_db_last_turn(const gchar  *db_path,
+                                  gint64       *last,
+                                  GError      **error);
+
+/*
  * clawt_agent_db_set_in_process:
  * @db_path: a database
  * @in_process: whether a libreclaw inside this process has it open

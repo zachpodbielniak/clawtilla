@@ -220,6 +220,114 @@ test_removed_agents_still_count(void)
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * An agent that was gone before the stores were made has its media spend
+ * and its ledger in its state directory still, and no start of its own
+ * will move them (VENTURE #1022, #1023).  They are taken to a store and
+ * counted, whether it was left or put aside, and kept when it is removed;
+ * and one history nobody can read costs the totals that history alone.
+ */
+static void
+test_agents_gone_before_the_stores(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-daily-old-XXXXXX", NULL);
+	g_autofree gchar *agents = g_build_filename(dir, "agents", NULL);
+	g_autofree gchar *stores = g_build_filename(dir, "stores", NULL);
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(ClawtConfig) later = NULL;
+	g_autoptr(ClawtMailboxRouter) router = NULL;
+	g_autoptr(GPtrArray) none = g_ptr_array_new();
+	g_autoptr(GPtrArray) spent = NULL;
+	g_autoptr(GError) error = NULL;
+	static const gchar *const gone[] = { "alice", "alice.2.discarded" };
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	guint i;
+
+	router = fleet_of(dir, "  - id: alice\n  - id: bob\n", &config);
+	for (i = 0; i < G_N_ELEMENTS(gone); i++) {
+		g_autofree gchar *state = g_build_filename(agents, gone[i], NULL);
+		g_autofree gchar *media = g_build_filename(state,
+			"media-spend.ndjson", NULL);
+		g_autofree gchar *line = g_strdup_printf(
+			"{\"ts\":%" G_GINT64_FORMAT ",\"service\":\"pixellab\","
+			"\"operation\":\"o\",\"job\":\"j%u\",\"micro_usd\":20,"
+			"\"credits\":0}\n", now, i);
+		g_autofree gchar *alice = g_build_filename(agents, "alice", NULL);
+
+		/* each its own moment, which is what tells them apart */
+		add_cost(config, "alice", 30, now + 60 * (i + 1));
+		if (i == 1)
+			g_assert_cmpint(g_rename(alice, state), ==, 0);
+		g_assert_true(g_file_set_contents(media, line, -1, NULL));
+		if (i == 0) {
+			/* the order: the one put aside is made second, from a new one */
+			g_autofree gchar *hold = g_strconcat(dir, "/hold", NULL);
+
+			g_assert_cmpint(g_rename(alice, hold), ==, 0);
+		}
+	}
+	{
+		g_autofree gchar *hold = g_strconcat(dir, "/hold", NULL);
+		g_autofree gchar *alice = g_build_filename(agents, "alice", NULL);
+
+		g_assert_cmpint(g_rename(hold, alice), ==, 0);
+	}
+
+	/* 2 x (30 + 20): the fleet's cap of 100 */
+	g_clear_object(&router);
+	router = fleet_of(dir, "  - id: bob\n", &later);
+	TURN_AWAY(router, "bob", now);
+
+	for (i = 0; i < G_N_ELEMENTS(gone); i++) {
+		g_autofree gchar *left = g_build_filename(agents, gone[i],
+			"media-spend.ndjson", NULL);
+		g_autofree gchar *taken = g_build_filename(stores, gone[i],
+			"media-spend.ndjson", NULL);
+
+		g_assert_false(g_file_test(left, G_FILE_TEST_EXISTS));
+		g_assert_true(g_file_test(taken, G_FILE_TEST_IS_REGULAR));
+	}
+
+	/* removed for good, with an archive that is not a database */
+	{
+		g_autofree gchar *state = g_build_filename(agents, "alice", NULL);
+		g_autofree gchar *store = g_build_filename(stores, "alice", NULL);
+		g_autofree gchar *archive = g_build_filename(state,
+			"sessions.reset-1", NULL);
+		g_autofree gchar *broken = g_build_filename(archive,
+			"libreclaw.db", NULL);
+
+		g_assert_cmpint(g_mkdir(archive, 0700), ==, 0);
+		g_assert_true(g_file_set_contents(broken,
+			"this is not a database, and is long enough to be read as "
+			"one that is damaged: a header of a hundred bytes and more",
+			-1, NULL));
+		g_assert_false(clawt_usage_spent_keep(dir, "alice", state, &error));
+		g_assert_nonnull(error);
+		g_clear_error(&error);
+		g_assert_true(clawt_remove_tree(state, dir, &error));
+		g_assert_true(clawt_remove_tree(store, dir, &error));
+	}
+	TURN_AWAY(router, "bob", now);
+	spent = clawt_usage_spent_list(dir, none, 0);
+	g_assert_cmpuint(spent->len, ==, 2);
+
+	/* nothing was made for an agent that had nothing to move */
+	{
+		g_autofree gchar *bare = g_build_filename(agents, "carol", NULL);
+		g_autofree gchar *store = g_build_filename(stores, "carol", NULL);
+
+		g_assert_cmpint(g_mkdir(bare, 0700), ==, 0);
+		g_clear_pointer(&spent, g_ptr_array_unref);
+		spent = clawt_usage_spent_list(dir, none, 0);
+		g_assert_cmpuint(spent->len, ==, 2);
+		g_assert_false(g_file_test(store, G_FILE_TEST_EXISTS));
+	}
+
+	g_clear_object(&router);
+	clawt_test_remove_tree(dir);
+}
+
 /* Prove the guard is wired before queueing and before leasing durable work. */
 static void
 test_delivery(void)
@@ -363,6 +471,8 @@ main(int argc, char **argv)
 	g_test_add_func("/daily-budgets/delivery", test_delivery);
 	g_test_add_func("/daily-budgets/removed-agents-still-count",
 	                test_removed_agents_still_count);
+	g_test_add_func("/daily-budgets/gone-before-the-stores",
+	                test_agents_gone_before_the_stores);
 	g_test_add_func("/daily-budgets/invalid-limits", test_invalid_limits);
 	g_test_add_func("/daily-budgets/unavailable-paths", test_unavailable_paths);
 	return g_test_run();
