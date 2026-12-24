@@ -3320,7 +3320,11 @@ on_unsaved_changed(
 	clawt_event_bus_publish(self->bus, event);
 }
 
-/* Whether @request asks for a change to a task, not only for its record. */
+/*
+ * Whether @request asks for a change to a task, not only for its record.
+ * A review's verdict and a best-of pick are given through the decision
+ * inbox too: the same change by another door.
+ */
 static gboolean
 request_changes_tasks(
 	JsonNode *request
@@ -3329,6 +3333,14 @@ request_changes_tasks(
 		"task.list", "task.show", "task.diff", "task.board", NULL
 	};
 	const gchar *kind = clawt_ipc_frame_get_kind(request);
+
+	if (g_strcmp0(kind, "decision.answer") == 0) {
+		const gchar *id = clawt_ipc_payload_string(
+			clawt_ipc_frame_get_payload(request), "decision");
+
+		return id != NULL && (clawt_daemon_review_owns(id) ||
+		                      clawt_daemon_best_of_owns(id));
+	}
 
 	return kind != NULL && g_str_has_prefix(kind, "task.") &&
 	       !g_strv_contains(reads, kind);

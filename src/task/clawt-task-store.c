@@ -1538,6 +1538,15 @@ db_outbox_due(ClawtTaskStore  *self,
     g_return_val_if_fail(CLAWT_IS_TASK_STORE(self), NULL);
 
     /*
+     * While the disk refuses writes, a row that was sent is still here:
+     * its removal is one of them.  Handed out again it was sent again, as
+     * fast as the server answered.  Nothing is due until they have landed.
+     */
+    if (!g_queue_is_empty(&self->backlog))
+        return g_ptr_array_new_with_free_func(
+            (GDestroyNotify)clawt_venture_outbox_row_free);
+
+    /*
      * The oldest queued row of each task, and only when it is due: FIFO
      * per task, so a comment never reaches VENTURE before the ticket it
      * belongs to, and a task waiting out a backoff holds its own later
@@ -3720,6 +3729,10 @@ clawt_task_store_edit_held_body(ClawtTaskStore *self, const gchar *task_id,
  * it would have put in the journal is left of it.  A task's row can hold
  * a long prompt, so without this a disk that stays full for a day would
  * be paid for in memory, once per change.
+ *
+ * Not past a kept note of the same task: the save is what puts the task
+ * in the mirror's outbox, and left to the later one it would land behind
+ * the note, whose comment would then go out before its ticket is made.
  */
 static void
 backlog_supersede(ClawtTaskStore *self, StoreJob *job)
@@ -3736,6 +3749,11 @@ backlog_supersede(ClawtTaskStore *self, StoreJob *job)
         StoreJob *kept = l->data;
         SaveArgs *earlier;
         JournalArgs *line;
+
+        if (kept->run == run_add_note &&
+            g_strcmp0(((NoteArgs *)kept->args)->task_id,
+                      clawt_task_get_id(later->task)) == 0)
+            return;
 
         if (kept->run != run_save)
             continue;

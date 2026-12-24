@@ -117,8 +117,9 @@ Before 0.83.5 every task transition -- a stop, a failure, a delegation, a federa
 
 A full disk, a locked or read-only ~tasks.db~, or an input/output error refuses a write that was already made in memory (VENTURE #1023).  Such a write -- a task, a journal row, a note, a link, a held delivery, an incident, a mirror row -- is kept in the order it was made and tried again: ahead of every later job of the store, every 15 seconds, and at the stop.  Nothing newer goes in before it, so an older row never replaces a newer one, and a kept journal row or note keeps the time of the change.
 
-- *The answer says so.* A request that changes a task (~task.create~, ~task.cancel~, ~task.review~, ~task.comment~ and the rest) is answered once its row has been tried.  When it is not on disk the answer is an error, "the change is made and in use, but it is not saved yet: REASON", in every client and in the CLI's exit status.  The change stands: do not make it again.
+- *The answer says so.* A request that changes a task (~task.create~, ~task.cancel~, ~task.review~, ~task.comment~ and the rest, and ~decision.answer~ on a review or a best-of pick) is answered once its row has been tried.  When it is not on disk the answer is an error, "the change is made and in use, but it is not saved yet: REASON", in every client and in the CLI's exit status.  The change stands: do not make it again.
 - *The operator is told.* ~store.unsaved~ goes out once when changes begin to be held, an error in every client's alerts, and ~store.saved~ when the last of them has landed.
+- *The VENTURE mirror waits.* Its queue is in the same file, so nothing is sent while a change is held: a row that was sent cannot be struck off, and would be sent again.  A task is still sent before the notes about it.
 - *A restart before that loses them.* Free the space first.
 
 A write that fails for a reason of its own row, or because the database is damaged, is logged and given up on, as waiting would hold every later write behind it.

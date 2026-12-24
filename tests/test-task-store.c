@@ -7703,6 +7703,66 @@ test_refused_writes_are_kept_and_land(
 }
 
 /*
+ * The mirror's outbox through the same refusal: a task is still queued
+ * before a note about it, and a row already sent is not handed out again
+ * while its removal waits for the disk.
+ */
+static void
+test_refused_writes_keep_the_outbox_right(
+	StoreFixture  *fixture,
+	gconstpointer  data
+){
+	g_autoptr(ClawtTask) task = clawt_task_new("user", "scout", "work");
+	g_autoptr(GPtrArray) first = NULL;
+	g_autoptr(GPtrArray) meanwhile = NULL;
+	g_autoptr(GPtrArray) second = NULL;
+	GLogLevelFlags fatal = quiet_warnings();
+	gint64 later = g_get_real_time() / G_USEC_PER_SEC + 60;
+	ClawtVentureOutboxRow *row;
+
+	(void)data;
+
+	clawt_task_store_set_mirror(fixture->store, TRUE);
+	clawt_task_store_flush(fixture->store);
+
+	disk_refuses(TRUE);
+	clawt_task_store_save(fixture->store, task, "created", NULL);
+	clawt_task_store_add_note(fixture->store, clawt_task_get_id(task),
+	                          "user", "comment", "hurry", NULL);
+	clawt_task_set_state(task, CLAWT_TASK_RUNNING);
+	clawt_task_store_save(fixture->store, task, "started", NULL);
+	clawt_task_store_flush(fixture->store);
+	disk_refuses(FALSE);
+	clawt_task_store_save(fixture->store, task, NULL, NULL);
+	clawt_task_store_flush(fixture->store);
+
+	first = clawt_task_store_outbox_due(fixture->store, later, 16, NULL);
+	g_assert_nonnull(first);
+	g_assert_cmpuint(first->len, ==, 1);
+	row = g_ptr_array_index(first, 0);
+	g_assert_cmpstr(row->kind, ==, "sync");
+
+	/* Sent, and the disk will not have it struck off. */
+	disk_refuses(TRUE);
+	clawt_task_store_outbox_finish(fixture->store, row->id, row->gen);
+	clawt_task_store_flush(fixture->store);
+	meanwhile = clawt_task_store_outbox_due(fixture->store, later, 16, NULL);
+	disk_refuses(FALSE);
+	g_assert_nonnull(meanwhile);
+	g_assert_cmpuint(meanwhile->len, ==, 0);
+
+	/* Struck off with the next write, and the note is next. */
+	clawt_task_store_put_venture_cursor(fixture->store, "tickets", "4");
+	clawt_task_store_flush(fixture->store);
+	second = clawt_task_store_outbox_due(fixture->store, later, 16, NULL);
+	g_log_set_always_fatal(fatal);
+	g_assert_nonnull(second);
+	g_assert_cmpuint(second->len, ==, 1);
+	row = g_ptr_array_index(second, 0);
+	g_assert_cmpstr(row->kind, ==, "note");
+}
+
+/*
  * A row the database itself will never take is given up on, so it cannot
  * hold every later write behind it for good.
  */
@@ -7845,6 +7905,60 @@ test_a_change_not_on_disk_is_not_done(void)
 	}
 
 	g_assert_cmpuint(found, ==, 2);
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A verdict given in the decision inbox changes the task as `task.review`
+ * does, and is no more done than that while only the task's database
+ * takes nothing: here another connection holds it.
+ */
+static void
+test_a_verdict_not_on_disk_is_not_done(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) made = NULL;
+	g_autoptr(JsonNode) judged = NULL;
+	g_autoptr(GError) why = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *decision = NULL;
+	GLogLevelFlags fatal;
+	sqlite3 *db = NULL;
+
+	daemon_setup_full(&fixture, NULL, CLI_TEAM);
+	made = ask(&fixture, "task.create", clawt_ipc_payload_new(
+		"prompt", "Check it", "agent", "audited", NULL));
+	id = g_strdup(json_object_get_string_member(
+		json_object_get_object_member(clawt_ipc_frame_get_payload(made),
+		                              "task"), "id"));
+	clawt_task_manager_complete(fixture.daemon->tasks, id, "checked");
+	clawt_task_store_flush(fixture.daemon->task_store);
+	decision = g_strconcat("review-", id, NULL);
+
+	path = g_build_filename(fixture.daemon->state_dir, "tasks.db", NULL);
+	{
+		g_autoptr(ClawtDecision) open = clawt_decision_store_get(
+			fixture.daemon->decisions, decision);
+
+		g_assert_nonnull(open);
+	}
+	g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+	g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL),
+	                ==, SQLITE_OK);
+	fatal = quiet_warnings();
+	judged = ask(&fixture, "decision.answer", clawt_ipc_payload_new(
+		"decision", decision, "answer", "accept", NULL));
+	sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+	sqlite3_close_v2(db);
+
+	g_assert_true(clawt_ipc_frame_is_error(judged));
+	why = clawt_ipc_frame_to_error(judged);
+	g_assert_nonnull(strstr(why->message, "not saved"));
+
+	clawt_task_store_flush(fixture.daemon->task_store);
+	g_log_set_always_fatal(fatal);
 	daemon_teardown(&fixture);
 }
 
@@ -9882,9 +9996,14 @@ main(
 	g_test_add("/task-store/refused/kept-and-land", StoreFixture, NULL,
 	           store_setup, test_refused_writes_are_kept_and_land,
 	           store_teardown);
+	g_test_add("/task-store/refused/outbox", StoreFixture, NULL,
+	           store_setup, test_refused_writes_keep_the_outbox_right,
+	           store_teardown);
 	g_test_add("/task-store/refused/bad-row-holds-nothing-up", StoreFixture,
 	           NULL, store_setup, test_a_bad_row_holds_nothing_up,
 	           store_teardown);
+	g_test_add_func("/task-store/refused/verdict-not-answered-as-done",
+	                test_a_verdict_not_on_disk_is_not_done);
 	g_test_add_func("/task-store/refused/not-answered-as-done",
 	                test_a_change_not_on_disk_is_not_done);
 	g_test_add_func("/task-store/thread/old-task-read-ahead",
