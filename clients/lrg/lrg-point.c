@@ -188,14 +188,31 @@ on_client_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     clawt_point_session_handle_event(b->session, event);
 }
 
+/* What one send took out of the entry, and which bubble it was. */
+typedef struct {
+    guint  generation;
+    gchar *text;
+} BubbleSend;
+
 static void
 on_sent(GObject *source, GAsyncResult *res, gpointer user_data)
 {
+    BubbleSend *sent = user_data;
+    LrgBubble *b = point_state.bubble;
     g_autoptr(GError) error = NULL;
 
-    (void)user_data;
-    /* a failure is the session's status line */
-    clawt_point_session_send_finish(CLAWT_POINT_SESSION(source), res, &error);
+    /*
+     * A failure is the session's status line, and the words go back in
+     * the entry to be sent again -- unless something has been typed there
+     * since, or that bubble has closed.
+     */
+    if (!clawt_point_session_send_finish(CLAWT_POINT_SESSION(source), res,
+                                         &error) &&
+        b != NULL && sent->generation == point_state.generation &&
+        *clawt_lrg_entry_text(b->entry) == '\0')
+        lrg_text_input_set_text(LRG_TEXT_INPUT(b->entry), sent->text);
+    g_free(sent->text);
+    g_free(sent);
 }
 
 static void
@@ -204,10 +221,13 @@ bubble_send(LrgBubble *b, ClawtPointMode mode)
     const gchar *text = clawt_lrg_entry_text(b->entry);
     gboolean busy = clawt_point_session_get_state(b->session) ==
                     CLAWT_POINT_SESSION_SENDING;
+    BubbleSend *sent = g_new0(BubbleSend, 1);
 
+    sent->generation = point_state.generation;
+    sent->text = g_strdup(text);
     g_main_context_push_thread_default(b->app->context);
     clawt_point_session_send_async(b->session, mode, text, NULL, on_sent,
-                                   NULL);
+                                   sent);
     g_main_context_pop_thread_default(b->app->context);
 
     /*
@@ -1304,30 +1324,31 @@ clawt_lrg_point_uninstall(ClawtLrgApp *app)
 static ClawtPointSettings *prefs_settings;
 
 static void
-prefs_save_thread(GTask *task, gpointer source, gpointer data,
-                  GCancellable *cancellable)
+on_pref_saved(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    (void)source; (void)cancellable;
-    clawt_point_settings_save(data, NULL, NULL);
-    g_task_return_boolean(task, TRUE);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *line = NULL;
+
+    (void)source;
+    if (clawt_point_settings_set_key_finish(result, &error))
+        return;
+    line = g_strdup_printf("That setting was not saved: %s", error->message);
+    clawt_lrg_toast(user_data, line);
 }
 
 static void
 prefs_set(ClawtLrgApp *app, const gchar *key, const gchar *text)
 {
     g_autoptr(GError) error = NULL;
-    GTask *task;
 
     if (!clawt_point_settings_set_text(prefs_settings, key, text, &error)) {
         clawt_lrg_toast(app, error->message);
         return;
     }
     g_main_context_push_thread_default(app->context);
-    task = g_task_new(NULL, NULL, NULL, NULL);
-    g_task_set_task_data(task, clawt_point_settings_copy(prefs_settings),
-                         (GDestroyNotify)clawt_point_settings_free);
-    g_task_run_in_thread(task, prefs_save_thread);
-    g_object_unref(task);
+    /* that key alone: another client writes this file too */
+    clawt_point_settings_set_key_async(NULL, key, text, NULL, on_pref_saved,
+                                       app);
     g_main_context_pop_thread_default(app->context);
 }
 
@@ -1358,11 +1379,11 @@ clawt_lrg_point_add_prefs(ClawtLrgApp *app, LrgWidget *body)
     LrgWidget *form = clawt_lrg_form_new();
     guint i;
 
-    if (prefs_settings == NULL) {
-        prefs_settings = clawt_point_settings_load(NULL, NULL);
-        if (prefs_settings == NULL)
-            prefs_settings = clawt_point_settings_new();
-    }
+    /* as the file is now, not as it was the first time this was drawn */
+    g_clear_pointer(&prefs_settings, clawt_point_settings_free);
+    prefs_settings = clawt_point_settings_load(NULL, NULL);
+    if (prefs_settings == NULL)
+        prefs_settings = clawt_point_settings_new();
     clawt_lrg_take(body, clawt_lrg_section("Point and Chat"));
     clawt_lrg_take(body, clawt_lrg_paragraph(
         "Point at anything on the screen and press the key -- or run "

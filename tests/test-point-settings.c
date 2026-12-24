@@ -286,6 +286,84 @@ test_save_and_load(
 	clawt_test_remove_tree(dir);
 }
 
+static void
+on_key_written(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	guint *left = user_data;
+	g_autoptr(GError) error = NULL;
+
+	(void)source;
+	clawt_point_settings_set_key_finish(result, &error);
+	g_assert_no_error(error);
+	(*left)--;
+}
+
+static void
+on_key_refused(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	(void)source;
+	g_assert_false(clawt_point_settings_set_key_finish(result, user_data));
+}
+
+/*
+ * One key changed is one key written: what another client put in the file
+ * meanwhile stays, the last of several changes to a key wins, and a file
+ * that cannot be read is refused rather than replaced by the defaults.
+ */
+static void
+test_set_key_leaves_the_rest(
+	void
+){
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-point-settings-XXXXXX",
+	                                       NULL);
+	g_autofree gchar *path = g_build_filename(dir, "point.yaml", NULL);
+	g_autofree gchar *left_alone = NULL;
+	g_autoptr(ClawtPointSettings) other = clawt_point_settings_new();
+	g_autoptr(ClawtPointSettings) back = NULL;
+	g_autoptr(GError) error = NULL;
+	guint left = 0;
+	guint i;
+
+	g_assert_true(clawt_point_settings_set_text(other, "work_preamble",
+	                                            "ours", NULL));
+	g_assert_true(clawt_point_settings_save(other, path, &error));
+	g_assert_no_error(error);
+
+	for (i = 0; i < 21; i++) {
+		left++;
+		clawt_point_settings_set_key_async(path, "send_image",
+		                                   i % 2 == 0 ? "false" : "true",
+		                                   NULL, on_key_written, &left);
+	}
+
+	while (left > 0)
+		g_main_context_iteration(NULL, TRUE);
+
+	back = clawt_point_settings_load(path, &error);
+	g_assert_no_error(error);
+	g_assert_false(clawt_point_settings_get_send_image(back));
+	g_assert_cmpstr(clawt_point_settings_get_work_preamble(back), ==, "ours");
+
+	g_assert_true(g_file_set_contents(path, "- not\n- a mapping\n", -1,
+	                                  NULL));
+	clawt_point_settings_set_key_async(path, "send_image", "false", NULL,
+	                                   on_key_refused, &error);
+
+	while (error == NULL)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_true(g_file_get_contents(path, &left_alone, NULL, NULL));
+	g_assert_cmpstr(left_alone, ==, "- not\n- a mapping\n");
+
+	clawt_test_remove_tree(dir);
+}
+
 /* The default path is the client's config directory, never the fleet's. */
 static void
 test_default_path(
@@ -360,6 +438,8 @@ main(
 	g_test_add_func("/point-settings/file-not-yaml-or-not-a-mapping",
 	                test_file_not_yaml_or_not_a_mapping);
 	g_test_add_func("/point-settings/save-and-load", test_save_and_load);
+	g_test_add_func("/point-settings/set-key-leaves-the-rest",
+	                test_set_key_leaves_the_rest);
 	g_test_add_func("/point-settings/default-path", test_default_path);
 	g_test_add_func("/point-settings/denies", test_denies);
 	return g_test_run();

@@ -22,6 +22,7 @@
 #error "Only <clawtilla.h> can be included directly."
 #endif
 
+#include <gio/gio.h>
 #include <glib-object.h>
 
 #include "clawt-enums.h"
@@ -213,6 +214,41 @@ gchar *clawt_point_settings_to_data(ClawtPointSettings *self);
 gboolean clawt_point_settings_save(ClawtPointSettings  *self,
                                    const gchar         *path,
                                    GError             **error);
+
+/**
+ * clawt_point_settings_set_key_async:
+ * @path: (nullable): the file; %NULL for the default path
+ * @key: a key of the settings table
+ * @text: its new value, as clawt_point_settings_set_text() takes it
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (nullable) (scope async): called when it is written
+ * @user_data: for @callback
+ *
+ * Changes one key of point.yaml and leaves the rest as the file has them
+ * now.  Every client on this machine edits the same file, so one that
+ * wrote back the whole of what it had read earlier undid whatever another
+ * had changed since.
+ *
+ * On a worker, one at a time and in the order asked for, so two changes
+ * to one key end with the later.  A file that cannot be read is an error
+ * and is not replaced.
+ */
+void clawt_point_settings_set_key_async(const gchar         *path,
+                                        const gchar         *key,
+                                        const gchar         *text,
+                                        GCancellable        *cancellable,
+                                        GAsyncReadyCallback  callback,
+                                        gpointer             user_data);
+
+/**
+ * clawt_point_settings_set_key_finish:
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE if the key was written
+ */
+gboolean clawt_point_settings_set_key_finish(GAsyncResult  *result,
+                                             GError       **error);
 
 /**
  * clawt_point_settings_get_problems:

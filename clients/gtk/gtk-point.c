@@ -305,24 +305,42 @@ on_client_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
 
 /* ── Sending ─────────────────────────────────────────────────────────── */
 
+/* What one send took out of the entry it was typed in. */
+typedef struct {
+    Bubble *bubble;     /* gone once the send reports it was cancelled */
+    gchar  *text;
+} BubbleSend;
+
 static void
 on_sent(GObject *source, GAsyncResult *res, gpointer user_data)
 {
+    BubbleSend *sent = user_data;
     g_autoptr(GError) error = NULL;
 
-    (void)user_data;
-    /* The session puts a failure in its status line; nothing else to
-       say here. */
-    clawt_point_session_send_finish(CLAWT_POINT_SESSION(source), res, &error);
+    /*
+     * The session puts a failure in its status line, and the words go
+     * back in the entry to be sent again -- unless something has been
+     * typed there since.  Cancelled is the bubble closing.
+     */
+    if (!clawt_point_session_send_finish(CLAWT_POINT_SESSION(source), res,
+                                         &error) &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
+        *gtk_editable_get_text(GTK_EDITABLE(sent->bubble->entry)) == '\0')
+        gtk_editable_set_text(GTK_EDITABLE(sent->bubble->entry), sent->text);
+    g_free(sent->text);
+    g_free(sent);
 }
 
 static void
 bubble_send(Bubble *b, ClawtPointMode mode)
 {
     const gchar *text = gtk_editable_get_text(GTK_EDITABLE(b->entry));
+    BubbleSend *sent = g_new0(BubbleSend, 1);
 
+    sent->bubble = b;
+    sent->text = g_strdup(text);
     clawt_point_session_send_async(b->session, mode, text, b->cancel,
-                                   on_sent, NULL);
+                                   on_sent, sent);
     gtk_editable_set_text(GTK_EDITABLE(b->entry), "");
 }
 
@@ -1673,45 +1691,27 @@ prefs_state_free(gpointer p)
 }
 
 static void
-save_thread(GTask *task, gpointer source, gpointer data,
-            GCancellable *cancellable)
-{
-    g_autoptr(GError) error = NULL;
-
-    (void)source; (void)cancellable;
-    if (!clawt_point_settings_save(data, NULL, &error))
-        g_task_return_error(task, g_steal_pointer(&error));
-    else
-        g_task_return_boolean(task, TRUE);
-}
-
-static void
 on_saved(GObject *source, GAsyncResult *res, gpointer user_data)
 {
     g_autoptr(GError) error = NULL;
 
     (void)source; (void)user_data;
-    if (!g_task_propagate_boolean(G_TASK(res), &error))
+    if (!clawt_point_settings_set_key_finish(res, &error))
         g_warning("point.yaml: %s", error->message);
 }
 
-/* One key changed: set through the table's one text path, then written
-   on a worker. */
+/* One key changed: checked through the table's one text path, then that
+   key alone written, on a worker. */
 static void
 prefs_set(PrefsState *s, const gchar *key, const gchar *text)
 {
     g_autoptr(GError) error = NULL;
-    GTask *task;
 
     if (!clawt_point_settings_set_text(s->settings, key, text, &error)) {
         g_warning("Point and Chat: %s", error->message);
         return;
     }
-    task = g_task_new(NULL, NULL, on_saved, NULL);
-    g_task_set_task_data(task, clawt_point_settings_copy(s->settings),
-                         (GDestroyNotify)clawt_point_settings_free);
-    g_task_run_in_thread(task, save_thread);
-    g_object_unref(task);
+    clawt_point_settings_set_key_async(NULL, key, text, NULL, on_saved, NULL);
 }
 
 static void
