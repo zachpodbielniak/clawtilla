@@ -378,6 +378,12 @@ test_a_room_id_follows_a_renamed_agent(void)
         { "dm:alpha:kudu",          "dm:alpha:zebra" },
         { "dm:alpha:user",          NULL },
         { "dm:kudux:user",          NULL },
+        /* a bot, or another fleet's agent, has colons in its name */
+        { "dm:kudu:grok:scout",     "dm:grok:scout:zebra" },
+        { "dm:grok:scout:kudu",     "dm:grok:scout:zebra" },
+        { "dm:oryx:grok:kudu",      NULL },
+        { "dm:fleet:lab:owl:kudu",  "dm:fleet:lab:owl:zebra" },
+        { "dm:fleet:kudu:owl:oryx", NULL },
         { "session:kudu:s1",        "session:zebra:s1" },
         { "session:oryx:s1",        NULL },
         { "inbox:kudu:support",     "inbox:zebra:support" },

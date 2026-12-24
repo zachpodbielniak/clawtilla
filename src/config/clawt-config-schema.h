@@ -70,8 +70,8 @@ typedef enum {
  * @CLAWT_SCHEMA_FLAG_PER_AGENT: also valid inside an agent block
  * @CLAWT_SCHEMA_FLAG_INERT: parsed and stored, and nothing in this build reads it
  * @CLAWT_SCHEMA_FLAG_ARGV: a list of strings that is a command's argv
- * @CLAWT_SCHEMA_FLAG_AGENT_REF: its value, or a value in its list, may be
- *   an agent's id
+ * @CLAWT_SCHEMA_FLAG_AGENT_REF: its value, a value in its list, or a key
+ *   of its mapping, may be an agent's id
  *
  * @CLAWT_SCHEMA_FLAG_COMMENTED is what keeps `--generate-config` usable:
  * a starter file that set every option would be a wall of defaults, so
@@ -102,7 +102,10 @@ typedef enum {
  *
  * @CLAWT_SCHEMA_FLAG_AGENT_REF marks a %CLAWT_SCHEMA_STRING or
  * %CLAWT_SCHEMA_STRING_LIST whose value names an agent by id -- a room's
- * members, a routine's agent, who reviews a project.  `agent rename`
+ * members, a routine's agent, who reviews a project -- and a
+ * %CLAWT_SCHEMA_MAPPING keyed by agent id (`integrations.per_agent`).  A
+ * string may also hold several ids with commas between them, or the id of
+ * a room that carries the agent's (`dm:kudu:user`).  `agent rename`
  * rewrites every value so marked, by walking the schema rather than a
  * list of its own (since 0.92.0), so a key that names an agent and is
  * not marked keeps the old id after a rename.  Mark one when adding it.

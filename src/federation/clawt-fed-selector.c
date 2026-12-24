@@ -293,3 +293,84 @@ clawt_fed_agent_selector_matches(
         return FALSE;
     return hit;
 }
+
+gchar *
+clawt_fed_agent_selector_rename_agent(
+    const gchar *selector,
+    const gchar *from,
+    const gchar *to
+){
+    /* What separates one bare term from the next. */
+    static const gchar *const between = ",+! \t";
+    g_autoptr(GString) out = g_string_new(NULL);
+    gboolean changed = FALSE;
+    const gchar *p = selector;
+
+    g_return_val_if_fail(from != NULL && to != NULL, NULL);
+
+    while (p != NULL && *p != '\0') {
+        gsize gap = strspn(p, between);
+        gsize length;
+        g_autofree gchar *term = NULL;
+
+        g_string_append_len(out, p, (gssize)gap);
+        p += gap;
+        length = strcspn(p, between);
+        term = g_strndup(p, length);
+        p += length;
+
+        /* As it is matched: whatever case it was typed in. */
+        if (length > 0 && g_ascii_strcasecmp(term, from) == 0) {
+            g_string_append(out, to);
+            changed = TRUE;
+        } else {
+            g_string_append(out, term);
+        }
+    }
+
+    return changed ? g_string_free(g_steal_pointer(&out), FALSE) : NULL;
+}
+
+gchar *
+clawt_fed_rule_rename_agent(
+    const gchar *rule,
+    const gchar *from,
+    const gchar *to
+){
+    g_autoptr(GString) out = NULL;
+    g_auto(GStrv) fields = NULL;
+    gboolean changed = FALSE;
+    const gchar *split;
+    guint i;
+
+    /* Split where clawt_fed_grant_resolve() splits it. */
+    split = rule != NULL ? strstr(rule, ": ") : NULL;
+    if (split == NULL)
+        return NULL;
+
+    out = g_string_new_len(rule, split + 2 - rule);
+    fields = g_strsplit(split + 2, ";", -1);
+    for (i = 0; fields[i] != NULL; i++) {
+        const gchar *value = strchr(fields[i], '=');
+        g_autofree gchar *name = NULL;
+        g_autofree gchar *renamed = NULL;
+
+        if (i > 0)
+            g_string_append_c(out, ';');
+        if (value != NULL) {
+            name = g_strstrip(g_strndup(fields[i], value - fields[i]));
+            if (g_ascii_strcasecmp(name, "agents") == 0)
+                renamed = clawt_fed_agent_selector_rename_agent(value + 1,
+                                                                from, to);
+        }
+        if (renamed == NULL) {
+            g_string_append(out, fields[i]);
+            continue;
+        }
+        g_string_append_len(out, fields[i], value + 1 - fields[i]);
+        g_string_append(out, renamed);
+        changed = TRUE;
+    }
+
+    return changed ? g_string_free(g_steal_pointer(&out), FALSE) : NULL;
+}

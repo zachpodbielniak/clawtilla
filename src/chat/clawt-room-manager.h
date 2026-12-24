@@ -116,8 +116,9 @@ gchar *clawt_room_manager_direct_id(const gchar *a, const gchar *b);
  * @to: the id it is to have
  *
  * The id @room_id has once agent @from is called @to, for the rooms
- * whose id carries the agent: a direct room (`dm:<a>:<b>`, sorted again),
- * a named session (`session:<agent>:<sid>`) and an inbox's room
+ * whose id carries the agent: a direct room (`dm:<a>:<b>`, sorted again;
+ * the other side may be an external bot or another fleet's agent, whose
+ * own name is left alone), a named session (`session:<agent>:<sid>`) and an inbox's room
  * (`inbox:<agent>:<label>`).  A conversation with another fleet keeps
  * its id: both fleets key it, so it stays the record of what was said
  * under the old id.

@@ -239,6 +239,23 @@ gchar *clawt_condition_to_yaml(ClawtCondition  *self,
                                GError         **error);
 
 /**
+ * clawt_condition_text_rename_agent:
+ * @text: (nullable): a tree as JSON text, as a wait keeps it
+ * @from: an agent's id before a rename
+ * @to: its id after
+ *
+ * @text with every leaf about @from made about @to.
+ *
+ * Returns: (transfer full) (nullable): the new text, or %NULL when no
+ *   leaf names @from
+ *
+ * Since: 0.103.1
+ */
+gchar *clawt_condition_text_rename_agent(const gchar *text,
+                                         const gchar *from,
+                                         const gchar *to);
+
+/**
  * clawt_condition_mapping_to_yaml:
  * @node: a JSON object
  * @error: (out) (optional): return location for a #GError
