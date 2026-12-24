@@ -348,7 +348,7 @@ show_recovery_key(ClawtWindow *self, JsonObject *root)
 	                             adw_header_bar_new());
 	adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), box);
 	adw_dialog_set_child(dialog, toolbar);
-	adw_dialog_present(dialog, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 static void
@@ -480,7 +480,7 @@ on_bootstrap(GtkButton *button, gpointer user_data)
 	adw_alert_dialog_set_close_response(confirm, "cancel");
 	g_signal_connect(confirm, "response", G_CALLBACK(on_reset_confirmed),
 	                 g_object_ref(group));
-	adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(self));
+	clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(self));
 }
 
 /* ── The group ───────────────────────────────────────────────────── */

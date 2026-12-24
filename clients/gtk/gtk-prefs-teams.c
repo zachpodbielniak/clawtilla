@@ -135,7 +135,7 @@ on_team_delete_clicked(GtkButton *button, gpointer user_data)
     g_signal_connect(confirm, "response", G_CALLBACK(on_team_removed),
                      editor);
 
-    adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(editor->window));
+    clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(editor->window));
 }
 
 static void
@@ -226,7 +226,7 @@ on_team_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
                              ADW_PREFERENCES_GROUP(group));
     adw_preferences_dialog_add(ADW_PREFERENCES_DIALOG(dialog),
                                ADW_PREFERENCES_PAGE(page));
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
 static void
@@ -286,7 +286,7 @@ on_team_add_clicked(GtkButton *button, gpointer user_data)
     g_signal_connect(dialog, "response", G_CALLBACK(on_team_add_response),
                      self);
 
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
 void

@@ -105,6 +105,45 @@ clawt_build_payload(const gchar *first_key, ...)
     return json_builder_get_root(builder);
 }
 
+/* ── Waiting for an answer ───────────────────────────────────────── */
+
+/* How many synchronous waits this thread is inside. */
+static guint waits = 0;
+
+void
+clawt_gtk_wait_begin(void)
+{
+    waits++;
+}
+
+void
+clawt_gtk_wait_end(void)
+{
+    g_return_if_fail(waits > 0);
+
+    if (--waits == 0)
+        clawt_window_close_waiting();
+}
+
+gboolean
+clawt_gtk_is_waiting(void)
+{
+    return waits > 0;
+}
+
+JsonNode *
+clawt_gtk_request(ClawtClient *client, const gchar *kind, JsonNode *payload,
+                  GError **error)
+{
+    JsonNode *reply;
+
+    clawt_gtk_wait_begin();
+    reply = clawt_client_request(client, kind, payload, error);
+    clawt_gtk_wait_end();
+
+    return reply;
+}
+
 /* ── Profile pictures ────────────────────────────────────────────── */
 
 /*
@@ -141,13 +180,13 @@ fetch_avatar_texture(ClawtClient *client, const gchar *agent_id,
     g_autoptr(GBytes) pixels = NULL;
 
     /*
-     * clawt_client_request() rather than clawt_window_request(): the
+     * clawt_gtk_request() rather than clawt_window_request(): the
      * common case here is an agent with no picture, and that answers
      * NOT_FOUND -- which clawt_window_request() would toast on every
      * single call, for every agent, on every redraw that has not
      * populated the cache yet.
      */
-    reply = clawt_client_request(
+    reply = clawt_gtk_request(
         client, "agent.avatar",
         clawt_build_payload("agent", agent_id, NULL), &error);
 

@@ -65,7 +65,7 @@ on_stop_clicked(GtkButton *button, gpointer user_data)
     g_object_set_data_full(G_OBJECT(confirm), "agent-id", g_strdup(agent_id), g_free);
     g_signal_connect(confirm, "response", G_CALLBACK(on_stop_confirmed), self);
 
-    adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(self));
 }
 
 /* ── Steer ───────────────────────────────────────────────────────── */

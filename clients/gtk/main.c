@@ -131,18 +131,62 @@ static const gchar *description_text =
     "opens either way, keeps trying, and the connection menu left of the\n"
     "app title switches to any daemon saved with `clawtilla remote add`.\n";
 
+/*
+ * A client for @connection, connected or trying to be.
+ *
+ * Reconnection is on: the daemon restarts whenever its configuration
+ * changes, and a desktop client that gave up on the first drop would
+ * sit there showing a fleet that had moved on.
+ *
+ * The subscription is asked for either way.  It is an intent the client
+ * remembers, so a window that came up before its daemon is subscribed
+ * the moment the daemon appears -- rather than reconnecting to a live
+ * socket and receiving nothing for ever.
+ */
+static ClawtClient *
+open_client(ClawtConnection *connection)
+{
+    ClawtClient *client = clawt_connection_create_client(connection);
+    g_autoptr(GError) error = NULL;
+
+    clawt_client_set_auto_reconnect(client, TRUE);
+
+    if (!clawt_client_connect(client, &error)) {
+        g_printerr("clawtilla-gtk: %s\n", error->message);
+        clawt_client_start_reconnecting(client);
+    }
+
+    clawt_gtk_wait_begin();
+    clawt_client_subscribe(client, 0, NULL, NULL);
+    clawt_gtk_wait_end();
+
+    return client;
+}
+
 static void
 on_activate(AdwApplication *app, gpointer user_data)
 {
-    ClawtClient *client = user_data;
-    ClawtConnection *connection =
-        g_object_get_data(G_OBJECT(app), "connection");
+    static gboolean started = FALSE;
+    /* where the window last used is, or what the client was started on */
+    g_autoptr(ClawtConnection) connection = clawt_connection_copy(
+        g_object_get_data(G_OBJECT(app), "connection"));
+    g_autoptr(ClawtClient) client = NULL;
     ClawtWindow *window;
 
+    /*
+     * A connection for each window.  They used to share the startup one,
+     * and choosing another daemon in one window closed it under the
+     * others, which went on looking connected and sent nothing.
+     */
+    client = started ? open_client(connection)
+                     : g_object_ref(CLAWT_CLIENT(user_data));
+
     window = clawt_window_new(app, client, connection);
-    clawt_window_set_remembered(
-        window, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(app),
-                                                  "connection-remembered")));
+    if (!started)
+        clawt_window_set_remembered(
+            window, GPOINTER_TO_INT(g_object_get_data(
+                        G_OBJECT(app), "connection-remembered")));
+    started = TRUE;
     gtk_window_present(GTK_WINDOW(window));
 
     /*
@@ -190,16 +234,16 @@ on_activate(AdwApplication *app, gpointer user_data)
 static void
 open_in_app(GtkApplication *app, const gchar *target)
 {
-    GtkWindow *window = gtk_application_get_active_window(app);
+    ClawtWindow *window = clawt_window_get_active(app);
 
-    if (window == NULL || !CLAWT_IS_WINDOW(window)) {
+    if (window == NULL) {
         g_free(opt_open);
         opt_open = g_strdup(target);
         g_application_activate(G_APPLICATION(app));
         return;
     }
 
-    clawt_window_open_target(CLAWT_WINDOW(window), target);
+    clawt_window_open_target(window, target);
 }
 
 /*
@@ -402,15 +446,6 @@ main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    client = clawt_connection_create_client(connection);
-
-    /*
-     * Reconnection is on: the daemon restarts whenever its configuration
-     * changes, and a desktop client that gave up on the first drop would
-     * sit there showing a fleet that had moved on.
-     */
-    clawt_client_set_auto_reconnect(client, TRUE);
-
     /*
      * A daemon that is not there is not a reason to refuse to start.
      *
@@ -433,18 +468,7 @@ main(int argc, char *argv[])
      * --host and got the wrong port wants to see the reason without
      * hunting for it in a banner.
      */
-    if (!clawt_client_connect(client, &error)) {
-        g_printerr("clawtilla-gtk: %s\n", error->message);
-        clawt_client_start_reconnecting(client);
-    }
-
-    /*
-     * Asked for unconditionally.  The subscription is an intent the
-     * client remembers, so a window that came up before its daemon is
-     * subscribed the moment the daemon appears -- rather than
-     * reconnecting to a live socket and receiving nothing for ever.
-     */
-    clawt_client_subscribe(client, 0, NULL, NULL);
+    client = open_client(connection);
 
     /*
      * Kept on the application for the same reason the failure message is:

@@ -836,24 +836,74 @@ selected_label(ClawtWindow *self)
                                                : self->selected_agent;
 }
 
+/*
+ * The conversation on screen, as room.history is asked for it: a group
+ * by its own id, a named session by its room (the operator is in it), a
+ * peer conversation read as the agent, and otherwise the agent's direct
+ * room with the operator, which the daemon resolves.
+ *
+ * One answer for the transcript and for everything that says it is about
+ * the transcript.  Export kept a copy that knew two of the four, and
+ * saved the main conversation while a session was open (VENTURE #1001).
+ */
+static void
+viewed_conversation(ClawtWindow *self, const gchar **room, const gchar **as)
+{
+    *room = self->selected_agent;
+    *as = "user";
+
+    if (self->selected_room_entry != NULL) {
+        *room = self->selected_room_entry;
+    } else if (self->selected_session != NULL) {
+        *room = self->selected_session;
+    } else if (self->selected_conversation != NULL) {
+        *room = self->selected_conversation;
+        *as = self->selected_agent;
+    }
+}
+
+/*
+ * What an exported conversation is called: its heading and its file.
+ *
+ * Returns: (transfer full): the name, with nothing a path would split on
+ */
 static gchar *
-conversation_markdown(ClawtWindow *self)
+export_label(ClawtWindow *self)
+{
+    gchar *label;
+
+    if (self->selected_room_entry != NULL)
+        label = g_strdup(self->selected_room_entry);
+    else if (self->selected_session != NULL)
+        label = g_strdup_printf("%s-%s", self->selected_agent,
+                                self->selected_session_name != NULL
+                                    ? self->selected_session_name : "session");
+    else if (self->selected_conversation != NULL)
+        label = g_strdup_printf("%s-with-%s", self->selected_agent,
+                                self->selected_conversation);
+    else
+        label = g_strdup(self->selected_agent);
+
+    return g_strdelimit(label, G_DIR_SEPARATOR_S, '-');
+}
+
+static gchar *
+conversation_markdown(ClawtWindow *self, const gchar *label)
 {
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GPtrArray) messages = NULL;
     JsonArray *array;
+    const gchar *room;
+    const gchar *as;
     guint i;
 
-    if (self->selected_agent == NULL && self->selected_room_entry == NULL)
+    viewed_conversation(self, &room, &as);
+    if (room == NULL)
         return NULL;
 
     reply = clawt_window_request(
         self, "room.history",
-        clawt_build_payload("room",
-                            (self->selected_room_entry != NULL)
-                                ? self->selected_room_entry
-                                : self->selected_agent,
-                            "as", "user", "limit", "5000", NULL));
+        clawt_build_payload("room", room, "as", as, "limit", "5000", NULL));
 
     if (reply == NULL)
         return NULL;
@@ -865,14 +915,15 @@ conversation_markdown(ClawtWindow *self)
     for (i = 0; i < json_array_get_length(array); i++) {
         JsonObject *one = json_array_get_object_element(array, i);
         ClawtMessage *message = clawt_message_new(
-            self->selected_room, clawt_json_string(one, "sender", "?"),
+            clawt_json_string(clawt_payload_of(reply), "room", NULL),
+            clawt_json_string(one, "sender", "?"),
             clawt_json_string(one, "body", ""));
 
         clawt_message_set_timestamp(message, clawt_json_int(one, "ts", 0));
         g_ptr_array_add(messages, message);
     }
 
-    return clawt_export_transcript(selected_label(self), messages,
+    return clawt_export_transcript(label, messages,
                                    CLAWT_EXPORT_MARKDOWN, NULL);
 }
 
@@ -981,6 +1032,8 @@ open_document_in_editor(ClawtWindow *self, const gchar *contents,
 static void
 on_conversation_action(ClawtWindow *self, const gchar *action, gpointer target)
 {
+    /* named before the request, which somebody may select elsewhere in */
+    g_autofree gchar *label = export_label(self);
     g_autofree gchar *markdown = NULL;
     g_autofree gchar *converted = NULL;
     g_autoptr(GError) error = NULL;
@@ -988,7 +1041,7 @@ on_conversation_action(ClawtWindow *self, const gchar *action, gpointer target)
 
     (void)target;
 
-    markdown = conversation_markdown(self);
+    markdown = conversation_markdown(self, label);
 
     if (markdown == NULL) {
         clawt_window_toast(self, "there is no conversation to export");
@@ -1005,10 +1058,9 @@ on_conversation_action(ClawtWindow *self, const gchar *action, gpointer target)
     if (g_str_has_prefix(action, "copy"))
         copy_text(self, converted, "Conversation");
     else if (g_str_has_prefix(action, "edit"))
-        open_document_in_editor(self, converted, selected_label(self),
-                                format);
+        open_document_in_editor(self, converted, label, format);
     else if (g_str_has_prefix(action, "save"))
-        save_document(self, converted, selected_label(self), format);
+        save_document(self, converted, label, format);
 }
 
 /* ── Reactions (0.83.0) ───────────────────────────────────────────── */
@@ -1285,7 +1337,9 @@ fetch_attachment(ClawtWindow *self, const gchar *id)
         return g_steal_pointer(&path);
 
     /* In pieces when it is large: a reply holds 8 MiB (VENTURE #976). */
+    clawt_gtk_wait_begin();
     file = clawt_client_get_attachment(self->client, id, NULL, &error);
+    clawt_gtk_wait_end();
 
     if (file == NULL) {
         toast_transfer_error(self, error);
@@ -1463,7 +1517,7 @@ on_attachment_action(ClawtWindow *self, const gchar *action, gpointer target)
                                g_free);
         g_signal_connect(dialog, "response",
                          G_CALLBACK(on_attachment_delete_confirmed), self);
-        adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+        clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
     }
 }
 
@@ -2127,7 +2181,7 @@ clawt_gtk_show_conversation_files(ClawtWindow *self)
             "appear here.");
         adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), empty);
         adw_dialog_set_child(dialog, toolbar);
-        adw_dialog_present(dialog, GTK_WIDGET(self));
+        clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
         return;
     }
 
@@ -2197,7 +2251,7 @@ clawt_gtk_show_conversation_files(ClawtWindow *self)
 
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), scroll);
     adw_dialog_set_child(dialog, toolbar);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 static void
@@ -4021,6 +4075,10 @@ clawt_gtk_attachment_free(Attachment *attachment)
 
 static void refresh_attachment_strip(ClawtWindow *self);
 
+/* A file goes to one agent, so a room of several has nowhere to put it. */
+#define NO_FILE_AGENT \
+    "Files can be sent to a room only when it has exactly one agent"
+
 static void
 on_drop_attachment(GtkButton *button, gpointer user_data)
 {
@@ -4072,6 +4130,42 @@ refresh_attachment_strip(ClawtWindow *self)
     }
 }
 
+/*
+ * Whose exchange directory a file sent here goes in: the agent on
+ * screen, or a group's one agent member.
+ *
+ * Returns: (transfer none) (nullable): the agent, or %NULL in a room
+ *   with none or with several, where nobody could open it or only one
+ *   of them could
+ */
+static const gchar *
+file_agent(ClawtWindow *self)
+{
+    if (self->selected_room_entry != NULL)
+        return g_hash_table_lookup(self->room_file_agents,
+                                   self->selected_room_entry);
+
+    return self->selected_agent;
+}
+
+void
+clawt_gtk_sync_attach(ClawtWindow *self)
+{
+    if (self->attach_button != NULL)
+        gtk_widget_set_visible(self->attach_button,
+                               self->selected_room_entry == NULL ||
+                               file_agent(self) != NULL);
+}
+
+void
+clawt_gtk_drop_attachments(ClawtWindow *self)
+{
+    g_ptr_array_set_size(self->pending, 0);
+
+    if (self->attachments != NULL)
+        refresh_attachment_strip(self);
+}
+
 static void
 queue_attachment(ClawtWindow *self, const gchar *name, GBytes *bytes)
 {
@@ -4080,6 +4174,12 @@ queue_attachment(ClawtWindow *self, const gchar *name, GBytes *bytes)
 
     if (bytes == NULL || g_bytes_get_size(bytes) == 0)
         return;
+
+    /* A paste gets here with no button to hide. */
+    if (self->selected_room_entry != NULL && file_agent(self) == NULL) {
+        clawt_window_toast(self, NO_FILE_AGENT);
+        return;
+    }
 
     /* The one limit, for a pasted picture too; a picked file met it first. */
     if (!clawt_attachment_check_size(name, g_bytes_get_size(bytes), &error)) {
@@ -4212,10 +4312,15 @@ on_attach_clicked(GtkButton *button, gpointer user_data)
  * them reachable: an agent reads files with its own tools, and one it
  * has not been told about is one it will not open.
  *
+ * @taken is given the files, which have left the composer: the caller
+ * drops them once the message has gone, and puts them back when it has
+ * not (restore_attachments()).
+ *
  * Returns: (transfer full): the body to actually send
  */
 static gchar *
-body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body)
+body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body,
+                      GPtrArray **taken)
 {
     g_autoptr(GPtrArray) files = NULL;
     GString *out = NULL;
@@ -4234,6 +4339,7 @@ body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body)
     self->pending = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_gtk_attachment_free);
     refresh_attachment_strip(self);
+    *taken = g_ptr_array_ref(files);
 
     /*
      * The block itself is clawt_attachment_block_*()'s, shared with lrg
@@ -4247,9 +4353,11 @@ body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body)
         g_autoptr(JsonNode) reply = NULL;
         g_autoptr(GError) error = NULL;
 
+        clawt_gtk_wait_begin();
         reply = clawt_client_put_attachment(self->client, agent,
                                             attachment->name,
                                             attachment->bytes, &error);
+        clawt_gtk_wait_end();
 
         if (reply == NULL) {
             toast_transfer_error(self, error);
@@ -4481,6 +4589,7 @@ void
 clawt_gtk_forget_room_members(ClawtWindow *self)
 {
     g_hash_table_remove_all(self->room_rosters);
+    g_hash_table_remove_all(self->room_file_agents);
 }
 
 void
@@ -4512,6 +4621,11 @@ clawt_gtk_note_room_members(ClawtWindow *self, const gchar *room_id,
     }
 
     g_hash_table_insert(self->room_rosters, g_strdup(room_id), roster);
+    g_hash_table_insert(self->room_file_agents, g_strdup(room_id),
+                        clawt_attachment_room_agent(array));
+
+    if (g_strcmp0(room_id, self->selected_room_entry) == 0)
+        clawt_gtk_sync_attach(self);
 }
 
 void
@@ -5141,13 +5255,15 @@ run_slash_command(ClawtWindow *self, const gchar *text, gchar **expanded)
         const gchar *last = NULL;
         guint j;
 
-        reply = clawt_window_request(
-            self, "room.history",
-            clawt_build_payload(
-                "room",
-                self->selected_session != NULL
-                    ? self->selected_session : self->selected_agent,
-                "as", "user", NULL));
+        {
+            const gchar *room;
+            const gchar *as;
+
+            viewed_conversation(self, &room, &as);
+            reply = clawt_window_request(
+                self, "room.history",
+                clawt_build_payload("room", room, "as", as, NULL));
+        }
 
         if (reply == NULL)
             return TRUE;
@@ -5797,23 +5913,10 @@ clawt_gtk_load_history(ClawtWindow *self)
      */
     self->history_inflight++;
     {
-        /*
-         * A group is named directly. A named session is its own room,
-         * and the operator is in it, so the viewer is "user". A peer
-         * conversation is read as the agent. The main dm is resolved
-         * from the agent id.
-         */
-        const gchar *room = self->selected_agent;
-        const gchar *as = "user";
+        const gchar *room;
+        const gchar *as;
 
-        if (self->selected_room_entry != NULL)
-            room = self->selected_room_entry;
-        else if (self->selected_session != NULL)
-            room = self->selected_session;
-        else if (self->selected_conversation != NULL) {
-            room = self->selected_conversation;
-            as = self->selected_agent;
-        }
+        viewed_conversation(self, &room, &as);
 
         reply = clawt_window_request(
             self, "room.history",
@@ -6020,6 +6123,31 @@ clawt_gtk_load_history(ClawtWindow *self)
     clawt_gtk_queue_scroll(self);
 }
 
+/*
+ * A message that was refused gives its files back, ahead of any queued
+ * while it was on its way.  Not after a switch of daemon: they were for
+ * somebody on the other one.
+ */
+static void
+restore_attachments(ClawtWindow *self, ClawtClient *client, GPtrArray *files)
+{
+    guint i;
+
+    if (files == NULL || self->client != client)
+        return;
+
+    for (i = 0; i < files->len; i++) {
+        Attachment *from = g_ptr_array_index(files, i);
+        Attachment *to = g_new0(Attachment, 1);
+
+        to->name = g_strdup(from->name);
+        to->bytes = g_bytes_ref(from->bytes);
+        g_ptr_array_insert(self->pending, (gint)i, to);
+    }
+
+    refresh_attachment_strip(self);
+}
+
 static void
 send_composer(ClawtWindow *self)
 {
@@ -6028,6 +6156,9 @@ send_composer(ClawtWindow *self)
     g_autofree gchar *body = NULL;
     g_autofree gchar *typed = NULL;
     g_autofree gchar *agent = NULL;
+    g_autofree gchar *files_for = NULL;
+    g_autoptr(ClawtClient) client = NULL;
+    g_autoptr(GPtrArray) files = NULL;
     g_autofree gchar *target = NULL;
     g_autofree gchar *key = NULL;
     gboolean still_here;
@@ -6053,15 +6184,20 @@ send_composer(ClawtWindow *self)
         g_autofree gchar *expanded = NULL;
 
         if (run_slash_command(self, body, &expanded)) {
-            clawt_gtk_entry_set_text(self, "");
-
             /*
              * A skill command expands to a message, so it carries on
              * down the ordinary send path below rather than getting a
-             * second one of its own.
+             * second one of its own -- and is cleared where that one
+             * clears, once the message has gone.  Anything else is done;
+             * what it put in the composer itself (/retry) stays.
              */
-            if (expanded == NULL)
+            if (expanded == NULL) {
+                g_autofree gchar *now = clawt_gtk_entry_text(self);
+
+                if (g_strcmp0(now, typed) == 0)
+                    clawt_gtk_entry_set_text(self, "");
                 return;
+            }
 
             g_free(body);
             body = g_steal_pointer(&expanded);
@@ -6100,6 +6236,14 @@ send_composer(ClawtWindow *self)
      * whatever is selected by the time its files have arrived.
      */
     agent = g_strdup(self->selected_agent);
+    files_for = g_strdup(file_agent(self));
+    client = g_object_ref(self->client);
+
+    if (self->pending->len > 0 && files_for == NULL) {
+        clawt_window_toast(self, NO_FILE_AGENT);
+        return;
+    }
+
     key = g_strdup(selected_label(self));
     target = g_strdup((self->selected_room_entry != NULL)
                           ? self->selected_room_entry
@@ -6107,15 +6251,22 @@ send_composer(ClawtWindow *self)
                               ? self->selected_session
                               : self->selected_agent);
 
-    full = body_with_attachments(self, agent, body);
+    full = body_with_attachments(self, files_for, body, &files);
+
+    /* the files took long enough to change daemon: @target is not there */
+    if (self->client != client)
+        return;
 
     reply = clawt_window_request(
         self, "msg.send",
         clawt_build_payload("target", target, "body", full, "from", "user",
                             NULL));
 
-    if (reply == NULL)
+    /* Refused: the text was never taken out, and the files go back. */
+    if (reply == NULL) {
+        restore_attachments(self, client, files);
         return;
+    }
 
     /*
      * Not drawn here.  The daemon publishes an event for every message
@@ -6182,13 +6333,13 @@ send_composer(ClawtWindow *self)
         if (steered) {
             g_autofree gchar *note = g_strdup_printf(
                 "%s is mid-turn -- held, and sent when this turn ends",
-                agent);
+                agent != NULL ? agent : key);
 
             clawt_window_toast(self, note);
         } else if (state != NULL && g_strcmp0(state, "running") != 0) {
             g_autofree gchar *warning = g_strdup_printf(
                 "%s is %s -- held in its mailbox until it starts",
-                agent, state);
+                agent != NULL ? agent : key, state);
 
             if (still_here)
                 clawt_gtk_set_activity(self, NULL);
@@ -6462,7 +6613,7 @@ clawt_gtk_on_session_new(GSimpleAction *action, GVariant *parameter,
     g_object_set_data(G_OBJECT(dialog), "name-entry", entry);
     g_signal_connect(dialog, "response", G_CALLBACK(on_new_session_response),
                      self);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 static void
@@ -6520,7 +6671,7 @@ clawt_gtk_on_session_rename(GSimpleAction *action, GVariant *parameter,
     g_object_set_data(G_OBJECT(dialog), "name-entry", entry);
     g_signal_connect(dialog, "response",
                      G_CALLBACK(on_rename_session_response), self);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 void
@@ -6627,7 +6778,7 @@ clawt_gtk_on_session_delete(GSimpleAction *action, GVariant *parameter,
     g_signal_connect_data(dialog, "response",
                           G_CALLBACK(on_delete_session_response), job,
                           session_delete_free, 0);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 void
@@ -7287,6 +7438,7 @@ clawt_gtk_build_chat_page(ClawtWindow *self)
                                 "Send files with this message. You can also "
                                 "paste an image.");
     g_signal_connect(attach, "clicked", G_CALLBACK(on_attach_clicked), self);
+    self->attach_button = attach;
 
     send = gtk_button_new_from_icon_name("document-send-symbolic");
     gtk_widget_set_name(send, "clawt-send");

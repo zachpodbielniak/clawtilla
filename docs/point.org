@@ -27,6 +27,8 @@ Everything that decides anything is in libclawt; the two clients only draw it, s
 
 * Using it
 
+In clawtilla-gtk a bubble asks the daemon of the window you last used, and one already open stays on the daemon it was opened on.
+
 ** The key
 
 The default key is *Super+Ctrl+period*, reached two ways:

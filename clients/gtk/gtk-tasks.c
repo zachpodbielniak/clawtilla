@@ -156,7 +156,7 @@ task_dialog_present(TaskDialog *dialog, GtkWidget *page)
                                  adw_header_bar_new());
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), page);
     adw_dialog_set_child(dialog->dialog, toolbar);
-    adw_dialog_present(dialog->dialog, GTK_WIDGET(dialog->window));
+    clawt_gtk_present_dialog(dialog->dialog, GTK_WIDGET(dialog->window));
 }
 
 /*
@@ -290,7 +290,7 @@ on_new_task_create(GtkButton *button, gpointer user_data)
         : g_strdup("On the backlog -- assign it when you know who");
     clawt_window_toast(dialog->window, said);
     clawt_gtk_refresh_tasks(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /*
@@ -360,7 +360,7 @@ on_assign_confirm(GtkButton *button, gpointer user_data)
     said = g_strdup_printf("Handed to %s", agent);
     clawt_window_toast(dialog->window, said);
     clawt_gtk_refresh_tasks(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /* Takes a task off the backlog: pick who does it. */
@@ -414,7 +414,7 @@ on_comment_send(GtkButton *button, gpointer user_data)
                                           "delivered", FALSE)
                        ? "Noted, and the assignee has it"
                        : "Noted on the task");
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /* ── Why? (VENTURE #149) ─────────────────────────────────────────── */
@@ -435,7 +435,7 @@ on_why_link(GtkButton *button, gpointer user_data)
 
     /* A room or an agent is a page of the window, under the dialog. */
     if (dialog != NULL)
-        adw_dialog_close(dialog);
+        clawt_gtk_close_dialog(dialog);
 
     if (g_strcmp0(what, "room") == 0)
         clawt_gtk_select_room(window, target);
@@ -571,7 +571,7 @@ show_why(ClawtWindow *window, const gchar *task_id, const gchar *path,
     adw_dialog_set_content_width(dialog, 760);
     adw_dialog_set_content_height(dialog, 560);
     adw_dialog_set_child(dialog, toolbar);
-    adw_dialog_present(dialog, GTK_WIDGET(window));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(window));
 }
 
 /* A click on a line of the diff: its Why?, when it is a line of a file. */
@@ -687,7 +687,7 @@ on_show_changes(GtkButton *button, gpointer user_data)
     adw_dialog_set_content_width(view, 900);
     adw_dialog_set_content_height(view, 700);
     adw_dialog_set_child(view, toolbar);
-    adw_dialog_present(view, GTK_WIDGET(dialog->window));
+    clawt_gtk_present_dialog(view, GTK_WIDGET(dialog->window));
 }
 
 /* The checkout taken away, its branch kept in the repository. */
@@ -708,7 +708,7 @@ on_remove_checkout(GtkButton *button, gpointer user_data)
     clawt_window_toast(dialog->window,
                        "Checkout removed; its branch is kept");
     clawt_gtk_refresh_tasks(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /* The ticket's page, in the browser. */
@@ -739,7 +739,7 @@ on_venture_retry(GtkButton *button, gpointer user_data)
         return;
 
     clawt_window_toast(dialog->window, "Sending to VENTURE again");
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /*
@@ -774,7 +774,7 @@ on_review_verdict(GtkButton *button, gpointer user_data)
                        clawt_json_string(clawt_payload_of(reply), "said",
                                          "Done"));
     clawt_gtk_refresh_tasks(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -798,7 +798,7 @@ on_link(GtkButton *button, gpointer user_data)
 
     clawt_window_toast(dialog->window, "It waits for that task now");
     clawt_gtk_refresh_tasks(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -817,7 +817,7 @@ on_unlink(GtkButton *button, gpointer user_data)
 
     clawt_window_toast(dialog->window, "No longer waits for it");
     clawt_gtk_refresh_tasks(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 /* One line of a thread or a history: who or what, when, and the text. */
@@ -938,7 +938,7 @@ on_best_of_compare(GtkButton *button, gpointer user_data)
     adw_dialog_set_content_width(view, 1100);
     adw_dialog_set_content_height(view, 700);
     adw_dialog_set_child(view, toolbar);
-    adw_dialog_present(view, GTK_WIDGET(dialog->window));
+    clawt_gtk_present_dialog(view, GTK_WIDGET(dialog->window));
 }
 
 /* The operator's pick: accept, reject, or one candidate's id. */
@@ -961,7 +961,7 @@ on_best_of_pick(GtkButton *button, gpointer user_data)
                        clawt_json_string(clawt_payload_of(reply), "said",
                                          "Done"));
     clawt_gtk_refresh_tasks(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static GtkWidget *
@@ -1007,7 +1007,7 @@ on_task_rehearse(GtkButton *button, gpointer user_data)
     if (clawt_gtk_rehearsal_start(dialog->window,
                                   clawt_build_payload("task_id",
                                                       dialog->task_id, NULL)))
-        adw_dialog_close(window);
+        clawt_gtk_close_dialog(window);
 }
 
 void

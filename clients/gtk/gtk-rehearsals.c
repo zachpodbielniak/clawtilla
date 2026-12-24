@@ -210,7 +210,7 @@ show_report(JsonObject *report)
 /*
  * Asks for the selected rehearsal's report and draws it.
  *
- * Through clawt_client_request() rather than clawt_window_request(): a
+ * Through clawt_gtk_request() rather than clawt_window_request(): a
  * rehearsal removed by another client answers NOT_FOUND, and that is
  * said in place of the report rather than toasted every time a step
  * event refreshes the page.  Guarded, because the request iterates the
@@ -235,7 +235,7 @@ load_report(ClawtWindow *self)
 
 	reh.loading = TRUE;
 	id = g_strdup(reh.selected);
-	reply = clawt_client_request(self->client, "rehearsal.get",
+	reply = clawt_gtk_request(self->client, "rehearsal.get",
 				     clawt_build_payload("id", id, NULL),
 				     &error);
 	reh.loading = FALSE;
@@ -307,7 +307,7 @@ load_list(ClawtWindow *self)
 	if (self->client == NULL)
 		return;
 
-	reply = clawt_client_request(self->client, "rehearsal.list", NULL,
+	reply = clawt_gtk_request(self->client, "rehearsal.list", NULL,
 				     &error);
 
 	/*
@@ -554,7 +554,7 @@ on_form_start(GtkButton *button, gpointer user_data)
 	json_builder_end_object(builder);
 
 	if (clawt_gtk_rehearsal_start(window, json_builder_get_root(builder)))
-		adw_dialog_close(dialog);
+		clawt_gtk_close_dialog(dialog);
 }
 
 /**
@@ -674,7 +674,7 @@ clawt_gtk_open_rehearse_form(ClawtWindow *self, const gchar *agent_id)
 
 	g_object_set_data_full(G_OBJECT(dialog), "form", form,
 			       rehearse_form_free);
-	adw_dialog_present(dialog, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /* ── The page ────────────────────────────────────────────────────── */

@@ -120,7 +120,7 @@ on_pair_new_device(GtkButton *button, gpointer user_data)
     (void)button;
 
     if (pair_dialog != NULL) {
-        adw_dialog_present(pair_dialog->dialog, GTK_WIDGET(self));
+        clawt_gtk_present_dialog(pair_dialog->dialog, GTK_WIDGET(self));
         return;
     }
 
@@ -238,7 +238,7 @@ on_pair_new_device(GtkButton *button, gpointer user_data)
     on_pair_tick(pair);
 
     pair_dialog = pair;
-    adw_dialog_present(pair->dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(pair->dialog, GTK_WIDGET(self));
 }
 
 /* ── Revoking ────────────────────────────────────────────────────── */
@@ -301,7 +301,7 @@ on_revoke_clicked(GtkButton *button, gpointer user_data)
                            g_free);
     g_signal_connect(dialog, "response", G_CALLBACK(on_revoke_response),
                      self);
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
 /* ── The list ────────────────────────────────────────────────────── */

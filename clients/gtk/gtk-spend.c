@@ -1564,7 +1564,7 @@ read_ledger(
 	const gchar	*agent,
 	GError		**error
 ){
-	return clawt_client_request(self->client, "usage.ledger",
+	return clawt_gtk_request(self->client, "usage.ledger",
 				    clawt_usage_ledger_payload(since, by, agent),
 				    error);
 }

@@ -306,7 +306,7 @@ clawt_gtk_verify_prompt_open(
 	prompt_draw(state, prompt);
 	g_hash_table_replace(self->verify_dialogs, g_strdup(state->decision_id),
 	                     dialog);
-	adw_dialog_present(dialog, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /* One thing the tracker said to do. */

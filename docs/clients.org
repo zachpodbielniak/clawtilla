@@ -1988,6 +1988,19 @@ waiting to be read= stand in place of the description while they apply,
 and a list that stopped saying which agents are working would answer a
 different question from the one the setting was turned off to answer.
 
+*** While the GTK client waits for the daemon
+
+Most of what clawtilla-gtk asks goes through =clawt_window_request()=, which waits for the answer by iterating the main loop.  The window stays alive meanwhile, so anything a person can do can happen inside a function that has not finished.  Four rules keep that safe:
+
+- *Waits are counted.*  Every synchronous request goes through =clawt_gtk_request()=, or sits between =clawt_gtk_wait_begin()= and =clawt_gtk_wait_end()=.  Never call =clawt_client_request()= directly from =clients/gtk/=.
+- *Closing during a wait is finished afterwards.*  A window closed then is hidden at once and destroyed when no wait is running; a dialog is kept until then too.  Dialogs are presented and closed with =clawt_gtk_present_dialog()= and =clawt_gtk_close_dialog()= for that reason.
+- *Read first, send second.*  A handler that sends several requests copies what it needs, the agent above all, before the first one.  After a wait, check that the selection is still the one you were drawing.
+- *Page state belongs to its window*, never to a =static=: a process may have several.
+
+*Save changes* on the Agent page follows from the third.  It writes to the agent the page is about, whoever has been chosen since, and only the settings that differ from what the page was drawn with.  A setting that only showed the fleet's value is left following the fleet.
+
+Each window has its own connection.  A new one opens on the daemon the last used window is on, and choosing another daemon in one window changes nothing in the others.  The text in the composer is kept as a draft for the daemon you are leaving.
+
 *** Window buttons under a tiling window manager
 
 A tiling window manager places and closes windows from the keyboard, and its users turn title bars off for that reason. Minimize sends the window nowhere they can see it, maximize fills a tile the window already fills, and close is a keybinding away. So the GTK and libregnum clients hide their minimize, maximize and close buttons when they find one, and draw them everywhere else.
@@ -2954,7 +2967,7 @@ URL alongside it, so taking both would be worse than taking either.
 The paperclip, or ~/attach~, picks files. Queued files appear as chips
 above the entry and can be dropped before sending; nothing is written
 anywhere until the message is actually sent, so an abandoned draft
-leaves nothing behind for the agent to find.
+leaves nothing behind for the agent to find.  In GTK, a message the daemon refuses gives its text and its files back to the composer.
 
 On send, each one goes to the daemon over ~attachment.put~, which writes
 it into that agent's exchange directory. The message body then names
@@ -3003,7 +3016,7 @@ Since 0.52.0 the web composer sends files *with* a message, as GTK and libregnum
 
 The block is built in one place for all three clients: =clawt_attachment_block_new()=, =clawt_attachment_block_add()= and =clawt_attachment_block_add_unsaved()= in =src/chat/clawt-attachment.c=.  GTK's =body_with_attachments()=, libregnum's =clawt_lrg_body_with_attachments()= and the web client's =clawt_web_body_with_files()= only put the files and pass on what the daemon answered.  A client that wrote the block itself and spelled any part of it differently would send messages the others draw no previews for, with nothing to say why.
 
-A group room's composer offers files only when the room has exactly one agent member: ~attachment.put~ files each upload under one agent's exchange directory, and in a room of several agents the others would be sent a path they cannot open.  [[file:web-client.org::*Sending files with a message][web-client.org]] has the details.
+A group room's composer offers files only when the room has exactly one agent member (=clawt_attachment_room_agent()=, in the GTK and web clients): ~attachment.put~ files each upload under one agent's exchange directory, and in a room of several agents the others would be sent a path they cannot open.  [[file:web-client.org::*Sending files with a message][web-client.org]] has the details.
 
 *** Files in a conversation
 
@@ -3320,6 +3333,8 @@ screenful of it.
 | ~/session new\|<name>~ | open a named session with this agent, or rename the one on screen |
 | ~/export [org]~ | save the conversation |
 | ~/copy [org]~ | copy the conversation |
+
+~/export~ and ~/copy~ are about the conversation on screen: a group, a named session or an agent's conversation with a peer, not the agent's main one.  The file is named for it.
 
 ~/interrupt~ is the composer's *Stop* button written out, and both go to
 the same place. The button is beside Send in each client and appears only

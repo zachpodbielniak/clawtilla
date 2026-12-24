@@ -11,7 +11,7 @@
  * lrg-schedule-model.c, which this file is compiled with.  This file
  * only draws that and sends routine.occurrences / routine.upcoming.
  *
- * The request goes through clawt_client_request() rather than
+ * The request goes through clawt_gtk_request() rather than
  * clawt_window_request(): the latter toasts and drops the GError, and
  * a window past daemon.calendar_max_days or calendar_max_occurrences
  * has to be shown as the sentence the daemon wrote.
@@ -734,7 +734,7 @@ load_schedule(ClawtWindow *self, gboolean allow_realign)
 
 	if (sched.view == CLAWT_LRG_SCHED_UPCOMING) {
 		payload = clawt_lrg_schedule_upcoming_payload(agent, team);
-		reply = clawt_client_request(self->client, "routine.upcoming",
+		reply = clawt_gtk_request(self->client, "routine.upcoming",
 					     g_steal_pointer(&payload),
 					     &error);
 	} else {
@@ -743,7 +743,7 @@ load_schedule(ClawtWindow *self, gboolean allow_realign)
 		payload = clawt_lrg_schedule_occurrences_payload(
 			from, to, agent, team, disabled,
 			clawt_lrg_schedule_wants_collapse(sched.view));
-		reply = clawt_client_request(self->client,
+		reply = clawt_gtk_request(self->client,
 					     "routine.occurrences",
 					     g_steal_pointer(&payload),
 					     &error);

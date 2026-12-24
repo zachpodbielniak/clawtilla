@@ -782,7 +782,7 @@ fetch_board(ClawtWindow *self)
         return;
     }
 
-    reply = clawt_client_request(self->client, "task.board",
+    reply = clawt_gtk_request(self->client, "task.board",
                                  board_payload_for(agent, team), &error);
 
     if (!take_reply(reply, error, &board.model, NULL))
@@ -803,7 +803,7 @@ fetch_card(ClawtWindow *self)
     if (board.card_agent == NULL || board.card_body == NULL)
         return;
 
-    reply = clawt_client_request(self->client, "task.board",
+    reply = clawt_gtk_request(self->client, "task.board",
                                  clawt_ipc_payload_new("agent",
                                                        board.card_agent,
                                                        "timeline", "true",

@@ -1597,7 +1597,7 @@ on_new_room_create(GtkButton *button, gpointer user_data)
     else
         clawt_window_toast(self, "Created.");
 
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
     clawt_gtk_refresh_agents(self);
 }
 
@@ -1698,7 +1698,7 @@ clawt_gtk_on_new_room(GtkButton *button, gpointer user_data)
     gtk_box_append(GTK_BOX(box), create);
 
     adw_dialog_set_child(window, box);
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 void
@@ -3126,7 +3126,7 @@ on_menu_computer_maybe_confirm(GSimpleAction *action, GVariant *parameter,
 
     g_signal_connect(ask, "response", G_CALLBACK(on_removing_stop_confirmed),
                      confirm);
-    adw_dialog_present(ADW_DIALOG(ask), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(ask), GTK_WIDGET(self));
 }
 
 /*

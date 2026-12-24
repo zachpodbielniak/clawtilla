@@ -1022,7 +1022,7 @@ on_save(GtkButton *button, gpointer user_data)
 		return;
 
 	clawt_gtk_refresh_routines(builder->window);
-	adw_dialog_close(builder->dialog);
+	clawt_gtk_close_dialog(builder->dialog);
 }
 
 static GtkStringList *
@@ -1442,5 +1442,5 @@ clawt_gtk_open_conditional_routine(ClawtWindow *self, JsonObject *existing)
 
 	adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), stack);
 	adw_dialog_set_child(window, toolbar);
-	adw_dialog_present(window, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }

@@ -155,7 +155,7 @@ show_invite(ClawtWindow *self, JsonObject *invite)
     g_object_set_data_full(G_OBJECT(dialog), "clawt-paste",
                            g_strdup(clawt_json_string(invite, "paste", "")), g_free);
     g_signal_connect(dialog, "response", G_CALLBACK(on_invite_shown_response), self);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 static void
@@ -241,7 +241,7 @@ on_invite_clicked(GtkButton *button, gpointer user_data)
     adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
     g_signal_connect_data(dialog, "response", G_CALLBACK(on_invite_response), form,
                           (GClosureNotify)(void (*)(void))g_free, 0);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /* ── Accepting ───────────────────────────────────────────────────── */
@@ -274,9 +274,9 @@ on_invite_text_changed(GtkEditable *editable, gpointer user_data)
     /*
      * Asked of the client directly, not through clawt_window_request():
      * a half-pasted invite is not a failure worth a toast per keystroke.
-     * clawt_client_request() answers with the payload itself.
+     * clawt_gtk_request() answers with the payload itself.
      */
-    reply = clawt_client_request(form->window->client, "federation.invite.inspect",
+    reply = clawt_gtk_request(form->window->client, "federation.invite.inspect",
                                  clawt_build_payload("invite", text, NULL), NULL);
     o = reply != NULL && JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply) : NULL;
     if (o == NULL) {
@@ -382,7 +382,7 @@ on_accept_clicked(GtkButton *button, gpointer user_data)
     adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
     g_signal_connect_data(dialog, "response", G_CALLBACK(on_accept_response), form,
                           (GClosureNotify)(void (*)(void))g_free, 0);
-    adw_dialog_present(dialog, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
 /* ── One peer's actions ──────────────────────────────────────────── */

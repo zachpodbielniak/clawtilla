@@ -235,7 +235,7 @@ on_shared_folder_add_clicked(GtkButton *button, gpointer user_data)
     g_signal_connect(dialog, "response",
                      G_CALLBACK(on_shared_folder_add_response), self);
 
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
 static void

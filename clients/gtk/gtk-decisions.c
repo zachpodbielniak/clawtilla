@@ -314,7 +314,7 @@ on_proposal_edit(GtkButton *button, gpointer user_data)
     g_object_set_data(G_OBJECT(dialog), "body", view);
     g_signal_connect(dialog, "response",
                      G_CALLBACK(on_proposal_edit_response), self);
-    adw_dialog_present(dialog, GTK_WIDGET(button));
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(button));
 }
 
 /* A plain-text label that wraps; never markup, since the agent wrote it. */

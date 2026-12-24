@@ -869,7 +869,7 @@ offer_confine_tools_reset(ClawtWindow *self)
     adw_alert_dialog_set_close_response(dialog, "later");
     g_signal_connect(dialog, "response", G_CALLBACK(on_confine_tools_reset),
                      self);
-    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(dialog), GTK_WIDGET(self));
 }
 
 static void
@@ -1451,7 +1451,7 @@ on_delete_confirmed_once(AdwAlertDialog *dialog, gchar *response,
     g_signal_connect(second, "response",
                      G_CALLBACK(on_delete_confirmed_twice), self);
 
-    adw_dialog_present(ADW_DIALOG(second), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(second), GTK_WIDGET(self));
 }
 
 void
@@ -1478,7 +1478,7 @@ clawt_gtk_delete_agent(ClawtWindow *self)
     g_signal_connect(first, "response",
                      G_CALLBACK(on_delete_confirmed_once), self);
 
-    adw_dialog_present(ADW_DIALOG(first), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(first), GTK_WIDGET(self));
 }
 
 /* ── Reaping a helper (0.55.0) ───────────────────────────────────── */
@@ -1532,7 +1532,7 @@ on_reap_agent(GtkButton *button, gpointer user_data)
     adw_alert_dialog_set_default_response(confirm, "cancel");
     adw_alert_dialog_set_close_response(confirm, "cancel");
     g_signal_connect(confirm, "response", G_CALLBACK(on_reap_confirmed), self);
-    adw_dialog_present(ADW_DIALOG(confirm), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(confirm), GTK_WIDGET(self));
 }
 
 static void
@@ -3327,7 +3327,7 @@ on_rebuild_computer(GtkButton *button, gpointer user_data)
     adw_alert_dialog_set_default_response(ask, "cancel");
 
     g_signal_connect(ask, "response", G_CALLBACK(on_rebuild_confirmed), self);
-    adw_dialog_present(ADW_DIALOG(ask), GTK_WIDGET(self));
+    clawt_gtk_present_dialog(ADW_DIALOG(ask), GTK_WIDGET(self));
 }
 
 /* ── The profile picture ─────────────────────────────────────────── */

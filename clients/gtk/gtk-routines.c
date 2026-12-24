@@ -323,7 +323,7 @@ on_routine_saved(GtkButton *button, gpointer user_data)
         return;
 
     clawt_gtk_refresh_routines(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -341,7 +341,7 @@ on_routine_removed(GtkButton *button, gpointer user_data)
         return;
 
     clawt_gtk_refresh_routines(dialog->window);
-    adw_dialog_close(dialog->dialog);
+    clawt_gtk_close_dialog(dialog->dialog);
 }
 
 static void
@@ -379,7 +379,7 @@ on_routine_rehearse(GtkButton *button, gpointer user_data)
     if (clawt_gtk_rehearsal_start(dialog->window,
                                   clawt_build_payload("routine_id",
                                                       dialog->id, NULL)))
-        adw_dialog_close(window);
+        clawt_gtk_close_dialog(window);
 }
 
 static void
@@ -812,7 +812,7 @@ open_routine_editor(ClawtWindow *self, JsonObject *existing)
                            routine_dialog_free);
 
     update_schedule_rows(dialog);
-    adw_dialog_present(window, GTK_WIDGET(self));
+    clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 /*
@@ -858,7 +858,7 @@ on_pick_simple(GtkButton *button, gpointer user_data)
 						    ADW_TYPE_DIALOG);
 
 	if (dialog != NULL)
-		adw_dialog_close(ADW_DIALOG(dialog));
+		clawt_gtk_close_dialog(ADW_DIALOG(dialog));
 
 	open_routine_editor(user_data, NULL);
 }
@@ -870,7 +870,7 @@ on_pick_conditional(GtkButton *button, gpointer user_data)
 						    ADW_TYPE_DIALOG);
 
 	if (dialog != NULL)
-		adw_dialog_close(ADW_DIALOG(dialog));
+		clawt_gtk_close_dialog(ADW_DIALOG(dialog));
 
 	clawt_gtk_open_conditional_routine(user_data, NULL);
 }
@@ -901,7 +901,7 @@ clawt_gtk_choose_new_routine(ClawtWindow *self)
 	gtk_box_append(GTK_BOX(box), simple);
 	gtk_box_append(GTK_BOX(box), conditional);
 	adw_dialog_set_child(window, box);
-	adw_dialog_present(window, GTK_WIDGET(self));
+	clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
 static void

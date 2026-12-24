@@ -76,6 +76,7 @@ clawt_gtk_refresh_rescue(
 	ClawtWindow *self
 ){
 	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *agent = NULL;
 	JsonObject *payload;
 	JsonArray *offers;
 	GtkWidget *child;
@@ -93,16 +94,24 @@ clawt_gtk_refresh_rescue(
 		return;
 	}
 
+	agent = g_strdup(self->selected_agent);
 	reply = clawt_window_request(self, "turn.rescue",
-		clawt_build_payload("action", "list", "agent", self->selected_agent,
-			NULL));
+		clawt_build_payload("action", "list", "agent", agent, NULL));
 	payload = (reply != NULL) ? clawt_payload_of(reply) : NULL;
 	offers = (payload != NULL && json_object_has_member(payload, "offers"))
 		? json_object_get_array_member(payload, "offers") : NULL;
 
-	/* The request iterates the loop; the chat may have gone. */
-	if (self->rescue_box == NULL)
+	/*
+	 * The request iterates the loop: the chat may have gone, or be on
+	 * another agent, whose offers these are not.
+	 */
+	if (self->rescue_box == NULL ||
+		g_strcmp0(self->selected_agent, agent) != 0)
 		return;
+
+	/* a refresh that ran inside the wait has drawn its own */
+	while ((child = gtk_widget_get_first_child(self->rescue_box)) != NULL)
+		gtk_box_remove(GTK_BOX(self->rescue_box), child);
 
 	for (i = 0; offers != NULL && i < json_array_get_length(offers); i++) {
 		JsonObject *offer = json_array_get_object_element(offers, i);
@@ -110,7 +119,7 @@ clawt_gtk_refresh_rescue(
 		JsonArray *choices = json_object_has_member(offer, "choices")
 			? json_object_get_array_member(offer, "choices") : NULL;
 		g_autofree gchar *text = clawt_rescue_offer_text(
-			self->selected_agent, clawt_json_int(offer, "seconds", 0));
+			agent, clawt_json_int(offer, "seconds", 0));
 		GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
 		GtkWidget *label = gtk_label_new(text);
 		GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);

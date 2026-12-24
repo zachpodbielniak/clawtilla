@@ -128,6 +128,7 @@ typedef enum {
 struct _ClawtWindow {
     AdwApplicationWindow parent_instance;
 
+    gboolean           closing;         /* closed inside a wait; hidden */
     ClawtClient       *client;
 
     /*
@@ -903,6 +904,8 @@ struct _ClawtWindow {
      * reaches it without anybody reselecting anything.
      */
     GHashTable        *room_rosters;
+    GHashTable        *room_file_agents;    /* room id -> whose exchange its files go in */
+    GtkWidget         *attach_button;
 
     /*
      * Which row of the open completion list the keyboard is on, or -1
@@ -1896,6 +1899,65 @@ clawt_gtk_refresh_flow(ClawtWindow *self);
 void
 clawt_gtk_open_flow_room(ClawtWindow *self, const gchar *room_id);
 
+/* Attach is offered where a file has one agent to go to; gtk-chat.c. */
+void
+clawt_gtk_sync_attach(ClawtWindow *self);
+
+/* Empties the composer's queue of files. */
+void
+clawt_gtk_drop_attachments(ClawtWindow *self);
+
+/* ── Defined in clawt-gtk-util.c: waiting for an answer ──────────── */
+
+/*
+ * Around anything that iterates the main loop until an answer comes.
+ *
+ * Everything else goes on meanwhile, closing the window included, and
+ * the code that asked still holds the window -- so a window closed
+ * inside a wait is hidden at once and destroyed when the last wait has
+ * returned (clawt_window_close_request()).
+ */
+void
+clawt_gtk_wait_begin(void);
+
+void
+clawt_gtk_wait_end(void);
+
+gboolean
+clawt_gtk_is_waiting(void);
+
+/*
+ * clawt_client_request() inside such a pair.  The one spelling of a
+ * synchronous request in this client: clawt_window_request() is it with
+ * the failure toasted.
+ */
+JsonNode *
+clawt_gtk_request(ClawtClient *client, const gchar *kind, JsonNode *payload,
+                  GError **error);
+
+/*
+ * Every dialog here is presented and closed through these two: one
+ * closed during a wait stays alive until the wait is over, and closing
+ * one the person has already closed does nothing.
+ */
+void
+clawt_gtk_present_dialog(AdwDialog *dialog, GtkWidget *parent);
+
+void
+clawt_gtk_close_dialog(AdwDialog *dialog);
+
+/* Destroys the windows closed during a wait, once none is running. */
+void
+clawt_window_close_waiting(void);
+
+/* Closed by the person, and only still here because of a wait. */
+gboolean
+clawt_window_is_closing(ClawtWindow *self);
+
+/* The window somebody last used, or NULL; never one that is closing. */
+ClawtWindow *
+clawt_window_get_active(GtkApplication *app);
+
 /* ── Defined in gtk-inspector.c: the inspector page ──────────────── */
 
 void
@@ -2043,6 +2105,15 @@ clawt_gtk_build_appearance_page(ClawtWindow *self);
    under the pointer and opens the bubble; _add_prefs puts the settings
    group on a page. */
 void clawt_gtk_point_install(GtkApplication *app, ClawtClient *client);
+/* Closes @client's connection unless a window or a bubble is on it. */
+void clawt_gtk_client_release(GtkApplication *app, ClawtClient *client);
+/*
+ * Which daemon Point and Chat asks: the one the window somebody last
+ * used is on.  A bubble already open keeps the one it was opened on.
+ */
+void clawt_gtk_point_set_client(GtkApplication *app, ClawtClient *client);
+/* Whether the key or an open bubble still needs @client's connection. */
+gboolean clawt_gtk_point_uses(GtkApplication *app, ClawtClient *client);
 void clawt_gtk_point_bind_key(GtkApplication *app);
 void clawt_gtk_point_open(GApplication   *app,
                           const gchar    *agent,
