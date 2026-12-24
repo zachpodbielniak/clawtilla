@@ -399,6 +399,28 @@ test_absolute_url_is_refused(void)
                 "not a repository name");
 }
 
+/*
+ * On a tool that names its repository by owner and repo, a number called
+ * `id` is a label, a milestone or a release.  The repository still decides,
+ * and an `id` that is not a number is judged as one.
+ */
+static void
+test_a_record_id_is_not_a_repository(void)
+{
+    expect_allow("gitea", allowed_only, "milestone_write",
+                 "{\"owner\":\"owner\",\"repo\":\"allowed\",\"id\":7}");
+    expect_allow("forgejo", allowed_only, "milestone_write",
+                 "{\"owner\":\"owner\",\"repo\":\"allowed\",\"id\":\"7\"}");
+    expect_deny("gitea", allowed_only, "milestone_write",
+                "{\"owner\":\"owner\",\"repo\":\"other\",\"id\":7}",
+                "owner/other");
+    expect_deny("gitea", allowed_only, "milestone_write",
+                "{\"owner\":\"owner\",\"repo\":\"allowed\","
+                "\"id\":\"owner/other\"}", "owner/other");
+    expect_deny("gitea", allowed_only, "milestone_write", "{\"id\":7}",
+                "does not name a repository");
+}
+
 static void
 test_related_repository_must_be_listed(void)
 {
@@ -632,6 +654,8 @@ main(int argc, char *argv[])
                     test_numeric_id_is_not_resolved);
     g_test_add_func("/connector/repos/url",
                     test_absolute_url_is_refused);
+    g_test_add_func("/connector-repos/a-record-id-is-not-a-repository",
+                    test_a_record_id_is_not_a_repository);
     g_test_add_func("/connector/repos/related",
                     test_related_repository_must_be_listed);
     g_test_add_func("/connector/repos/search",
