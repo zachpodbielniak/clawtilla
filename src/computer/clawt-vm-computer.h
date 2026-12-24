@@ -449,4 +449,19 @@ gchar *clawt_vm_computer_dup_viewer_uri(ClawtVmComputer *self);
 GStrv clawt_vm_computer_build_qemu_argv(ClawtVmComputer *self,
                                         const gchar     *qmp_socket);
 
+/**
+ * clawt_vm_computer_end_qemus:
+ * @seconds: how long to wait for them before killing them
+ *
+ * Ends every guest of the qemu backend that this process started.
+ *
+ * A guest belongs to the process and not to the #ClawtVmComputer that
+ * started it: freeing the object leaves it running, and any other object
+ * for the same domain finds it, joins it and can stop it (VENTURE #1014).
+ * So a program that starts one calls this before it exits, as
+ * clawt_daemon_stop() does.  Blocks for up to @seconds, and only when a
+ * guest is running.
+ */
+void clawt_vm_computer_end_qemus(guint seconds);
+
 G_END_DECLS

@@ -111,7 +111,7 @@ An x86_64 guest on both backends, so the host must be x86_64; on aarch64 use a c
 computer:
   type: vm
   vm:
-    backend: libvirt          # qemu fallback shares NOTHING (no virtiofsd)
+    backend: libvirt          # qemu fallback shares NOTHING (no virtiofsd) and ends with the daemon
     uri: qemu:///session
     image: ~/.local/share/clawtilla/images/fedora-45   # required; clawtilla ships none
     cpus: 2                   # defaults 2 / 8192 / 128, sized for a GNOME desktop
@@ -142,6 +142,8 @@ What a reachable guest needs (each missing one looks like "did not boot"): a dis
 | `image` | rebuilds the overlay loudly (old one moved aside) |
 
 While a machine is going down (agent stop/restart, idle stop, a pod's `stop_agent`, the stop inside an approved rebuild, the last agent leaving a shared machine) the daemon keeps serving, and starting an agent on it or any `computer start/stop/restart/rebuild` is refused ("is being stopped"): try again once it is down. A start the daemon wants itself (a message for an idle-stopped agent) is kept and made then. Removing the agent is accepted and waits its turn. A shared machine stops with the last agent running on it or on its way up.
+
+A `backend: qemu` guest runs until `computer stop`, the agent's stop, or the daemon's: `computer start` on a stopped agent leaves it up and the agent's start joins it. "a qemu this daemon did not start (pid N) is running ..." means a killed daemon left one: end that pid, then retry; its disk is not touched meanwhile.
 
 `computer rebuild` destroys domain, overlay, seed and key (contents gone). Refused while the agent runs or is on its way up, while another agent runs or is on its way up on the same shared machine, while a `computer start` is still at work ("is being started"), and for `type: none`; answers when it is done, and until then starting or removing the agent and `computer start/stop/restart/rebuild` are refused ("is being rebuilt"), as is renaming it; a start the daemon wants itself (a message for an idle-stopped agent) waits for the end; also works for container/distrobox. A VM deleted in virt-manager is rebuilt at next start (clawtilla asks the hypervisor, never trusts memory). A share added after first boot arrives as a virtiofs device nothing mounts: rebuild, or `clawtilla computer exec A -- mount -t virtiofs <tag> /target`. Only `virtiofs` mounts reach a VM (the default `bind` is rewritten to it; explicit `9p`/`volume`/`tmpfs` get nothing, warned).
 

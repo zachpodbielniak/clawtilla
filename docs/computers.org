@@ -2162,6 +2162,8 @@ the disk free.  A guest that shut itself down is started again by the next
 start, and the control socket the last run left behind is removed first,
 so it cannot be taken for the new one being up.
 
+The guest belongs to the daemon, not to the agent (VENTURE #1014): ~computer start~ of a stopped agent leaves it running, starting the agent then joins the same guest instead of running a second one on its disk, and ~computer stop~ ends it.  Unlike a libvirt domain it does not outlive the daemon: a daemon that stops ends its qemu guests, killing one that takes longer than five seconds.  A daemon that was itself killed can leave one behind.  Its control socket still answers, so starting, stopping and removing that machine are refused with the qemu's pid -- end it, then try again -- rather than running a second qemu or deleting a disk in use.
+
 *** What ends up in the VM's state directory
 
 Everything for one guest, under

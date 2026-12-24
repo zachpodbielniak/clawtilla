@@ -7,6 +7,11 @@
  * This file is part of clawtilla.
  */
 
+/* struct ucred, for whose qemu a socket is */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "clawtilla.h"
 #include "computer/clawt-vm-computer.h"
 #include "computer/clawt-observable.h"
@@ -16,6 +21,9 @@
 
 #include <errno.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <glib/gstdio.h>
 
 
@@ -134,7 +142,6 @@ struct _ClawtVmComputer {
     guint    snapshot_keep;
     gboolean cloud_init;
 
-    GSubprocess *qemu;
     gchar       *qmp_socket;
 
     /*
@@ -2430,26 +2437,133 @@ ensure_cloud_init(ClawtVmComputer *self, GError **error)
 }
 
 /*
- * Whether the qemu this computer started has gone.
+ * The qemus this process started, by domain (VENTURE #1014).
  *
- * GLib reaps the child on its own thread, and a reaped GSubprocess has no
- * identifier; g_subprocess_get_if_exited() may not be asked before a wait.
+ * The process's and not the computer object's, because there is more than
+ * one of those: `computer start` of a stopped agent builds one for the
+ * length of the verb, and while the child was that object's, freeing it
+ * killed the machine it had just started -- and the agent's own object,
+ * made later, would have run a second qemu on the same disk.  Any object
+ * for the domain finds it here.
+ *
+ * Ended with clawt_vm_computer_end_qemus(), when the daemon stops.
  */
-static gboolean
-qemu_has_exited(ClawtVmComputer *self)
+static GMutex qemus_lock;
+static GHashTable *qemus = NULL;       /* domain -> GSubprocess */
+
+/* Where a guest's qemu listens for QMP. */
+static gchar *
+qemu_socket_path(ClawtVmComputer *self)
 {
-    return self->qemu != NULL &&
-           g_subprocess_get_identifier(self->qemu) == NULL;
+    return g_build_filename(g_get_user_runtime_dir(), "clawtilla", "vm",
+                            self->domain, NULL);
 }
 
-/* Waits up to @seconds for qemu to be gone. */
+/*
+ * Whether no qemu of somebody else's runs @self's guest.
+ *
+ * A daemon that was killed leaves its qemus behind, and this process has
+ * no child to show for them -- only the QMP socket, which answers for as
+ * long as one is there.  Nothing listening is the one answer that means
+ * no: any other failure to connect is not knowing, and callers are about
+ * to start a second qemu on the disk, call the guest stopped, or delete
+ * it.  Ask only when qemu_find() has none.
+ */
 static gboolean
-qemu_wait_gone(ClawtVmComputer *self, guint seconds)
+qemu_check_no_stray(ClawtVmComputer *self, GError **error)
 {
-    gint64 deadline = g_get_monotonic_time() +
-                      (gint64)seconds * G_USEC_PER_SEC;
+    g_autofree gchar *path = qemu_socket_path(self);
+    struct sockaddr_un address;
+    struct ucred peer;
+    socklen_t length = sizeof peer;
+    gint fd;
+    gint failed = 0;
 
-    while (!qemu_has_exited(self)) {
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    /* Too long for a socket is too long for qemu to have made it. */
+    if (g_strlcpy(address.sun_path, path, sizeof address.sun_path) >=
+        sizeof address.sun_path)
+        return TRUE;
+
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&address,
+                          sizeof address) != 0)
+        failed = errno;
+
+    memset(&peer, 0, sizeof peer);
+    if (failed == 0 &&
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) != 0)
+        peer.pid = 0;
+    if (fd >= 0)
+        close(fd);
+
+    if (failed == ENOENT || failed == ECONNREFUSED)
+        return TRUE;
+
+    if (failed == 0)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "a qemu this daemon did not start (pid %d) is running "
+                    "%s and holds its disk, most likely left by a daemon "
+                    "that was killed; end it, then try again",
+                    (gint)peer.pid, self->domain);
+    else
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                    "whether a qemu is running %s is unknown: %s: %s",
+                    self->domain, path, g_strerror(failed));
+
+    return FALSE;
+}
+
+/* One qemu start at a time, from the look at who is running to its proof. */
+static GMutex qemu_start_lock;
+
+/* GLib reaps the child on its own thread; a reaped one has no identifier. */
+static gboolean
+qemu_has_exited(GSubprocess *qemu)
+{
+    return g_subprocess_get_identifier(qemu) == NULL;
+}
+
+/* The qemu running @self's guest, or %NULL.  (transfer full) */
+static GSubprocess *
+qemu_find(ClawtVmComputer *self)
+{
+    GSubprocess *qemu;
+
+    if (self->backend != CLAWT_VM_BACKEND_QEMU)
+        return NULL;
+
+    g_mutex_lock(&qemus_lock);
+    qemu = qemus != NULL ? g_hash_table_lookup(qemus, self->domain) : NULL;
+
+    if (qemu != NULL && qemu_has_exited(qemu)) {
+        g_hash_table_remove(qemus, self->domain);
+        qemu = NULL;
+    }
+    if (qemu != NULL)
+        g_object_ref(qemu);
+    g_mutex_unlock(&qemus_lock);
+
+    return qemu;
+}
+
+static void
+qemu_remember(ClawtVmComputer *self, GSubprocess *qemu)
+{
+    g_mutex_lock(&qemus_lock);
+    if (qemus == NULL)
+        qemus = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                      g_object_unref);
+    g_hash_table_replace(qemus, g_strdup(self->domain), g_object_ref(qemu));
+    g_mutex_unlock(&qemus_lock);
+}
+
+/* Waits until @deadline (monotonic) for @qemu to be gone. */
+static gboolean
+qemu_wait_gone(GSubprocess *qemu, gint64 deadline)
+{
+    while (!qemu_has_exited(qemu)) {
         if (g_get_monotonic_time() >= deadline)
             return FALSE;
 
@@ -2465,28 +2579,58 @@ qemu_wait_gone(ClawtVmComputer *self, guint seconds)
  * against a disk and a forwarded port the first one still holds.
  */
 static gboolean
-qemu_stop(ClawtVmComputer *self, GError **error)
+qemu_stop(ClawtVmComputer *self, GSubprocess *qemu, GError **error)
 {
-    g_subprocess_send_signal(self->qemu, SIGTERM);
+    g_subprocess_send_signal(qemu, SIGTERM);
 
-    if (!qemu_wait_gone(self, SHUTDOWN_GRACE_SECONDS)) {
+    if (!qemu_wait_gone(qemu, g_get_monotonic_time() +
+                              SHUTDOWN_GRACE_SECONDS * G_USEC_PER_SEC)) {
         g_warning("vm %s: qemu ignored a shutdown for %d seconds, so it is "
                   "being killed", self->domain, SHUTDOWN_GRACE_SECONDS);
-        g_subprocess_force_exit(self->qemu);
+        g_subprocess_force_exit(qemu);
 
-        if (!qemu_wait_gone(self, QEMU_KILL_SECONDS)) {
+        if (!qemu_wait_gone(qemu, g_get_monotonic_time() +
+                                  QEMU_KILL_SECONDS * G_USEC_PER_SEC)) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
-                        "qemu (pid %s) for %s could not be killed, so it "
-                        "still holds the VM's disk",
-                        g_subprocess_get_identifier(self->qemu),
-                        self->domain);
+                        "qemu for %s could not be killed, so it still holds "
+                        "the VM's disk", self->domain);
             return FALSE;
         }
     }
 
-    g_clear_object(&self->qemu);
-
     return TRUE;
+}
+
+void
+clawt_vm_computer_end_qemus(guint seconds)
+{
+    g_autoptr(GPtrArray) running = g_ptr_array_new_with_free_func(
+        g_object_unref);
+    gint64 deadline = g_get_monotonic_time() +
+                      (gint64)seconds * G_USEC_PER_SEC;
+    guint i;
+
+    g_mutex_lock(&qemus_lock);
+    if (qemus != NULL) {
+        GHashTableIter iter;
+        gpointer qemu;
+
+        g_hash_table_iter_init(&iter, qemus);
+        while (g_hash_table_iter_next(&iter, NULL, &qemu))
+            g_ptr_array_add(running, g_object_ref(qemu));
+        g_clear_pointer(&qemus, g_hash_table_unref);
+    }
+    g_mutex_unlock(&qemus_lock);
+
+    /* All told first, so they flush their disks side by side. */
+    for (i = 0; i < running->len; i++)
+        g_subprocess_send_signal(g_ptr_array_index(running, i), SIGTERM);
+    for (i = 0; i < running->len; i++) {
+        GSubprocess *qemu = g_ptr_array_index(running, i);
+
+        if (!qemu_wait_gone(qemu, deadline))
+            g_subprocess_force_exit(qemu);
+    }
 }
 
 /*
@@ -2504,13 +2648,13 @@ qemu_stop(ClawtVmComputer *self, GError **error)
  * and a qemu that has exited is not up whatever it left behind.
  */
 static gboolean
-qemu_came_up(ClawtVmComputer *self, GError **error)
+qemu_came_up(ClawtVmComputer *self, GSubprocess *qemu, GError **error)
 {
     g_autofree gchar *failure = NULL;
     guint attempt;
 
     for (attempt = 0; attempt < 20; attempt++) {
-        if (qemu_has_exited(self))
+        if (qemu_has_exited(qemu))
             break;
 
         if (g_file_test(self->qmp_socket, G_FILE_TEST_EXISTS))
@@ -2523,16 +2667,14 @@ qemu_came_up(ClawtVmComputer *self, GError **error)
      * Take qemu's own words for the error.  Anything this code invented
      * would be a guess at what qemu already said plainly.
      */
-    g_subprocess_force_exit(self->qemu);
-    g_subprocess_communicate_utf8(self->qemu, NULL, NULL, NULL, &failure,
+    g_subprocess_force_exit(qemu);
+    g_subprocess_communicate_utf8(qemu, NULL, NULL, NULL, &failure,
                                   NULL);
 
     g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
                 "qemu did not start: %s",
                 (failure != NULL && *g_strstrip(failure) != '\0')
                     ? failure : "it exited without saying why");
-
-    g_clear_object(&self->qemu);
 
     return FALSE;
 }
@@ -2652,15 +2794,20 @@ vm_provision(ClawtComputer *computer, GError **error)
      * best pointless and at worst destroys the guest, which is exactly
      * what happened. The address still gets worked out, because that is
      * read from a file and is how commands reach the thing.
+     *
+     * A qemu guest outlives the object that started it in the same way.
      */
-    if (self->backend == CLAWT_VM_BACKEND_LIBVIRT) {
-        g_autofree gchar *running = libvirt_domain_state(self);
+    {
+        g_autofree gchar *running =
+            self->backend == CLAWT_VM_BACKEND_LIBVIRT
+                ? libvirt_domain_state(self) : NULL;
+        g_autoptr(GSubprocess) qemu = qemu_find(self);
 
         /*
          * Up in any state, not only "running": a paused guest holds its
          * overlay open just the same (VENTURE #129).
          */
-        if (libvirt_state_is_active(running)) {
+        if (qemu != NULL || libvirt_state_is_active(running)) {
             if (self->ssh_host == NULL && !ensure_ssh_route(self, error)) {
                 clawt_computer_set_state(computer,
                                          CLAWT_COMPUTER_STATE_ERROR,
@@ -2685,7 +2832,8 @@ vm_provision(ClawtComputer *computer, GError **error)
                 return FALSE;
             }
 
-            warn_about_stale_shares(self);
+            if (qemu == NULL)
+                warn_about_stale_shares(self);
 
             clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING,
                                      NULL);
@@ -3187,21 +3335,42 @@ vm_libvirt_start(ClawtVmComputer  *self,
 }
 
 static gboolean
-vm_start(ClawtComputer *computer, GError **error)
+vm_start_guest(ClawtVmComputer *self, GError **error)
 {
-    ClawtVmComputer *self = CLAWT_VM_COMPUTER(computer);
+    ClawtComputer *computer = CLAWT_COMPUTER(self);
 
-    /*
-     * A guest that shut itself down, or a qemu that crashed, leaves the
-     * state saying RUNNING and a child that is no longer there; believing
-     * either made every later start a success that started nothing.
-     */
-    if (qemu_has_exited(self)) {
-        g_message("vm %s: its qemu has exited; starting it again",
-                  self->domain);
-        g_clear_object(&self->qemu);
-        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED,
-                                 NULL);
+    if (self->backend == CLAWT_VM_BACKEND_QEMU) {
+        g_autoptr(GSubprocess) running = qemu_find(self);
+        gboolean believed = clawt_computer_get_state(computer) ==
+                            CLAWT_COMPUTER_STATE_RUNNING;
+
+        /*
+         * Two qemus writing one qcow2 corrupts it, so the guest that is up
+         * is the answer, whichever object started it: provisioning works
+         * out how to reach it and leaves its disk alone.
+         */
+        if (running != NULL && !believed)
+            return clawt_computer_provision(computer, error);
+
+        /*
+         * A guest that shut itself down, a qemu that crashed, or one
+         * another object stopped leaves the state saying RUNNING;
+         * believing it made every later start a success that started
+         * nothing.
+         */
+        if (running == NULL && believed) {
+            g_message("vm %s: its qemu has exited; starting it again",
+                      self->domain);
+            clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED,
+                                     NULL);
+        }
+
+        if (running == NULL && !qemu_check_no_stray(self, error)) {
+            clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                     (error != NULL && *error != NULL)
+                                     ? (*error)->message : NULL);
+            return FALSE;
+        }
     }
 
     if (clawt_computer_get_state(computer) == CLAWT_COMPUTER_STATE_RUNNING)
@@ -3235,27 +3404,15 @@ vm_start(ClawtComputer *computer, GError **error)
         }
     } else {
         g_auto(GStrv) argv = NULL;
-        g_autofree gchar *socket_path = NULL;
+        g_autofree gchar *socket_dir = NULL;
+        g_autoptr(GSubprocess) qemu = NULL;
         g_autoptr(GError) port_error = NULL;
 
-        /*
-         * Two qemus writing one qcow2 corrupts it, so an existing child
-         * is the answer rather than a reason to spawn another.
-         */
-        if (self->qemu != NULL) {
-            clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING,
-                                     NULL);
-            return TRUE;
-        }
-
-        socket_path = g_build_filename(g_get_user_runtime_dir(), "clawtilla",
-                                       "vm", NULL);
-        if (!clawt_ensure_dir(socket_path, 0700, error))
-            return FALSE;
-
         g_free(self->qmp_socket);
-        self->qmp_socket = g_build_filename(socket_path,
-                                            self->domain, NULL);
+        self->qmp_socket = qemu_socket_path(self);
+        socket_dir = g_path_get_dirname(self->qmp_socket);
+        if (!clawt_ensure_dir(socket_dir, 0700, error))
+            return FALSE;
 
         /*
          * sockaddr_un.sun_path is 108 bytes and qemu refuses a longer one
@@ -3287,11 +3444,13 @@ vm_start(ClawtComputer *computer, GError **error)
         /* The last run's; qemu makes its own, and only that one counts. */
         g_unlink(self->qmp_socket);
 
-        self->qemu = g_subprocess_newv((const gchar * const *)argv,
-                                       G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-                                       G_SUBPROCESS_FLAGS_STDERR_PIPE,
-                                       error);
-        if (self->qemu == NULL || !qemu_came_up(self, error)) {
+        qemu = g_subprocess_newv((const gchar * const *)argv,
+                                 G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                 G_SUBPROCESS_FLAGS_STDERR_PIPE,
+                                 error);
+        if (qemu != NULL)
+            qemu_remember(self, qemu);
+        if (qemu == NULL || !qemu_came_up(self, qemu, error)) {
             clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
                                      (error != NULL && *error != NULL)
                                      ? (*error)->message : NULL);
@@ -3302,6 +3461,22 @@ vm_start(ClawtComputer *computer, GError **error)
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING, NULL);
 
     return TRUE;
+}
+
+static gboolean
+vm_start(ClawtComputer *computer, GError **error)
+{
+    ClawtVmComputer *self = CLAWT_VM_COMPUTER(computer);
+    gboolean ok;
+
+    if (self->backend != CLAWT_VM_BACKEND_QEMU)
+        return vm_start_guest(self, error);
+
+    g_mutex_lock(&qemu_start_lock);
+    ok = vm_start_guest(self, error);
+    g_mutex_unlock(&qemu_start_lock);
+
+    return ok;
 }
 
 /*
@@ -3449,11 +3624,16 @@ vm_stop(ClawtComputer *computer, GError **error)
                                      NULL);
             return FALSE;
         }
-    } else if (self->qemu != NULL && !qemu_stop(self, error)) {
-        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
-                                 (error != NULL && *error != NULL)
-                                 ? (*error)->message : NULL);
-        return FALSE;
+    } else {
+        g_autoptr(GSubprocess) qemu = qemu_find(self);
+
+        if (qemu != NULL ? !qemu_stop(self, qemu, error)
+                         : !qemu_check_no_stray(self, error)) {
+            clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                     (error != NULL && *error != NULL)
+                                     ? (*error)->message : NULL);
+            return FALSE;
+        }
     }
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_STOPPED, NULL);
@@ -4270,13 +4450,22 @@ vm_teardown(ClawtComputer *computer, GError **error)
                 return FALSE;
             }
         }
-    } else if (self->qemu != NULL) {
-        g_subprocess_force_exit(self->qemu);
-        g_clear_object(&self->qemu);
-    }
+    } else {
+        g_autoptr(GSubprocess) qemu = qemu_find(self);
+        g_autofree gchar *socket_path = qemu_socket_path(self);
 
-    if (self->qmp_socket != NULL)
-        g_unlink(self->qmp_socket);
+        /* It outlasted the stop above, kill and all: its disk is in use. */
+        if (qemu != NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                        "qemu for %s is still running, so its disk is not "
+                        "removed", self->domain);
+            return FALSE;
+        }
+        if (!qemu_check_no_stray(self, error))
+            return FALSE;
+
+        g_unlink(socket_path);
+    }
 
     /*
      * The disk goes with the domain.  It is the guest: keeping it would
@@ -4469,11 +4658,6 @@ static void
 clawt_vm_computer_dispose(GObject *object)
 {
     ClawtVmComputer *self = CLAWT_VM_COMPUTER(object);
-
-    if (self->qemu != NULL) {
-        g_subprocess_send_signal(self->qemu, SIGTERM);
-        g_clear_object(&self->qemu);
-    }
 
     g_clear_object(&self->bridge);
 

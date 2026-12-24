@@ -42,6 +42,9 @@ static void deferred_tool_capture_finish(gpointer held, JsonNode *request,
  */
 #define STOP_MACHINES_WAIT_SECONDS 20
 
+/* And for the qemu backend's guests, which end with the daemon. */
+#define STOP_QEMUS_WAIT_SECONDS 5
+
 /*
  * One `--bind` from the command line, already parsed.
  *
@@ -14391,6 +14394,13 @@ clawt_daemon_stop(ClawtDaemon *self)
                       self->machines_down == 1 ? " is" : "s are",
                       STOP_MACHINES_WAIT_SECONDS);
     }
+
+    /*
+     * A direct qemu is a child of this process, not a machine another
+     * daemon holds: nothing would find it again, so it ends here
+     * (VENTURE #1014).  Nothing is waited for unless one is running.
+     */
+    clawt_vm_computer_end_qemus(STOP_QEMUS_WAIT_SECONDS);
 
     /*
      * The store writer's jobs first (VENTURE #361): mailbox writes, usage

@@ -3201,11 +3201,14 @@ test_vm_domain_xml_always_has_a_disk_to_boot(void)
 }
 
 /*
- * A qemu child already running must not be joined by a second one: two
- * writers on one qcow2 corrupt it.
+ * RUNNING is a belief, and a qemu guest another object stopped, or one
+ * that went by itself, leaves it behind: a start looks for the qemu
+ * instead of answering that all is well (VENTURE #1014).  With no image
+ * there is nothing to start, so it says so.  That a guest which *is* up is
+ * joined rather than run twice is /vm-qemu/outlives-its-object.
  */
 static void
-test_vm_start_does_not_spawn_a_second_guest(void)
+test_vm_start_does_not_trust_a_running_state(void)
 {
     g_autoptr(ClawtComputer) computer =
         clawt_vm_computer_new("twice", CLAWT_VM_BACKEND_QEMU, NULL);
@@ -3213,10 +3216,8 @@ test_vm_start_does_not_spawn_a_second_guest(void)
 
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_RUNNING, NULL);
 
-    g_assert_true(clawt_computer_start(computer, &error));
-    g_assert_no_error(error);
-    g_assert_cmpint(clawt_computer_get_state(computer), ==,
-                    CLAWT_COMPUTER_STATE_RUNNING);
+    g_assert_false(clawt_computer_start(computer, &error));
+    g_assert_nonnull(strstr(error->message, "computer.vm.image"));
 }
 
 /*
@@ -7720,8 +7721,8 @@ main(int argc, char *argv[])
                     test_vm_without_an_image_is_refused);
     g_test_add_func("/computer/vm/xml-has-a-disk",
                     test_vm_domain_xml_always_has_a_disk_to_boot);
-    g_test_add_func("/computer/vm/no-second-guest",
-                    test_vm_start_does_not_spawn_a_second_guest);
+    g_test_add_func("/computer/vm/running-is-not-trusted",
+                    test_vm_start_does_not_trust_a_running_state);
     g_test_add_func("/computer/vm/overlay-kept-when-unreadable",
                     test_vm_overlay_is_kept_when_its_base_cannot_be_read);
     g_test_add_func("/computer/vm/missing-base-named",
