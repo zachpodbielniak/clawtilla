@@ -1324,6 +1324,13 @@ allowing ~sh -c 'sudo id'~ would be security theatre, so the ~-c~
 argument of ~sh~, ~bash~, ~dash~, ~zsh~, ~ksh~, ~fish~, ~csh~ and ~tcsh~
 gets the same checks.
 
+Every word of a command is looked at, not only the first, because
+~env sudo id~ runs it as well.  The computer's own file tools are the
+exception: what ~clawtilla_computer_read~, ~_write~, ~_edit~, ~_glob~ and
+~_grep~ are given is data to a script of clawtilla's, recognised by its
+whole text, so searching for the word =sudo= is not an attempt to run it.
+Their paths are still checked.
+
 The agent is told it was refused and why, rather than left guessing at a
 command that failed.
 

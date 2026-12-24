@@ -533,7 +533,11 @@ agent's ~describe~ text so it does not spend turns trying.
 
 Matched on the *basename*, so ~/usr/bin/sudo~ and a bare ~sudo~ are both
 caught, and checked inside shell one-liners too -- refusing ~sudo id~
-while allowing ~sh -c 'sudo id'~ would be security theatre.
+while allowing ~sh -c 'sudo id'~ would be security theatre.  Every word
+of the command is looked at, since ~env sudo id~ runs it too, so
+~grep sudo notes.txt~ is refused as well.  To look for the word, use
+~clawtilla_computer_grep~: what the file tools are given is data, and only
+its paths are checked.
 
 *** The audit trail
 

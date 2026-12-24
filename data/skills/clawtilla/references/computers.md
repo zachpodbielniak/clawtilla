@@ -56,7 +56,7 @@ computer:
     allow_paths: ["~/src"]         # under bwrap these are bound READ-WRITE
     deny_paths: ["~/.ssh", "~/.gnupg"]
     allow_network: true
-    allow_sudo: false              # blocks sudo, pkexec, doas, run0, machinectl, su, setpriv (also inside sh -c)
+    allow_sudo: false              # blocks sudo, pkexec, doas, run0, machinectl, su, setpriv (also inside sh -c; any word of the command, so `grep sudo f` too -- use clawtilla_computer_grep)
     nice: 5
 ```
 

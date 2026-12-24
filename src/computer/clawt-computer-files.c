@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "computer/clawt-computer-files-private.h"
 #include "computer/clawt-computer-files.h"
 
 #include <string.h>
@@ -46,11 +47,13 @@ static const gchar WRITE_SCRIPT[] =
  * The whole file, exactly, for an edit: a final `x` after it, so a
  * backend that trimmed trailing whitespace from a command's output could
  * not quietly drop the file's last newline -- the `x` would be missing
- * and the edit refused, rather than the file changed.
+ * and the edit refused, rather than the file changed.  Then its size,
+ * because a byte that is not UTF-8 arrives here as U+FFFD: without a
+ * count to hold it against, the edit would write that back over it.
  */
 static const gchar SLURP_SCRIPT[] =
     "[ -f \"$1\" ] || { echo \"$1 is not a file\" >&2; exit 3; }; "
-    "cat -- \"$1\" && printf x";
+    "cat -- \"$1\" && printf x && wc -c < \"$1\"";
 
 /*
  * Glob: bash's globstar when there is a bash, which is the real thing
@@ -58,28 +61,73 @@ static const gchar SLURP_SCRIPT[] =
  * every file under the directory otherwise, for this side to filter.
  * The first line says which.  $2 is the pattern made absolute under $1,
  * so the host backend's scan checks it as the path it is and every
- * match comes back whole.
+ * match comes back whole.  nullglob drops a pattern with a wildcard that
+ * matches nothing, and leaves a plain name alone whether or not there is
+ * such a file, so each one is looked at before it is printed (-L for a
+ * link that leads nowhere, which is still there).
  */
 static const gchar GLOB_SCRIPT[] =
     "[ -d \"$1\" ] || { echo \"$1 is not a directory\" >&2; exit 3; }; "
     "b=$(command -v bash); "
     "if [ -n \"$b\" ]; then echo glob; exec \"$b\" -O globstar -O nullglob "
-    "-c 'IFS=; for f in $1; do printf \"%s\\n\" \"$f\"; done' bash \"$2\"; "
+    "-c 'IFS=; for f in $1; do if [ -e \"$f\" ] || [ -L \"$f\" ]; then "
+    "printf \"%s\\n\" \"$f\"; fi; done' bash \"$2\"; "
     "fi; echo find; exec find \"$1\" -type f";
 
 /*
  * Grep: ripgrep if the computer has it, grep -r otherwise.  $1 is the
- * file-name glob or empty; the rest are flags both understand
- * (-i -l -C N), then -e PATTERN -- PATH.
+ * file-name glob or empty, $2 the pattern, $3 where; the rest are flags
+ * both understand (-i -l -C N).  The first three reach the tool only as
+ * the value of an option or after `--`, whatever they say.
  */
 static const gchar GREP_SCRIPT[] =
-    "g=$1; shift; r=$(command -v rg); "
+    "g=$1; p=$2; w=$3; shift 3; r=$(command -v rg); "
     "if [ -n \"$r\" ]; then "
     "if [ -n \"$g\" ]; then exec \"$r\" --no-heading --color never -n "
-    "-g \"$g\" \"$@\"; fi; "
-    "exec \"$r\" --no-heading --color never -n \"$@\"; fi; "
-    "if [ -n \"$g\" ]; then exec grep -r -n -I --include=\"$g\" \"$@\"; fi; "
-    "exec grep -r -n -I \"$@\"";
+    "-g \"$g\" \"$@\" -e \"$p\" -- \"$w\"; fi; "
+    "exec \"$r\" --no-heading --color never -n \"$@\" -e \"$p\" "
+    "-- \"$w\"; fi; "
+    "if [ -n \"$g\" ]; then exec grep -r -n -I --include=\"$g\" \"$@\" "
+    "-e \"$p\" -- \"$w\"; fi; "
+    "exec grep -r -n -I \"$@\" -e \"$p\" -- \"$w\"";
+
+/* ── What their arguments are ────────────────────────────────────── */
+
+ClawtFileWord
+clawt_computer_files_classify(const gchar * const *argv, gsize index)
+{
+    const gchar *script;
+    gsize i;
+
+    /* Exactly what run_script() builds, and nothing that resembles it. */
+    for (i = 0; i < 4; i++)
+        if (argv[i] == NULL)
+            return CLAWT_FILE_WORD_COMMAND;
+
+    if (index < 4 || g_strcmp0(argv[0], "sh") != 0 ||
+        g_strcmp0(argv[1], "-c") != 0 || g_strcmp0(argv[3], "sh") != 0)
+        return CLAWT_FILE_WORD_COMMAND;
+
+    script = argv[2];
+
+    if (g_strcmp0(script, GREP_SCRIPT) == 0) {
+        if (index <= 5)
+            return CLAWT_FILE_WORD_TEXT;
+
+        /* The flags after it go to the tool as they are. */
+        return (index == 6) ? CLAWT_FILE_WORD_PATH : CLAWT_FILE_WORD_COMMAND;
+    }
+
+    if (g_strcmp0(script, READ_SCRIPT) == 0 ||
+        g_strcmp0(script, WRITE_SCRIPT) == 0 ||
+        g_strcmp0(script, SLURP_SCRIPT) == 0)
+        return (index == 4) ? CLAWT_FILE_WORD_PATH : CLAWT_FILE_WORD_COMMAND;
+
+    if (g_strcmp0(script, GLOB_SCRIPT) == 0)
+        return (index <= 5) ? CLAWT_FILE_WORD_PATH : CLAWT_FILE_WORD_COMMAND;
+
+    return CLAWT_FILE_WORD_COMMAND;
+}
 
 /* ── Running one ─────────────────────────────────────────────────── */
 
@@ -482,6 +530,8 @@ clawt_computer_file_edit(ClawtComputer  *self,
     const gchar *args[2];
     const gchar *text;
     gsize length;
+    gsize end;
+    guint64 size = 0;
     guint count = 0;
 
     g_return_val_if_fail(CLAWT_IS_COMPUTER(self), NULL);
@@ -508,8 +558,20 @@ clawt_computer_file_edit(ClawtComputer  *self,
      */
     text = clawt_exec_result_get_stdout(result);
     length = text != NULL ? strlen(text) : 0;
-    if (clawt_exec_result_get_truncated(result) || length == 0 ||
-        text[length - 1] != 'x') {
+
+    /* Back over the size, which some `wc` pad, to the `x` before it. */
+    while (length > 0 && g_ascii_isspace(text[length - 1]))
+        length--;
+    end = length;
+    while (length > 0 && g_ascii_isdigit(text[length - 1]))
+        length--;
+    if (end > length)
+        size = g_ascii_strtoull(text + length, NULL, 10);
+    while (length > 0 && g_ascii_isspace(text[length - 1]))
+        length--;
+
+    if (clawt_exec_result_get_truncated(result) || end == 0 ||
+        length == 0 || text[length - 1] != 'x') {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "%s could not be read whole (it may be larger than %u "
                     "KiB); change it with clawtilla_computer_exec instead",
@@ -517,6 +579,14 @@ clawt_computer_file_edit(ClawtComputer  *self,
         return NULL;
     }
     current = g_strndup(text, length - 1);
+
+    if (size != (guint64)(length - 1)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is not UTF-8 text, or it changed while it was being "
+                    "read, so it was left alone; change it with "
+                    "clawtilla_computer_exec instead", path);
+        return NULL;
+    }
 
     changed = clawt_computer_file_replace(current, old_string, new_string,
                                           replace_all, &count, error);
@@ -703,8 +773,10 @@ clawt_computer_file_grep(ClawtComputer  *self,
         return NULL;
     }
 
-    /* $1 is the glob (or empty), then flags both tools read alike. */
+    /* As GREP_SCRIPT and clawt_computer_files_classify() count them. */
     g_ptr_array_add(args, g_strdup(glob != NULL ? glob : ""));
+    g_ptr_array_add(args, g_strdup(pattern));
+    g_ptr_array_add(args, g_strdup(path));
     if (ignore_case)
         g_ptr_array_add(args, g_strdup("-i"));
     if (files_only)
@@ -713,10 +785,6 @@ clawt_computer_file_grep(ClawtComputer  *self,
         g_ptr_array_add(args, g_strdup("-C"));
         g_ptr_array_add(args, g_strdup_printf("%u", MIN(context, 50u)));
     }
-    g_ptr_array_add(args, g_strdup("-e"));
-    g_ptr_array_add(args, g_strdup(pattern));
-    g_ptr_array_add(args, g_strdup("--"));
-    g_ptr_array_add(args, g_strdup(path));
     g_ptr_array_add(args, NULL);
 
     result = run_script(self, GREP_SCRIPT, (const gchar * const *)args->pdata,

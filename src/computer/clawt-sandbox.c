@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "computer/clawt-sandbox.h"
+#include "computer/clawt-computer-files-private.h"
 #include "computer/clawt-sandbox-private.h"
 
 #include <errno.h>
@@ -1125,6 +1126,10 @@ check_escalation(ClawtSandbox        *self,
     for (i = 0; argv[i] != NULL; i++) {
         g_autofree gchar *resolved = NULL;
 
+        /* A file tool's data is not a command (VENTURE #1002). */
+        if (clawt_computer_files_classify(argv, i) != CLAWT_FILE_WORD_COMMAND)
+            continue;
+
         /*
          * The name as written and the name it really resolves to are both
          * checked.  A symlink called "notsudo" pointing at /usr/bin/sudo
@@ -1212,7 +1217,8 @@ clawt_sandbox_check_argv(ClawtSandbox        *self,
         g_autoptr(GPtrArray) candidates = NULL;
         guint c;
 
-        if (!argument_looks_like_a_path(argv[i]))
+        if (clawt_computer_files_classify(argv, i) == CLAWT_FILE_WORD_TEXT ||
+            !argument_looks_like_a_path(argv[i]))
             continue;
 
         candidates = path_candidates(argv[i]);
