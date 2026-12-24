@@ -87,6 +87,9 @@ clawt_fed_host_path(
         case CLAWT_NET_ADDRESS_MULTICAST:
         case CLAWT_NET_ADDRESS_UNSPECIFIED:
         case CLAWT_NET_ADDRESS_RESERVED:
+        /* Never from classify(): plain text to a public address is refused. */
+        case CLAWT_NET_ADDRESS_THIS_MACHINE:
+        case CLAWT_NET_ADDRESS_ON_LINK:
             return CLAWT_FED_PATH_PUBLIC;
         }
         return CLAWT_FED_PATH_PUBLIC;

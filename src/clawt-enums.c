@@ -157,6 +157,8 @@ clawt_net_address_class_get_type(void)
             { CLAWT_NET_ADDRESS_MULTICAST, "CLAWT_NET_ADDRESS_MULTICAST", "multicast" },
             { CLAWT_NET_ADDRESS_UNSPECIFIED, "CLAWT_NET_ADDRESS_UNSPECIFIED", "unspecified" },
             { CLAWT_NET_ADDRESS_RESERVED, "CLAWT_NET_ADDRESS_RESERVED", "reserved" },
+            { CLAWT_NET_ADDRESS_THIS_MACHINE, "CLAWT_NET_ADDRESS_THIS_MACHINE", "this-machine" },
+            { CLAWT_NET_ADDRESS_ON_LINK, "CLAWT_NET_ADDRESS_ON_LINK", "on-link" },
             { 0, NULL, NULL }
         };
         GType g_define_type_id = g_enum_register_static("ClawtNetAddressClass", values);

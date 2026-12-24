@@ -13,7 +13,7 @@
 #include <string.h>
 
 /*
- * The table is clawt_net_address_classify() (net/clawt-net-policy.c),
+ * The table is clawt_net_address_classify_here() (net/clawt-net-policy.c),
  * which the egress gate also uses to say *why* an address is refused and
  * whether an allowlist may open it.  This is its yes or no.  Two tables
  * were written -- this file's, for waits, and the gate's -- and they were
@@ -28,7 +28,8 @@ clawt_net_address_is_public(
 ){
 	g_return_val_if_fail(G_IS_INET_ADDRESS(address), FALSE);
 
-	return clawt_net_address_classify(address) == CLAWT_NET_ADDRESS_PUBLIC;
+	return clawt_net_address_classify_here(address) ==
+	       CLAWT_NET_ADDRESS_PUBLIC;
 }
 
 gboolean

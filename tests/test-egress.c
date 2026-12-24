@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 
 #include "clawt-test-util.h"
+#include "net/clawt-net-policy-private.h"
 #include "clawt-net.h"
 
 /* ── The address table ───────────────────────────────────────────── */
@@ -356,6 +357,80 @@ test_decide(void)
 
 	reason = clawt_egress_decide("example.com", 0, public, NULL);
 	g_assert_nonnull(reason);
+}
+
+/*
+ * A public address is not the internet when it is this machine's, or a
+ * neighbour's on the same link -- which on an IPv6 network every machine
+ * is -- and it is opened as the private ones are, this machine by its
+ * address and never by a name.
+ */
+static void
+test_decide_own_and_on_link(void)
+{
+	static const gchar *const interfaces[] = {
+		"127.0.0.1/8",
+		"93.184.216.34/28",
+		"2606:2800:220:1::10/64",
+		"52.0.0.1/0",
+		NULL
+	};
+	static const struct {
+		const gchar *address;
+		const gchar *says;      /* NULL: allowed */
+	} cases[] = {
+		{ "93.184.216.34", "this machine" },
+		{ "::ffff:93.184.216.34", "this machine" },
+		{ "64:ff9b::5db8:d822", "this machine" },
+		{ "2002:5db8:d822::1", "this machine" },
+		{ "93.184.216.40", "local network" },
+		{ "93.184.216.60", NULL },
+		{ "2606:2800:220:1::10", "this machine" },
+		{ "2606:2800:220:1:abcd::7", "local network" },
+		{ "2606:2800:220:2::10", NULL },
+		{ "52.0.0.1", "this machine" },
+		{ "52.0.0.2", NULL },
+		{ "1.1.1.1", NULL },
+	};
+	const gchar *entries[] = { "93.184.216.34:443", "nas.example",
+	                           "2606:2800:220:1::/64", NULL };
+	g_autoptr(ClawtEgressAllowlist) allow =
+		clawt_egress_allowlist_new(entries, NULL);
+	g_autoptr(GPtrArray) own = addresses("93.184.216.34", NULL);
+	g_autoptr(GPtrArray) near4 = addresses("93.184.216.40", NULL);
+	g_autoptr(GPtrArray) near6 = addresses("2606:2800:220:1:abcd::7", NULL);
+	g_autofree gchar *reason = NULL;
+	guint i;
+
+	g_assert_nonnull(allow);
+	clawt_net_policy_set_interfaces(interfaces);
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(GPtrArray) one = addresses(cases[i].address, NULL);
+		g_autofree gchar *why = clawt_egress_decide("site.example", 443,
+		                                            one, NULL);
+
+		g_test_message("%s: %s", cases[i].address,
+		               why != NULL ? why : "allowed");
+		if (cases[i].says == NULL) {
+			g_assert_null(why);
+			g_assert_true(clawt_net_address_is_public(
+				g_ptr_array_index(one, 0)));
+		} else {
+			g_assert_nonnull(why);
+			g_assert_nonnull(strstr(why, cases[i].says));
+			g_assert_false(clawt_net_address_is_public(
+				g_ptr_array_index(one, 0)));
+		}
+	}
+
+	g_assert_null(clawt_egress_decide("nas.example", 443, own, allow));
+	reason = clawt_egress_decide("nas.example", 80, own, allow);
+	g_assert_nonnull(reason);
+	g_assert_null(clawt_egress_decide("nas.example", 80, near4, allow));
+	g_assert_null(clawt_egress_decide("other.example", 80, near6, allow));
+
+	clawt_net_policy_set_interfaces(NULL);
 }
 
 /* ── Requests ────────────────────────────────────────────────────── */
@@ -2403,6 +2478,8 @@ main(
 	g_test_add_func("/egress/allowlist/refuses",
 	                test_allowlist_refuses_bad_entries);
 	g_test_add_func("/egress/decide", test_decide);
+	g_test_add_func("/egress/decide-own-and-on-link",
+	                test_decide_own_and_on_link);
 	g_test_add_func("/egress/request/connect", test_parse_connect);
 	g_test_add_func("/egress/request/plain-http", test_parse_plain_http);
 	g_test_add_func("/egress/request/head-end", test_find_head_end);

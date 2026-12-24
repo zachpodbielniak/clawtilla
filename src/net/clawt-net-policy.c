@@ -9,8 +9,12 @@
 
 #include "clawtilla.h"
 #include "net/clawt-net-policy.h"
+#include "net/clawt-net-policy-private.h"
 #include "clawt-net.h"
 
+#include <errno.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <string.h>
 
 /* ── Classification ──────────────────────────────────────────────── */
@@ -233,6 +237,10 @@ clawt_net_address_class_describe(
 		return "the unspecified address, which means this machine";
 	case CLAWT_NET_ADDRESS_RESERVED:
 		return "reserved address space";
+	case CLAWT_NET_ADDRESS_THIS_MACHINE:
+		return "this machine (one of its own public addresses)";
+	case CLAWT_NET_ADDRESS_ON_LINK:
+		return "the local network (a public address on the same link)";
 	}
 
 	return "an unknown kind of address";
@@ -249,6 +257,8 @@ clawt_net_address_class_is_allowable(
 	case CLAWT_NET_ADDRESS_LINK_LOCAL:
 	case CLAWT_NET_ADDRESS_CGNAT:
 	case CLAWT_NET_ADDRESS_UNIQUE_LOCAL:
+	case CLAWT_NET_ADDRESS_THIS_MACHINE:
+	case CLAWT_NET_ADDRESS_ON_LINK:
 		return TRUE;
 	case CLAWT_NET_ADDRESS_METADATA:
 	case CLAWT_NET_ADDRESS_MULTICAST:
@@ -644,7 +654,7 @@ clawt_egress_allowlist_permits(
 	if (self == NULL || address == NULL)
 		return FALSE;
 
-	klass = clawt_net_address_classify(address);
+	klass = clawt_net_address_classify_here(address);
 
 	if (!clawt_net_address_class_is_allowable(klass))
 		return FALSE;
@@ -669,7 +679,9 @@ clawt_egress_allowlist_permits(
 			continue;
 
 		if (entry->name != NULL) {
-			if (klass == CLAWT_NET_ADDRESS_LOOPBACK)
+			/* This machine is opened by an address, never by a name. */
+			if (klass == CLAWT_NET_ADDRESS_LOOPBACK ||
+			    klass == CLAWT_NET_ADDRESS_THIS_MACHINE)
 				continue;
 
 			if (wanted != NULL && g_strcmp0(entry->name, wanted) == 0)
@@ -686,6 +698,193 @@ clawt_egress_allowlist_permits(
 	}
 
 	return FALSE;
+}
+
+/* ── What is public only on paper ────────────────────────────────── */
+
+/* What a test says the interfaces are, as "address/prefix"; else NULL. */
+static GStrv fixed_interfaces = NULL;
+
+void
+clawt_net_policy_set_interfaces(
+	const gchar * const *interfaces
+){
+	g_strfreev(fixed_interfaces);
+	fixed_interfaces = g_strdupv((gchar **)interfaces);
+}
+
+/*
+ * The bytes @address is routed by: what it carries when it carries an
+ * IPv4 address, as classify_v6() reads it, so 6to4 or NAT64 is not a
+ * second spelling of this machine that goes unrecognised.
+ */
+static gsize
+routed_bytes(
+	GInetAddress *address,
+	guint8       *out
+){
+	const guint8 *b;
+
+	if (g_inet_address_get_family(address) == G_SOCKET_FAMILY_IPV6) {
+		b = g_inet_address_to_bytes(address);
+
+		if (all_zero(b, 12) ||
+		    (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff &&
+		     b[3] == 0x9b && all_zero(b + 4, 8))) {
+			memcpy(out, b + 12, 4);
+			return 4;
+		}
+
+		if (b[0] == 0x20 && b[1] == 0x02) {
+			memcpy(out, b + 2, 4);
+			return 4;
+		}
+	}
+
+	return address_bytes(address, out);
+}
+
+/* What one interface address and its prefix make of @bytes. */
+static ClawtNetAddressClass
+judge_interface(
+	const guint8 *bytes,
+	gsize         length,
+	const guint8 *interface,
+	gsize         interface_length,
+	guint         prefix
+){
+	if (length != interface_length)
+		return CLAWT_NET_ADDRESS_PUBLIC;
+
+	if (memcmp(bytes, interface, length) == 0)
+		return CLAWT_NET_ADDRESS_THIS_MACHINE;
+
+	/* A prefix of 0 is a tunnel's way of saying everything, not a link. */
+	if (prefix > 0 && prefix_matches(interface, bytes, prefix))
+		return CLAWT_NET_ADDRESS_ON_LINK;
+
+	return CLAWT_NET_ADDRESS_PUBLIC;
+}
+
+static guint
+mask_prefix(
+	const guint8 *mask,
+	gsize         length
+){
+	guint prefix = 0;
+	gsize i;
+
+	for (i = 0; i < length; i++) {
+		guint8 byte = mask[i];
+
+		while (byte & 0x80) {
+			prefix++;
+			byte = (guint8)(byte << 1);
+		}
+
+		if (mask[i] != 0xff)
+			break;
+	}
+
+	return prefix;
+}
+
+/* An interface's own address wins over the network another one is on. */
+static ClawtNetAddressClass
+nearer(
+	ClawtNetAddressClass so_far,
+	ClawtNetAddressClass found
+){
+	if (so_far == CLAWT_NET_ADDRESS_THIS_MACHINE ||
+	    found == CLAWT_NET_ADDRESS_PUBLIC)
+		return so_far;
+
+	return found;
+}
+
+ClawtNetAddressClass
+clawt_net_address_classify_here(
+	GInetAddress *address
+){
+	ClawtNetAddressClass klass;
+	struct ifaddrs *list = NULL;
+	struct ifaddrs *item;
+	guint8 bytes[16];
+	gsize length;
+	guint i;
+
+	g_return_val_if_fail(G_IS_INET_ADDRESS(address),
+	                     CLAWT_NET_ADDRESS_RESERVED);
+
+	klass = clawt_net_address_classify(address);
+
+	if (klass != CLAWT_NET_ADDRESS_PUBLIC)
+		return klass;
+
+	length = routed_bytes(address, bytes);
+
+	if (fixed_interfaces != NULL) {
+		for (i = 0; fixed_interfaces[i] != NULL; i++) {
+			g_auto(GStrv) parts = g_strsplit(fixed_interfaces[i], "/", 2);
+			g_autoptr(GInetAddress) own =
+				g_inet_address_new_from_string(parts[0]);
+			guint8 own_bytes[16];
+			gsize own_length;
+
+			g_return_val_if_fail(own != NULL && parts[1] != NULL,
+			                     CLAWT_NET_ADDRESS_RESERVED);
+
+			own_length = address_bytes(own, own_bytes);
+			klass = nearer(klass, judge_interface(
+				bytes, length, own_bytes, own_length,
+				(guint)g_ascii_strtoull(parts[1], NULL, 10)));
+		}
+
+		return klass;
+	}
+
+	if (getifaddrs(&list) != 0) {
+		g_warning("this machine's network interfaces could not be read, so "
+		          "an address that may be its own is refused: %s",
+		          g_strerror(errno));
+		return CLAWT_NET_ADDRESS_RESERVED;
+	}
+
+	for (item = list; item != NULL; item = item->ifa_next) {
+		const guint8 *own;
+		const guint8 *mask = NULL;
+		gsize own_length;
+
+		if (item->ifa_addr == NULL)
+			continue;
+
+		if (item->ifa_addr->sa_family == AF_INET) {
+			own = (const guint8 *)
+				&((struct sockaddr_in *)item->ifa_addr)->sin_addr;
+			own_length = 4;
+			if (item->ifa_netmask != NULL)
+				mask = (const guint8 *)
+					&((struct sockaddr_in *)item->ifa_netmask)->sin_addr;
+		} else if (item->ifa_addr->sa_family == AF_INET6) {
+			own = (const guint8 *)
+				&((struct sockaddr_in6 *)item->ifa_addr)->sin6_addr;
+			own_length = 16;
+			if (item->ifa_netmask != NULL)
+				mask = (const guint8 *)
+					&((struct sockaddr_in6 *)item->ifa_netmask)->sin6_addr;
+		} else {
+			continue;
+		}
+
+		klass = nearer(klass, judge_interface(
+			bytes, length, own, own_length,
+			mask != NULL ? mask_prefix(mask, own_length)
+			             : (guint)own_length * 8));
+	}
+
+	freeifaddrs(list);
+
+	return klass;
 }
 
 /* ── The decision ────────────────────────────────────────────────── */
@@ -708,7 +907,8 @@ clawt_egress_decide(
 
 	for (i = 0; i < addresses->len; i++) {
 		GInetAddress *address = g_ptr_array_index(addresses, i);
-		ClawtNetAddressClass klass = clawt_net_address_classify(address);
+		ClawtNetAddressClass klass =
+			clawt_net_address_classify_here(address);
 		g_autofree gchar *text = NULL;
 
 		if (klass == CLAWT_NET_ADDRESS_PUBLIC)

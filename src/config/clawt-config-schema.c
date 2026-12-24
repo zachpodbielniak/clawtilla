@@ -778,17 +778,20 @@ static const ClawtSchemaEntry schema[] = {
   "machine, the LAN (RFC 1918), link-local, CGNAT and tailnets\n"
   "(100.64.0.0/10), IPv6 unique-local, multicast or a cloud metadata\n"
   "service. It judges the address, after resolution, so a public name\n"
-  "pointed at 127.0.0.1 is refused too.", "0.17.0" },
+  "pointed at 127.0.0.1 is refused too. A public address that one of this\n"
+  "machine's interfaces has, or that is on the same network as one, counts\n"
+  "as this machine or the LAN.", "0.17.0" },
 
 { "egress.allow", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_COMMENTED,
   NULL, NULL,
-  "Private addresses gated agents may reach anyway.\n"
+  "Private and local addresses gated agents may reach anyway.\n"
   "\n"
   "Each entry is an address (100.101.102.103), a network\n"
   "(192.168.1.0/24, fd7a:115c:a1e0::/48) or a host name\n"
   "(nas.example.ts.net), optionally with a port (10.0.0.5:8080,\n"
   "[fd00::1]:443). A name matches the name the agent asked for and never\n"
-  "opens loopback; loopback needs an address. Cloud metadata, multicast,\n"
+  "opens this machine, loopback or a public address of its own: that\n"
+  "needs an address. Cloud metadata, multicast,\n"
   "the unspecified address and reserved space cannot be opened, and an\n"
   "entry naming one is refused. One bad entry refuses the whole list, at\n"
   "load and where it is added.", "0.17.0" },
