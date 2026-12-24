@@ -253,6 +253,22 @@ gboolean clawt_attachment_names_match(const gchar *id, const gchar *name);
 GPtrArray *clawt_attachment_ids_of(const gchar *dir, const gchar *path);
 
 /**
+ * clawt_attachment_keep_others: (skip)
+ * @ids: (element-type utf8): ids from clawt_attachment_ids_of()
+ * @transcripts: the directory every conversation's transcript is in
+ * @path: the agent's file they are copies of
+ *
+ * Takes out of @ids the copies a conversation gives for another file than
+ * the one at @path.  One file sent to two agents is stored twice, under
+ * one name and with the same bytes, and deleting it from the first must
+ * not take it from what was said to the second.  For a worker: it reads
+ * the transcripts.
+ */
+void clawt_attachment_keep_others(GPtrArray   *ids,
+                                  const gchar *transcripts,
+                                  const gchar *path);
+
+/**
  * clawt_attachment_sweep: (skip)
  * @dir: the directory attachments are kept in
  * @transcripts: the directory every conversation's transcript is in

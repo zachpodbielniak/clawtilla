@@ -741,6 +741,7 @@ typedef struct {
     gchar           *name;         /* a basename: a file's name, or an id */
     gchar           *host_path;    /* that name in the agent's exchange */
     gchar           *store_dir;    /* or NULL */
+    gchar           *transcripts;
 
     /* what the worker found */
     gchar           *removed;      /* the exchange file, or NULL */
@@ -758,6 +759,7 @@ remove_job_free(gpointer data)
     g_free(job->name);
     g_free(job->host_path);
     g_free(job->store_dir);
+    g_free(job->transcripts);
     g_free(job->removed);
     g_free(job);
 }
@@ -770,7 +772,8 @@ remove_job_free(gpointer data)
  * it fetched.  Either way both go: "delete permanently" left the copy
  * here, served to every client that asked, for as long as the state
  * directory lived.  The other half is matched on its bytes as well as its
- * name, so a later file of the same name is not taken with it.
+ * name, so a later file of the same name is not taken with it; and a copy
+ * another conversation gives for another agent's file stays.
  */
 static void
 remove_job_run(RemoveJob *job)
@@ -800,8 +803,10 @@ remove_job_run(RemoveJob *job)
         g_ptr_array_add(ids, g_strdup(job->name));
     } else {
         file = g_strdup(job->host_path);
-        if (job->store_dir != NULL)
+        if (job->store_dir != NULL) {
             ids = clawt_attachment_ids_of(job->store_dir, file);
+            clawt_attachment_keep_others(ids, job->transcripts, file);
+        }
     }
 
     if (file != NULL) {
@@ -910,6 +915,7 @@ handle_remove(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     job->name = g_steal_pointer(&safe);
     job->host_path = g_steal_pointer(&host_path);
     job->store_dir = g_strdup(self->attachment_dir);
+    job->transcripts = g_build_filename(self->state_dir, "transcripts", NULL);
 
     if (!clawt_ipc_server_can_defer(self->ipc_server) ||
         (job->pending = clawt_ipc_server_defer(self->ipc_server,

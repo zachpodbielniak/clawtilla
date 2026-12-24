@@ -7,6 +7,10 @@
  * This file is part of clawtilla.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* memmem() */
+#endif
+
 #include "chat/clawt-attachment.h"
 #include "chat/clawt-message.h"
 #include "clawt-error.h"
@@ -572,23 +576,111 @@ clawt_attachment_ids_of(const gchar *dir, const gchar *path)
     return out;
 }
 
-/* Adds every id @text names -- `clawt:<id>` -- to @wanted. */
-static void
-collect_wanted(const gchar *text, GHashTable *wanted)
+/* Whether @c may stand in an id. */
+static gboolean
+is_id_char(gchar c)
+{
+    return g_ascii_isalnum(c) || c == '.' || c == '_' || c == '-';
+}
+
+/*
+ * The next `clawt:<id>` in what is left of a transcript, or NULL.  Moves
+ * *@at past it.  By length and not as a string: a machine that lost its
+ * power can leave NULs in the middle of a file that was then written on,
+ * and everything said after them would count as never said.
+ */
+static gchar *
+next_named(const gchar **at, const gchar *end)
 {
     static const gchar mark[] = "clawt:";
-    const gchar *at = text;
+    const gsize length = sizeof mark - 1;
+    const gchar *found;
 
-    while ((at = strstr(at, mark)) != NULL) {
-        const gchar *end;
+    while (*at < end &&
+           (found = memmem(*at, (gsize)(end - *at), mark, length)) != NULL) {
+        const gchar *start = found + length;
 
-        at += strlen(mark);
-        for (end = at; g_ascii_isalnum(*end) || *end == '.' || *end == '_' ||
-                       *end == '-'; end++)
+        for (*at = start; *at < end && is_id_char(**at); (*at)++)
             ;
-        if (end > at)
-            g_hash_table_add(wanted, g_strndup(at, (gsize)(end - at)));
-        at = end;
+        if (*at > start)
+            return g_strndup(start, (gsize)(*at - start));
+    }
+
+    return NULL;
+}
+
+/* @path as it is inside a string of a transcript's line of JSON. */
+static gchar *
+in_a_transcript(const gchar *path)
+{
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_VALUE);
+    g_autofree gchar *quoted = NULL;
+
+    json_node_set_string(node, path);
+    quoted = json_to_string(node, FALSE);
+
+    return g_strndup(quoted + 1, strlen(quoted) - 2);
+}
+
+/*
+ * Drops from @ids those that @text gives for a file other than the one
+ * whose line in it is @line.  An item of a message's block is "- name",
+ * the file's path, and then the copy's id (clawt_attachment_block_add()),
+ * so what stands between the item's dash and the id says whose it is.
+ */
+static void
+drop_other_files(GPtrArray *ids, const gchar *text, gsize length,
+                 const gchar *line)
+{
+    static const gchar item[] = "\\n- ";
+    const gchar *at = text;
+    gchar *id;
+
+    while (ids->len > 0 && (id = next_named(&at, text + length)) != NULL) {
+        guint index;
+
+        if (g_ptr_array_find_with_equal_func(ids, id, g_str_equal, &index)) {
+            const gchar *start = at;
+
+            while (start > text && *start != '\n' &&
+                   ((gsize)(at - start) < sizeof item - 1 ||
+                    memcmp(start, item, sizeof item - 1) != 0))
+                start--;
+
+            if (memmem(start, (gsize)(at - start), line,
+                       strlen(line)) == NULL)
+                g_ptr_array_remove_index(ids, index);
+        }
+        g_free(id);
+    }
+}
+
+void
+clawt_attachment_keep_others(GPtrArray *ids, const gchar *transcripts,
+                             const gchar *path)
+{
+    g_autofree gchar *written = NULL;
+    g_autofree gchar *line = NULL;
+    g_autoptr(GDir) said = NULL;
+    const gchar *leaf;
+
+    g_return_if_fail(ids != NULL && transcripts != NULL && path != NULL);
+
+    if (ids->len == 0)
+        return;
+
+    written = in_a_transcript(path);
+    line = g_strconcat("\\n  ", written, "\\n", NULL);
+    said = g_dir_open(transcripts, 0, NULL);
+
+    while (said != NULL && ids->len > 0 &&
+           (leaf = g_dir_read_name(said)) != NULL) {
+        g_autofree gchar *file = g_build_filename(transcripts, leaf, NULL);
+        g_autofree gchar *text = NULL;
+        gsize length = 0;
+
+        if (g_file_get_contents(file, &text, &length, NULL))
+            drop_other_files(ids, text, length, line);
     }
 }
 
@@ -621,12 +713,18 @@ clawt_attachment_sweep(const gchar  *dir,
     while ((leaf = g_dir_read_name(said)) != NULL) {
         g_autofree gchar *path = g_build_filename(transcripts, leaf, NULL);
         g_autofree gchar *text = NULL;
+        const gchar *at;
+        gsize length = 0;
+        gchar *id;
 
         if (g_file_test(path, G_FILE_TEST_IS_DIR))
             continue;
-        if (!g_file_get_contents(path, &text, NULL, error))
+        if (!g_file_get_contents(path, &text, &length, error))
             return 0;
-        collect_wanted(text, wanted);
+
+        at = text;
+        while ((id = next_named(&at, text + length)) != NULL)
+            g_hash_table_add(wanted, id);
     }
 
     while ((leaf = g_dir_read_name(kept)) != NULL) {

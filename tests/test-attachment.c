@@ -927,6 +927,23 @@ test_the_sweep_keeps_what_is_named(void)
     /* another id's, whose name only starts the same */
     g_assert_true(is_there(thumbs, "ab-stray.pdf.png.256.png"));
 
+    /* named after a hole a power cut left in the file: still named */
+    {
+        static const gchar holed[] =
+            "{\"body\":\"hi\"}\n\0\0\0\0\n"
+            "{\"body\":\"- late.pdf\\n  clawt:ad-late.pdf\\n\"}\n";
+        g_autofree gchar *path = g_build_filename(said, "dm:b:user.ndjson",
+                                                  NULL);
+
+        g_assert_true(g_file_set_contents(path, holed, sizeof holed - 1,
+                                          NULL));
+        put_aged(dir, "ad-late.pdf", "x", old);
+        g_assert_cmpuint(clawt_attachment_sweep(dir, said, before, &error),
+                         ==, 0);
+        g_assert_no_error(error);
+        g_assert_true(is_there(dir, "ad-late.pdf"));
+    }
+
     clawt_test_remove_tree(root);
 }
 
