@@ -152,18 +152,34 @@ void clawt_config_set_save_context(ClawtConfig  *self,
  * @self: a #ClawtConfig
  *
  * Starts collecting the saves queued from here on, so the request that
- * made them can wait for them.  %FALSE when saves are not queued, or a
- * collection is already open (the outer one gets them).
+ * made them can wait for them.  %FALSE when saves are not queued.
  *
- * Returns: %TRUE when this call opened the collection
+ * One opened while another is, which is a request served from inside
+ * another's wait, collects until it is taken and the outer one goes on
+ * from there: taken innermost first, as nested calls return.
+ *
+ * Returns: %TRUE when this call opened a collection
  */
 gboolean clawt_config_capture_saves(ClawtConfig *self);
+
+/**
+ * clawt_config_is_capturing_saves: (skip)
+ * @self: a #ClawtConfig
+ *
+ * Whether a save made now is somebody's already: part of the request
+ * being served should join it rather than open one of its own.
+ *
+ * Returns: %TRUE while a collection is open
+ *
+ * Since: 0.105.0
+ */
+gboolean clawt_config_is_capturing_saves(ClawtConfig *self);
 
 /**
  * clawt_config_take_captured_saves: (skip)
  * @self: a #ClawtConfig
  *
- * Ends the collection clawt_config_capture_saves() opened.
+ * Ends the collection clawt_config_capture_saves() opened last.
  *
  * Returns: (transfer full) (nullable) (element-type ClawtConfigSave): the
  *   saves, oldest first
