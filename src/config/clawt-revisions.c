@@ -1658,7 +1658,7 @@ clawt_revisions_prune_later(ClawtRevisions *self, guint keep)
     job = g_new0(Job, 1);
     job->kind = JOB_PRUNE;
     job->keep = keep;
-    
+
     g_mutex_lock(&self->idle_lock);
     self->keep = keep;
     g_mutex_unlock(&self->idle_lock);
