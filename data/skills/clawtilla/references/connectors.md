@@ -81,7 +81,7 @@ agents:
       rules: ["mcp__clawtilla-hf__*=ask", "external=ask"]
 ```
 
-`ask` posts an approve/deny decision (`clawtilla decision list`, `clawtilla decision answer <id> approve`); unanswered by `ask_timeout_seconds` = refused. Through a tool directory the card names the inner tool, never `<name>_call_tool`. The card shows the arguments too (credentials `[REDACTED]`, long values cut and said to be). A call with a member given twice, a NUL in a string or an integer beyond 64 bits is refused by the relay before anybody is asked: send it again without. Full rule grammar in security.md.
+`ask` posts an approve/deny decision (`clawtilla decision list`, `clawtilla decision answer <id> approve`); unanswered by `ask_timeout_seconds` = refused. Through a tool directory the card names the inner tool, never `<name>_call_tool`. The card shows the arguments too (credentials `[REDACTED]`, long values cut and said to be). A call with a member given twice, a NUL in a string, an integer beyond 64 bits, a tool name that is not text or arguments that are not an object is refused by the relay before anybody is asked: send it again without. Full rule grammar in security.md.
 
 ## Servers with many tools: the directory
 

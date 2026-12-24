@@ -4720,10 +4720,18 @@ cmd_policy_hook(int argc, char *argv[])
     {
         JsonNode *given = json_object_get_member(call, "tool_input");
         g_autoptr(GError) unsure = NULL;
+        g_autoptr(JsonObject) input_object = NULL;
 
-        summary = clawt_policy_describe_call(
-            tool, (given != NULL && JSON_NODE_HOLDS_OBJECT(given))
-                ? json_node_get_object(given) : NULL);
+        /* Whatever it is, it is shown: an input left out reads as none. */
+        if (given != NULL && JSON_NODE_HOLDS_OBJECT(given)) {
+            input_object = json_object_ref(json_node_get_object(given));
+        } else if (given != NULL && !JSON_NODE_HOLDS_NULL(given)) {
+            input_object = json_object_new();
+            json_object_set_member(input_object, "tool_input",
+                                   json_node_copy(given));
+        }
+
+        summary = clawt_policy_describe_call(tool, input_object);
 
         /* The CLI has already read it its own way, so it is only said. */
         if (!clawt_policy_call_is_exact(input, &unsure)) {

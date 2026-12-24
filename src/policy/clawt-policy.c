@@ -414,8 +414,13 @@ clawt_policy_hook_timeout_seconds(gint configured)
 
 #define REDACTED "[REDACTED]"
 
-/* How much of one value is shown, tried in turn until the whole fits. */
-static const gsize value_caps[] = { 600, 200, 60 };
+/*
+ * How much of one value is shown, tried in turn until the whole fits: the
+ * first is all there is room for, so nothing is cut that need not be.
+ */
+static const gsize value_caps[] = {
+    CLAWT_POLICY_CALL_MAX_BYTES, 1200, 600, 200, 60
+};
 
 /* Nothing a tool takes nests this far; a text that does is not read down. */
 #define DESCRIBE_MAX_DEPTH (24)
@@ -574,6 +579,13 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
                         (named != NULL && g_strcmp0(l->data, "value") == 0 &&
                          argument_is_credential(named, text)),
                         cap, depth + 1);
+
+            /* No more is shown however many there are. */
+            if (out->len > CLAWT_POLICY_CALL_MAX_BYTES * 8) {
+                g_string_append_printf(out, ",[... %u more members]",
+                                       g_list_length(l) - 1);
+                break;
+            }
         }
         g_string_append_c(out, '}');
         return;
@@ -750,8 +762,13 @@ clawt_policy_call_is_exact(const gchar *json, GError **error)
     }
 
     if (check.twice != NULL) {
+        g_autoptr(GString) name = g_string_new(NULL);
+        g_autofree gchar *head = clawt_utf8_cap(check.twice, 80);
+
+        /* The caller's own words, in a sentence of clawtilla's. */
+        append_quoted(name, head);
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "it gives '%s' twice", check.twice);
+                    "it gives %s twice", name->str);
         g_free(check.twice);
         return FALSE;
     }

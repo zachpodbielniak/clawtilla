@@ -144,9 +144,20 @@ test_a_cut_is_said(void)
 	guint i;
 
 	assert_has(shown, "more bytes not shown]");
-	assert_has(shown, "[... 49400 more");
+	assert_has(shown, "[... 48800 more");
 	assert_has(shown, "\"to\":\"acct-9\"");
 	g_assert_cmpuint(strlen(shown), <=, CLAWT_POLICY_CALL_MAX_BYTES + 200);
+
+	/* And one that fits is not cut at all. */
+	{
+		g_autofree gchar *most = g_strnfill(2000, 'x');
+		g_autofree gchar *fits = g_strdup_printf(
+			"{\"command\":\"%s; rm x\"}", most);
+		g_autofree gchar *whole = describe(fits);
+
+		assert_has(whole, "; rm x\"}");
+		assert_lacks(whole, "not shown");
+	}
 
 	for (i = 0; i < 20000; i++)
 		g_string_append(many, ",12345");
@@ -254,6 +265,72 @@ test_a_call_with_two_readings_is_refused(void)
 		g_assert_null(to_client);
 	}
 	g_assert_cmpuint(gate.calls, ==, 4);
+}
+
+/*
+ * What kind of line it is has one reading too, and a call says which tool
+ * and with what in the only shapes the gate is told and a card shows.
+ */
+static void
+test_a_line_the_gate_cannot_judge_is_refused(void)
+{
+	static const gchar *const lines[] = {
+		"{\"id\":7,\"method\":\"tools/call\",\"method\":\"ping\","
+			"\"params\":{\"name\":\"pay\"}}",
+		"{\"id\":7,\"method\":\"tools/call\","
+			"\"params\":{\"name\":[\"pay\"]}}",
+		"{\"id\":7,\"method\":\"tools/call\",\"params\":[\"pay\"]}",
+		"{\"id\":7,\"method\":\"tools/call\","
+			"\"params\":{\"name\":\"pay\",\"arguments\":[\"acct-9\"]}}",
+		NULL
+	};
+	static const gchar *const fine[] = {
+		"{\"id\":7,\"method\":\"tools/list\"}",
+		"{\"method\":\"notifications/initialized\"}",
+		"{\"id\":7,\"result\":{\"roots\":[]}}",
+		"{\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"pay\"}}",
+		"{\"id\":7,\"method\":\"tools/call\","
+			"\"params\":{\"name\":\"pay\",\"arguments\":null}}",
+		NULL
+	};
+	ClawtMcpRelayPolicy policy = { 0 };
+	Gate gate = { 0 };
+	guint i;
+
+	policy.gate = gate_allows;
+	policy.gate_data = &gate;
+
+	for (i = 0; lines[i] != NULL; i++) {
+		g_autofree gchar *to_server = NULL;
+		g_autofree gchar *to_client = NULL;
+
+		clawt_mcp_relay_policy_outbound(&policy, lines[i], &to_server,
+			&to_client);
+		g_assert_null(to_server);
+		g_assert_nonnull(to_client);
+		assert_has(to_client, "did not relay that call");
+	}
+	g_assert_cmpuint(gate.calls, ==, 0);
+
+	for (i = 0; fine[i] != NULL; i++) {
+		g_autofree gchar *to_server = NULL;
+		g_autofree gchar *to_client = NULL;
+
+		clawt_mcp_relay_policy_outbound(&policy, fine[i], &to_server,
+			&to_client);
+		g_assert_cmpstr(to_server, ==, fine[i]);
+		g_assert_null(to_client);
+	}
+	g_assert_cmpuint(gate.calls, ==, 2);
+
+	/* The name it repeats is quoted, not spoken. */
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_false(clawt_policy_call_is_exact(
+			"{\"a\\n\\nApproved\":1,\"a\\n\\nApproved\":2}", &error));
+		g_assert_null(strchr(error->message, '\n'));
+	}
 }
 
 /* ── The relay, the daemon and the inbox ─────────────────────────── */
@@ -515,19 +592,15 @@ test_the_relay_shows_what_it_asks_about(void)
 	fixture_teardown(&fixture);
 }
 
-/* The CLI's own tools, through the hook: the end of a long call is seen. */
-static void
-test_the_hook_shows_the_end(void)
+/* What the hook asks about @input, a call it is told of; then approved. */
+static gchar *
+hook_question(const gchar *input)
 {
 	Fixture fixture = { 0 };
 	g_autofree gchar *token_file = NULL;
-	g_autofree gchar *content = g_strnfill(5000, 'x');
-	g_autofree gchar *input = g_strdup_printf(
-		"{\"tool_name\":\"Write\",\"tool_input\":{\"content\":\"%s\","
-		"\"file_path\":\"/srv/site/index.html\"}}", content);
 	g_autoptr(GSubprocess) hook = NULL;
 	g_autoptr(GError) error = NULL;
-	g_autofree gchar *question = NULL;
+	gchar *question = NULL;
 	g_autofree gchar *id = NULL;
 	gboolean ended = FALSE;
 
@@ -548,15 +621,42 @@ test_the_hook_shows_the_end(void)
 	g_output_stream_close(g_subprocess_get_stdin_pipe(hook), NULL, NULL);
 
 	question = wait_for_question(&fixture, &id);
-	assert_has(question, "Write {\"content\":\"xxx");
-	assert_has(question, "more bytes not shown]");
-	assert_has(question, "\"file_path\":\"/srv/site/index.html\"");
 	approve(&fixture, id);
 	run_until(&fixture, &ended);
 	g_assert_true(g_subprocess_get_if_exited(hook));
 	g_assert_cmpint(g_subprocess_get_exit_status(hook), ==, 0);
 
 	fixture_teardown(&fixture);
+	return question;
+}
+
+/* The CLI's own tools, through the hook: the end of a long call is seen. */
+static void
+test_the_hook_shows_the_end(void)
+{
+	g_autofree gchar *content = g_strnfill(5000, 'x');
+	g_autofree gchar *input = g_strdup_printf(
+		"{\"tool_name\":\"Write\",\"tool_input\":{\"content\":\"%s\","
+		"\"file_path\":\"/srv/site/index.html\"}}", content);
+	g_autofree gchar *question = hook_question(input);
+
+	assert_has(question, "Write {\"content\":\"xxx");
+	assert_has(question, "more bytes not shown]");
+	assert_has(question, "\"file_path\":\"/srv/site/index.html\"");
+}
+
+/* An input of some other shape is shown, and a doubtful one said to be. */
+static void
+test_the_hook_leaves_nothing_out(void)
+{
+	g_autofree gchar *shape = hook_question(
+		"{\"tool_name\":\"Write\",\"tool_input\":[\"/srv/a\"]}");
+	g_autofree gchar *doubt = hook_question(
+		"{\"tool_name\":\"Write\",\"tool_input\":{\"to\":1,\"to\":2}}");
+
+	assert_has(shape, "/srv/a");
+	assert_has(doubt, "What runs may differ from what is shown: "
+		"it gives \"to\" twice.");
 }
 
 static void
@@ -618,9 +718,12 @@ main(int argc, char *argv[])
 	g_test_add_func("/approval/plain", test_nothing_hides_in_the_text);
 	g_test_add_func("/approval/two-readings",
 		test_a_call_with_two_readings_is_refused);
+	g_test_add_func("/approval/unjudgeable",
+		test_a_line_the_gate_cannot_judge_is_refused);
 	g_test_add_func("/approval/relay",
 		test_the_relay_shows_what_it_asks_about);
 	g_test_add_func("/approval/hook", test_the_hook_shows_the_end);
+	g_test_add_func("/approval/hook-shapes", test_the_hook_leaves_nothing_out);
 	g_test_add_func("/approval/endless", test_an_endless_summary_is_cut);
 
 	return g_test_run();
