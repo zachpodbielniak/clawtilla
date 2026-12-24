@@ -135,7 +135,7 @@ expect: ["## Fixes"]  # each must appear (case-insensitive)
 reject: [TODO]        # none may appear
 ```
 
-Each run uses a **scratch copy** of the named agent (`skilltest-<hex>`, same runtime/model/computer/limits, the skill under test as its only skill), in room `skill-test:<skill>`, removed after. Refused for nonexistent agents, VM agents, and disabled skills. Verdict `passed|failed|error`, recorded against the skill revision. It is a real, billed turn; the check is textual.
+Each run uses a **scratch copy** of the named agent (`skilltest-<hex>`, same runtime/model/computer/limits, the skill under test as its only skill), in a container of its own when that agent uses one, in room `skill-test:<skill>`, removed after. Refused for nonexistent agents, VM agents, and disabled skills. Verdict `passed|failed|error`, recorded against the skill revision. It is a real, billed turn; the check is textual.
 
 ## Teach mode
 

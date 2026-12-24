@@ -7108,6 +7108,49 @@ copy_never_autostarts(YamlMapping *mapping)
                                    "autostart", "false");
 }
 
+/*
+ * A copy's container is its own, never the copied agent's.
+ *
+ * `container.name` copied made the copy adopt that agent's container:
+ * recreated because the copy's mounts differ, taking whatever had been
+ * installed in it, and then stopped or left holding the copy's mounts.
+ * Without a name it is named for the copy's own id.  A distrobox's name is
+ * the same thing under another key.
+ *
+ * With @throwaway it is also removed when the copy stops: nobody comes
+ * back to a skill test's container, and one was left behind by every run.
+ */
+static void
+copy_owns_its_container(YamlMapping *mapping, gboolean throwaway)
+{
+    static const gchar *const kinds[] = { "container", "distrobox" };
+    YamlNode *computer = yaml_mapping_get_member(mapping, "computer");
+    YamlMapping *machine;
+    gsize i;
+
+    if (computer != NULL &&
+        yaml_node_get_node_type(computer) != YAML_NODE_MAPPING)
+        return;
+
+    machine = ensure_member_mapping(mapping, "computer");
+
+    /* On a shared machine every other computer key is that machine's. */
+    if (yaml_mapping_has_member(machine, "use"))
+        return;
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        YamlNode *box = yaml_mapping_get_member(machine, kinds[i]);
+
+        if (box != NULL && yaml_node_get_node_type(box) == YAML_NODE_MAPPING &&
+            yaml_mapping_has_member(yaml_node_get_mapping(box), "name"))
+            yaml_mapping_remove_member(yaml_node_get_mapping(box), "name");
+
+        if (throwaway)
+            yaml_mapping_set_string_member(
+                ensure_member_mapping(machine, kinds[i]), "keep", "false");
+    }
+}
+
 ClawtAgentConfig *
 clawt_config_add_scratch_agent(ClawtConfig  *self,
                                const gchar  *id,
@@ -7149,6 +7192,7 @@ clawt_config_add_scratch_agent(ClawtConfig  *self,
         if (yaml_mapping_has_member(mapping, SCRATCH_DROPPED[i]))
             yaml_mapping_remove_member(mapping, SCRATCH_DROPPED[i]);
     copy_never_autostarts(mapping);
+    copy_owns_its_container(mapping, TRUE);
 
     yaml_mapping_set_string_member(mapping, "id", id);
     name = g_strdup_printf("Skill test of %s (as %s)", skill, from_id);
@@ -7531,11 +7575,8 @@ static const gchar *const EPHEMERAL_LIBRECLAW_DROPPED[] = {
  *    refused), so `none` is the most a helper could have had by
  *    default; the spawn sets `container` over it when one is asked for
  *    and allowed.
- *  - Nor the parent's own container.  `computer.container.name` copied
- *    would make a helper's container the parent's: adopted, or recreated
- *    because the helper's mounts differ, and stopped when the helper is
- *    reaped.  Without a name it is named for the helper's own id
- *    (VENTURE #1001).
+ *  - Nor the parent's own container (copy_owns_its_container(),
+ *    VENTURE #1001).
  *  - It never runs the parent's startup steps, schedule or channels
  *    from the libreclaw passthrough (EPHEMERAL_LIBRECLAW_DROPPED).
  */
@@ -7557,14 +7598,8 @@ ephemeral_strip_inherited(YamlMapping *mapping)
         yaml_mapping_set_string_member(yaml_node_get_mapping(own), "type",
                                        "none");
         yaml_mapping_set_member(mapping, "computer", own);
-    } else if (computer != NULL &&
-               yaml_node_get_node_type(computer) == YAML_NODE_MAPPING) {
-        YamlNode *box = yaml_mapping_get_member(
-            yaml_node_get_mapping(computer), "container");
-
-        if (box != NULL && yaml_node_get_node_type(box) == YAML_NODE_MAPPING &&
-            yaml_mapping_has_member(yaml_node_get_mapping(box), "name"))
-            yaml_mapping_remove_member(yaml_node_get_mapping(box), "name");
+    } else if (computer != NULL) {
+        copy_owns_its_container(mapping, FALSE);
     }
 
     libreclaw = yaml_mapping_get_member(mapping, "libreclaw");

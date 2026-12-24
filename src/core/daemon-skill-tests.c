@@ -268,8 +268,13 @@ scratch_remove(
 	 */
 	clawt_daemon_render_skip_agent(self, agent_id);
 
+	/*
+	 * Its machine too: the container is the copy's own and is made for
+	 * this run, so left up it ran on under an agent nobody can name.  A
+	 * shared one stops only when nobody else is on it.
+	 */
 	if (clawt_agent_manager_get(self->agents, agent_id) != NULL)
-		clawt_daemon_stop_agent_for_good(self, agent_id, FALSE,
+		clawt_daemon_stop_agent_for_good(self, agent_id, TRUE,
 		                                 "the skill test's scratch agent "
 		                                 "was removed");
 
