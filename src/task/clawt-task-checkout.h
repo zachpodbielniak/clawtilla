@@ -139,7 +139,8 @@ gboolean clawt_task_checkout_remove(const gchar        *repository,
  *
  * Whether the checkout holds committed work that removing it would take:
  * a clone's other branches, tags and stash, a detached HEAD in either
- * shape, and a submodule's commit no remote has.  What @branch, a ref of
+ * shape, and a submodule's commit (on any branch, or stashed) no remote
+ * has.  What @branch, a ref of
  * @repository or a remote the clone knows already holds is not lost.
  * Uncommitted work is clawt_task_checkout_status()'s question.  Runs git
  * and blocks: call it on a worker.
@@ -371,8 +372,9 @@ gboolean clawt_task_checkout_clean_ignored(const gchar  *destination,
  * @out_freed: (out) (optional): bytes released
  * @out_released: (out) (optional): how many populated submodules were
  *   emptied
- * @out_kept: (out) (optional): how many were kept because their HEAD is
- *   on no remote-tracking ref -- a commit made there and nowhere else
+ * @out_kept: (out) (optional): how many were kept because their
+ *   HEAD, a branch or a stash of theirs is on no remote-tracking ref --
+ *   a commit made there and nowhere else
  * @error: (out) (optional): return location for a #GError
  *
  * Gives back what the checkout's submodules hold: each populated one is
@@ -383,7 +385,7 @@ gboolean clawt_task_checkout_clean_ignored(const gchar  *destination,
  * deinit`, which in a worktree would unset the submodule in the
  * configuration it shares with the operator's repository.  A submodule
  * whose git directory is not inside the checkout's own is emptied but
- * its git directory is left alone, and one whose checked-out commit is
+ * its git directory is left alone, and one holding a commit that is
  * on no remote it knows is kept whole (counted in @out_kept): that
  * commit would otherwise go with it.  The superproject's gitlinks, the
  * branch and every commit are untouched; `git submodule update --init`

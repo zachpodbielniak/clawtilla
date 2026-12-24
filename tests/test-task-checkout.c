@@ -913,10 +913,29 @@ test_clean_and_release_clone(void)
 	clawt_test_remove_tree(root);
 }
 
+/* What removing @dest would lose, or NULL; asserts it could be told. */
+static gchar *
+unkept_in(
+	const gchar       *repo,
+	const gchar       *dest,
+	const gchar       *branch,
+	ClawtCheckoutMode  mode
+){
+	g_autoptr(GError) error = NULL;
+	gchar *what = NULL;
+
+	g_assert_true(clawt_task_checkout_find_unkept(repo, dest, branch, mode,
+	                                              &what, &error));
+	g_assert_no_error(error);
+
+	return what;
+}
+
 /* A commit made in a submodule and on no remote keeps that submodule. */
 static void
 test_release_keeps_local_commits(void)
 {
+	g_autofree gchar *what = NULL;
 	g_autofree gchar *root = NULL;
 	g_autofree gchar *repo = NULL;
 	g_autofree gchar *dest = NULL;
@@ -938,6 +957,28 @@ test_release_keeps_local_commits(void)
 	g_assert_no_error(error);
 
 	inner = g_build_filename(dest, "deps", "sub", NULL);
+
+	/*
+	 * On a branch of its own, the submodule back at the commit the
+	 * checkout names: clean, its HEAD on a remote, and the branch goes
+	 * with the modules directory all the same (VENTURE #998).
+	 */
+	git_in(inner, "checkout -q -b own");
+	git_in(inner, "commit -q --allow-empty -m own");
+	git_in(inner, "checkout -q --detach HEAD~1");
+	g_assert_false(clawt_task_checkout_is_dirty(dest));
+	what = unkept_in(repo, dest, "clawtilla/01lc", CLAWT_CHECKOUT_CLONE);
+	g_assert_cmpstr(what, ==, "submodule deps/sub");
+	g_assert_true(clawt_task_checkout_release_submodules(dest, NULL,
+	                                                     &released, &kept,
+	                                                     &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(released, ==, 0);
+	g_assert_cmpuint(kept, ==, 1);
+	git_in(inner, "branch -q -D own");
+	released = 9;
+	kept = 0;
+
 	write_in(inner, "f", "local\n");
 	git_in(inner, "commit -q -am local");
 	git_in(dest, "commit -q -am bump");
@@ -1220,24 +1261,6 @@ test_sync_untracked(void)
 	g_assert_nonnull(diff);
 	g_assert_nonnull(strstr(diff, "new, not yet added: NEW"));
 	clawt_test_remove_tree(root);
-}
-
-/* What removing @dest would lose, or NULL; asserts it could be told. */
-static gchar *
-unkept_in(
-	const gchar       *repo,
-	const gchar       *dest,
-	const gchar       *branch,
-	ClawtCheckoutMode  mode
-){
-	g_autoptr(GError) error = NULL;
-	gchar *what = NULL;
-
-	g_assert_true(clawt_task_checkout_find_unkept(repo, dest, branch, mode,
-	                                              &what, &error));
-	g_assert_no_error(error);
-
-	return what;
 }
 
 /*

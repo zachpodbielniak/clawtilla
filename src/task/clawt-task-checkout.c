@@ -647,7 +647,7 @@ read_git(
 }
 
 static GPtrArray *populated_submodules(const gchar *directory, GError **error);
-static gboolean submodule_head_is_elsewhere(const gchar *path);
+static gboolean submodule_is_elsewhere(const gchar *path);
 static gchar *cap_diff_text(gchar *text, gsize max_bytes, gboolean *out_truncated);
 static gchar *unquote_git_path(const gchar *text);
 
@@ -1428,7 +1428,7 @@ clawt_task_checkout_find_unkept(
 		g_autofree gchar *path = g_build_filename(destination, relative,
 		                                          NULL);
 
-		if (!submodule_head_is_elsewhere(path))
+		if (!submodule_is_elsewhere(path))
 			g_ptr_array_add(lost, g_strdup_printf("submodule %s",
 			                                      relative));
 	}
@@ -1753,24 +1753,26 @@ absolute_git_dir(
 }
 
 /*
- * Whether the submodule checked out at @path has its HEAD on some
- * remote-tracking ref -- so the commit exists somewhere besides this
- * checkout.  A commit an agent made inside a submodule and nowhere else
- * lives only in the checkout's modules directory, and releasing it would
- * be the only copy going.
+ * Whether everything committed in the submodule checked out at @path --
+ * its HEAD, its branches, its stash -- is on some remote-tracking ref, so
+ * it exists somewhere besides this checkout.  A commit an agent made
+ * inside a submodule and nowhere else lives only in the checkout's
+ * modules directory, and releasing it would be the only copy going,
+ * whichever branch it is on (VENTURE #998).
  */
 static gboolean
-submodule_head_is_elsewhere(
+submodule_is_elsewhere(
 	const gchar *path
 ){
-	const gchar *args[] = { "for-each-ref", "--count=1", "--contains",
-	                        "HEAD", "refs/remotes", NULL };
+	const gchar *args[] = { "rev-list", "--max-count=1", "HEAD",
+	                        "--branches", "--glob=refs/stash", "--not",
+	                        "--remotes", NULL };
 	g_autofree gchar *out = NULL;
 
-	if (!read_git(path, args, &out, NULL))
+	if (!read_git(path, args, &out, NULL) || out == NULL)
 		return FALSE;
 
-	return *g_strstrip(out) != '\0';
+	return *g_strstrip(out) == '\0';
 }
 
 gboolean
@@ -1839,7 +1841,7 @@ clawt_task_checkout_release_submodules(
 		g_autofree gchar *its_git = NULL;
 		g_autoptr(GError) local = NULL;
 
-		if (!submodule_head_is_elsewhere(path)) {
+		if (!submodule_is_elsewhere(path)) {
 			g_message("checkout %s: kept submodule %s, whose commit is on "
 			          "no remote it knows", top, relative);
 			kept++;
