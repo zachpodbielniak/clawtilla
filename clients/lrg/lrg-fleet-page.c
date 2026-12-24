@@ -114,12 +114,21 @@ on_stop_clicked(LrgButton *button, gpointer user_data)
 static void
 on_stop_idle_confirmed(ClawtLrgApp *app, gpointer user_data)
 {
+    GPtrArray *counted = user_data;
     guint i;
 
-    /* the ids the button was drawn for, not a fresh guess */
-    for (i = 0; fleet.stoppable != NULL && i < fleet.stoppable->len; i++)
-        clawt_lrg_agent_action(app, g_ptr_array_index(fleet.stoppable, i),
-                               "agent.stop");
+    /*
+     * The agents the dialog counted, and of those the ones still idle:
+     * the page redraws under an open dialog, so its own list is neither.
+     */
+    for (i = 0; i < counted->len; i++) {
+        const gchar *id = g_ptr_array_index(counted, i);
+
+        if (fleet.stoppable != NULL &&
+            g_ptr_array_find_with_equal_func(fleet.stoppable, id, g_str_equal,
+                                             NULL))
+            clawt_lrg_agent_action(app, id, "agent.stop");
+    }
 }
 
 static void
@@ -127,9 +136,17 @@ on_stop_idle_clicked(LrgButton *button, gpointer user_data)
 {
     ClawtLrgApp *app = user_data;
     g_autofree gchar *title = NULL;
+    GPtrArray *counted;
+    guint i;
 
     if (fleet.stoppable == NULL || fleet.stoppable->len == 0)
         return;
+
+    counted = g_ptr_array_new_with_free_func(g_free);
+
+    for (i = 0; i < fleet.stoppable->len; i++)
+        g_ptr_array_add(counted,
+                        g_strdup(g_ptr_array_index(fleet.stoppable, i)));
 
     title = g_strdup_printf("Stop %u idle agent%s?", fleet.stoppable->len,
                             fleet.stoppable->len == 1 ? "" : "s");
@@ -137,7 +154,8 @@ on_stop_idle_clicked(LrgButton *button, gpointer user_data)
                       "Each one's process and computer stop. A stopped agent "
                       "does nothing until somebody starts it; its mailbox "
                       "keeps whatever is sent to it meanwhile.",
-                      "Stop them", TRUE, on_stop_idle_confirmed, NULL, NULL);
+                      "Stop them", TRUE, on_stop_idle_confirmed, counted,
+                      (GDestroyNotify)g_ptr_array_unref);
 }
 
 /* ── Drawing ──────────────────────────────────────────────────────── */

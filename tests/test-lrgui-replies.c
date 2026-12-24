@@ -1073,6 +1073,82 @@ test_a_send_does_not_follow_the_switch(void)
     lrg_text_editor_set_text(composer(), "");
 }
 
+/* A board that cannot be had says so in place of the one before. */
+static void
+test_a_refused_board_replaces_the_last(void)
+{
+    LrgWidget *combo;
+
+    set_up();
+    clawt_lrg_show_page(app, CLAWT_PAGE_TASKS);
+    clawt_lrg_tasks_show_board(app, NULL);
+    settle();
+    combo = find_in(front(), offers_bob, NULL);
+    press(front(), "Timeline");
+    settle();
+    answers("task.board", "!the board is shut");
+    lrg_combo_box_set_selected(LRG_COMBO_BOX(combo), 2);
+    settle();
+    g_assert_true(shows("the board is shut"));
+    lrg_combo_box_set_selected(LRG_COMBO_BOX(combo), 0);
+    settle();
+    g_assert_false(shows("the board is shut"));
+    g_assert_true(shows("Pick an agent"));
+    press(front(), "Board");
+    settle();
+}
+
+/* The button of an answer the daemon refused can be pressed again. */
+static void
+test_a_refused_verification_can_be_answered(void)
+{
+    g_autoptr(JsonNode) card = json_from_string(
+        "[{\"id\":\"mxv-1\",\"agent\":\"ann\","
+        "\"kind\":\"matrix_verification\",\"question\":\"q\","
+        "\"options\":[\"Match\",\"Cancel\"],\"verification\":{"
+        "\"id\":\"flow-1\",\"state\":\"sas\",\"other_user\":\"@x:y\","
+        "\"other_device\":\"DEV\",\"we_started\":true,"
+        "\"emoji\":[{\"symbol\":\"D\",\"name\":\"Dog\"}],"
+        "\"decimals\":[1234,5678,9012]}}]", NULL);
+    LrgWidget *match;
+
+    set_up();
+    answers("decision.answer", "!the homeserver did not answer");
+    clawt_lrg_verify_prompt_take_list(app, json_node_get_array(card));
+    match = find_in(front(), is_button, "Match");
+    g_assert_nonnull(match);
+    press(front(), "Match");
+    g_assert_false(lrg_widget_get_enabled(match));
+    settle();
+    g_assert_true(said("the homeserver did not answer"));
+    g_assert_true(lrg_widget_get_enabled(match));
+    clawt_lrg_verify_prompt_take_settled(app, "mxv-1", "cancelled");
+    settle();
+}
+
+/* A count nobody answered for is not a count of none. */
+static void
+test_the_decisions_badge_survives_a_refusal(void)
+{
+    set_up();
+    answers("decision.list",
+            "{\"decisions\":[{\"id\":\"d1\",\"agent\":\"ann\","
+            "\"question\":\"Ship it?\",\"options\":[\"yes\"],"
+            "\"state\":\"open\",\"asked_at\":1}]}");
+    clawt_lrg_refresh_fleet(app);
+    settle();
+    g_assert_cmpuint(app->decisions_open, ==, 1);
+    answers("decision.list", "!busy");
+    g_ptr_array_set_size(daemon_.asked, 0);
+    clawt_lrg_refresh_fleet(app);
+    settle();
+    g_assert_cmpuint(times_asked("decision.list"), >, 0);
+    g_assert_cmpuint(app->decisions_open, ==, 1);
+    answers("decision.list", "{\"decisions\":[]}");
+    clawt_lrg_refresh_fleet(app);
+    settle();
+}
+
 /* A remote conversation opens only for somebody still waiting for it. */
 static void
 test_a_late_remote_open_stays_behind(void)
@@ -1149,6 +1225,121 @@ test_a_command_prints_in_its_own_console(void)
 }
 
 static gboolean
+offers_item(LrgWidget *widget, gconstpointer text)
+{
+    guint i;
+
+    if (!LRG_IS_COMBO_BOX(widget))
+        return FALSE;
+
+    for (i = 0; i < lrg_combo_box_get_n_items(LRG_COMBO_BOX(widget)); i++)
+        if (g_strcmp0(lrg_combo_box_get_item_text(LRG_COMBO_BOX(widget), i),
+                      text) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
+/* A provider picked before the list of them arrived stays picked. */
+static void
+test_a_choice_survives_its_list(void)
+{
+    static const gchar LIST[] =
+        "{\"providers\":[{\"provider\":\"claude-code\","
+        "\"label\":\"Claude Code\",\"agent\":true,"
+        "\"models\":[{\"id\":\"sonnet\",\"name\":\"Sonnet\"}]},"
+        "{\"provider\":\"grok-build\",\"label\":\"Grok Build\","
+        "\"agent\":true,\"models\":[{\"id\":\"g\",\"name\":\"G\"}]}]}";
+    LrgWidget *combo;
+    g_autofree gchar *chosen = NULL;
+
+    set_up();
+    answers("agent.show",
+            "{\"agent\":{\"id\":\"ann\",\"name\":\"Ann\","
+            "\"state\":\"running\"},\"settings\":{"
+            "\"model.provider\":\"claude-code\","
+            "\"model.model\":\"sonnet\",\"team\":\"desk\"}}");
+    answers("model.list", LIST);
+    hold("team.list");
+    clawt_lrg_show_page(app, CLAWT_PAGE_AGENT);
+    until_held("team.list");
+    settle();
+    combo = find_in(app->root, offers_item, "No team");
+    g_assert_nonnull(combo);
+    /* the first entry is no team */
+    lrg_combo_box_set_selected(LRG_COMBO_BOX(combo), 0);
+    chosen = g_strdup(clawt_lrg_combo_id(combo));
+    g_assert_cmpstr(chosen, !=, "desk");
+    release("team.list", "{\"teams\":[{\"id\":\"desk\",\"name\":\"desk\"},"
+                         "{\"id\":\"den\",\"name\":\"den\"}]}");
+    combo = find_in(app->root, offers_item, "den");
+    g_assert_nonnull(combo);
+    g_assert_cmpstr(clawt_lrg_combo_id(combo), ==, chosen);
+}
+
+/* Stopping the idle ones stops the ones the dialog counted. */
+static void
+test_the_idle_ones_are_the_ones_counted(void)
+{
+    static const gchar ONE[] =
+        "{\"agents\":[{\"id\":\"ann\",\"name\":\"Ann\","
+        "\"state\":\"running\",\"idle\":\"%s\"},"
+        "{\"id\":\"bob\",\"name\":\"Bob\","
+        "\"state\":\"running\",\"idle\":\"%s\"}]}";
+    const gchar *idle = clawt_usage_idle_label(CLAWT_IDLE_IDLE);
+    g_autofree gchar *before = g_strdup_printf(ONE, idle, "busy");
+    g_autofree gchar *after = g_strdup_printf(ONE, idle, idle);
+
+    set_up();
+    answers("usage.summary", before);
+    clawt_lrg_show_page(app, CLAWT_PAGE_FLEET);
+    settle();
+    press(front(), "Stop the idle ones (1)");
+    g_assert_true(shows("Stop 1 idle agent?"));
+    answers("usage.summary", after);
+    publish(clawt_event_new("agent.state", "bob"));
+    g_ptr_array_set_size(daemon_.asked, 0);
+    press(front(), "Stop them");
+    settle();
+    g_assert_cmpuint(times_asked("agent.stop"), ==, 1);
+    g_assert_cmpstr(subject_of(last_asked("agent.stop")), ==, "ann");
+}
+
+static guint
+count_buttons(LrgWidget *widget, const gchar *label)
+{
+    guint n = is_button(widget, label) ? 1 : 0;
+    guint i;
+
+    if (LRG_IS_CONTAINER(widget)) {
+        GList *children = lrg_container_get_children(LRG_CONTAINER(widget));
+
+        for (i = 0; i < g_list_length(children); i++)
+            n += count_buttons(g_list_nth_data(children, i), label);
+    }
+
+    return n;
+}
+
+/* Two world lists at once draw the custodians once. */
+static void
+test_the_custodians_are_drawn_once(void)
+{
+    set_up();
+    answers("office.worlds",
+            "{\"enabled\":true,\"current\":\"a\","
+            "\"worlds\":[{\"id\":\"a\",\"name\":\"A\"}]}");
+    hold("office.custodians");
+    clawt_lrg_show_page(app, CLAWT_PAGE_OFFICE);
+    until_held("office.custodians");
+    clawt_lrg_office_page()->refresh(app);
+    settle();
+    g_assert_cmpuint(times_asked("office.custodians"), ==, 2);
+    release("office.custodians", "{\"team\":null}");
+    g_assert_cmpuint(count_buttons(app->root, "Create custodial team"), ==, 1);
+}
+
+static gboolean
 is_expander(LrgWidget *widget, gconstpointer title)
 {
     return LRG_IS_EXPANDER(widget) &&
@@ -1187,6 +1378,73 @@ test_the_earlier_log_stays_open(void)
     g_assert_false(lrg_expander_get_expanded(LRG_EXPANDER(earlier)));
     clawt_lrg_alerts_toggle(app);
     settle();
+}
+
+static gboolean
+is_switch(LrgWidget *widget, gconstpointer label)
+{
+    return LRG_IS_CHECKBOX(widget) &&
+           g_strcmp0(lrg_checkbox_get_label(LRG_CHECKBOX(widget)), label) == 0;
+}
+
+/* The YAML box under the form, by what "Form to YAML" put in it. */
+static gboolean
+holds_yaml(LrgWidget *widget, gconstpointer needle)
+{
+    g_autofree gchar *text = NULL;
+
+    if (!LRG_IS_TEXT_EDITOR(widget))
+        return FALSE;
+
+    text = clawt_lrg_editor_text(widget);
+    return strstr(text, needle) != NULL;
+}
+
+/*
+ * A switch turned beside a YAML edit is a change to the form, and the two
+ * are not saved one over the other.
+ */
+static void
+test_the_routine_builder_hears_every_control(void)
+{
+    LrgWidget *yaml;
+    LrgWidget *box;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *edited = NULL;
+
+    set_up();
+    answers("routine.list",
+            "{\"routines\":[{\"id\":\"watch\",\"kind\":\"conditional\","
+            "\"agent\":\"ann\",\"instructions\":\"look\","
+            "\"description\":\"before\",\"every\":\"10m\","
+            "\"fire\":\"on_change\",\"proactive\":false,"
+            "\"when\":{\"command\":\"true\"}}]}");
+    clawt_lrg_routines_edit(app, "watch");
+    settle();
+    press(front(), "Form to YAML");
+    yaml = find_in(front(), holds_yaml, "description: before");
+    g_assert_nonnull(yaml);
+    text = clawt_lrg_editor_text(yaml);
+    edited = g_strconcat(text, "# a note\n", NULL);
+
+    box = find_in(front(), is_switch, "Read-only");
+    g_assert_nonnull(box);
+    lrg_checkbox_set_checked(LRG_CHECKBOX(box),
+                             !clawt_lrg_switch_active(box));
+    lrg_text_editor_set_text(LRG_TEXT_EDITOR(yaml), edited);
+    hold("routine.update");
+    press(front(), "Save");
+    until_held("routine.update");
+    g_assert_true(json_object_get_boolean_member_with_default(
+        last_asked("routine.update"), "read_only", FALSE) ==
+        clawt_lrg_switch_active(box));
+
+    /* drawn again while the save is out, it is still one save */
+    press(front(), "Add condition");
+    press(front(), "Save");
+    settle();
+    g_assert_cmpuint(times_asked("routine.update"), ==, 1);
+    release("routine.update", "!not now");
 }
 
 int
@@ -1274,12 +1532,28 @@ main(int argc, char *argv[])
                     test_a_picture_is_asked_of_each_daemon);
     g_test_add_func("/lrgui/replies/a-send-does-not-follow-the-switch",
                     test_a_send_does_not_follow_the_switch);
+    g_test_add_func("/lrgui/replies/a-refused-board-replaces-the-last",
+                    test_a_refused_board_replaces_the_last);
+    g_test_add_func("/lrgui/replies/a-refused-verification-can-be-answered",
+                    test_a_refused_verification_can_be_answered);
+    g_test_add_func("/lrgui/replies/the-decisions-badge-survives-a-refusal",
+                    test_the_decisions_badge_survives_a_refusal);
     g_test_add_func("/lrgui/replies/a-late-remote-open-stays-behind",
                     test_a_late_remote_open_stays_behind);
     g_test_add_func("/lrgui/replies/a-command-prints-in-its-own-console",
                     test_a_command_prints_in_its_own_console);
+    g_test_add_func("/lrgui/replies/a-choice-survives-its-list",
+                    test_a_choice_survives_its_list);
+    g_test_add_func("/lrgui/replies/the-idle-ones-are-the-ones-counted",
+                    test_the_idle_ones_are_the_ones_counted);
+#ifdef CLAWT_HAVE_OFFICE
+    g_test_add_func("/lrgui/replies/the-custodians-are-drawn-once",
+                    test_the_custodians_are_drawn_once);
+#endif
     g_test_add_func("/lrgui/replies/the-earlier-log-stays-open",
                     test_the_earlier_log_stays_open);
+    g_test_add_func("/lrgui/replies/the-routine-builder-hears-every-control",
+                    test_the_routine_builder_hears_every_control);
 
     result = g_test_run();
 

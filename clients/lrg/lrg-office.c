@@ -23,6 +23,7 @@ static struct {
     LrgWidget   *status;
     LrgWidget   *list;
     LrgWidget   *controls;     /* the on/off button and the world picker */
+    LrgWidget   *custodians;   /* in it, last: who keeps the office */
     gboolean     enabled;
     guint        generation;
 } office;
@@ -161,6 +162,8 @@ on_worlds(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_
                              clawt_ipc_payload_string(root, "current"));
     g_signal_connect(picker, "changed", G_CALLBACK(on_world), app);
     clawt_lrg_take(office.controls, picker);
+    office.custodians = clawt_lrg_hbox(8.0f);
+    clawt_lrg_take(office.controls, office.custodians);
     clawt_lrg_request(app, "office.custodians", NULL, CLAWT_LRG_QUIET, on_custodians,
                       NULL, NULL);
     clawt_lrg_app_wake(app);
@@ -185,7 +188,9 @@ on_install_custodians(LrgButton *button, gpointer user_data)
 
 /*
  * The team carrying the office-custodial tag and its generator, or the
- * button that makes the team -- after the switch and the picker.
+ * button that makes the team -- after the switch and the picker, in a
+ * box of its own: two world lists on their way at once ask for this
+ * twice, and the second answer replaces the first.
  */
 static void
 on_custodians(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_data)
@@ -194,8 +199,9 @@ on_custodians(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer u
     const gchar *team;
     const gchar *generator;
 
-    if (root == NULL || office.controls == NULL)
+    if (root == NULL || office.custodians == NULL)
         return;
+    clawt_lrg_clear(office.custodians);
     team = clawt_ipc_payload_string(root, "team");
     generator = clawt_ipc_payload_string(root, "generator");
     if (team != NULL) {
@@ -203,9 +209,9 @@ on_custodians(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer u
             "Custodians: %s; characters with %s", team,
             generator != NULL && *generator != '\0' ? generator : "nothing yet");
 
-        clawt_lrg_take(office.controls, clawt_lrg_label(line, "muted"));
+        clawt_lrg_take(office.custodians, clawt_lrg_label(line, "muted"));
     } else {
-        clawt_lrg_take(office.controls, clawt_lrg_button(
+        clawt_lrg_take(office.custodians, clawt_lrg_button(
             "Create custodial team", "flat", G_CALLBACK(on_install_custodians), app));
     }
     clawt_lrg_app_wake(app);
