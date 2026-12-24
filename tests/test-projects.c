@@ -103,6 +103,54 @@ test_config_projects(void)
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
 	g_clear_error(&error);
 
+	/*
+	 * The hard stop is a cap somebody relies on: every word that means
+	 * yes turns it on, every word that means no turns it off, and any
+	 * other is refused with the stop as it was (VENTURE #1019).
+	 */
+	{
+		static const gchar *const yes[] = { "on", "YES", "1", "True" };
+		static const gchar *const no[] = { "off", "No", "0", "FALSE" };
+		static const gchar *const bad[] = { "enabled", "y", "2" };
+		guint i;
+
+		for (i = 0; i < G_N_ELEMENTS(yes); i++) {
+			g_autoptr(ClawtProjectSpec) now = NULL;
+
+			g_assert_true(clawt_config_set_project_value(config, "docs",
+			              "budget_hard_stop", no[i], &error));
+			now = clawt_config_get_project(config, "docs");
+			g_assert_false(now->budget_hard_stop);
+			clawt_project_spec_free(g_steal_pointer(&now));
+
+			g_assert_true(clawt_config_set_project_value(config, "docs",
+			              "budget_hard_stop", yes[i], &error));
+			g_assert_no_error(error);
+			now = clawt_config_get_project(config, "docs");
+			g_assert_true(now->budget_hard_stop);
+		}
+
+		for (i = 0; i < G_N_ELEMENTS(bad); i++) {
+			g_autoptr(ClawtProjectSpec) now = NULL;
+
+			g_assert_false(clawt_config_set_project_value(config, "docs",
+			               "budget_hard_stop", bad[i], &error));
+			g_assert_error(error, CLAWT_ERROR,
+			               CLAWT_ERROR_INVALID_ARGUMENT);
+			g_clear_error(&error);
+			now = clawt_config_get_project(config, "docs");
+			g_assert_true(now->budget_hard_stop);
+		}
+	}
+
+	/* the whole value is the number, and an amount is an amount */
+	g_assert_false(clawt_config_set_project_value(config, "docs",
+	               "budget_warn_percent", "50x", &error));
+	g_clear_error(&error);
+	g_assert_false(clawt_config_set_project_value(config, "docs",
+	               "monthly_budget_usd", "nan", &error));
+	g_clear_error(&error);
+
 	/* emptied removes the key; the default comes back */
 	g_assert_true(clawt_config_set_project_value(config, "docs",
 	              "budget_warn_percent", "", NULL));

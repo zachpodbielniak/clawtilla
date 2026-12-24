@@ -1382,13 +1382,14 @@ clawt_daemon_handle_project(
 			guint i;
 
 			for (i = 0; fields[i] != NULL; i++) {
-				const gchar *value = clawt_ipc_payload_string(payload,
-				                                              fields[i]);
+				g_autofree gchar *value = NULL;
 
-				if (value != NULL &&
-				    !clawt_config_set_project_value(self->config, project_id,
-				                                    fields[i], value,
-				                                    &error)) {
+				if (!clawt_daemon_payload_text(payload, fields[i], &value,
+				                               &error) ||
+				    (value != NULL &&
+				     !clawt_config_set_project_value(self->config,
+				                                     project_id, fields[i],
+				                                     value, &error))) {
 					clawt_config_remove_project(self->config, project_id);
 					return clawt_ipc_error_new(request, error->code,
 					                           error->message);
@@ -1409,17 +1410,18 @@ clawt_daemon_handle_project(
 
 	if (g_strcmp0(kind, "project.set") == 0) {
 		const gchar *key = clawt_ipc_payload_string(payload, "key");
+		g_autofree gchar *value = NULL;
 
 		if (project_id == NULL || key == NULL)
 			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
 			                           "project and key are both required");
 
-		if (!clawt_daemon_text_ok(payload, &error))
+		if (!clawt_daemon_text_ok(payload, &error) ||
+		    !clawt_daemon_payload_text(payload, "value", &value, &error))
 			return clawt_ipc_error_new(request, error->code, error->message);
 
-		if (!clawt_config_set_project_value(
-		        self->config, project_id, key,
-		        clawt_ipc_payload_string(payload, "value"), &error))
+		if (!clawt_config_set_project_value(self->config, project_id, key,
+		                                    value, &error))
 			return clawt_ipc_error_new(request, error->code, error->message);
 
 		return saved_and_rendered(self, request, builder, project_id);

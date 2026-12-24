@@ -11123,12 +11123,21 @@ clawt_config_set_project_value(ClawtConfig  *self,
         return TRUE;
     }
 
+    /*
+     * Judged as the schema says first, by the check every other setting
+     * has: a hard stop given as `on` was saved as false and reported as
+     * saved, and a cap somebody believes is on is worse than none.
+     */
+    schema_key = g_strdup_printf("projects.%s", key);
+    if (!clawt_config_schema_check_text(clawt_config_schema_lookup(schema_key),
+                                        key, value, error))
+        return FALSE;
+
     /* Typed as the schema says, so the file reads as it would by hand. */
     if (g_strcmp0(key, "monthly_budget_usd") == 0) {
-        gchar *end = NULL;
-        gdouble amount = g_ascii_strtod(value, &end);
+        gdouble amount = g_ascii_strtod(value, NULL);
 
-        if (end == value || *end != '\0' || amount < 0) {
+        if (amount < 0) {
             g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                         "'%s' is not an amount of dollars", value);
             return FALSE;
@@ -11159,9 +11168,7 @@ clawt_config_set_project_value(ClawtConfig  *self,
 
         node = yaml_node_new_int(id);
     } else if (g_strcmp0(key, "budget_hard_stop") == 0) {
-        node = yaml_node_new_boolean(g_ascii_strcasecmp(value, "true") == 0 ||
-                                     g_ascii_strcasecmp(value, "yes") == 0 ||
-                                     g_strcmp0(value, "1") == 0);
+        node = yaml_node_new_boolean(string_to_boolean(value, FALSE));
     } else if (g_strcmp0(key, "agents") == 0) {
         g_auto(GStrv) ids = g_strsplit_set(value, ", ", -1);
         guint i;
@@ -11182,7 +11189,6 @@ clawt_config_set_project_value(ClawtConfig  *self,
     }
 
     yaml_mapping_set_member(yaml_node_get_mapping(entry), key, node);
-    schema_key = g_strdup_printf("projects.%s", key);
     apply_schema_comment(yaml_mapping_get_member(yaml_node_get_mapping(entry),
                                                  key), schema_key);
 
