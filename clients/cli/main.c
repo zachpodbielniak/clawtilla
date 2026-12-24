@@ -680,6 +680,54 @@ string_array_member(JsonObject *object, const gchar *key)
     return (GStrv)g_ptr_array_free(out, FALSE);
 }
 
+/*
+ * Subscribes to what happens from now on, never a replay.
+ *
+ * At cursor 0 the daemon first sends what it still holds, up to 1024
+ * events: `chat` printed old answers as replies (VENTURE #878) and `image
+ * vm get` took an earlier download's end for its own (VENTURE #1001).  A
+ * cursor no bus reaches replays nothing; by cursor rather than by
+ * comparing timestamps, which a remote daemon's clock would skew.
+ *
+ * Returns: %FALSE having said why
+ */
+static gboolean
+subscribe_from_now(ClawtClient *client)
+{
+    if (clawt_client_subscribe(client, (guint64)G_MAXINT64, NULL, NULL))
+        return TRUE;
+
+    g_printerr("clawtilla: could not subscribe to the event stream\n");
+    return FALSE;
+}
+
+static void
+on_stream_lost(ClawtClient *client, gpointer user_data)
+{
+    (void)client;
+
+    g_printerr("clawtilla: lost the daemon\n");
+    g_main_loop_quit(user_data);
+}
+
+/*
+ * Prints what the event stream brings until Ctrl-C, or until the daemon
+ * goes: nothing connects again, so a follower that stayed would show
+ * nothing for ever and look as though nothing was happening.
+ */
+static gint
+follow_stream(ClawtClient *client)
+{
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+
+    g_signal_connect(client, "disconnected", G_CALLBACK(on_stream_lost),
+                     loop);
+    g_main_loop_run(loop);
+    g_signal_handlers_disconnect_by_data(client, loop);
+
+    return EXIT_FAILURE;
+}
+
 /* ── agent ───────────────────────────────────────────────────────── */
 
 /*
@@ -3395,17 +3443,8 @@ cmd_chat(int argc, char *argv[])
     }
     g_signal_connect(client, "event", G_CALLBACK(on_chat_event), &watch);
 
-    /*
-     * From now on, never a replay: at cursor 0 the daemon replays what
-     * it holds -- up to 1024 events -- and the chat printed the agent's
-     * old answers as replies (VENTURE #878).  A cursor no bus reaches
-     * replays nothing and leaves the live stream; by cursor rather than
-     * by comparing timestamps, which a remote daemon's clock would skew.
-     */
-    if (!clawt_client_subscribe(client, (guint64)G_MAXINT64, NULL, NULL)) {
-        g_printerr("clawtilla: could not subscribe to the event stream\n");
+    if (!subscribe_from_now(client))
         return EXIT_FAILURE;
-    }
 
     if (session_room != NULL)
         g_print("Chatting with %s in %s. Ctrl-D to leave.\n> ", agent_id,
@@ -6106,7 +6145,13 @@ fed_option(int argc, char *argv[], const gchar *flag)
     return NULL;
 }
 
-/* The first argument after the verb that is not an option or its value. */
+/*
+ * The first argument after the verb that is not an option or its value.
+ *
+ * A short option is one too: `federation log -f` took -f as the fleet to
+ * follow, and waited for ever on a fleet of that name (VENTURE #1001).
+ * `tag ALIAS -TAG` reads its words itself, after the alias.
+ */
 static const gchar *
 fed_positional(int argc, char *argv[], guint nth)
 {
@@ -6124,6 +6169,8 @@ fed_positional(int argc, char *argv[], guint nth)
                 i++;
             continue;
         }
+        if (argv[i][0] == '-' && argv[i][1] != '\0')
+            continue;
         if (seen++ == nth)
             return argv[i];
     }
@@ -6628,14 +6675,12 @@ cmd_federation(int argc, char *argv[])
         }
         /* -f: and every new line as it happens, until interrupted (0.72.0). */
         if (fed_has_flag(argc, argv, "-f") || fed_has_flag(argc, argv, "--follow")) {
-            g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
-
             g_signal_connect(client, "event", G_CALLBACK(on_fed_audit_event), (gpointer)alias);
             if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
                 g_printerr("clawtilla: could not subscribe to the event stream\n");
                 return EXIT_FAILURE;
             }
-            g_main_loop_run(loop);
+            return follow_stream(client);
         }
         return EXIT_SUCCESS;
     }
@@ -11097,10 +11142,7 @@ cmd_config(int argc, char *argv[])
             return EXIT_FAILURE;
         }
 
-        report_refusals(reply);
-        g_print("Reloaded.\n");
-
-        return EXIT_SUCCESS;
+        return report_reload(reply);
     }
 
     /*
@@ -11347,6 +11389,28 @@ on_image_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     }
 }
 
+/*
+ * The connection went while the bar was being drawn.  Nothing else would
+ * ever end the wait: the event it is for cannot arrive any more.
+ */
+static void
+on_image_daemon_lost(ClawtClient *client, gpointer user_data)
+{
+    ImageWatch *watch = user_data;
+
+    (void)client;
+
+    /* Before the download was asked for, call() reports it. */
+    if (watch->name == NULL)
+        return;
+
+    g_printerr("\nclawtilla: lost the daemon while waiting for %s; "
+               "`clawtilla image vm list` says what came of it\n",
+               watch->name);
+    watch->status = EXIT_FAILURE;
+    g_main_loop_quit(watch->loop);
+}
+
 static gint
 cmd_image_vm(int argc, char *argv[])
 {
@@ -11457,7 +11521,8 @@ cmd_image_vm(int argc, char *argv[])
          * Subscribed before asking, because a small image can finish
          * before a subscription made afterwards would have seen anything
          * -- and then this waits for an event that has already been and
-         * gone.
+         * gone.  From now on only: a replay holds the end of the last
+         * download of the same name.
          */
         watch.loop = loop = g_main_loop_new(NULL, FALSE);
         watch.status = EXIT_SUCCESS;
@@ -11465,12 +11530,11 @@ cmd_image_vm(int argc, char *argv[])
 
         g_signal_connect(client, "event", G_CALLBACK(on_image_event),
                          &watch);
+        g_signal_connect(client, "disconnected",
+                         G_CALLBACK(on_image_daemon_lost), &watch);
 
-        if (!clawt_client_subscribe(client, 0, NULL, NULL)) {
-            g_printerr("clawtilla: could not subscribe to the event "
-                       "stream\n");
+        if (!subscribe_from_now(client))
             return EXIT_FAILURE;
-        }
 
         reply = call(client, "image.vm_download",
                      json_builder_get_root(builder));
@@ -13321,11 +13385,8 @@ cmd_view(int argc, char *argv[])
         for (i = 0; leases != NULL && i < json_array_get_length(leases); i++)
             print_view_lease(json_array_get_object_element(leases, i));
 
-        if (watch) {
-            g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
-
-            g_main_loop_run(loop);
-        }
+        if (watch)
+            return follow_stream(client);
         return EXIT_SUCCESS;
     }
 
@@ -14841,9 +14902,8 @@ cmd_skill(int argc, char *argv[])
 
         g_print("%s is now %s.\n", name,
                 g_strcmp0(verb, "enable") == 0 ? "enabled" : "disabled");
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     if (g_strcmp0(verb, "rm") == 0) {
@@ -14864,9 +14924,8 @@ cmd_skill(int argc, char *argv[])
             return EXIT_FAILURE;
 
         g_print("Removed %s.\n", name);
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     if (g_strcmp0(verb, "assign") == 0 || g_strcmp0(verb, "unassign") == 0) {
@@ -14921,9 +14980,8 @@ cmd_skill(int argc, char *argv[])
                                                    : "taken from",
                     target);
 
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     if (g_strcmp0(verb, "proposals") == 0) {
@@ -15009,9 +15067,8 @@ cmd_skill(int argc, char *argv[])
         g_print("%" G_GINT64_FORMAT " skill(s) in the library.\n",
                 json_object_get_int_member(json_node_get_object(reply),
                                            "count"));
-        report_refusals(reply);
 
-        return EXIT_SUCCESS;
+        return report_refusals(reply) ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     g_printerr("clawtilla: unknown skill verb '%s'\n", verb);

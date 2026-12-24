@@ -49,7 +49,7 @@ See [computers.md](computers.md).
 | `clawtilla config validate --file PATH [--strict]` | validate a local YAML without a daemon; `--strict` makes warnings errors |
 | `clawtilla config render <agent>` | the libreclaw config.yaml clawtilla writes for that agent |
 | `clawtilla config edit` | open the local config in `$EDITOR`, then reload; not reloaded when the editor exits non-zero; refused with `-H` or a remote `-p` (the file is this machine's) and with `-s` unless `-c` names the file |
-| `clawtilla config reload` | make the daemon re-read its config (as SIGHUP) |
+| `clawtilla config reload` | make the daemon re-read its config (as SIGHUP); exits 1 and names the agent when one's configuration was refused |
 | `clawtilla model` | providers, their models, and which run agents (takes no verb) |
 
 There is **no `clawtilla config set`**. Fleet-level keys change through `config edit`, or an

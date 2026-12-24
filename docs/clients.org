@@ -128,7 +128,7 @@ licence, send nothing, and exit 0.
 | ~computer shared~ | the machines agents share, their type and state, and who is on each |
 | ~cp <src> <dst>~ | either side may be ~<agent>:<path>~ |
 | ~config show/validate/render/edit~ | |
-| ~config reload~ | re-read the config file the daemon was started with |
+| ~config reload~ | re-read the config file the daemon was started with; exits 1, naming the agent, when one's configuration was refused |
 | ~folders list/add/rm~ | folders every agent with a computer gets |
 | ~memory list/search <agent>~ | what an agent has remembered; read-only |
 | ~sentinel [--output FILE] [--days N]~ | read the event log (read-only) for recurring trouble, as YAML; offline |

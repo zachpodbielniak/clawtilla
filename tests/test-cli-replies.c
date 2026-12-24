@@ -34,6 +34,9 @@ typedef struct {
     gchar    *asked;       /* the request's kind, once it arrived */
     gchar    *sent;        /* and its payload, as JSON */
     GString  *log;         /* every request: "KIND PAYLOAD\n" */
+    gboolean  images;      /* the download script: see fake_image_event() */
+    gboolean  hang_up;     /* close after the download, or without
+                            * @images after the subscription */
     GSocket  *listener;
     GThread  *thread;
     GMutex    lock;
@@ -46,6 +49,22 @@ fake_send(GOutputStream *out, JsonNode *frame)
     g_autofree gchar *line = clawt_ipc_frame_to_line(frame);
 
     g_output_stream_write_all(out, line, strlen(line), NULL, NULL, NULL);
+}
+
+/* The end of a download called img: @failure, or ready at /new/img. */
+static void
+fake_image_event(GOutputStream *out, guint64 cursor, const gchar *failure)
+{
+    g_autoptr(ClawtEvent) event = clawt_event_new("image.finished", "img");
+    g_autoptr(JsonNode) frame = NULL;
+
+    clawt_event_set_detail(event, "path", "/new/img");
+    if (failure != NULL)
+        clawt_event_set_detail(event, "error", failure);
+    frame = clawt_ipc_event_new(event);
+    json_object_set_int_member(json_node_get_object(frame), "cursor",
+                               (gint64)cursor);
+    fake_send(out, frame);
 }
 
 /* Polls, so a CLI that never connects leaves a thread the test can join. */
@@ -132,6 +151,26 @@ fake_thread(gpointer data)
                                                             NULL));
         }
         fake_send(out, reply);
+
+        /*
+         * What the daemon's event ring does: a subscription from cursor 0
+         * is sent the end of an earlier download first.
+         */
+        if (fake->images && g_strcmp0(kind, "control.subscribe") == 0 &&
+            clawt_ipc_payload_int(clawt_ipc_frame_get_payload(frame),
+                                  "cursor", 0) == 0)
+            fake_image_event(out, 1, "the old download failed");
+
+        if (fake->hang_up && g_strcmp0(kind, "control.subscribe") == 0 &&
+            !fake->images)
+            break;
+
+        if (g_strcmp0(kind, "image.vm_download") == 0) {
+            if (fake->hang_up)
+                break;
+            if (fake->images)
+                fake_image_event(out, 2, NULL);
+        }
     }
 
     g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
@@ -473,6 +512,24 @@ test_task_list_refuses_what_it_cannot_send(void)
     }
 }
 
+/* The @member of the first request's payload, as text. */
+static gchar *
+sent_string(FakeDaemon *fake, const gchar *member)
+{
+    g_autoptr(JsonNode) sent = NULL;
+    gchar *value = NULL;
+
+    g_mutex_lock(&fake->lock);
+    if (fake->sent != NULL)
+        sent = json_from_string(fake->sent, NULL);
+    g_mutex_unlock(&fake->lock);
+
+    g_assert_nonnull(sent);
+    value = g_strdup(clawt_ipc_payload_string(json_node_get_object(sent),
+                                              member));
+    return value;
+}
+
 /* Two secrets in one command are two references, not the last one. */
 static void
 test_integration_set_sends_every_secret(void)
@@ -530,6 +587,91 @@ test_connector_add_drops_nothing(void)
         g_assert_null(fake->asked);
         fake_stop(fake);
     }
+}
+
+/*
+ * A second download of the same name waits for its own end, not for the
+ * first one's, which the daemon still holds; and losing the daemon ends
+ * the wait.
+ */
+static void
+test_image_get_waits_for_its_own_download(void)
+{
+    FakeDaemon *fake = fake_start("{\"name\":\"img\"}");
+    g_autofree gchar *out = NULL;
+
+    fake->images = TRUE;
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "image", "vm", "get",
+                            "img", NULL), ==, 0);
+    g_assert_nonnull(strstr(out, "img is ready: /new/img"));
+    g_assert_null(strstr(out, "the old download failed"));
+    fake_stop(fake);
+
+    fake = fake_start("{\"name\":\"img\"}");
+    fake->images = TRUE;
+    fake->hang_up = TRUE;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "image", "vm", "get",
+                            "img", NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "lost the daemon"));
+    fake_stop(fake);
+}
+
+/* -f is an option of `federation log`, not the fleet to follow. */
+static void
+test_federation_log_f_names_no_fleet(void)
+{
+    FakeDaemon *fake = fake_start("{\"entries\":[]}");
+    g_autofree gchar *out = NULL;
+    g_autofree gchar *alias = NULL;
+
+    /* --json ends it after the listing. */
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            "--json", NULL), ==, 0);
+    g_assert_cmpstr(fake->asked, ==, "federation.audit");
+    alias = sent_string(fake, "alias");
+    g_assert_null(alias);
+    fake_stop(fake);
+
+    fake = fake_start("{\"entries\":[]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            "acme", "--json", NULL), ==, 0);
+    alias = sent_string(fake, "alias");
+    g_assert_cmpstr(alias, ==, "acme");
+    fake_stop(fake);
+
+    /* Following ends, and says so, when the daemon goes. */
+    fake = fake_start("{\"entries\":[]}");
+    fake->hang_up = TRUE;
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "federation", "log", "-f",
+                            NULL), ==, 1);
+    g_assert_nonnull(strstr(out, "lost the daemon"));
+    fake_stop(fake);
+}
+
+/* A reload that refused an agent's configuration is not a success. */
+static void
+test_config_reload_reports_refusals(void)
+{
+    FakeDaemon *fake = fake_start(
+        "{\"refused\":[{\"agent\":\"scout\",\"message\":\"bad block\"}]}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "config", "reload", NULL),
+                    ==, 1);
+    g_assert_nonnull(strstr(out, "scout: bad block"));
+    g_assert_null(strstr(out, "Reloaded."));
+    fake_stop(fake);
+
+    fake = fake_start("{\"recreate\":[\"scout: its container\"]}");
+    g_clear_pointer(&out, g_free);
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "config", "reload", NULL),
+                    ==, 0);
+    g_assert_nonnull(strstr(out, "Reloaded."));
+    g_assert_nonnull(strstr(out, "scout: its container"));
+    fake_stop(fake);
 }
 
 /* A setting that is neither yes nor no is refused, not saved as no. */
@@ -595,6 +737,12 @@ main(gint argc, gchar *argv[])
                     test_integration_set_sends_every_secret);
     g_test_add_func("/cli-replies/connector-add-drops-nothing",
                     test_connector_add_drops_nothing);
+    g_test_add_func("/cli-replies/image-get-its-own-download",
+                    test_image_get_waits_for_its_own_download);
+    g_test_add_func("/cli-replies/federation-log-f",
+                    test_federation_log_f_names_no_fleet);
+    g_test_add_func("/cli-replies/config-reload-refusals",
+                    test_config_reload_reports_refusals);
     g_test_add_func("/cli-replies/settings-read-or-refused",
                     test_settings_are_read_or_refused);
 
