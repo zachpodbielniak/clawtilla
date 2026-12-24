@@ -3993,6 +3993,195 @@ test_withdrawn_exec_permission_refuses_at_evaluation(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── What the daemon's leaves read, and where ────────────────────── */
+
+typedef struct {
+	Fixture     *fixture;
+	const gchar *tree;
+	JsonNode    *answer;
+	gint         done;      /* atomic */
+} WorkerCheck;
+
+static gpointer
+check_on_a_worker(
+	gpointer data
+){
+	WorkerCheck *check = data;
+
+	/* the chief of staff, who may read the operator's decisions */
+	check->answer = test_tree(check->fixture, "chief", check->tree);
+	g_atomic_int_set(&check->done, TRUE);
+	return NULL;
+}
+
+/*
+ * A check runs on a worker while the daemon's loop goes on editing the
+ * config, the agents, their computers and mailboxes, the decisions and
+ * the runner's records.  So those are read on the loop: with the loop
+ * held, a check that needs one of them waits for it (#999).
+ */
+static void
+test_live_state_is_read_on_the_loop(void)
+{
+	static const gchar *const trees[] = {
+		"{\"kind\": \"agent\", \"state\": \"running\"}",
+		"{\"kind\": \"mailbox\", \"depth\": 5}",
+		"{\"kind\": \"decision\", \"pending_gt\": 99}",
+		"{\"kind\": \"routine\", \"routine\": \"none\", "
+		"\"last\": \"succeeded\"}",
+		"{\"kind\": \"file\", \"path\": \"no-such-file\"}",
+		"{\"kind\": \"command\", \"command\": \"false\", "
+		"\"expect_exit\": 0}"
+	};
+	Fixture fixture;
+	guint i;
+
+	fixture_setup(&fixture);
+	give_computer(&fixture, "chief");
+
+	for (i = 0; i < G_N_ELEMENTS(trees); i++) {
+		WorkerCheck check = { NULL, NULL, NULL, FALSE };
+		gint64 deadline;
+		GThread *thread;
+
+		g_test_message("%s", trees[i]);
+		check.fixture = &fixture;
+		check.tree = trees[i];
+		thread = g_thread_new("check", check_on_a_worker, &check);
+
+		/* this thread owns the daemon's context, and does not run it */
+		g_usleep(200 * G_TIME_SPAN_MILLISECOND);
+		g_assert_false(g_atomic_int_get(&check.done));
+
+		deadline = g_get_monotonic_time() + 20 * G_TIME_SPAN_SECOND;
+		while (!g_atomic_int_get(&check.done) &&
+		       g_get_monotonic_time() < deadline) {
+			g_main_context_iteration(fixture.context, FALSE);
+			g_usleep(1000);
+		}
+		g_assert_true(g_atomic_int_get(&check.done));
+		g_thread_join(thread);
+		g_assert_cmpstr(result_of(check.answer), !=, "true");
+		json_node_unref(check.answer);
+	}
+
+	fixture_teardown(&fixture);
+}
+
+#define STANDUP \
+	"{\"agent\": \"worker\", \"instructions\": \"report\", " \
+	"\"schedule\": \"daily\"}"
+
+/*
+ * `last: succeeded` is how the run went, not that it started: a routine
+ * waiting for another's work woke before it was done, and when it had
+ * failed (#1001).
+ */
+static void
+test_a_routine_succeeds_when_its_work_does(void)
+{
+	static const gchar succeeded[] =
+		"{\"kind\": \"routine\", \"routine\": \"standup\", "
+		"\"last\": \"succeeded\"}";
+	static const gchar failed[] =
+		"{\"kind\": \"routine\", \"routine\": \"standup\", "
+		"\"last\": \"failed\"}";
+	Fixture fixture;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task = NULL;
+	guint i;
+
+	fixture_setup(&fixture);
+	g_assert_true(save(&fixture, "standup", STANDUP, TRUE, &error));
+	g_assert_no_error(error);
+
+	for (i = 0; i < 2; i++) {
+		g_autoptr(JsonNode) before = NULL;
+		g_autoptr(JsonNode) not_yet = NULL;
+		g_autoptr(JsonNode) good = NULL;
+		g_autoptr(JsonNode) bad = NULL;
+
+		g_free(task);
+		task = g_strdup(clawt_routine_runner_run_now(
+			fixture.daemon->routines, "standup", &error));
+		g_assert_no_error(error);
+		g_assert_nonnull(task);
+
+		/* started, not finished: neither */
+		before = test_tree(&fixture, "worker", succeeded);
+		g_assert_cmpstr(result_of(before), ==, "false");
+		not_yet = test_tree(&fixture, "worker", failed);
+		g_assert_cmpstr(result_of(not_yet), ==, "false");
+
+		if (i == 0)
+			g_assert_true(clawt_task_manager_fail(fixture.daemon->tasks,
+			                                      task, "no"));
+		else {
+			clawt_task_manager_start(fixture.daemon->tasks, task);
+			g_assert_true(clawt_task_manager_complete(
+				fixture.daemon->tasks, task, "done"));
+		}
+
+		good = test_tree(&fixture, "worker", succeeded);
+		g_assert_cmpstr(result_of(good), ==, i == 0 ? "false" : "true");
+		bad = test_tree(&fixture, "worker", failed);
+		g_assert_cmpstr(result_of(bad), ==, i == 0 ? "true" : "false");
+	}
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * An event leaf's `agent:` finds an event about the agent whose subject
+ * is something else, a routine here, and no other agent's (#1001).
+ */
+static void
+test_an_event_leaf_reads_the_agent_detail(void)
+{
+	Fixture fixture;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) baseline = NULL;
+	g_autoptr(JsonNode) theirs = NULL;
+	g_autoptr(JsonNode) mine = NULL;
+	guint i;
+
+	fixture_setup(&fixture);
+	g_assert_true(save(&fixture, "watch",
+		"{\"agent\": \"worker\", \"instructions\": \"look\", "
+		"\"kind\": \"conditional\", \"every\": \"1h\", \"when\": "
+		"{\"kind\": \"event\", \"event\": \"routine.turned_off\", "
+		"\"agent\": \"worker\"}}", TRUE, &error));
+	g_assert_no_error(error);
+
+	baseline = clawt_routine_runner_check_now(fixture.daemon->routines,
+	                                          "watch", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_of(baseline), ==, "false");
+
+	for (i = 0; i < 2; i++) {
+		g_autoptr(ClawtEvent) event = clawt_event_new("routine.turned_off",
+		                                              "standup");
+
+		g_usleep(2000);
+		clawt_event_set_detail(event, "agent", i == 0 ? "chief" : "worker");
+		clawt_event_bus_publish(clawt_daemon_get_event_bus(fixture.daemon),
+		                        event);
+		clawt_store_writer_flush();
+		if (i == 0)
+			theirs = clawt_routine_runner_check_now(
+				fixture.daemon->routines, "watch", &error);
+		else
+			mine = clawt_routine_runner_check_now(
+				fixture.daemon->routines, "watch", &error);
+		g_assert_no_error(error);
+	}
+
+	g_assert_cmpstr(result_of(theirs), ==, "false");
+	g_assert_cmpstr(result_of(mine), ==, "true");
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(
 	int    argc,
@@ -4002,6 +4191,12 @@ main(
 
 	g_test_add_func("/condition-daemon/task-counts-every-task",
 	                test_a_task_condition_counts_every_task);
+	g_test_add_func("/condition-daemon/live-state-read-on-the-loop",
+	                test_live_state_is_read_on_the_loop);
+	g_test_add_func("/condition-daemon/routine-outcome",
+	                test_a_routine_succeeds_when_its_work_does);
+	g_test_add_func("/condition-daemon/event-agent-detail",
+	                test_an_event_leaf_reads_the_agent_detail);
 	g_test_add_func("/condition-daemon/test-leaves-the-loop-running",
 	                test_routine_test_leaves_the_loop_running);
 	g_test_add_func("/condition-daemon/test-caps",

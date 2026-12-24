@@ -1047,6 +1047,20 @@ clawt_routine_runner_last_run(ClawtRoutineRunner  *self,
     return record->last_run;
 }
 
+const gchar *
+clawt_routine_runner_last_task(ClawtRoutineRunner *self,
+                               const gchar        *routine_id)
+{
+    RunRecord *record;
+
+    g_return_val_if_fail(CLAWT_IS_ROUTINE_RUNNER(self), NULL);
+
+    record = (routine_id != NULL)
+        ? g_hash_table_lookup(self->records, routine_id) : NULL;
+
+    return (record != NULL) ? record->task_id : NULL;
+}
+
 /* ── Running ─────────────────────────────────────────────────────── */
 
 /*

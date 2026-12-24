@@ -1236,9 +1236,12 @@ call_tool_in(DaemonFixture *fixture, const gchar *agent_id,
 
 	g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
 
+	/* on the daemon's loop, as a call dispatched by it is */
+	g_assert_true(g_main_context_acquire(fixture->context));
 	response = clawt_mcp_tools_call(
 		clawt_daemon_get_mcp_tools(fixture->daemon), agent_id, room_id,
 		json_parser_get_root(parser));
+	g_main_context_release(fixture->context);
 	g_assert_nonnull(response);
 
 	result = json_object_get_object_member(json_node_get_object(response),

@@ -34,7 +34,14 @@ struct _ClawtCondition {
 struct _ClawtConditionContext {
 	gint                       ref_count;
 	gchar                     *agent_id;
-	ClawtConfig               *config;       /* unowned */
+	/*
+	 * What the evaluation needs of the config, taken when the config was
+	 * given and on that thread.  The config itself is not kept: it is the
+	 * main loop's, which edits it in place and replaces it on a reload,
+	 * while a tree is evaluated on a worker (#999).
+	 */
+	GError                    *fleet_refusal;  /* why no fleet read */
+	GHashTable                *routine_agents; /* id -> agent, nullable */
 	gint64                     now_us;
 	gboolean                   fleet_set;
 	gboolean                   allow_fleet;
@@ -51,6 +58,14 @@ gboolean clawt_condition_leaf_ops(const gchar *kind, ClawtLeafOps *out);
 
 gboolean clawt_condition_context_may_fleet(ClawtConditionContext  *self,
                                            GError                **error);
+
+/*
+ * Whether @routine_id is a saved routine of an agent other than the one
+ * this check runs as, which makes reading it a fleet read.  FALSE for a
+ * routine that is not saved, and for a context given no config.
+ */
+gboolean clawt_condition_context_is_others_routine(ClawtConditionContext *self,
+                                                   const gchar *routine_id);
 
 const gchar *clawt_condition_result_nick(ClawtConditionResult result);
 

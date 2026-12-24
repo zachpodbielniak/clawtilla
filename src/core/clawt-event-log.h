@@ -102,6 +102,29 @@ GPtrArray *clawt_event_log_read_since(ClawtEventLog *self,
                                       GCancellable  *cancellable);
 
 /**
+ * clawt_event_log_read_about:
+ * @self: a #ClawtEventLog
+ * @agent_id: (nullable): only events about this agent
+ * @since_us: as clawt_event_log_read_since()
+ * @limit: as clawt_event_log_read_since()
+ * @cancellable: (nullable): ends the read early, with what it has
+ *
+ * clawt_event_log_read_since() for an agent.  An event is about one when
+ * its subject is the agent *or* its `agent` detail names it: the events of
+ * a routine and of a task have the routine's or the task's id for a
+ * subject.  The same rules about threads hold.
+ *
+ * Returns: (transfer full) (element-type ClawtEvent): the events, oldest first
+ *
+ * Since: 0.102.0
+ */
+GPtrArray *clawt_event_log_read_about(ClawtEventLog *self,
+                                      const gchar   *agent_id,
+                                      gint64         since_us,
+                                      guint          limit,
+                                      GCancellable  *cancellable);
+
+/**
  * clawt_event_log_sweep:
  * @self: a #ClawtEventLog
  *

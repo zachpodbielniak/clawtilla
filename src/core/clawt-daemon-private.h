@@ -4626,6 +4626,28 @@ void clawt_daemon_condition_claim_mail(ClawtDaemon *self,
                                        const gchar *agent_id,
                                        JsonNode    *eval);
 
+/*
+ * Reads daemon state for a condition check on a worker, on the daemon's
+ * main context, and waits for the answer.  Everything a leaf reads that
+ * the main loop changes -- the config, the agents, the computers, the
+ * decisions, the runner -- goes through this; a store with a thread of
+ * its own does not need to.  @read returns what @fact_free frees, or
+ * %NULL with its error set.  Ends early with an error when @cancellable
+ * fires, and after ten seconds without an answer.
+ */
+typedef gpointer (*ClawtConditionRead)(ClawtDaemon  *self,
+                                       const gchar  *agent_id,
+                                       JsonObject   *fields,
+                                       gint64        now_us,
+                                       GError      **error);
+gpointer clawt_daemon_condition_on_main(ClawtDaemon         *self,
+                                        const gchar         *agent_id,
+                                        JsonObject          *fields,
+                                        gint64               now_us,
+                                        ClawtConditionRead   read,
+                                        GDestroyNotify       fact_free,
+                                        GCancellable        *cancellable,
+                                        GError             **error);
 
 /*
  * daemon-condition-services.c: the facts behind the crispy, venture,

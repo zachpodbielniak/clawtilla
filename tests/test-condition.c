@@ -2239,6 +2239,198 @@ test_for_above_g_maxint_is_refused(void)
 	g_assert_nonnull(tree);
 }
 
+/* ── What a check may read, and what it keeps ────────────────────── */
+
+/*
+ * An evaluation runs on a worker, and any saved setting replaces the
+ * config meanwhile.  So the context takes what it needs when the config
+ * is given, and the config may be gone by the time a leaf asks (#999).
+ */
+static void
+test_a_check_outlives_its_config(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCondition) tree = NULL;
+	g_autoptr(ClawtCondition) mine = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(JsonNode) own = NULL;
+	g_autoptr(ClawtConditionContext) ctx = NULL;
+	ClawtConfig *config;
+	JsonObject *fact = json_object_new();
+	JsonObject *table = object_with("routine", fact);
+
+	json_object_set_string_member(fact, "last", "succeeded");
+	config = clawt_config_load_from_string(
+		"agents:\n"
+		"  - id: researcher\n"
+		"  - id: other\n"
+		"routines:\n"
+		"  - id: theirs\n"
+		"    agent: other\n"
+		"    instructions: go\n"
+		"    schedule: daily\n"
+		"  - id: mine\n"
+		"    agent: researcher\n"
+		"    instructions: go\n"
+		"    schedule: daily\n",
+		&error);
+	g_assert_no_error(error);
+
+	ctx = clawt_condition_context_new("researcher");
+	clawt_condition_context_set_config(ctx, config);
+	clawt_condition_context_set_query(ctx, query_fact, table);
+	g_object_add_weak_pointer(G_OBJECT(config), (gpointer *)&config);
+	g_object_unref(config);
+	g_assert_null(config);
+
+	tree = clawt_condition_parse_yaml(
+		"kind: routine\nroutine: theirs\nlast: succeeded\n", &error);
+	g_assert_no_error(error);
+	refused = clawt_condition_evaluate(tree, ctx, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(refused), ==, "error");
+
+	mine = clawt_condition_parse_yaml(
+		"kind: routine\nroutine: mine\nlast: succeeded\n", &error);
+	g_assert_no_error(error);
+	own = clawt_condition_evaluate(mine, ctx, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(own), ==, "true");
+
+	json_object_unref(table);
+}
+
+/*
+ * Validation takes `>=` from every leaf that has an `op`, so every leaf
+ * has to be able to be true with it: a task leaf written with a symbol
+ * saved, ran and never was (#1001).
+ */
+static void
+test_every_op_spelling_compares(void)
+{
+	static const struct {
+		const gchar *op;
+		gint         count;
+		const gchar *result;
+	} cases[] = {
+		{ ">=", 1, "true" },  { "gte", 1, "true" }, { ">=", 2, "false" },
+		{ ">", 0, "true" },   { "<=", 1, "true" },  { "<", 2, "true" },
+		{ "==", 1, "true" },  { "!=", 1, "false" }
+	};
+	JsonObject *row = json_object_new();
+	JsonArray *rows = json_array_new();
+	JsonObject *fact = json_object_new();
+	JsonObject *table;
+	guint i;
+
+	json_object_set_string_member(row, "assignee", "researcher");
+	json_object_set_string_member(row, "state", "running");
+	json_array_add_object_element(rows, row);
+	json_object_set_array_member(fact, "rows", rows);
+	table = object_with("task", fact);
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) node = NULL;
+		g_autofree gchar *yaml = g_strdup_printf(
+			"kind: task\n"
+			"assignee: researcher\n"
+			"op: \"%s\"\n"
+			"count: %d\n",
+			cases[i].op, cases[i].count);
+
+		node = eval_tree(yaml, NULL, table, NULL, 0, FALSE, &error);
+		g_assert_no_error(error);
+		g_test_message("%s %d", cases[i].op, cases[i].count);
+		g_assert_cmpstr(result_text(node), ==, cases[i].result);
+	}
+
+	json_object_unref(table);
+}
+
+/*
+ * A check that could not be made keeps what the last good one knew.  One
+ * failed look dropped the baseline, so the next took a new one and the
+ * commit in between was never reported (#1001).
+ */
+static void
+test_an_error_keeps_the_baseline(void)
+{
+	static const gchar moved[] =
+		"kind: git\n"
+		"repo: src\n"
+		"ref: master\n"
+		"moved: true\n";
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) first = NULL;
+	g_autoptr(JsonNode) failed = NULL;
+	g_autoptr(JsonNode) after = NULL;
+	g_autoptr(JsonObject) baseline = NULL;
+	g_autoptr(JsonObject) kept = NULL;
+	JsonObject *fact = json_object_new();
+	JsonObject *table = object_with("git", fact);
+	JsonObject *nothing = json_object_new();
+
+	json_object_set_string_member(fact, "sha", "aaa");
+	json_object_set_array_member(fact, "tags", json_array_new());
+	first = eval_tree(moved, NULL, table, NULL, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(first), ==, "false");
+	baseline = prior_take(first);
+
+	failed = eval_tree(moved, NULL, nothing, baseline, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(failed), ==, "error");
+	kept = prior_take(failed);
+
+	json_object_set_string_member(fact, "sha", "bbb");
+	after = eval_tree(moved, NULL, table, kept, 0, FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(result_text(after), ==, "true");
+
+	json_object_unref(nothing);
+	json_object_unref(table);
+}
+
+/* `for: 2` is two good checks in a row, and an error between is not one. */
+static void
+test_an_error_restarts_the_count(void)
+{
+	static const gchar twice[] =
+		"kind: command\n"
+		"command: \"echo\"\n"
+		"expect_exit: 0\n"
+		"for: 2\n";
+	static const struct {
+		gboolean     runs;
+		const gchar *result;
+	} checks[] = {
+		{ TRUE, "false" }, { FALSE, "error" }, { TRUE, "false" },
+		{ TRUE, "true" }
+	};
+	g_autoptr(JsonObject) prior = NULL;
+	Cmd cmd;
+	guint i;
+
+	memset(&cmd, 0, sizeof(cmd));
+
+	for (i = 0; i < G_N_ELEMENTS(checks); i++) {
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) node = NULL;
+
+		cmd.run = checks[i].runs;
+		node = eval_tree(twice, &cmd, NULL, prior, 0, FALSE, &error);
+		g_assert_no_error(error);
+		g_test_message("check %u", i);
+		g_assert_cmpstr(result_text(node), ==, checks[i].result);
+		g_clear_pointer(&prior, json_object_unref);
+		prior = prior_take(node);
+	}
+
+	g_free(cmd.agent);
+	g_free(cmd.argv0);
+}
+
 int
 main(
 	int    argc,
@@ -2290,6 +2482,13 @@ main(
 	g_test_add_func("/condition/test-verb", test_routine_test_does_not_wake);
 	g_test_add_func("/condition/test-verb-refuses-in-words",
 	                test_routine_test_refuses_in_words);
+	g_test_add_func("/condition/outlives-its-config",
+	                test_a_check_outlives_its_config);
+	g_test_add_func("/condition/op-spellings", test_every_op_spelling_compares);
+	g_test_add_func("/condition/error-keeps-the-baseline",
+	                test_an_error_keeps_the_baseline);
+	g_test_add_func("/condition/error-restarts-the-count",
+	                test_an_error_restarts_the_count);
 	g_test_add_func("/condition/once-and-cap", test_once_and_the_daily_cap);
 
 	return g_test_run();

@@ -547,7 +547,12 @@ void clawt_condition_context_set_allow_fleet(ClawtConditionContext *self,
 /**
  * clawt_condition_context_set_config:
  * @self: a #ClawtConditionContext
- * @config: (nullable): the fleet configuration, not referenced
+ * @config: (nullable): the fleet configuration
+ *
+ * Takes from @config what the check may need of it: whether this agent
+ * may read the fleet, and whose each routine is.  Neither @config nor a
+ * reference to it is kept, so it may be edited or freed while the check
+ * runs on another thread.  Call it on the thread that owns @config.
  */
 void clawt_condition_context_set_config(ClawtConditionContext *self,
                                         ClawtConfig           *config);

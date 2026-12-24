@@ -275,6 +275,22 @@ gint64 clawt_routine_runner_last_run(ClawtRoutineRunner  *self,
                                      const gchar        **out_detail);
 
 /**
+ * clawt_routine_runner_last_task:
+ * @self: a #ClawtRoutineRunner
+ * @routine_id: which routine
+ *
+ * The task the last run became.  clawt_routine_runner_last_run() says
+ * whether that run *started*; how it went is this task's state.
+ *
+ * Returns: (transfer none) (nullable): the task's id, or %NULL when the
+ *   routine has never run or its last run did not start
+ *
+ * Since: 0.102.0
+ */
+const gchar *clawt_routine_runner_last_task(ClawtRoutineRunner *self,
+                                            const gchar        *routine_id);
+
+/**
  * clawt_routine_runner_run_now:
  * @self: a #ClawtRoutineRunner
  * @routine_id: which routine

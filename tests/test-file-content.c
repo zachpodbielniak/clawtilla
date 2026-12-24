@@ -889,6 +889,37 @@ test_structured_probe(const gchar *field, const gchar *suffix)
 	g_clear_pointer(&node, json_node_unref);
 	g_clear_pointer(&yaml, g_free);
 
+	/* `length` of a list is how many it holds (#1001) */
+	{
+		static const struct {
+			const gchar *probe;
+			const gchar *result;
+		} probes[] = {
+			{ "list.length eq 2", "true" }, { "list.length > 2", "false" },
+			{ "none.length eq 0", "true" }, { "list[0].length eq 1", "true" },
+			{ "list.length.x eq 1", "error" }
+		};
+		g_autofree gchar *list_name = g_strdup_printf("list.%s", suffix);
+		g_autofree gchar *list_path = g_build_filename(workspace, list_name,
+		                                               NULL);
+		guint i;
+
+		g_assert_true(g_file_set_contents(
+			list_path, "{\"list\": [[1], 2], \"none\": []}\n", -1, &error));
+		g_assert_no_error(error);
+
+		for (i = 0; i < G_N_ELEMENTS(probes); i++) {
+			yaml = g_strdup_printf("kind: file\npath: %s\n%s: \"%s\"\n",
+			                       list_name, field, probes[i].probe);
+			node = eval_disk(yaml, workspace, &error);
+			g_assert_no_error(error);
+			g_test_message("%s", probes[i].probe);
+			g_assert_cmpstr(result_of(node), ==, probes[i].result);
+			g_clear_pointer(&node, json_node_unref);
+			g_clear_pointer(&yaml, g_free);
+		}
+	}
+
 	yaml = g_strdup_printf(
 		"kind: file\n"
 		"path: %s\n"
@@ -984,10 +1015,7 @@ test_structured_probe(const gchar *field, const gchar *suffix)
 		g_clear_pointer(&tree, clawt_condition_unref);
 	}
 
-	g_unlink(path);
-	g_unlink(bad_path);
-	g_unlink(big_path);
-	g_rmdir(workspace);
+	clawt_test_remove_tree(workspace);
 }
 
 static void

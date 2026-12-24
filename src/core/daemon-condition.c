@@ -16,10 +16,14 @@
  * before it asks, and wildebuild's leaves call the same function.
  * Nothing in this file grants a fleet read.
  *
- * A worker thread calls these.  The task store, the decision store and
- * the event log are read without the main loop, and a row can move
- * under the read.  A check that races a write sees one of the two
- * states, not a torn one the store would refuse to return.
+ * A worker thread calls these, and the config, the agents, their
+ * computers and mailboxes, the decisions and the runner's records are
+ * the main loop's: it edits them in place, and a reload frees what it
+ * replaces.  So each is read by a read_*() function on the main loop,
+ * through clawt_daemon_condition_on_main(), and what comes back is a
+ * copy or a reference (#999).  Only the task store, which answers from
+ * its own thread, and the event log, which reads files, are asked from
+ * the worker.
  */
 
 #include "clawtilla.h"
@@ -63,58 +67,138 @@ field_string(
 	return json_node_get_string(node);
 }
 
-static gchar *
-workspace_of(
-	ClawtDaemon *self,
-	const gchar *agent_id
+/* clawt_daemon_condition_on_main(), for a read whose answer is a fact. */
+static JsonObject *
+fact_on_main(
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	const gchar            *agent_id,
+	JsonObject             *fields,
+	ClawtConditionRead      read,
+	GError                **error
 ){
-	ClawtAgentConfig *config;
-
-	if (self == NULL || self->config == NULL || agent_id == NULL)
-		return NULL;
-
-	config = clawt_config_get_agent(self->config, agent_id);
-
-	if (config == NULL)
-		return NULL;
-
-	return clawt_agent_config_get_workspace(config);
+	return clawt_daemon_condition_on_main(
+		self, agent_id, fields, clawt_condition_context_get_now(ctx), read,
+		(GDestroyNotify)json_object_unref, ctx->cancellable, error);
 }
 
-static const gchar *
-team_of(
-	ClawtDaemon *self,
-	const gchar *agent_id
+/* On the main loop.  A copy of the agent's workspace path. */
+static gpointer
+read_workspace(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
 ){
-	ClawtAgentConfig *config;
+	ClawtAgentConfig *config = NULL;
+	gchar *workspace;
 
-	if (self == NULL || self->config == NULL || agent_id == NULL)
-		return NULL;
+	(void)fields;
+	(void)now_us;
 
-	config = clawt_config_get_agent(self->config, agent_id);
+	if (self->config != NULL && agent_id != NULL)
+		config = clawt_config_get_agent(self->config, agent_id);
 
-	if (config == NULL)
-		return NULL;
+	workspace = (config != NULL) ? clawt_agent_config_get_workspace(config)
+	                             : NULL;
 
-	return clawt_agent_config_get_string(config, "team");
+	if (workspace == NULL)
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "agent %s has no workspace",
+		            agent_id != NULL ? agent_id : "(none)");
+
+	return workspace;
 }
 
-static ClawtComputer *
-computer_of(
-	ClawtDaemon *self,
-	const gchar *agent_id
+/*
+ * What running a command on an agent's computer needs, taken on the main
+ * loop.  The computer is referenced: a restart after a config change
+ * replaces the agent's own.
+ */
+typedef struct {
+	ClawtComputer *computer;   /* nullable: the agent has none */
+	gchar         *workspace;  /* nullable */
+} ExecPlace;
+
+static void
+exec_place_free(
+	ExecPlace *place
 ){
-	ClawtAgent *agent;
+	g_clear_object(&place->computer);
+	g_free(place->workspace);
+	g_free(place);
+}
 
-	if (self == NULL || self->agents == NULL || agent_id == NULL)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ExecPlace, exec_place_free)
+
+/* On the main loop.  No computer is an answer, not an error. */
+static gpointer
+read_exec_place(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	ExecPlace *place = g_new0(ExecPlace, 1);
+	ClawtAgent *agent = NULL;
+	ClawtComputer *computer = NULL;
+
+	(void)error;
+
+	if (self->agents != NULL && agent_id != NULL)
+		agent = clawt_agent_manager_get(self->agents, agent_id);
+
+	if (agent != NULL)
+		computer = clawt_agent_get_computer(agent);
+
+	if (computer != NULL)
+		place->computer = g_object_ref(computer);
+
+	place->workspace = read_workspace(self, agent_id, fields, now_us, NULL);
+
+	return place;
+}
+
+/*
+ * A command, script_file, crispy or git leaf is clawtilla_computer_exec
+ * repeated by the scheduler.  Withheld, or no computer, is ERROR and
+ * the computer is not asked.  Decided before anything is run, so the
+ * timeout seam stays 0 and proves nothing was started.  No tool object
+ * means the list cannot be applied, and the caller still runs.
+ */
+static gpointer
+read_permitted_exec_place(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	g_autofree gchar *refusal = clawt_mcp_exec_refusal(self->mcp_tools,
+	                                                   agent_id);
+
+	if (refusal != NULL) {
+		g_set_error_literal(error, CLAWT_ERROR,
+		                    CLAWT_ERROR_PERMISSION_DENIED, refusal);
 		return NULL;
+	}
 
-	agent = clawt_agent_manager_get(self->agents, agent_id);
+	return read_exec_place(self, agent_id, fields, now_us, error);
+}
 
-	if (agent == NULL)
-		return NULL;
-
-	return clawt_agent_get_computer(agent);
+static ExecPlace *
+exec_place(
+	ClawtDaemon         *self,
+	const gchar         *agent_id,
+	ClawtConditionRead   read,
+	GCancellable        *cancellable,
+	GError             **error
+){
+	return clawt_daemon_condition_on_main(self, agent_id, NULL, 0, read,
+	                                      (GDestroyNotify)exec_place_free,
+	                                      cancellable, error);
 }
 
 /*
@@ -327,7 +411,7 @@ clawt_daemon_condition_exec_is_supervise_refusal(
 }
 
 /*
- * Runs argv on that agent's computer and nowhere else.  A missing
+ * Runs argv on @place, that agent's computer, and nowhere else.  A missing
  * computer or an exec that never started is FALSE, which a command
  * leaf turns into ERROR.  A command that ran is TRUE at any exit, except
  * the exit of the timeout this function put round it, and except 127
@@ -335,7 +419,7 @@ clawt_daemon_condition_exec_is_supervise_refusal(
  */
 static gboolean
 run_on_computer(
-	ClawtDaemon          *self,
+	ExecPlace            *place,
 	const gchar          *agent_id,
 	const gchar *const   *argv,
 	guint                 timeout_seconds,
@@ -348,7 +432,6 @@ run_on_computer(
 	ClawtComputer *computer;
 	g_autoptr(ClawtExecResult) result = NULL;
 	g_autoptr(GPtrArray) wrapped = NULL;
-	g_autofree gchar *workspace = NULL;
 	guint deadline = 0;
 	gboolean wrapped_here = FALSE;
 	gint status;
@@ -359,7 +442,7 @@ run_on_computer(
 	if (out_stdout != NULL)
 		*out_stdout = NULL;
 
-	computer = computer_of(self, agent_id);
+	computer = place->computer;
 
 	if (computer == NULL) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
@@ -377,10 +460,10 @@ run_on_computer(
 	                                           already_wrapped,
 	                                           timeout_seconds, &deadline,
 	                                           &wrapped_here);
-	workspace = workspace_of(self, agent_id);
 	result = clawt_computer_exec(computer,
 	                             (const gchar *const *)wrapped->pdata,
-	                             workspace, deadline, cancellable, error);
+	                             place->workspace, deadline, cancellable,
+	                             error);
 
 	if (result == NULL)
 		return FALSE;
@@ -449,34 +532,6 @@ run_on_computer(
 	return TRUE;
 }
 
-/*
- * A command, script_file, crispy or git leaf is clawtilla_computer_exec
- * repeated by the scheduler.  Withheld, or no computer, is ERROR and
- * the computer is not asked.  Checked before run_on_computer(), so the
- * timeout seam stays 0 and proves nothing was started.  No tool object
- * means the list cannot be applied, and the caller still runs.
- */
-static gboolean
-exec_permission_refused(
-	ClawtDaemon  *self,
-	const gchar  *agent_id,
-	GError      **error
-){
-	g_autofree gchar *refusal = NULL;
-
-	if (self == NULL)
-		return FALSE;
-
-	refusal = clawt_mcp_exec_refusal(self->mcp_tools, agent_id);
-
-	if (refusal == NULL)
-		return FALSE;
-
-	g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-	                    refusal);
-	return TRUE;
-}
-
 static gboolean
 daemon_command(
 	const gchar         *agent_id,
@@ -489,6 +544,8 @@ daemon_command(
 	gpointer             user_data,
 	GError             **error
 ){
+	g_autoptr(ExecPlace) place = NULL;
+
 	/*
 	 * A check the routine runner has cancelled -- the daemon is stopping
 	 * -- touches nothing of the daemon from here on.  The runner waits
@@ -501,13 +558,16 @@ daemon_command(
 	}
 
 	/*
-	 * Before run_on_computer(), which records the timeout seam as soon
-	 * as it is entered.  A refusal must leave that seam at 0.
+	 * Before run_on_computer(), which records the timeout seam.  A
+	 * refusal must leave that seam at 0.
 	 */
-	if (exec_permission_refused(user_data, agent_id, error))
+	place = exec_place(user_data, agent_id, read_permitted_exec_place,
+	                   cancellable, error);
+
+	if (place == NULL)
 		return FALSE;
 
-	return run_on_computer(user_data, agent_id, argv, timeout_seconds,
+	return run_on_computer(place, agent_id, argv, timeout_seconds,
 	                       already_wrapped, cancellable, out_exit,
 	                       out_stdout, error);
 }
@@ -808,6 +868,38 @@ clawt_daemon_condition_url_timeout(
 	return timeout;
 }
 
+/*
+ * On the main loop.  Why @agent_id's network forbids the daemon fetching
+ * for it, or an empty string when it does not.
+ */
+static gpointer
+read_network_refusal(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	ClawtAgent *agent = (self->agents != NULL && agent_id != NULL)
+		? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+	const gchar *network = NULL;
+	const gchar *gated;
+
+	(void)fields;
+	(void)now_us;
+	(void)error;
+
+	if (agent != NULL)
+		network = clawt_enum_to_nick(
+			CLAWT_TYPE_RUNTIME_NETWORK,
+			clawt_agent_config_get_enum(
+				clawt_agent_get_config(agent), "runtime.network"));
+
+	gated = clawt_egress_url_wait_refusal(network);
+
+	return g_strdup(gated != NULL ? gated : "");
+}
+
 static JsonObject *
 query_url(
 	ClawtDaemon            *self,
@@ -856,20 +948,14 @@ query_url(
 	agent_id = clawt_condition_context_get_agent(ctx);
 
 	{
-		ClawtAgent *agent = (self->agents != NULL && agent_id != NULL)
-			? clawt_agent_manager_get(self->agents, agent_id) : NULL;
-		const gchar *network = NULL;
-		const gchar *gated;
+		g_autofree gchar *gated = clawt_daemon_condition_on_main(
+			self, agent_id, NULL, 0, read_network_refusal, g_free,
+			ctx->cancellable, error);
 
-		if (agent != NULL)
-			network = clawt_enum_to_nick(
-				CLAWT_TYPE_RUNTIME_NETWORK,
-				clawt_agent_config_get_enum(
-					clawt_agent_get_config(agent), "runtime.network"));
+		if (gated == NULL)
+			return NULL;
 
-		gated = clawt_egress_url_wait_refusal(network);
-
-		if (gated != NULL) {
+		if (*gated != '\0') {
 			g_set_error_literal(error, CLAWT_ERROR,
 			                    CLAWT_ERROR_PERMISSION_DENIED, gated);
 			return NULL;
@@ -1017,10 +1103,11 @@ file_content_wanted(
 
 static JsonObject *
 query_file(
-	ClawtDaemon  *self,
-	JsonObject   *fields,
-	const gchar  *agent_id,
-	GError      **error
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	JsonObject             *fields,
+	const gchar            *agent_id,
+	GError                **error
 ){
 	const gchar *path;
 	const gchar *glob;
@@ -1033,7 +1120,12 @@ query_file(
 
 	path = field_string(fields, "path");
 	glob = field_string(fields, "glob");
-	workspace = workspace_of(self, agent_id);
+	workspace = clawt_daemon_condition_on_main(self, agent_id, NULL, 0,
+	                                           read_workspace, g_free,
+	                                           ctx->cancellable, error);
+
+	if (workspace == NULL)
+		return NULL;
 
 	if (glob != NULL && *glob != '\0') {
 		g_autofree gchar *copy = g_strdup(glob);
@@ -1160,15 +1252,23 @@ agent_fact_state(
 	return "stopped";
 }
 
-static JsonObject *
-query_agent(
-	ClawtDaemon *self,
-	const gchar *agent_id
+/* On the main loop. */
+static gpointer
+read_agent(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
 ){
 	ClawtAgent *agent = NULL;
 	ClawtMailbox *mailbox;
 	JsonObject *fact;
 	guint depth = 0;
+
+	(void)fields;
+	(void)now_us;
+	(void)error;
 
 	if (self->agents != NULL && agent_id != NULL)
 		agent = clawt_agent_manager_get(self->agents, agent_id);
@@ -1190,20 +1290,28 @@ static JsonObject *
 query_computer(
 	ClawtDaemon    *self,
 	const gchar    *agent_id,
-	GCancellable   *cancellable
+	GCancellable   *cancellable,
+	GError        **error
 ){
 	static const gchar *const argv[] = { "true", NULL };
+	g_autoptr(ExecPlace) place = NULL;
 	JsonObject *fact;
 	gint exit_status = -1;
 	gboolean reachable = FALSE;
+
+	/* Not asked at all is not "no": a busy daemon says nothing of it. */
+	place = exec_place(self, agent_id, read_exec_place, cancellable, error);
+
+	if (place == NULL)
+		return NULL;
 
 	/*
 	 * No computer, or a command that did not run, is unreachable.
 	 * That is the fact.  It is not an error: the leaf is asking
 	 * whether the computer answers, and "no" is an answer.
 	 */
-	if (computer_of(self, agent_id) != NULL &&
-	    run_on_computer(self, agent_id, argv, CLAWT_CONDITION_TIMEOUT_DEFAULT,
+	if (place->computer != NULL &&
+	    run_on_computer(place, agent_id, argv, CLAWT_CONDITION_TIMEOUT_DEFAULT,
 	                    FALSE, cancellable, &exit_status, NULL, NULL))
 		reachable = exit_status == 0;
 
@@ -1212,15 +1320,21 @@ query_computer(
 	return fact;
 }
 
-static JsonObject *
-query_mailbox(
-	ClawtDaemon *self,
-	const gchar *agent_id,
-	GError     **error
+/* On the main loop. */
+static gpointer
+read_mailbox(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
 ){
 	ClawtAgent *agent;
 	ClawtMailbox *mailbox;
 	JsonObject *fact;
+
+	(void)fields;
+	(void)now_us;
 
 	if (self->agents == NULL) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
@@ -1342,11 +1456,14 @@ query_task(
 	return fact;
 }
 
-static JsonObject *
-query_decision(
-	ClawtDaemon            *self,
-	ClawtConditionContext  *ctx,
-	GError                **error
+/* On the main loop. */
+static gpointer
+read_decision(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
 ){
 	g_autoptr(GPtrArray) open = NULL;
 	JsonObject *fact;
@@ -1354,15 +1471,17 @@ query_decision(
 	gint64 oldest = 0;
 	guint i;
 
+	(void)agent_id;
+	(void)fields;
+
 	if (self->decisions == NULL) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
 		                    "the decision store is not open");
 		return NULL;
 	}
 
-	/* Same race as the task read: the operator can settle one mid-count. */
 	open = clawt_decision_store_list(self->decisions, TRUE);
-	now_sec = clawt_condition_context_get_now(ctx) / G_USEC_PER_SEC;
+	now_sec = now_us / G_USEC_PER_SEC;
 
 	for (i = 0; open != NULL && i < open->len; i++) {
 		ClawtDecision *decision = g_ptr_array_index(open, i);
@@ -1376,43 +1495,70 @@ query_decision(
 	json_object_set_int_member(fact, "pending",
 	                           open != NULL ? (gint64)open->len : 0);
 	json_object_set_int_member(fact, "oldest_age_seconds", oldest);
-	(void)error;
 	return fact;
 }
 
+/* On the main loop.  The agents of the team @fields names, as members. */
+static gpointer
+read_team(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	JsonObject *members = json_object_new();
+	GPtrArray *agents;
+	guint i;
+
+	(void)agent_id;
+	(void)now_us;
+	(void)error;
+
+	agents = (self->config != NULL) ? clawt_config_get_agents(self->config)
+	                                : NULL;
+
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		ClawtAgentConfig *config = g_ptr_array_index(agents, i);
+
+		if (g_strcmp0(clawt_agent_config_get_string(config, "team"),
+		              field_string(fields, "team")) == 0)
+			json_object_set_boolean_member(
+				members, clawt_agent_config_get_id(config), TRUE);
+	}
+
+	return members;
+}
+
+/*
+ * An event is about an agent as its subject or as its `agent` detail: a
+ * routine's or a task's event has its own id for a subject.
+ */
 static gboolean
 event_matches(
-	ClawtDaemon *self,
 	ClawtEvent  *event,
 	JsonObject  *fields,
+	JsonObject  *team,
 	gint64       since_us
 ){
-	const gchar *kind;
-	const gchar *agent;
-	const gchar *team;
-	const gchar *subject;
-	gint64 when;
+	const gchar *kind = field_string(fields, "event");
+	const gchar *agent = field_string(fields, "agent");
+	const gchar *subject = clawt_event_get_subject(event);
+	const gchar *detail = clawt_event_get_detail(event, "agent");
 
-	kind = field_string(fields, "event");
-	when = clawt_event_get_timestamp(event);
-
-	if (when <= since_us)
+	if (clawt_event_get_timestamp(event) <= since_us)
 		return FALSE;
 
 	if (kind != NULL && g_strcmp0(kind, clawt_event_get_kind(event)) != 0)
 		return FALSE;
 
-	agent = field_string(fields, "agent");
-	subject = clawt_event_get_subject(event);
-
-	if (agent != NULL &&
-	    g_strcmp0(agent, subject) != 0 &&
-	    g_strcmp0(agent, clawt_event_get_detail(event, "agent")) != 0)
+	if (agent != NULL && g_strcmp0(agent, subject) != 0 &&
+	    g_strcmp0(agent, detail) != 0)
 		return FALSE;
 
-	team = field_string(fields, "team");
-
-	if (team != NULL && g_strcmp0(team, team_of(self, subject)) != 0)
+	if (team != NULL &&
+	    (subject == NULL || !json_object_has_member(team, subject)) &&
+	    (detail == NULL || !json_object_has_member(team, detail)))
 		return FALSE;
 
 	return TRUE;
@@ -1420,12 +1566,13 @@ event_matches(
 
 static JsonObject *
 query_event(
-	ClawtDaemon  *self,
-	JsonObject   *fields,
-	GError      **error
+	ClawtDaemon            *self,
+	ClawtConditionContext  *ctx,
+	JsonObject             *fields,
+	GError                **error
 ){
-	const gchar *agent;
 	g_autoptr(GPtrArray) events = NULL;
+	g_autoptr(JsonObject) team = NULL;
 	JsonObject *fact;
 	gint64 since_us = 0;
 	gint64 count = 0;
@@ -1440,30 +1587,115 @@ query_event(
 	if (fields != NULL && json_object_has_member(fields, "since_us"))
 		since_us = json_object_get_int_member(fields, "since_us");
 
+	if (field_string(fields, "team") != NULL) {
+		team = fact_on_main(self, ctx, NULL, fields, read_team, error);
+
+		if (team == NULL)
+			return NULL;
+	}
+
 	/*
-	 * The log's subject filter is the agent, when the leaf named one.
-	 * A team filter has to see every subject, so it reads unfiltered
-	 * and stops at CONDITION_EVENT_CAP of the most recent.
+	 * The log is told the agent, when the leaf named one, so the cap
+	 * counts events about that agent.  About it, not only with it as
+	 * their subject: filtered by subject, routine.turned_off and every
+	 * task event were dropped before their `agent` detail was looked at
+	 * (#1001).  A team filter has to see every event, so it stops at
+	 * CONDITION_EVENT_CAP of the most recent.
 	 *
 	 * The log is told the window.  It was applied only to what came
 	 * back, so a look at the last minute read every day kept, once a
 	 * minute for each condition that waits on an event (VENTURE #933).
 	 */
-	agent = field_string(fields, "agent");
-	events = clawt_event_log_read_since(
-		self->log,
-		(agent != NULL && !json_object_has_member(fields, "team"))
-			? agent : NULL,
-		since_us, CONDITION_EVENT_CAP, NULL);
+	events = clawt_event_log_read_about(self->log,
+	                                    field_string(fields, "agent"),
+	                                    since_us, CONDITION_EVENT_CAP,
+	                                    ctx->cancellable);
 
 	for (i = 0; events != NULL && i < events->len; i++) {
-		if (event_matches(self, g_ptr_array_index(events, i), fields,
+		if (event_matches(g_ptr_array_index(events, i), fields, team,
 		                  since_us))
 			count++;
 	}
 
 	fact = json_object_new();
 	json_object_set_int_member(fact, "count", count);
+	return fact;
+}
+
+/*
+ * How a run whose task is in @state went.  A run that started used to be
+ * "succeeded" there and then, so a routine waiting for another's work
+ * woke before it was done, and woke all the same when it failed.
+ */
+static const gchar *
+run_outcome(
+	ClawtTaskState state
+){
+	/* every state named, no default: -Wswitch catches the next one */
+	switch (state) {
+	case CLAWT_TASK_COMPLETED:
+	case CLAWT_TASK_CHOSEN:
+	case CLAWT_TASK_NOT_CHOSEN:
+		return "succeeded";
+
+	case CLAWT_TASK_FAILED:
+	case CLAWT_TASK_CANCELLED:
+	case CLAWT_TASK_STALLED:
+		return "failed";
+
+	case CLAWT_TASK_PENDING:
+	case CLAWT_TASK_RUNNING:
+	case CLAWT_TASK_UNASSIGNED:
+	case CLAWT_TASK_BLOCKED:
+	case CLAWT_TASK_REVIEW:
+	case CLAWT_TASK_RANKING:
+	case CLAWT_TASK_AWAITING_PICK:
+		return "running";
+	}
+
+	return "unknown";
+}
+
+/* On the main loop: the runner's records. */
+static gpointer
+read_routine(
+	ClawtDaemon  *self,
+	const gchar  *agent_id,
+	JsonObject   *fields,
+	gint64        now_us,
+	GError      **error
+){
+	ClawtRunState state = CLAWT_RUN_NEVER;
+	const gchar *routine = field_string(fields, "routine");
+	const gchar *task_id = NULL;
+	JsonObject *fact;
+	const gchar *last = "never";
+
+	(void)agent_id;
+	(void)now_us;
+	(void)error;
+
+	if (self->routines != NULL) {
+		clawt_routine_runner_last_run(self->routines, routine, &state, NULL);
+		task_id = clawt_routine_runner_last_task(self->routines, routine);
+	}
+
+	fact = json_object_new();
+
+	if (state == CLAWT_RUN_OK) {
+		ClawtTask *task = (self->tasks != NULL)
+			? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+		last = "unknown";
+
+		if (task != NULL)
+			last = run_outcome(clawt_task_get_state(task));
+		else if (task_id != NULL)
+			json_object_set_string_member(fact, "task", task_id);
+	} else if (state == CLAWT_RUN_FAILED)
+		last = "failed";
+
+	json_object_set_string_member(fact, "last", last);
 	return fact;
 }
 
@@ -1474,12 +1706,8 @@ query_routine(
 	JsonObject             *fields,
 	GError                **error
 ){
-	const gchar *id;
-	ClawtRunState state = CLAWT_RUN_NEVER;
+	const gchar *id = field_string(fields, "routine");
 	JsonObject *fact;
-	const gchar *last = "never";
-
-	id = field_string(fields, "routine");
 
 	if (id == NULL) {
 		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
@@ -1491,26 +1719,27 @@ query_routine(
 	 * The same rule as the leaf: another agent's routine is a fleet
 	 * read.  A routine that is not saved is "never", not a refusal.
 	 */
-	if (ctx != NULL && ctx->config != NULL) {
-		ClawtRoutine *routine = clawt_config_get_routine(ctx->config, id);
+	if (clawt_condition_context_is_others_routine(ctx, id) &&
+	    !clawt_condition_context_may_fleet(ctx, error))
+		return NULL;
 
-		if (routine != NULL &&
-		    g_strcmp0(clawt_routine_get_string(routine, "agent"),
-		              clawt_condition_context_get_agent(ctx)) != 0 &&
-		    !clawt_condition_context_may_fleet(ctx, error))
-			return NULL;
+	fact = fact_on_main(self, ctx, NULL, fields, read_routine, error);
+
+	/*
+	 * A task that finished before this daemon started is only in the
+	 * store, which is read here, on the worker.  One the store has
+	 * forgotten too leaves the run unknown: neither succeeded nor failed.
+	 */
+	if (fact != NULL && json_object_has_member(fact, "task") &&
+	    self->task_store != NULL) {
+		g_autoptr(ClawtTask) task = clawt_task_store_get(
+			self->task_store, json_object_get_string_member(fact, "task"));
+
+		if (task != NULL)
+			json_object_set_string_member(
+				fact, "last", run_outcome(clawt_task_get_state(task)));
 	}
 
-	if (self->routines != NULL)
-		clawt_routine_runner_last_run(self->routines, id, &state, NULL);
-
-	if (state == CLAWT_RUN_OK)
-		last = "succeeded";
-	else if (state == CLAWT_RUN_FAILED)
-		last = "failed";
-
-	fact = json_object_new();
-	json_object_set_string_member(fact, "last", last);
 	return fact;
 }
 
@@ -1524,6 +1753,7 @@ query_git(
 	const gchar *repo;
 	const gchar *ref;
 	const gchar *agent_id;
+	g_autoptr(ExecPlace) place = NULL;
 	g_autofree gchar *sha = NULL;
 	g_autofree gchar *tags_text = NULL;
 	g_auto(GStrv) lines = NULL;
@@ -1558,7 +1788,10 @@ query_git(
 	 * before either git process, for the same reason: a withdrawn
 	 * clawtilla_computer_exec must not start one.
 	 */
-	if (exec_permission_refused(self, agent_id, error))
+	place = exec_place(self, agent_id, read_permitted_exec_place,
+	                   ctx->cancellable, error);
+
+	if (place == NULL)
 		return NULL;
 
 	/*
@@ -1577,8 +1810,8 @@ query_git(
 				"git", "-C", repo, "rev-parse", ref, NULL
 			};
 
-			if (!run_on_computer(self, agent_id, rev_argv, timeout, FALSE,
-			                     ctx != NULL ? ctx->cancellable : NULL,
+			if (!run_on_computer(place, agent_id, rev_argv, timeout, FALSE,
+			                     ctx->cancellable,
 			                     &exit_status, &sha, error))
 				return NULL;
 		}
@@ -1597,8 +1830,8 @@ query_git(
 			};
 			g_autoptr(GError) local = NULL;
 
-			if (!run_on_computer(self, agent_id, tag_argv, timeout, FALSE,
-			                     ctx != NULL ? ctx->cancellable : NULL,
+			if (!run_on_computer(place, agent_id, tag_argv, timeout, FALSE,
+			                     ctx->cancellable,
 			                     &exit_status, &tags_text, &local) ||
 			    exit_status != 0) {
 				g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
@@ -1667,26 +1900,29 @@ daemon_query(
 		return query_url(self, ctx, fields, error);
 
 	if (g_strcmp0(kind, "file") == 0)
-		return query_file(self, fields, subject_agent(ctx, fields), error);
+		return query_file(self, ctx, fields, subject_agent(ctx, fields),
+		                  error);
 
 	if (g_strcmp0(kind, "agent") == 0)
-		return query_agent(self, subject_agent(ctx, fields));
+		return fact_on_main(self, ctx, subject_agent(ctx, fields), fields,
+		                    read_agent, error);
 
 	if (g_strcmp0(kind, "computer") == 0)
 		return query_computer(self, subject_agent(ctx, fields),
-		                      ctx != NULL ? ctx->cancellable : NULL);
+		                      ctx->cancellable, error);
 
 	if (g_strcmp0(kind, "mailbox") == 0)
-		return query_mailbox(self, subject_agent(ctx, fields), error);
+		return fact_on_main(self, ctx, subject_agent(ctx, fields), fields,
+		                    read_mailbox, error);
 
 	if (g_strcmp0(kind, "task") == 0)
 		return query_task(self, ctx, error);
 
 	if (g_strcmp0(kind, "decision") == 0)
-		return query_decision(self, ctx, error);
+		return fact_on_main(self, ctx, NULL, fields, read_decision, error);
 
 	if (g_strcmp0(kind, "event") == 0)
-		return query_event(self, fields, error);
+		return query_event(self, ctx, fields, error);
 
 	if (g_strcmp0(kind, "routine") == 0)
 		return query_routine(self, ctx, fields, error);
