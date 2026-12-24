@@ -42,6 +42,9 @@ typedef struct {
     guint        incident_seq;
     LrgWidget   *incidents_enabled;
     LrgWidget   *incidents_to;
+    gboolean     saved_enabled;     /* what the two above were drawn with */
+    gchar       *saved_to;
+    guint        incidents_fleet;
 } Tasks;
 
 static Tasks tasks;
@@ -287,15 +290,55 @@ on_incidents(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     g_autoptr(GPtrArray) labels = g_ptr_array_new();
     LrgWidget *form;
     LrgWidget *save;
+    gboolean enabled;
+    g_autofree gchar *to = NULL;
     guint i;
 
     if (GPOINTER_TO_UINT(user_data) != tasks.incident_seq ||
         tasks.incidents == NULL)
         return;
 
+    /* not read this time: what is up is still the last answer there was */
+    if (root == NULL && tasks.incidents_fleet == app->fleet)
+        return;
+
+    /*
+     * Every task that moves reads this section again, so a choice made
+     * and not saved yet is carried into the controls that replace the
+     * ones it was made in.  Only what differs from what was drawn is
+     * somebody's choice; the rest is the daemon's to change.
+     */
+    enabled = clawt_ipc_payload_boolean(root, "enabled", TRUE);
+    to = g_strdup(clawt_ipc_payload_string(root, "to"));
+
+    if (tasks.incidents_enabled != NULL &&
+        tasks.incidents_fleet == app->fleet) {
+        gboolean chosen = clawt_lrg_switch_active(tasks.incidents_enabled);
+        const gchar *chosen_to = clawt_lrg_combo_id(tasks.incidents_to);
+        gboolean read_enabled = enabled;
+        g_autofree gchar *read_to = g_strdup(to);
+
+        if (chosen != tasks.saved_enabled)
+            enabled = chosen;
+
+        if (g_strcmp0(chosen_to, tasks.saved_to) != 0) {
+            g_free(to);
+            to = g_strdup(chosen_to);
+        }
+
+        tasks.saved_enabled = read_enabled;
+        g_free(tasks.saved_to);
+        tasks.saved_to = g_steal_pointer(&read_to);
+    } else {
+        tasks.saved_enabled = enabled;
+        g_free(tasks.saved_to);
+        tasks.saved_to = g_strdup(to);
+    }
+
     clawt_lrg_clear(tasks.incidents);
     tasks.incidents_enabled = NULL;
     tasks.incidents_to = NULL;
+    tasks.incidents_fleet = app->fleet;
 
     if (root == NULL)
         return;
@@ -316,15 +359,13 @@ on_incidents(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     form = clawt_lrg_form_new();
     tasks.incidents_enabled = clawt_lrg_switch(
-        "Report broken runs",
-        clawt_ipc_payload_boolean(root, "enabled", TRUE));
+        "Report broken runs", enabled);
     clawt_lrg_form_add(form, "Report", tasks.incidents_enabled,
                        "Failed, stalled and unstartable runs, and routines "
                        "that did not run");
     tasks.incidents_to = clawt_lrg_combo(
         (const gchar *const *)ids->pdata,
-        (const gchar *const *)labels->pdata,
-        clawt_ipc_payload_string(root, "to"));
+        (const gchar *const *)labels->pdata, to);
     clawt_lrg_form_add(form, "Who hears about them", tasks.incidents_to,
                        "Reports go to the room called Problems to look at, "
                        "one per team");
@@ -447,7 +488,6 @@ on_new_task_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     const gchar *after = clawt_lrg_entry_text(form->after);
     const gchar *repo = clawt_lrg_entry_text(form->repo);
 
-    (void)dialog;
     (void)response;
 
     if (prompt == NULL || *g_strstrip(prompt) == '\0') {
@@ -458,7 +498,7 @@ on_new_task_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     if (agent != NULL && *agent == '\0')
         agent = NULL;
 
-    clawt_lrg_request(app, "task.create",
+    return clawt_lrg_dialog_request(app, dialog, "task.create",
                       clawt_ipc_payload_new(
                           "prompt", prompt,
                           "title", (title != NULL && *title != '\0')
@@ -468,13 +508,12 @@ on_new_task_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
                               ? after : NULL,
                           "repo", (repo != NULL && *repo != '\0')
                               ? repo : NULL, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_task_done,
+                      on_task_done,
                       (agent != NULL)
                           ? (gpointer)"Created, and handed over"
                           : (gpointer)"On the backlog -- assign it when you "
                                       "know who",
                       NULL);
-    return TRUE;
 }
 
 /*
@@ -525,12 +564,10 @@ on_assign_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     if (agent == NULL || *agent == '\0')
         return FALSE;
 
-    clawt_lrg_request(app, "task.assign",
+    return clawt_lrg_dialog_request(app, dialog, "task.assign",
                       clawt_ipc_payload_new("task", form->task_id,
                                             "agent", agent, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_task_done,
-                      (gpointer)"Assigned", NULL);
-    return TRUE;
+                      on_task_done, (gpointer)"Assigned", NULL);
 }
 
 /* Takes a task off the backlog: pick who does it. */
@@ -567,12 +604,10 @@ on_comment_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     if (text == NULL || *g_strstrip(text) == '\0')
         return TRUE;
 
-    clawt_lrg_request(app, "task.comment",
+    return clawt_lrg_dialog_request(app, dialog, "task.comment",
                       clawt_ipc_payload_new("task", form->task_id,
                                             "text", text, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_task_done,
-                      (gpointer)"Noted on the task", NULL);
-    return TRUE;
+                      on_task_done, (gpointer)"Noted on the task", NULL);
 }
 
 static LrgWidget *task_button(const gchar *label, const gchar *task_id,

@@ -984,10 +984,8 @@ on_list(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         g_autofree gchar *chars_text = g_strdup_printf("%" G_GINT64_FORMAT,
                                                        min_chars);
 
-        lrg_text_input_set_text(LRG_TEXT_INPUT(connectors.min_tools),
-                                tools_text);
-        lrg_text_input_set_text(LRG_TEXT_INPUT(connectors.min_chars),
-                                chars_text);
+        clawt_lrg_entry_show(app, connectors.min_tools, tools_text);
+        clawt_lrg_entry_show(app, connectors.min_chars, chars_text);
     }
 
     if (connectors.fleet_budget != NULL) {
@@ -997,8 +995,7 @@ on_list(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                                      "max_result_bytes",
                                      clawt_mcp_result_default_budget()));
 
-        lrg_text_input_set_text(LRG_TEXT_INPUT(connectors.fleet_budget),
-                                budget_text);
+        clawt_lrg_entry_show(app, connectors.fleet_budget, budget_text);
     }
 
     if (list == NULL || json_array_get_length(list) == 0)

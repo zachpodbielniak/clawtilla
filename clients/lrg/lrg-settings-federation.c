@@ -28,7 +28,7 @@ typedef struct {
     LrgWidget *activity;
     LrgWidget *rules;        /* federation.rules, editable (0.72.0) */
     LrgWidget *rule_entry;
-    GPtrArray *rule_text;    /* what the last answer said, for add/remove */
+    guint      changing;     /* a rule on its way to the daemon */
     guint      generation;
 } Federation;
 
@@ -133,9 +133,8 @@ on_invite_response(ClawtLrgApp *app, LrgDialog *dialog, gint response, gpointer 
         json_builder_add_string_value(b, note);
     }
     json_builder_end_object(b);
-    clawt_lrg_request(app, "federation.invite.create", json_builder_get_root(b),
-                      CLAWT_LRG_REQUEST_NONE, on_invite_made, NULL, NULL);
-    return TRUE;
+    return clawt_lrg_dialog_request(app, dialog, "federation.invite.create",
+                                    json_builder_get_root(b), on_invite_made, NULL, NULL);
 }
 
 static void
@@ -281,9 +280,8 @@ on_accept_response(ClawtLrgApp *app, LrgDialog *dialog, gint response, gpointer 
             json_builder_add_string_value(b, tags[i]);
     json_builder_end_array(b);
     json_builder_end_object(b);
-    clawt_lrg_request(app, "federation.invite.accept", json_builder_get_root(b),
-                      CLAWT_LRG_REQUEST_NONE, on_accepted, NULL, NULL);
-    return TRUE;
+    return clawt_lrg_dialog_request(app, dialog, "federation.invite.accept",
+                                    json_builder_get_root(b), on_accepted, NULL, NULL);
 }
 
 static void
@@ -566,57 +564,132 @@ on_rules_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer 
     refresh(app);
 }
 
-/* Sends the rules whole, without @drop and with @added; the daemon checks each. */
+/* One change to the rules: the rule to take out, or the one to add. */
+typedef struct {
+    gchar *drop;
+    gchar *added;
+} RuleChange;
+
 static void
-send_rules(ClawtLrgApp *app, gint drop, const gchar *added)
+rule_change_free(gpointer data)
 {
-    g_autoptr(JsonBuilder) b = json_builder_new();
+    RuleChange *change = data;
+
+    fed.changing--;
+    g_free(change->drop);
+    g_free(change->added);
+    g_free(change);
+}
+
+/* The rules' strings out of a federation.rules reply, or NULL when it has none. */
+static JsonArray *
+rules_in(JsonNode *reply)
+{
+    JsonObject *o = clawt_ipc_reply_object(reply);
+    JsonNode *member = o != NULL ? json_object_get_member(o, "rules") : NULL;
+
+    return member != NULL && JSON_NODE_HOLDS_ARRAY(member) ? json_node_get_array(member) : NULL;
+}
+
+/*
+ * The rules as they stand, with the change made to them.  The daemon
+ * replaces the list whole, so it is written from a list read for the
+ * purpose: from what the page last drew, a read that had failed or not
+ * been answered was an empty list, and one Add put it in place of every
+ * rule there was.  No list, no write; the refusal is the request's toast.
+ */
+static void
+on_rules_to_change(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_data)
+{
+    RuleChange *change = user_data;
+    JsonArray *list = rules_in(reply);
+    g_autoptr(JsonBuilder) b = NULL;
+    gboolean dropped = FALSE;
     guint i;
 
+    (void)error;
+    if (list == NULL) {
+        if (reply != NULL)
+            clawt_lrg_toast(app, "The rules could not be read, so nothing was changed.");
+        return;
+    }
+
+    b = json_builder_new();
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "rules");
     json_builder_begin_array(b);
-    for (i = 0; fed.rule_text != NULL && i < fed.rule_text->len; i++)
-        if ((gint)i != drop)
-            json_builder_add_string_value(b, g_ptr_array_index(fed.rule_text, i));
-    if (added != NULL && *added != '\0')
-        json_builder_add_string_value(b, added);
+    for (i = 0; i < json_array_get_length(list); i++) {
+        const gchar *rule = json_array_get_string_element(list, i);
+
+        if (!dropped && g_strcmp0(rule, change->drop) == 0)
+            dropped = TRUE;
+        else
+            json_builder_add_string_value(b, rule);
+    }
+    if (change->added != NULL)
+        json_builder_add_string_value(b, change->added);
     json_builder_end_array(b);
     json_builder_end_object(b);
+
+    /* taken out from somewhere else already: the page only has to say so */
+    if (change->drop != NULL && !dropped) {
+        refresh(app);
+        return;
+    }
+
     clawt_lrg_request(app, "federation.rules", json_builder_get_root(b), CLAWT_LRG_REQUEST_NONE,
-                      on_rules_saved, GINT_TO_POINTER(added != NULL && *added != '\0'), NULL);
+                      on_rules_saved, GINT_TO_POINTER(change->added != NULL), NULL);
+}
+
+/* Takes @drop out of the rules or puts @added in; the daemon checks each. */
+static void
+change_rules(ClawtLrgApp *app, const gchar *drop, const gchar *added)
+{
+    RuleChange *change;
+
+    /* a second press before the first is written would add the rule twice */
+    if (fed.changing > 0)
+        return;
+
+    change = g_new0(RuleChange, 1);
+    fed.changing++;
+    change->drop = g_strdup(drop);
+    change->added = g_strdup(added);
+    clawt_lrg_request(app, "federation.rules", NULL, CLAWT_LRG_REQUEST_NONE,
+                      on_rules_to_change, change, rule_change_free);
 }
 
 static void
 on_rule_remove(LrgButton *button, gpointer user_data)
 {
-    send_rules(user_data, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "clawt-rule-index")),
-               NULL);
+    change_rules(user_data, g_object_get_data(G_OBJECT(button), "clawt-rule"), NULL);
 }
 
 static void
 on_rule_add(LrgButton *button, gpointer user_data)
 {
+    const gchar *rule = clawt_lrg_entry_text(fed.rule_entry);
+
     (void)button;
-    send_rules(user_data, -1, clawt_lrg_entry_text(fed.rule_entry));
+    if (rule != NULL && *rule != '\0')
+        change_rules(user_data, NULL, rule);
 }
 
 static void
 on_rules(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_data)
 {
-    JsonObject *o = clawt_ipc_reply_object(reply);
-    JsonNode *member = o != NULL ? json_object_get_member(o, "rules") : NULL;
-    JsonArray *list = member != NULL && JSON_NODE_HOLDS_ARRAY(member)
-        ? json_node_get_array(member) : NULL;
+    JsonArray *list = rules_in(reply);
     guint i;
 
     (void)error;
     if (GPOINTER_TO_UINT(user_data) != fed.generation)
         return;
     clawt_lrg_clear(fed.rules);
-    g_clear_pointer(&fed.rule_text, g_ptr_array_unref);
-    fed.rule_text = g_ptr_array_new_with_free_func(g_free);
-    if (list == NULL || json_array_get_length(list) == 0)
+    /* "No rules" is an answer; no answer is not */
+    if (list == NULL)
+        clawt_lrg_take(fed.rules, clawt_lrg_paragraph(
+            "The rules could not be read. Open this page again to retry.", "muted"));
+    else if (json_array_get_length(list) == 0)
         clawt_lrg_take(fed.rules, clawt_lrg_paragraph(
             "No rules: each fleet's tier and overrides decide.", "muted"));
     for (i = 0; list != NULL && i < json_array_get_length(list); i++) {
@@ -625,8 +698,7 @@ on_rules(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_d
         LrgWidget *text = clawt_lrg_label(rule, "mono");
         LrgWidget *remove = clawt_lrg_button("Remove", NULL, G_CALLBACK(on_rule_remove), app);
 
-        g_ptr_array_add(fed.rule_text, g_strdup(rule));
-        g_object_set_data(G_OBJECT(remove), "clawt-rule-index", GINT_TO_POINTER((gint)i));
+        g_object_set_data_full(G_OBJECT(remove), "clawt-rule", g_strdup(rule), g_free);
         lrg_widget_set_fill_weight(text, 1.0f);
         lrg_label_set_ellipsize(LRG_LABEL(text), TRUE);
         clawt_lrg_take(line, text);

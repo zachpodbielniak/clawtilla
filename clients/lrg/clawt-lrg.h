@@ -192,6 +192,8 @@ struct _ClawtLrgApp {
     gchar           *open_target;
     gboolean         open_office;     /* --office: the Office page once the fleet loads */
     guint            generation;   /* bumped on every selection change */
+    guint            fleet;        /* bumped on every switch of daemon: what a
+                                    * page kept from another fleet is dropped */
 
     /* ── the fleet, as last read ── */
     JsonNode        *agents;       /* agent.list reply, nullable */
@@ -418,6 +420,14 @@ void clawt_lrg_chat_open_conversation(ClawtLrgApp *app, const gchar *peer);
  */
 void clawt_lrg_chat_reopen(ClawtLrgApp *app);
 
+/*
+ * Keeps what is typed in the message box as that conversation's draft.
+ * For the ways out of a conversation the page never sees: the window
+ * closing, and the switch to another daemon (before app->connection
+ * changes, whose name the draft is kept under).
+ */
+void clawt_lrg_chat_save_draft(ClawtLrgApp *app);
+
 /* The transcript on screen, read again (0.73.0: a delivery tick changed). */
 void clawt_lrg_chat_reload(ClawtLrgApp *app);
 
@@ -552,6 +562,9 @@ const ClawtLrgPage *clawt_lrg_office_page(void);     /* lrg-office.c */
 /* The drawn office on the Office page: native with OFFICE=1, else a note. */
 void clawt_lrg_office_view_add(ClawtLrgApp *app, LrgWidget *parent);
 void clawt_lrg_office_view_event(ClawtLrgApp *app, ClawtEvent *event);
+
+/* The page is shown: the drawing follows the daemon the window is on. */
+void clawt_lrg_office_view_refresh(ClawtLrgApp *app);
 /* TRUE when the pointer is over the office drawing, so Ctrl+scroll
  * zooms that canvas instead of the app.  FALSE without OFFICE=1. */
 gboolean clawt_lrg_office_pointer_over_canvas(ClawtLrgApp *app,
@@ -836,6 +849,19 @@ void       clawt_lrg_form_add(LrgWidget   *form,
 LrgWidget *clawt_lrg_entry(const gchar *text, const gchar *placeholder);
 const gchar *clawt_lrg_entry_text(LrgWidget *entry);
 
+/*
+ * Draws the daemon's @value in a settings entry -- unless somebody has
+ * typed something there they have not saved, which a page read again for
+ * an unrelated event must not undo.  Every read of a setting goes through
+ * this, so what counts as unsaved is what differs from the last value
+ * shown; a switch to another daemon shows that daemon's.
+ */
+void clawt_lrg_entry_show(ClawtLrgApp *app, LrgWidget *entry,
+                          const gchar *value);
+
+/* What is typed in @entry and not saved, or NULL.  Borrowed. */
+const gchar *clawt_lrg_entry_unsaved(LrgWidget *entry);
+
 /* A multi-line editor; @language for highlighting, or NULL. */
 LrgWidget *clawt_lrg_editor(const gchar *text, const gchar *language);
 gchar     *clawt_lrg_editor_text(LrgWidget *editor);
@@ -883,6 +909,23 @@ typedef gboolean (*ClawtLrgDialogFunc)(ClawtLrgApp *app,
                                        LrgDialog   *dialog,
                                        gint         response,
                                        gpointer     user_data);
+
+/*
+ * Sends what a form holds, from its ClawtLrgDialogFunc: the dialog closes
+ * when the daemon says yes and stays up, with everything typed in it, when
+ * the daemon says no (the refusal is the request's toast).  Until then a
+ * second press of the primary button does nothing, so one form is one
+ * request.  @func hears the reply either way, after the dialog has closed.
+ *
+ * Returns FALSE, for the callback to return: the reply closes the dialog.
+ */
+gboolean clawt_lrg_dialog_request(ClawtLrgApp       *app,
+                                  LrgDialog         *dialog,
+                                  const gchar       *kind,
+                                  JsonNode          *payload,
+                                  ClawtLrgReplyFunc  func,
+                                  gpointer           user_data,
+                                  GDestroyNotify     destroy);
 
 /*
  * A dialog with @content and buttons; the primary is response 1.

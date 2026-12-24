@@ -146,9 +146,13 @@ on_bootstrapped(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 		explicit_bzero((gchar *)key, strlen(key));
 }
 
+/*
+ * With @dialog, the form it came from, which a refusal leaves up; without
+ * one after the reset's own question, by when that form has gone.
+ */
 static void
-send_bootstrap(ClawtLrgApp *app, const gchar *agent, const gchar *password,
-               gboolean reset, gboolean abandon)
+send_bootstrap(ClawtLrgApp *app, LrgDialog *dialog, const gchar *agent,
+               const gchar *password, gboolean reset, gboolean abandon)
 {
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 
@@ -167,9 +171,13 @@ send_bootstrap(ClawtLrgApp *app, const gchar *agent, const gchar *password,
 	}
 	json_builder_end_object(builder);
 
-	clawt_lrg_request(app, "matrix.verify.bootstrap",
-		json_builder_get_root(builder), CLAWT_LRG_REQUEST_NONE,
-		on_bootstrapped, NULL, NULL);
+	if (dialog != NULL)
+		clawt_lrg_dialog_request(app, dialog, "matrix.verify.bootstrap",
+			json_builder_get_root(builder), on_bootstrapped, NULL, NULL);
+	else
+		clawt_lrg_request(app, "matrix.verify.bootstrap",
+			json_builder_get_root(builder), CLAWT_LRG_REQUEST_NONE,
+			on_bootstrapped, NULL, NULL);
 }
 
 /* The reset, once confirmed: carries the password until then. */
@@ -195,7 +203,7 @@ on_reset_confirmed(ClawtLrgApp *app, gpointer user_data)
 {
 	ResetAsk *ask = user_data;
 
-	send_bootstrap(app, ask->agent, ask->password, TRUE, ask->abandon);
+	send_bootstrap(app, NULL, ask->agent, ask->password, TRUE, ask->abandon);
 }
 
 static gboolean
@@ -208,7 +216,6 @@ on_bootstrap_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 	gboolean reset = clawt_lrg_switch_active(form->reset);
 	gboolean abandon = clawt_lrg_switch_active(form->abandon);
 
-	(void)dialog;
 	(void)response;
 
 	/* Entered once: cleared from the entry whatever happens next. */
@@ -230,11 +237,13 @@ on_bootstrap_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 			"it sees its identity reset and has to verify it again.",
 			"Reset", TRUE, on_reset_confirmed, ask, reset_ask_free);
 	} else {
-		send_bootstrap(app, form->agent, password, FALSE, abandon);
+		send_bootstrap(app, dialog, form->agent, password, FALSE, abandon);
 	}
 
 	explicit_bzero(password, strlen(password));
-	return TRUE;
+
+	/* closed by the reply, unless the reset's question took over */
+	return reset;
 }
 
 static void
@@ -307,7 +316,6 @@ on_start_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 	const gchar *user = clawt_lrg_entry_text(form->user);
 	const gchar *device = clawt_lrg_entry_text(form->device);
 
-	(void)dialog;
 	(void)response;
 
 	if (agent == NULL || user == NULL || *user == '\0') {
@@ -315,14 +323,12 @@ on_start_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 		return FALSE;
 	}
 
-	clawt_lrg_request(app, "matrix.verify.start",
+	return clawt_lrg_dialog_request(app, dialog, "matrix.verify.start",
 		(device != NULL && *device != '\0')
 			? clawt_ipc_payload_new("agent", agent, "user", user,
 			                        "device", device, NULL)
 			: clawt_ipc_payload_new("agent", agent, "user", user, NULL),
-		CLAWT_LRG_REQUEST_NONE, on_started, NULL, NULL);
-
-	return TRUE;
+		on_started, NULL, NULL);
 }
 
 static void

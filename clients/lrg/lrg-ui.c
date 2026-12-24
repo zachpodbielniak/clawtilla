@@ -236,6 +236,36 @@ clawt_lrg_entry_text(LrgWidget *entry)
     return lrg_text_input_get_text(LRG_TEXT_INPUT(entry));
 }
 
+#define ENTRY_SHOWN_KEY "clawt-shown"
+#define ENTRY_FLEET_KEY "clawt-shown-fleet"
+
+const gchar *
+clawt_lrg_entry_unsaved(LrgWidget *entry)
+{
+    const gchar *shown = g_object_get_data(G_OBJECT(entry), ENTRY_SHOWN_KEY);
+    const gchar *text = clawt_lrg_entry_text(entry);
+
+    return (shown != NULL && g_strcmp0(text, shown) != 0) ? text : NULL;
+}
+
+void
+clawt_lrg_entry_show(ClawtLrgApp *app, LrgWidget *entry, const gchar *value)
+{
+    guint fleet = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(entry),
+                                                     ENTRY_FLEET_KEY));
+    gboolean keep = fleet == app->fleet &&
+                    clawt_lrg_entry_unsaved(entry) != NULL;
+
+    g_object_set_data_full(G_OBJECT(entry), ENTRY_SHOWN_KEY, g_strdup(value),
+                           g_free);
+    g_object_set_data(G_OBJECT(entry), ENTRY_FLEET_KEY,
+                      GUINT_TO_POINTER(app->fleet));
+
+    /* unchanged text is left alone too: setting it moves the caret */
+    if (!keep && g_strcmp0(clawt_lrg_entry_text(entry), value) != 0)
+        lrg_text_input_set_text(LRG_TEXT_INPUT(entry), value);
+}
+
 LrgWidget *
 clawt_lrg_editor(const gchar *text, const gchar *language)
 {
@@ -615,7 +645,10 @@ typedef struct {
     ClawtLrgDialogFunc  func;
     gpointer            user_data;
     GDestroyNotify      destroy;
+    gboolean            asking;     /* a clawt_lrg_dialog_request() is out */
 } DialogData;
+
+#define DIALOG_DATA_KEY "clawt-dialog"
 
 static void
 dialog_data_free(gpointer data)
@@ -628,22 +661,39 @@ dialog_data_free(gpointer data)
     g_free(d);
 }
 
+/*
+ * The primary button.  Not the dialog's "response": lrg_dialog_respond()
+ * closes the dialog once its handlers have run, whatever they decided, so
+ * a form that refused its own input and asked to stay up was closed with
+ * everything typed in it.  Enter presses this button too, so there is no
+ * second way in.
+ */
+static void
+on_primary_clicked(LrgButton *button, gpointer user_data)
+{
+    g_autoptr(LrgDialog) dialog = g_object_ref(user_data);
+    DialogData *d = g_object_get_data(G_OBJECT(dialog), DIALOG_DATA_KEY);
+
+    (void)button;
+
+    /* Closed already and fading out, or its last press not yet answered. */
+    if (d->asking || !lrg_dialog_get_presented(dialog))
+        return;
+
+    if (d->func == NULL || d->func(d->app, dialog, 1, d->user_data))
+        lrg_dialog_close(dialog);
+
+    clawt_lrg_app_wake(d->app);
+}
+
+/* Cancel and Escape: the dialog closes itself, and a frame draws it. */
 static void
 on_dialog_response(LrgDialog *dialog, gint response, gpointer user_data)
 {
-    DialogData *d = user_data;
-    gboolean close = TRUE;
+    DialogData *d = g_object_get_data(G_OBJECT(dialog), DIALOG_DATA_KEY);
 
-    /*
-     * Cancel and close never reach the callback: a form's handler is
-     * about what to do with its answer, and every one of them would
-     * otherwise open with the same "if cancelled, return" line.
-     */
-    if (response > 0 && d->func != NULL)
-        close = d->func(d->app, dialog, response, d->user_data);
-
-    if (close)
-        lrg_dialog_close(dialog);
+    (void)response;
+    (void)user_data;
 
     clawt_lrg_app_wake(d->app);
 }
@@ -662,6 +712,8 @@ clawt_lrg_dialog(ClawtLrgApp *app, const gchar *title, const gchar *body,
     d->func = func;
     d->user_data = user_data;
     d->destroy = destroy;
+    g_object_set_data_full(G_OBJECT(dialog), DIALOG_DATA_KEY, d,
+                           dialog_data_free);
 
     if (content != NULL)
         lrg_dialog_set_content(dialog, content);
@@ -671,21 +723,94 @@ clawt_lrg_dialog(ClawtLrgApp *app, const gchar *title, const gchar *body,
     if (primary != NULL) {
         button = lrg_dialog_add_button(dialog, primary, 1, TRUE);
 
+        /* The dialog's own handler answers and closes; ours decides. */
+        g_signal_handlers_disconnect_matched(
+            button, G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DATA,
+            g_signal_lookup("clicked", LRG_TYPE_BUTTON), 0, NULL, NULL,
+            dialog);
+        g_signal_connect(button, "clicked", G_CALLBACK(on_primary_clicked),
+                         dialog);
+
         if (destructive) {
             lrg_widget_remove_class(LRG_WIDGET(button), "primary");
             lrg_widget_add_class(LRG_WIDGET(button), "danger");
         }
     }
 
-    g_signal_connect_data(dialog, "response", G_CALLBACK(on_dialog_response),
-                          d, (GClosureNotify)(void (*)(void))dialog_data_free,
-                          0);
+    g_signal_connect(dialog, "response", G_CALLBACK(on_dialog_response),
+                     NULL);
 
     lrg_widget_set_appear(LRG_WIDGET(dialog), LRG_APPEAR_POP, 0.0f);
     lrg_dialog_present(dialog, app->canvas);
     clawt_lrg_app_wake(app);
 
     return dialog;
+}
+
+/* A request a form sent: the form, and what the caller asked with. */
+typedef struct {
+    LrgDialog         *dialog;      /* weak, nullable */
+    ClawtLrgReplyFunc  func;
+    gpointer           user_data;
+    GDestroyNotify     destroy;
+} DialogRequest;
+
+static void
+dialog_request_free(gpointer data)
+{
+    DialogRequest *request = data;
+
+    if (request->dialog != NULL) {
+        DialogData *d = g_object_get_data(G_OBJECT(request->dialog),
+                                          DIALOG_DATA_KEY);
+
+        if (d != NULL)
+            d->asking = FALSE;
+    }
+
+    g_clear_weak_pointer(&request->dialog);
+
+    if (request->destroy != NULL)
+        request->destroy(request->user_data);
+
+    g_free(request);
+}
+
+static void
+on_dialog_request_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                       gpointer user_data)
+{
+    DialogRequest *request = user_data;
+
+    /* before @func, which may open a dialog of its own */
+    if (reply != NULL && request->dialog != NULL)
+        lrg_dialog_close(request->dialog);
+
+    if (request->func != NULL)
+        request->func(app, reply, error, request->user_data);
+}
+
+gboolean
+clawt_lrg_dialog_request(ClawtLrgApp *app, LrgDialog *dialog,
+                         const gchar *kind, JsonNode *payload,
+                         ClawtLrgReplyFunc func, gpointer user_data,
+                         GDestroyNotify destroy)
+{
+    DialogRequest *request = g_new0(DialogRequest, 1);
+    DialogData *d = g_object_get_data(G_OBJECT(dialog), DIALOG_DATA_KEY);
+
+    g_set_weak_pointer(&request->dialog, dialog);
+    request->func = func;
+    request->user_data = user_data;
+    request->destroy = destroy;
+
+    if (d != NULL)
+        d->asking = TRUE;
+
+    clawt_lrg_request(app, kind, payload, CLAWT_LRG_REQUEST_NONE,
+                      on_dialog_request_done, request, dialog_request_free);
+
+    return FALSE;
 }
 
 typedef struct {

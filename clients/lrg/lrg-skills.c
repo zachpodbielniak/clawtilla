@@ -129,11 +129,10 @@ on_import_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "skill.import", payload, CLAWT_LRG_REQUEST_NONE,
+    return clawt_lrg_dialog_request(app, dialog, "skill.import", payload,
                       on_changed,
                       (gpointer)"Imported, disabled. Read it, then enable it.",
                       NULL);
-    return TRUE;
 }
 
 static void
@@ -173,9 +172,8 @@ on_new_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "skill.create", payload, CLAWT_LRG_REQUEST_NONE,
-                      on_changed, NULL, NULL);
-    return TRUE;
+    return clawt_lrg_dialog_request(app, dialog, "skill.create", payload,
+                                    on_changed, NULL, NULL);
 }
 
 static void
@@ -698,9 +696,8 @@ on_record_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "teach.start", payload, CLAWT_LRG_REQUEST_NONE,
-                      on_changed, NULL, NULL);
-    return TRUE;
+    return clawt_lrg_dialog_request(app, dialog, "teach.start", payload,
+                                    on_changed, NULL, NULL);
 }
 
 static void

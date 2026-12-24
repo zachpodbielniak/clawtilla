@@ -23,7 +23,9 @@ typedef struct {
 	LrgWidget   *slot;        /* holds the combo, rebuilt per read */
 	LrgWidget   *budget;      /* the tree budget's entry */
 	LrgWidget   *rounds;      /* one row per group room, rebuilt per read */
+	GHashTable  *chains;      /* room id -> its entry in that card, borrowed */
 	guint        generation;
+	guint        fleet;       /* the ClawtLrgApp:fleet the rows are of */
 } Orchestration;
 
 /* What a Save button in the rounds card is about. */
@@ -189,7 +191,8 @@ on_chain_save(
 /*
  * One row per group room, rebuilt from the reply: rooms come and go
  * between visits, and a row for a room that no longer exists would save
- * into nothing.
+ * into nothing.  A cap typed and not saved goes into the row that takes
+ * its place: saving any one setting on this page reads all of them back.
  */
 static void
 rebuild_rounds(
@@ -198,8 +201,29 @@ rebuild_rounds(
 ){
 	JsonArray *rooms = (root != NULL && json_object_has_member(root, "rooms"))
 		? json_object_get_array_member(root, "rooms") : NULL;
+	g_autoptr(GHashTable) typed = g_hash_table_new_full(g_str_hash,
+		g_str_equal, g_free, g_free);
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
 	guint i;
 
+	if (orchestration.chains == NULL)
+		orchestration.chains = g_hash_table_new_full(g_str_hash,
+			g_str_equal, g_free, NULL);
+
+	g_hash_table_iter_init(&iter, orchestration.chains);
+	while (orchestration.fleet == app->fleet &&
+	       g_hash_table_iter_next(&iter, &key, &value)) {
+		const gchar *unsaved = clawt_lrg_entry_unsaved(value);
+
+		if (unsaved != NULL)
+			g_hash_table_insert(typed, g_strdup(key),
+			                    g_strdup(unsaved));
+	}
+
+	orchestration.fleet = app->fleet;
+	g_hash_table_remove_all(orchestration.chains);
 	clawt_lrg_clear(orchestration.rounds);
 
 	if (rooms == NULL || json_array_get_length(rooms) == 0) {
@@ -225,7 +249,12 @@ rebuild_rounds(
 			continue;
 
 		line = clawt_lrg_hbox(8.0f);
-		entry = clawt_lrg_entry(chain, "3");
+		entry = clawt_lrg_entry(NULL, "3");
+		clawt_lrg_entry_show(app, entry, chain);
+		if (g_hash_table_contains(typed, id))
+			lrg_text_input_set_text(LRG_TEXT_INPUT(entry),
+			                        g_hash_table_lookup(typed, id));
+		g_hash_table_insert(orchestration.chains, g_strdup(id), entry);
 		save = clawt_lrg_button("Save", "primary",
 		                        G_CALLBACK(on_chain_save), app);
 
@@ -296,11 +325,11 @@ on_read(
 	if (orchestration.budget != NULL && root != NULL) {
 		g_autofree gchar *budget = g_strdup_printf("%" G_GINT64_FORMAT,
 			clawt_ipc_payload_int(root, "tree_message_budget", 0));
-		lrg_text_input_set_text(LRG_TEXT_INPUT(orchestration.budget),
-		                        budget);
+		clawt_lrg_entry_show(app, orchestration.budget, budget);
 	}
 
-	if (orchestration.rounds != NULL)
+	/* a read that failed says nothing about which rooms there are */
+	if (orchestration.rounds != NULL && root != NULL)
 		rebuild_rounds(app, root);
 
 	clawt_lrg_app_wake(app);
