@@ -3391,7 +3391,8 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
          * rather than guessing which agent moved.
          */
         if (g_strcmp0(kind, "agent.changed") == 0)
-            clawt_gtk_avatar_invalidate(clawt_event_get_subject(event));
+            clawt_gtk_avatar_invalidate(self->client,
+                                        clawt_event_get_subject(event));
 
         clawt_gtk_refresh_agents(self);
         clawt_gtk_refresh_mailbox(self);
@@ -4388,7 +4389,7 @@ on_create_manually(GtkButton *button, gpointer user_data)
             self, "agent.avatar_set",
             clawt_build_payload("agent", agent_id, "data", encoded, NULL));
         if (sent != NULL)
-            clawt_gtk_avatar_invalidate(agent_id);
+            clawt_gtk_avatar_invalidate(self->client, agent_id);
     }
 
     report_created(self, reply, agent_id);

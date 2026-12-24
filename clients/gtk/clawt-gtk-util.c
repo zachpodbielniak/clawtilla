@@ -152,9 +152,45 @@ clawt_gtk_request(ClawtClient *client, const gchar *kind, JsonNode *payload,
  * g_object_unref() on that %NULL too if the two were ever mixed up, and
  * "known to have nothing" has to survive a lookup that also has to be
  * able to say "never asked".
+ *
+ * They hang on the connection that answered, because an agent id means
+ * something in one fleet only.  Kept once for the process, a window
+ * switched to another fleet drew its `chief` with the first one's face.
  */
-static GHashTable *avatar_textures = NULL; /* agent id -> GdkTexture, owned */
-static GHashTable *avatar_absent = NULL;   /* agent id -> nothing; a set */
+typedef struct {
+    GHashTable *textures;   /* agent id -> GdkTexture, owned */
+    GHashTable *absent;     /* agent id -> nothing; a set */
+} AvatarCache;
+
+static void
+avatar_cache_free(gpointer data)
+{
+    AvatarCache *cache = data;
+
+    g_hash_table_unref(cache->textures);
+    g_hash_table_unref(cache->absent);
+    g_free(cache);
+}
+
+static AvatarCache *
+avatar_cache(ClawtClient *client)
+{
+    AvatarCache *cache = g_object_get_data(G_OBJECT(client),
+                                           "clawt-gtk-avatars");
+
+    if (cache != NULL)
+        return cache;
+
+    cache = g_new0(AvatarCache, 1);
+    cache->textures = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                            g_object_unref);
+    cache->absent = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                          NULL);
+    g_object_set_data_full(G_OBJECT(client), "clawt-gtk-avatars", cache,
+                           avatar_cache_free);
+
+    return cache;
+}
 
 /*
  * The bytes, decoded to @decode_size.
@@ -163,10 +199,13 @@ static GHashTable *avatar_absent = NULL;   /* agent id -> nothing; a set */
  * the only difference between them is that number and where the answer
  * is kept -- and two copies of "fetch, base64-decode, scale, wrap"
  * would drift the first time one of them learned something.
+ *
+ * @answered: (out): whether the daemon said, which a timeout or a lost
+ *   connection does not
  */
 static GdkTexture *
 fetch_avatar_texture(ClawtClient *client, const gchar *agent_id,
-                     gint decode_size)
+                     gint decode_size, gboolean *answered)
 {
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
@@ -189,6 +228,13 @@ fetch_avatar_texture(ClawtClient *client, const gchar *agent_id,
     reply = clawt_gtk_request(
         client, "agent.avatar",
         clawt_build_payload("agent", agent_id, NULL), &error);
+
+    /* a refusal is an answer; no connection and no reply are not */
+    *answered = reply != NULL ||
+                (!g_error_matches(error, CLAWT_ERROR,
+                                  CLAWT_ERROR_NOT_CONNECTED) &&
+                 !g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT) &&
+                 !g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL));
 
     if (reply == NULL)
         return NULL;
@@ -233,37 +279,38 @@ fetch_avatar_texture(ClawtClient *client, const gchar *agent_id,
 GdkTexture *
 clawt_gtk_avatar_texture(ClawtClient *client, const gchar *agent_id)
 {
+    AvatarCache *cache;
     GdkTexture *cached;
     GdkTexture *texture;
+    gboolean answered = FALSE;
 
     g_return_val_if_fail(client != NULL, NULL);
     g_return_val_if_fail(agent_id != NULL, NULL);
 
-    if (avatar_textures == NULL)
-        avatar_textures = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                g_free, g_object_unref);
-
-    if (avatar_absent == NULL)
-        avatar_absent = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                              g_free, NULL);
-
-    cached = g_hash_table_lookup(avatar_textures, agent_id);
+    cache = avatar_cache(client);
+    cached = g_hash_table_lookup(cache->textures, agent_id);
 
     if (cached != NULL)
         return g_object_ref(cached);
 
-    if (g_hash_table_contains(avatar_absent, agent_id))
+    if (g_hash_table_contains(cache->absent, agent_id))
         return NULL;
 
     texture = fetch_avatar_texture(client, agent_id,
-                                   CLAWT_AVATAR_DECODE_SIZE);
+                                   CLAWT_AVATAR_DECODE_SIZE, &answered);
 
+    /*
+     * Only "it has none" is remembered.  "It did not say" is asked again
+     * at the next redraw: remembered as the first, one slow reply left
+     * an agent on its initials until something about it changed.
+     */
     if (texture == NULL) {
-        g_hash_table_add(avatar_absent, g_strdup(agent_id));
+        if (answered)
+            g_hash_table_add(cache->absent, g_strdup(agent_id));
         return NULL;
     }
 
-    g_hash_table_insert(avatar_textures, g_strdup(agent_id),
+    g_hash_table_insert(cache->textures, g_strdup(agent_id),
                         g_object_ref(texture));
 
     return texture;
@@ -272,6 +319,8 @@ clawt_gtk_avatar_texture(ClawtClient *client, const gchar *agent_id)
 GdkTexture *
 clawt_gtk_avatar_preview_texture(ClawtClient *client, const gchar *agent_id)
 {
+    gboolean answered = FALSE;
+
     g_return_val_if_fail(client != NULL, NULL);
     g_return_val_if_fail(agent_id != NULL, NULL);
 
@@ -282,27 +331,27 @@ clawt_gtk_avatar_preview_texture(ClawtClient *client, const gchar *agent_id)
      * somebody most wants a stale "no picture" re-asked.
      */
     return fetch_avatar_texture(client, agent_id,
-                                CLAWT_AVATAR_PREVIEW_SIZE);
+                                CLAWT_AVATAR_PREVIEW_SIZE, &answered);
 }
 
 void
-clawt_gtk_avatar_invalidate(const gchar *agent_id)
+clawt_gtk_avatar_invalidate(ClawtClient *client, const gchar *agent_id)
 {
+    AvatarCache *cache;
+
+    if (client == NULL)
+        return;
+
+    cache = avatar_cache(client);
+
     if (agent_id == NULL) {
-        if (avatar_textures != NULL)
-            g_hash_table_remove_all(avatar_textures);
-
-        if (avatar_absent != NULL)
-            g_hash_table_remove_all(avatar_absent);
-
+        g_hash_table_remove_all(cache->textures);
+        g_hash_table_remove_all(cache->absent);
         return;
     }
 
-    if (avatar_textures != NULL)
-        g_hash_table_remove(avatar_textures, agent_id);
-
-    if (avatar_absent != NULL)
-        g_hash_table_remove(avatar_absent, agent_id);
+    g_hash_table_remove(cache->textures, agent_id);
+    g_hash_table_remove(cache->absent, agent_id);
 }
 
 /* ── QR codes ────────────────────────────────────────────────────── */

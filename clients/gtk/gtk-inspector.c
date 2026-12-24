@@ -3641,7 +3641,7 @@ avatar_upload_bytes(ClawtWindow *self, const gchar *agent_id, GBytes *bytes)
     if (reply == NULL)
         return;
 
-    clawt_gtk_avatar_invalidate(agent_id);
+    clawt_gtk_avatar_invalidate(self->client, agent_id);
     clawt_window_toast(self, "Profile picture updated.");
     clawt_gtk_refresh_selected(self);
     clawt_gtk_refresh_agents(self);
@@ -3838,7 +3838,7 @@ on_avatar_clear_clicked(GtkButton *button, gpointer user_data)
     if (reply == NULL)
         return;
 
-    clawt_gtk_avatar_invalidate(self->selected_agent);
+    clawt_gtk_avatar_invalidate(self->client, self->selected_agent);
     clawt_gtk_refresh_selected(self);
     clawt_gtk_refresh_agents(self);
 }
