@@ -642,9 +642,38 @@ clawt_provenance_git_dir(const gchar *checkout)
 }
 
 /*
+ * Whether @git_dir says that it is @checkout's.  Git keeps the way back
+ * from a worktree's directory in its `gitdir` file.
+ */
+static gboolean
+is_own_worktree(const gchar *checkout, const gchar *git_dir)
+{
+	g_autofree gchar *dot_git = g_build_filename(checkout, ".git", NULL);
+	g_autofree gchar *path = g_build_filename(git_dir, "gitdir", NULL);
+	g_autofree gchar *back = NULL;
+	g_autofree gchar *absolute = NULL;
+	struct stat ours;
+	struct stat theirs;
+
+	/* followed: it is only compared with what is ours */
+	if (!clawt_beneath_read(git_dir, path, TRUE, CLAWT_BENEATH_TEXT_MAX,
+	                        &back, NULL, NULL))
+		return FALSE;
+
+	/* relative with worktree.useRelativePaths */
+	absolute = g_canonicalize_filename(g_strchomp(back), git_dir);
+
+	return stat(dot_git, &ours) == 0 && stat(absolute, &theirs) == 0 &&
+	       ours.st_dev == theirs.st_dev && ours.st_ino == theirs.st_ino;
+}
+
+/*
  * The same for the two that write in it.  Its `.git` is never a link in a
  * checkout clawtilla made, and the agent it was made for can have put one
  * there since: what they write would land where it leads (VENTURE #1021).
+ * A worktree's `.git` is a file the agent can edit just as well, so the
+ * directory it names has to name this checkout back: another agent's does
+ * not, nor does any that is no worktree's.
  */
 static gchar *
 own_git_dir(const gchar *checkout, GError **error)
@@ -662,6 +691,13 @@ own_git_dir(const gchar *checkout, GError **error)
 	if (dir == NULL)
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
 		            "%s is not a git checkout", checkout);
+	else if (!g_file_test(dot_git, G_FILE_TEST_IS_DIR) &&
+	         !is_own_worktree(checkout, dir)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+		            "%s names %s, which is not this checkout's, so nothing is "
+		            "written there", dot_git, dir);
+		g_clear_pointer(&dir, g_free);
+	}
 
 	return dir;
 }

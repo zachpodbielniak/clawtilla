@@ -910,8 +910,8 @@ test_held_by_mcp(Fixture *f, gconstpointer data)
 static void
 test_checkout(Fixture *f, gconstpointer data)
 {
-	g_autofree gchar *turn = g_build_filename(f->outside, "clawtilla", "turn",
-	                                          NULL);
+	g_autofree gchar *turn = g_build_filename(f->outside, "clawtilla",
+	                                          "provenance", NULL);
 	g_autofree gchar *base = g_path_get_dirname(turn);
 	g_autofree gchar *git = at(f, ".git");
 	g_autofree gchar *none = NULL;
@@ -932,6 +932,19 @@ test_checkout(Fixture *f, gconstpointer data)
 			plant_link(f, base, ".git/clawtilla");
 		}
 
+		g_assert_false(clawt_provenance_write_turn(f->root, "task-1", "scribe",
+		                                           "t1", "r1", &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+		g_assert_false(g_file_test(turn, G_FILE_TEST_EXISTS));
+	}
+
+	/* a file that names a directory which is not this checkout's */
+	{
+		g_autofree gchar *text = g_strdup_printf("gitdir: %s\n", f->outside);
+		g_autoptr(GError) error = NULL;
+
+		clawt_test_remove_tree(git);
+		g_assert_true(g_file_set_contents(git, text, -1, NULL));
 		g_assert_false(clawt_provenance_write_turn(f->root, "task-1", "scribe",
 		                                           "t1", "r1", &error));
 		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
