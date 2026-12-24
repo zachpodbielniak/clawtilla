@@ -15221,9 +15221,19 @@ person_says(Fixture *fixture, const gchar *room, const gchar *body)
 	g_autofree gchar *payload = g_strdup_printf(
 		"{\"target\":\"%s\",\"body\":\"%s\"}", room, body);
 	g_autoptr(JsonNode) reply = request(fixture, "msg.send", payload);
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
 
 	g_assert_false(clawt_ipc_frame_is_error(reply));
 	pump_for(fixture, 50);
+
+	/*
+	 * What a word reopens is handed back from an idle, behind whatever
+	 * else is queued: on a busy machine the time above is spent in the
+	 * first of those.  So until nothing is left, and no longer.
+	 */
+	while (g_get_monotonic_time() < deadline &&
+	       g_main_context_iteration(fixture->context, FALSE))
+		;
 }
 
 /*
