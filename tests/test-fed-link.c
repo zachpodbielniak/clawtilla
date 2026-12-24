@@ -3815,6 +3815,103 @@ out:
     g_log_set_always_fatal(was_fatal);
 }
 
+/*
+ * #1019: the 65th rotation answered "ok", and everything signed with the
+ * key it made was refused as malformed -- by our own reader.  Rotated that
+ * often, a fleet still links, is heard, and has its next rotation taken.
+ */
+static void
+test_many_rotations_still_link(
+    gconstpointer data
+){
+    const Transport *t = data;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    for (i = 0; i < 66; i++) {
+        rotate_now(p.ca, NULL, NULL);
+        rotate_now(p.cb, NULL, NULL);
+    }
+    /* B's answer to the accept, and A's accept, are each signed with key 66. */
+    alias = link_them(&p, t);
+    g_assert_cmpuint(keys_of(p.b, p.a->fed_fleet_id), ==, 67);
+    g_assert_cmpuint(keys_of(p.a, p.b->fed_fleet_id), ==, 67);
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    rotate_now(p.ca, NULL, NULL);
+    {
+        KeysWait w = { p.b, p.a->fed_fleet_id, 68 };
+
+        if (!wait_until(&p, "B to learn A's 68th key", probe_keys, &w))
+            goto out;
+    }
+    send_as_operator(p.ca, "b-chief@bravo-lab", "after the rotations",
+                     "fed:bravo-lab:user:b-chief");
+    wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "after the rotations");
+out:
+    pair_down(&p);
+}
+
+/*
+ * The last key a stamp can name is the last one a fleet may make or take:
+ * a rotation past it is refused on both sides, with nothing changed.
+ */
+static void
+test_the_last_rotation_is_the_last(void)
+{
+    const Transport *t = &transports[1];
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *rotation = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtFleetKey) newest = clawt_fleet_key_generate(NULL);
+    g_autofree gchar *pub = clawt_fleet_key_public_text(newest);
+    ClawtFleetKey *current;
+    ClawtFedPeer *peer;
+    LinkAnswer answer = { 0 };
+    guint index;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, t);
+
+    /* Our own: the key in use and its archive are as they were. */
+    index = p.a->fed_key_index;
+    current = p.a->fed_key;
+    p.a->fed_key_index = CLAWT_FED_KEY_INDEX_MAX;
+    {
+        g_autoptr(JsonObject) r = ask(p.ca, "federation.rotate_key", NULL, &error);
+
+        g_assert_null(r);
+        g_assert_nonnull(error);
+        g_assert_nonnull(strstr(error->message, "as often as a fleet can"));
+    }
+    g_assert_cmpuint(p.a->fed_key_index, ==, CLAWT_FED_KEY_INDEX_MAX);
+    g_assert_true(p.a->fed_key == current);
+    path = g_strdup_printf("%s/a-secrets/federation/fleet.ed25519.%u", p.dir,
+                           CLAWT_FED_KEY_INDEX_MAX);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    p.a->fed_key_index = index;
+
+    /* A peer's: signed by the newest key it may have, and one too many. */
+    peer = clawt_fed_registry_by_fleet(p.b->fed_registry, p.a->fed_fleet_id);
+    while (peer->keys->len <= CLAWT_FED_KEY_INDEX_MAX)
+        clawt_fed_peer_rotate(peer, pub, 0);
+    rotation = attacker_rotation(p.a->fed_fleet_id);
+    if (raw_request(&p, t, alias, newest, CLAWT_FED_KEY_INDEX_MAX, "rotate", rotation,
+                    &answer)) {
+        g_assert_nonnull(answer.error);
+        g_assert_nonnull(strstr(answer.error->message, "as often as a fleet can"));
+        link_answer_clear(&answer);
+    }
+    g_assert_cmpuint(keys_of(p.b, p.a->fed_fleet_id), ==, CLAWT_FED_KEY_INDEX_MAX + 1);
+    pair_down(&p);
+}
+
 static void
 on_raw_exchange(
     GObject      *source,
@@ -5168,6 +5265,7 @@ main(int argc, char *argv[])
                 { "transcripts-and-deliveries-stay-theirs",
                   test_transcripts_and_deliveries_stay_theirs },
                 { "rotated-fleets-link", test_rotated_fleets_link },
+                { "many-rotations-still-link", test_many_rotations_still_link },
                 { "rotation-reaches-the-absent", test_rotation_reaches_the_absent },
                 { "words-behind-a-rotation", test_words_behind_a_rotation },
                 { "a-lost-answer-to-a-rotation", test_a_lost_answer_to_a_rotation },
@@ -5202,6 +5300,8 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/words-cross-verbatim", test_words_cross_verbatim);
     g_test_add_func("/fed-link/outbox-expires-unsent", test_outbox_expires_unsent);
     g_test_add_func("/fed-link/second-copy-is-the-same", test_second_copy_is_the_same);
+    g_test_add_func("/fed-link/the-last-rotation-is-the-last",
+                    test_the_last_rotation_is_the_last);
     g_test_add_func("/fed-link/malformed-envelopes", test_malformed_envelopes);
     g_test_add_data_func("/fed-link/revoke-cancels-open-work", GINT_TO_POINTER(FALSE),
                          test_revoke_ends_open_work);

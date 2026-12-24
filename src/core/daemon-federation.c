@@ -106,8 +106,6 @@ typedef struct {
     gboolean  tried;      /* sent once at least: it may have arrived, unanswered */
 } FedOut;
 
-/* How many rotations a fleet's lineage may show: far more than anybody makes. */
-#define LINEAGE_MAX (255)
 /* How many archived keys are looked for; fleet.meta's index is only a file's word. */
 #define OLD_KEYS_MAX (4096)
 /*
@@ -604,7 +602,7 @@ keys_of_fleet(
     if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
         return NULL;
     steps = json_node_get_array(node);
-    if (json_array_get_length(steps) < 2 || json_array_get_length(steps) > LINEAGE_MAX + 1
+    if (json_array_get_length(steps) < 2 || json_array_get_length(steps) > CLAWT_FED_KEY_INDEX_MAX + 1
         || json_array_get_length(steps) - 1 != key_index)
         return NULL;
     for (i = 0; i < json_array_get_length(steps); i++) {
@@ -3188,6 +3186,12 @@ receive_rotate(
     if (!key_may_rotate(peer, key_index)) {
         audit(self, "in", peer->alias, "rotate", "refused", "signed by a retired key");
         answer_error(answer, 403, "only the fleet's newest key may rotate it");
+        return;
+    }
+    /* One more would have an index that no stamp may name. */
+    if (peer->keys->len > CLAWT_FED_KEY_INDEX_MAX) {
+        audit(self, "in", peer->alias, "rotate", "refused", "too many rotations");
+        answer_error(answer, 409, "that fleet has rotated its key as often as a fleet can");
         return;
     }
     clawt_fed_peer_rotate(peer, key, now_s());
@@ -10662,6 +10666,14 @@ handle_rotate(
     if (self->fed_rotating)
         return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
                                    "a key rotation is already under way");
+    /* Refused before anything is written: the next key could sign nothing. */
+    if (self->fed_key_index >= CLAWT_FED_KEY_INDEX_MAX)
+        return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                   "this fleet has rotated its key "
+                                   G_STRINGIFY(CLAWT_FED_KEY_INDEX_MAX) " times, which is as "
+                                   "often as a fleet can; the key was not changed. To go on, "
+                                   "start a new fleet identity and link again "
+                                   "(docs/federation.org, Rotation)");
 
     job = g_new0(FedFileJob, 1);
     job->kind = FED_FILE_ROTATE;

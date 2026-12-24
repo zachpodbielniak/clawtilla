@@ -225,6 +225,43 @@ test_round_trips(void)
     pair_clear(&p);
 }
 
+/*
+ * A stamp may name any key a fleet can have, up to the last, and none
+ * after it, in JSON and in headers alike (#1019: both read up to 64, and
+ * a fleet could rotate for ever).
+ */
+static void
+test_key_index_bound(void)
+{
+    static const guint indexes[] = {
+        0, 64, 65, CLAWT_FED_KEY_INDEX_MAX, CLAWT_FED_KEY_INDEX_MAX + 1, G_MAXUINT
+    };
+    Pair p;
+    guint i;
+
+    pair_init(&p);
+    for (i = 0; i < G_N_ELEMENTS(indexes); i++) {
+        gboolean good = indexes[i] <= CLAWT_FED_KEY_INDEX_MAX;
+        g_autoptr(GHashTable) headers = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                              g_free, g_free);
+        g_autoptr(ClawtFedStamp) stamp = clawt_fed_stamp_sign(p.a, indexes[i], "hello", p.a_id,
+                                                              p.b_id, "{}", NULL, NULL);
+        g_autoptr(JsonObject) obj = clawt_fed_stamp_to_json(stamp);
+        g_autoptr(ClawtFedStamp) via_json = clawt_fed_stamp_from_json(obj, NULL);
+        g_autoptr(ClawtFedStamp) via_headers = NULL;
+
+        clawt_fed_stamp_to_headers(stamp, put_header, headers);
+        via_headers = clawt_fed_stamp_from_headers(lookup_header, headers, NULL);
+        g_assert_true((via_json != NULL) == good);
+        g_assert_true((via_headers != NULL) == good);
+        if (good) {
+            g_assert_cmpuint(via_json->key_index, ==, indexes[i]);
+            g_assert_cmpuint(via_headers->key_index, ==, indexes[i]);
+        }
+    }
+    pair_clear(&p);
+}
+
 /* Once per nonce, a restart included; the table stays bounded. */
 static void
 test_replay_guard(void)
@@ -309,6 +346,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-crypto/load-or-create", test_load_or_create);
     g_test_add_func("/fed-crypto/tamper-each-member", test_tamper_each_member);
     g_test_add_func("/fed-crypto/round-trips", test_round_trips);
+    g_test_add_func("/fed-crypto/key-index-bound", test_key_index_bound);
     g_test_add_func("/fed-crypto/replay-guard", test_replay_guard);
     g_test_add_func("/fed-crypto/seal", test_seal);
 
