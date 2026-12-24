@@ -1832,17 +1832,17 @@ on_delete_confirmed_once(AdwAlertDialog *dialog, gchar *response,
     {
         GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         GtkWidget *purge;
+        g_autofree gchar *label = NULL;
+        gint type = CLAWT_COMPUTER_NONE;
 
         gtk_widget_set_margin_top(box, 12);
+        clawt_enum_from_nick(CLAWT_TYPE_COMPUTER_TYPE,
+                             self->inspector_computer, &type);
+        label = clawt_computer_type_delete_label((ClawtComputerType)type,
+                                                 asked_about(dialog));
 
-        if (g_strcmp0(self->inspector_computer, "container") == 0 ||
-            g_strcmp0(self->inspector_computer, "vm") == 0) {
+        if (label != NULL) {
             GtkWidget *check;
-            g_autofree gchar *label = g_strdup_printf(
-                "Also delete its %s, clawt-%s",
-                g_strcmp0(self->inspector_computer, "vm") == 0
-                    ? "virtual machine" : "container",
-                asked_about(dialog));
 
             check = gtk_check_button_new_with_label(label);
             gtk_box_append(GTK_BOX(box), check);

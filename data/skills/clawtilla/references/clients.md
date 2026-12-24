@@ -89,7 +89,7 @@ A capability added to one graphical client must exist in all three (gtk, web, lr
 
 ## Saved connections
 
-`$XDG_CONFIG_HOME/clawtilla/connections.yaml`, mode 0600, read and written by every client and by `clawtilla remote`. Top-level `connections:` list; each entry has `name` and either `socket` (local) or `host`, `port`, `token`, `tls`, `accept_unknown_certificate`. Manage with `clawtilla remote list|add|pair|rm`; see [operating.md](operating.md) for pairing. `remote list` never prints a token.
+`$XDG_CONFIG_HOME/clawtilla/connections.yaml`, mode 0600, read and written by every client and by `clawtilla remote`. Top-level `connections:` list; each entry has `name` and either `socket` (local) or `host`, `port`, `token`, `tls`, `accept_unknown_certificate`. Manage with `clawtilla remote list|add|pair|rm`; see [operating.md](operating.md) for pairing. `remote list` never prints a token. A file that cannot be read whole (bad YAML, or a `host` with no usable `port`) is never written over: add, pair and rm are refused, naming the file, until it is corrected or moved aside.
 
 ## IPC protocol primer
 

@@ -30,6 +30,9 @@ typedef struct {
     LrgWidget *list;
     LrgWidget *bell;
     LrgWidget *history;
+    LrgWidget *earlier;         /* the expander holding it */
+    guint      history_seq;     /* a list asked for before this is dropped */
+    guint      fleet;           /* the daemon the history was read from */
     gchar     *scope_agent;     /* nullable: only this agent's */
     gboolean   showing;
 } Alerts;
@@ -37,6 +40,7 @@ typedef struct {
 static Alerts alerts_panel;
 
 static void refresh_alerts(ClawtLrgApp *app);
+static void history_rescope(ClawtLrgApp *app);
 static void notice_verb(ClawtLrgApp *app, const gchar *kind,
                         JsonNode *payload);
 static JsonNode *all_payload(void);
@@ -296,6 +300,7 @@ on_scope_clicked(LrgButton *button, gpointer user_data)
     g_free(alerts_panel.scope_agent);
     alerts_panel.scope_agent = g_strdup(agent);
     refresh_alerts(app);
+    history_rescope(app);
 }
 
 static void
@@ -305,6 +310,7 @@ on_scope_cleared(LrgButton *button, gpointer user_data)
 
     g_clear_pointer(&alerts_panel.scope_agent, g_free);
     refresh_alerts(user_data);
+    history_rescope(user_data);
 }
 
 static void
@@ -557,9 +563,9 @@ on_history(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     (void)app;
     (void)error;
-    (void)user_data;
 
-    if (alerts_panel.history == NULL)
+    if (alerts_panel.history == NULL ||
+        GPOINTER_TO_UINT(user_data) != alerts_panel.history_seq)
         return;
 
     clawt_lrg_clear(alerts_panel.history);
@@ -582,24 +588,43 @@ on_history(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     }
 }
 
+/* The routine stream, from the daemon's own event log, on request. */
 static void
-on_history_toggled(LrgExpander *expander, gboolean expanded,
-                   gpointer user_data)
+request_history(ClawtLrgApp *app)
 {
-    ClawtLrgApp *app = user_data;
-
-    (void)expander;
-
-    if (!expanded)
-        return;
-
-    /* a round trip, so only when somebody asks for it */
+    alerts_panel.history_seq++;
     clawt_lrg_request(app, "event.list",
                       clawt_ipc_payload_new("limit", "50",
                                             alerts_panel.scope_agent != NULL
                                                 ? "subject" : NULL,
                                             alerts_panel.scope_agent, NULL),
-                      CLAWT_LRG_QUIET, on_history, NULL, NULL);
+                      CLAWT_LRG_QUIET, on_history,
+                      GUINT_TO_POINTER(alerts_panel.history_seq), NULL);
+}
+
+static void
+on_history_toggled(LrgExpander *expander, gboolean expanded,
+                   gpointer user_data)
+{
+    (void)expander;
+
+    /* a round trip, so only when somebody asks for it */
+    if (expanded)
+        request_history(user_data);
+}
+
+/* The history is of the scope it was read under. */
+static void
+history_rescope(ClawtLrgApp *app)
+{
+    if (alerts_panel.earlier == NULL)
+        return;
+
+    alerts_panel.history_seq++;
+    clawt_lrg_clear(alerts_panel.history);
+
+    if (lrg_expander_get_expanded(LRG_EXPANDER(alerts_panel.earlier)))
+        request_history(app);
 }
 
 static void
@@ -609,6 +634,14 @@ refresh_alerts(ClawtLrgApp *app)
 
     if (alerts_panel.list == NULL)
         return;
+
+    /* another daemon's log: folded away until it is asked for again */
+    if (alerts_panel.fleet != app->fleet && alerts_panel.earlier != NULL) {
+        alerts_panel.fleet = app->fleet;
+        alerts_panel.history_seq++;
+        clawt_lrg_clear(alerts_panel.history);
+        lrg_expander_set_expanded(LRG_EXPANDER(alerts_panel.earlier), FALSE);
+    }
 
     clawt_lrg_clear(alerts_panel.list);
 
@@ -631,19 +664,6 @@ refresh_alerts(ClawtLrgApp *app)
         clawt_lrg_take(alerts_panel.list,
                        clawt_lrg_empty_state("Nothing has needed you.",
                                              NULL));
-
-    /* the routine stream, from the daemon's own event log, on request */
-    {
-        LrgExpander *expander =
-            lrg_expander_new("Earlier, from the daemon's log");
-
-        alerts_panel.history = clawt_lrg_vbox(2.0f);
-        lrg_expander_set_child(expander, alerts_panel.history);
-        g_object_unref(alerts_panel.history);
-        g_signal_connect(expander, "toggled", G_CALLBACK(on_history_toggled),
-                         app);
-        clawt_lrg_take(alerts_panel.list, LRG_WIDGET(expander));
-    }
 
     clawt_lrg_app_wake(app);
 }
@@ -704,6 +724,8 @@ build_alerts_panel(ClawtLrgApp *app)
     LrgWidget *verbs = clawt_lrg_hbox(8.0f);
     LrgWidget *title = clawt_lrg_label("Notifications", "heading");
     LrgScrollBox *scroll = lrg_scroll_box_new();
+    LrgWidget *content;
+    LrgExpander *earlier;
 
     lrg_widget_add_class(drawer, "clawt-chrome");
     lrg_container_set_padding(LRG_CONTAINER(drawer), 14.0f);
@@ -725,11 +747,27 @@ build_alerts_panel(ClawtLrgApp *app)
                                            app));
     clawt_lrg_take(drawer, verbs);
 
+    content = clawt_lrg_vbox(8.0f);
     alerts_panel.list = clawt_lrg_vbox(8.0f);
+    clawt_lrg_take(content, alerts_panel.list);
+
+    /*
+     * Beside the list rather than in it: the list is drawn again for
+     * every notice, and the history somebody opened to read went with it.
+     */
+    earlier = lrg_expander_new("Earlier, from the daemon's log");
+    alerts_panel.history = clawt_lrg_vbox(2.0f);
+    lrg_expander_set_child(earlier, alerts_panel.history);
+    g_object_unref(alerts_panel.history);
+    g_signal_connect(earlier, "toggled", G_CALLBACK(on_history_toggled), app);
+    alerts_panel.earlier = LRG_WIDGET(earlier);
+    alerts_panel.fleet = app->fleet;
+    clawt_lrg_take(content, alerts_panel.earlier);
+
     lrg_scroll_box_set_hscroll(scroll, FALSE);
     lrg_scroll_box_set_vscroll(scroll, TRUE);
-    lrg_scroll_box_set_child(scroll, alerts_panel.list);
-    g_object_unref(alerts_panel.list);
+    lrg_scroll_box_set_child(scroll, content);
+    g_object_unref(content);
     lrg_widget_set_fill_weight(LRG_WIDGET(scroll), 1.0f);
     clawt_lrg_take(drawer, LRG_WIDGET(scroll));
 
@@ -774,5 +812,6 @@ clawt_lrg_alerts_reset(void)
     alerts_panel.list = NULL;
     alerts_panel.bell = NULL;
     alerts_panel.history = NULL;
+    alerts_panel.earlier = NULL;
     alerts_panel.showing = FALSE;
 }

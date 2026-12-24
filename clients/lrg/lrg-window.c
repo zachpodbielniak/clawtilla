@@ -1017,6 +1017,13 @@ on_decisions(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                             json_object_has_member(root, "decisions"))
         ? json_object_get_array_member(root, "decisions") : NULL;
 
+    (void)error;
+    (void)user_data;
+
+    /* no answer is not "none waiting": the last count stands */
+    if (reply == NULL)
+        return;
+
     app->decisions_open = (decisions != NULL)
         ? json_array_get_length(decisions) : 0;
     app->island.decisions = app->decisions_open;

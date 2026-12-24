@@ -56,6 +56,7 @@ typedef struct {
     /* shell */
     LrgWidget          *terminal;
     LrgWidget          *exec_entry;
+    gchar              *console_agent;  /* whose console is drawn */
 
     /* screen */
     LrgWidget          *screen_status;
@@ -92,6 +93,15 @@ typedef struct {
 } ComputerPage;
 
 static ComputerPage cp;
+
+/*
+ * What each agent's console says, kept apart: one terminal draws them
+ * all, and a command answered after another agent was picked -- or run
+ * before it -- is not that agent's.  About one daemon's agents, so a
+ * switch to another starts them again.
+ */
+static GHashTable *consoles = NULL;     /* agent id -> GString */
+static guint consoles_fleet = 0;
 
 static void refresh(ClawtLrgApp *app);
 static void screen_refresh(ClawtLrgApp *app);
@@ -324,7 +334,63 @@ draw_machine_bar(ClawtLrgApp *app, JsonObject *agent)
 
 typedef struct {
     gchar *agent_id;
+    guint  fleet;       /* app->fleet when it was run */
 } ExecJob;
+
+static void
+console_free(gpointer data)
+{
+    g_string_free(data, TRUE);
+}
+
+/* @agent_id's console on the terminal, unless it is there already. */
+static void
+console_show(ClawtLrgApp *app, const gchar *agent_id)
+{
+    GString *text;
+
+    if (consoles == NULL)
+        consoles = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                         console_free);
+
+    if (consoles_fleet != app->fleet) {
+        consoles_fleet = app->fleet;
+        g_hash_table_remove_all(consoles);
+        g_clear_pointer(&cp.console_agent, g_free);
+        lrg_text_editor_set_text(LRG_TEXT_EDITOR(cp.terminal), "");
+    }
+
+    if (g_strcmp0(cp.console_agent, agent_id) == 0)
+        return;
+
+    g_free(cp.console_agent);
+    cp.console_agent = g_strdup(agent_id);
+    text = agent_id != NULL ? g_hash_table_lookup(consoles, agent_id) : NULL;
+    lrg_text_editor_set_text(LRG_TEXT_EDITOR(cp.terminal),
+                             text != NULL ? text->str : "");
+}
+
+/* A line of @agent_id's, drawn now or when its page is next. */
+static void
+console_append(ClawtLrgApp *app, const gchar *agent_id, const gchar *line)
+{
+    GString *text;
+
+    console_show(app, app->agent_id);
+    text = g_hash_table_lookup(consoles, agent_id);
+
+    if (text == NULL) {
+        text = g_string_new(NULL);
+        g_hash_table_insert(consoles, g_strdup(agent_id), text);
+    }
+
+    g_string_append(text, line);
+
+    if (g_strcmp0(cp.console_agent, agent_id) == 0)
+        lrg_text_editor_append(LRG_TEXT_EDITOR(cp.terminal), line);
+
+    clawt_lrg_app_wake(app);
+}
 
 static void
 exec_job_free(gpointer data)
@@ -339,7 +405,12 @@ static void
 on_exec_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
              gpointer user_data)
 {
+    ExecJob *job = user_data;
     g_autofree gchar *output = NULL;
+
+    /* another daemon now, whose agent of that name ran nothing */
+    if (job->fleet != app->fleet)
+        return;
 
     /*
      * A failure is written into the console as well as toasted: the
@@ -350,14 +421,12 @@ on_exec_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         g_autofree gchar *line = g_strdup_printf(
             "error: %s\n", error != NULL ? error->message : "no answer");
 
-        lrg_text_editor_append(LRG_TEXT_EDITOR(cp.terminal), line);
-        clawt_lrg_app_wake(app);
+        console_append(app, job->agent_id, line);
         return;
     }
 
     output = clawt_lrg_computer_exec_output(reply);
-    lrg_text_editor_append(LRG_TEXT_EDITOR(cp.terminal), output);
-    clawt_lrg_app_wake(app);
+    console_append(app, job->agent_id, output);
 }
 
 static void
@@ -373,7 +442,7 @@ on_exec(GObject *source, gpointer user_data)
         return;
 
     echo = g_strdup_printf("$ %s\n", command);
-    lrg_text_editor_append(LRG_TEXT_EDITOR(cp.terminal), echo);
+    console_append(app, app->agent_id, echo);
 
     /*
      * The string form is a command, not a shell line: `>`, `|` and `&&`
@@ -387,12 +456,12 @@ on_exec(GObject *source, gpointer user_data)
     if (refusal != NULL) {
         g_autofree gchar *line = g_strdup_printf("refused: %s\n", refusal);
 
-        lrg_text_editor_append(LRG_TEXT_EDITOR(cp.terminal), line);
-        clawt_lrg_app_wake(app);
+        console_append(app, app->agent_id, line);
         return;
     }
 
     job = g_new0(ExecJob, 1);
+    job->fleet = app->fleet;
     job->agent_id = g_strdup(app->agent_id);
 
     clawt_lrg_request(app, "computer.exec",
@@ -1403,6 +1472,7 @@ refresh(ClawtLrgApp *app)
 
     /* a different agent: let go of the old one's screen first */
     screen_follow_agent(app);
+    console_show(app, app->agent_id);
 
     said = clawt_lrg_computer_state_text(agent, NULL);
     lrg_label_set_text(LRG_LABEL(cp.state_label), said);
@@ -1498,6 +1568,7 @@ build(ClawtLrgApp *app)
     guint n = MIN(clawt_computer_view_count(), MAX_VIEWS);
     guint i;
 
+    g_free(cp.console_agent);
     memset(&cp, 0, sizeof(cp));
     cp.page = page;
     cp.view = CLAWT_COMPUTER_VIEW_SHELL;

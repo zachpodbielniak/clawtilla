@@ -39,6 +39,7 @@
 
 static struct {
     ClawtLrgApp   *app;
+    guint          fleet;          /* the ClawtLrgApp:fleet all this is of */
     LrgWidget     *root;
     LrgWidget     *subtitle;
     LrgWidget     *include_user;
@@ -758,9 +759,44 @@ on_room_list(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_app_wake(app);
 }
 
+/*
+ * Forgets the last daemon's conversations once the window is on another.
+ * The page is built once and outlives the switch: the wires of the old
+ * fleet were drawn between the new one's agents of the same names, a room
+ * of a name already read was taken as read, and the open transcript was
+ * somebody else's.
+ */
+static void
+follow_fleet(ClawtLrgApp *app)
+{
+    if (state.fleet == app->fleet)
+        return;
+
+    state.fleet = app->fleet;
+    clawt_lrg_flow_graph_free(state.model);
+    state.model = clawt_lrg_flow_graph_new();
+    g_hash_table_remove_all(state.fetched);
+    g_clear_pointer(&state.rooms, json_node_unref);
+    g_clear_pointer(&state.graph_signature, g_free);
+
+    state.filling = TRUE;
+    g_list_store_remove_all(state.items);
+    state.filling = FALSE;
+
+    clawt_lrg_clear(state.transcript);
+    g_hash_table_remove_all(state.flow_shown);
+    g_clear_pointer(&state.flow_room, g_free);
+    g_clear_pointer(&state.wanted, g_free);
+    g_clear_pointer(&state.wanted_label, g_free);
+    g_clear_pointer(&state.flow_run_sender, g_free);
+    g_clear_pointer(&state.flow_run_day, g_free);
+    show_pane(FALSE);
+}
+
 static void
 refresh_flow(ClawtLrgApp *app)
 {
+    follow_fleet(app);
     clawt_lrg_flow_graph_set_agents(state.model, app->agents);
     clawt_lrg_request(app, "room.list", NULL, CLAWT_LRG_QUIET, on_room_list,
                       NULL, NULL);
@@ -1342,6 +1378,8 @@ event(ClawtLrgApp *app, ClawtEvent *event)
 
     if (state.root == NULL || kind == NULL)
         return;
+
+    follow_fleet(app);
 
     if (g_strcmp0(kind, "message") == 0)
         on_message_event(app, event);

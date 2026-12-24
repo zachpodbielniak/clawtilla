@@ -6570,6 +6570,26 @@ save_connections(ClawtWindow *self)
     return TRUE;
 }
 
+/*
+ * The list as the file has it now, before it is changed and written back
+ * whole.  The window reads it once, at start, and that was empty if the
+ * file had an error in it: correcting the file and trying again, which is
+ * what the refusal says to do, wrote the empty one over it.
+ */
+static gboolean
+connections_as_saved(ClawtWindow *self)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!clawt_connection_list_check(NULL, &error)) {
+        clawt_window_toast(self, error->message);
+        return FALSE;
+    }
+
+    reload_connections(self);
+    return TRUE;
+}
+
 static void
 on_connection_removed(GtkButton *button, gpointer user_data)
 {
@@ -6578,7 +6598,7 @@ on_connection_removed(GtkButton *button, gpointer user_data)
     const gchar *name = g_object_get_data(G_OBJECT(button), "connection-name");
     guint i;
 
-    if (name == NULL)
+    if (name == NULL || !connections_as_saved(self))
         return;
 
     for (i = 0; i < self->connections->len; i++) {
@@ -6594,8 +6614,11 @@ on_connection_removed(GtkButton *button, gpointer user_data)
         break;
     }
 
-    if (!save_connections(self))
+    /* not saved is not removed */
+    if (!save_connections(self)) {
+        reload_connections(self);
         return;
+    }
 
     rebuild_connection_menu(self);
     connection_dialog_fill(dialog);
@@ -6634,6 +6657,9 @@ on_connection_added(GtkButton *button, gpointer user_data)
 
     if (name == NULL || *name == '\0')
         name = host;
+
+    if (!connections_as_saved(self))
+        return;
 
     /*
      * A name is how the menu and the CLI's --profile refer to a
@@ -6745,6 +6771,11 @@ on_paired(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
     }
 
+    if (!connections_as_saved(self)) {
+        clawt_connection_free(connection);
+        return;
+    }
+
     g_ptr_array_add(self->connections, connection);
 
     if (!save_connections(self)) {
@@ -6785,6 +6816,7 @@ on_pair_with_code(GtkButton *button, gpointer user_data)
         gtk_editable_get_text(GTK_EDITABLE(dialog->pair_code_entry));
     g_autofree gchar *digits = clawt_device_code_normalize(code);
     g_autoptr(GTask) task = NULL;
+    g_autoptr(GError) error = NULL;
     PairJob *job;
     gint64 port;
 
@@ -6816,6 +6848,12 @@ on_pair_with_code(GtkButton *button, gpointer user_data)
     if (clawt_connection_list_find(self->connections, name) != NULL) {
         clawt_window_toast(self, "There is already a connection with that "
                                  "name.");
+        return;
+    }
+
+    /* a code works once: not spent on a token that could not be saved */
+    if (!clawt_connection_list_check(NULL, &error)) {
+        clawt_window_toast(self, error->message);
         return;
     }
 

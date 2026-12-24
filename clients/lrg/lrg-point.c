@@ -188,26 +188,56 @@ on_client_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
     clawt_point_session_handle_event(b->session, event);
 }
 
+/* What one send took out of the entry, and which bubble it was. */
+typedef struct {
+    guint  generation;
+    gchar *text;
+} BubbleSend;
+
 static void
 on_sent(GObject *source, GAsyncResult *res, gpointer user_data)
 {
+    BubbleSend *sent = user_data;
+    LrgBubble *b = point_state.bubble;
     g_autoptr(GError) error = NULL;
 
-    (void)user_data;
-    /* a failure is the session's status line */
-    clawt_point_session_send_finish(CLAWT_POINT_SESSION(source), res, &error);
+    /*
+     * A failure is the session's status line, and the words go back in
+     * the entry to be sent again -- unless something has been typed there
+     * since, or that bubble has closed.
+     */
+    if (!clawt_point_session_send_finish(CLAWT_POINT_SESSION(source), res,
+                                         &error) &&
+        b != NULL && sent->generation == point_state.generation &&
+        *clawt_lrg_entry_text(b->entry) == '\0')
+        lrg_text_input_set_text(LRG_TEXT_INPUT(b->entry), sent->text);
+    g_free(sent->text);
+    g_free(sent);
 }
 
 static void
 bubble_send(LrgBubble *b, ClawtPointMode mode)
 {
     const gchar *text = clawt_lrg_entry_text(b->entry);
+    gboolean busy = clawt_point_session_get_state(b->session) ==
+                    CLAWT_POINT_SESSION_SENDING;
+    BubbleSend *sent = g_new0(BubbleSend, 1);
 
+    sent->generation = point_state.generation;
+    sent->text = g_strdup(text);
     g_main_context_push_thread_default(b->app->context);
     clawt_point_session_send_async(b->session, mode, text, NULL, on_sent,
-                                   NULL);
+                                   sent);
     g_main_context_pop_thread_default(b->app->context);
-    lrg_text_input_set_text(LRG_TEXT_INPUT(b->entry), "");
+
+    /*
+     * Cleared only when the session took it.  A second Enter while the
+     * last message is still going out is refused, and clearing the box
+     * then lost a sentence nobody had been sent.
+     */
+    if (!busy && clawt_point_session_get_state(b->session) ==
+                 CLAWT_POINT_SESSION_SENDING)
+        lrg_text_input_set_text(LRG_TEXT_INPUT(b->entry), "");
 }
 
 /* Enter: the bubble's mode; with Ctrl held, the other one. */
@@ -243,7 +273,7 @@ on_open_full(LrgButton *button, gpointer user_data)
         clawt_lrg_show_page(b->app, CLAWT_PAGE_CHAT);
     }
     if (b->dialog != NULL)
-        lrg_dialog_close(b->dialog);
+        clawt_lrg_dialog_close(b->dialog);
 }
 
 /* ── The picker ──────────────────────────────────────────────────────── */
@@ -328,6 +358,7 @@ bubble_free(gpointer p)
 
     if (b->event_handler != 0)
         g_signal_handler_disconnect(b->app->client, b->event_handler);
+    g_clear_weak_pointer(&b->dialog);
     g_clear_object(&b->session);
     g_free(b->requested);
     /* An editor still open outlives the bubble only as a dialog with
@@ -1068,8 +1099,7 @@ open_bubble(ClawtLrgApp *app, ClawtPointContext *ctx,
                               mode == CLAWT_POINT_MODE_ASK ? "Ask"
                                                            : "Log work item",
                               FALSE, on_dialog_response, b, bubble_free);
-    b->dialog = dialog;
-    g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&b->dialog);
+    g_set_weak_pointer(&b->dialog, dialog);
     g_object_unref(dialog);
     lrg_canvas_set_focused_widget(app->canvas, b->entry);
 
@@ -1183,7 +1213,7 @@ clawt_lrg_point_open(ClawtLrgApp *app, const gchar *agent,
         return;
     /* one bubble: a second key press replaces the first */
     if (point_state.bubble != NULL && point_state.bubble->dialog != NULL)
-        lrg_dialog_close(point_state.bubble->dialog);
+        clawt_lrg_dialog_close(point_state.bubble->dialog);
     point_state.capturing = TRUE;
     o = g_new0(Opening, 1);
     o->app = app;
@@ -1294,30 +1324,31 @@ clawt_lrg_point_uninstall(ClawtLrgApp *app)
 static ClawtPointSettings *prefs_settings;
 
 static void
-prefs_save_thread(GTask *task, gpointer source, gpointer data,
-                  GCancellable *cancellable)
+on_pref_saved(GObject *source, GAsyncResult *result, gpointer user_data)
 {
-    (void)source; (void)cancellable;
-    clawt_point_settings_save(data, NULL, NULL);
-    g_task_return_boolean(task, TRUE);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *line = NULL;
+
+    (void)source;
+    if (clawt_point_settings_set_key_finish(result, &error))
+        return;
+    line = g_strdup_printf("That setting was not saved: %s", error->message);
+    clawt_lrg_toast(user_data, line);
 }
 
 static void
 prefs_set(ClawtLrgApp *app, const gchar *key, const gchar *text)
 {
     g_autoptr(GError) error = NULL;
-    GTask *task;
 
     if (!clawt_point_settings_set_text(prefs_settings, key, text, &error)) {
         clawt_lrg_toast(app, error->message);
         return;
     }
     g_main_context_push_thread_default(app->context);
-    task = g_task_new(NULL, NULL, NULL, NULL);
-    g_task_set_task_data(task, clawt_point_settings_copy(prefs_settings),
-                         (GDestroyNotify)clawt_point_settings_free);
-    g_task_run_in_thread(task, prefs_save_thread);
-    g_object_unref(task);
+    /* that key alone: another client writes this file too */
+    clawt_point_settings_set_key_async(NULL, key, text, NULL, on_pref_saved,
+                                       app);
     g_main_context_pop_thread_default(app->context);
 }
 
@@ -1348,11 +1379,11 @@ clawt_lrg_point_add_prefs(ClawtLrgApp *app, LrgWidget *body)
     LrgWidget *form = clawt_lrg_form_new();
     guint i;
 
-    if (prefs_settings == NULL) {
-        prefs_settings = clawt_point_settings_load(NULL, NULL);
-        if (prefs_settings == NULL)
-            prefs_settings = clawt_point_settings_new();
-    }
+    /* as the file is now, not as it was the first time this was drawn */
+    g_clear_pointer(&prefs_settings, clawt_point_settings_free);
+    prefs_settings = clawt_point_settings_load(NULL, NULL);
+    if (prefs_settings == NULL)
+        prefs_settings = clawt_point_settings_new();
     clawt_lrg_take(body, clawt_lrg_section("Point and Chat"));
     clawt_lrg_take(body, clawt_lrg_paragraph(
         "Point at anything on the screen and press the key -- or run "

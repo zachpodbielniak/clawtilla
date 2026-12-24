@@ -121,6 +121,7 @@ typedef struct {
     gchar       *open_peer;      /* --open's peer, for the next settle */
     guint        history_generation;
     guint        history_inflight;
+    GPtrArray   *arrived;        /* ClawtEvent, heard while one was in flight */
     GHashTable  *shown;          /* message ids drawn */
     ClawtLrgRun  run;
     guint        run_round;      /* the group room's round last drawn */
@@ -171,6 +172,7 @@ static void load_history(ClawtLrgApp *app);
 static void fill_conversation_bar(ClawtLrgApp *app);
 static gchar *editor_text(void);
 static void send_text(ClawtLrgApp *app, const gchar *text);
+static void draw_live_message(ClawtLrgApp *app, ClawtEvent *event);
 static void entry_changed(ClawtLrgApp *app);
 static void conversation_action(ClawtLrgApp *app, const gchar *action);
 
@@ -198,6 +200,37 @@ static const gchar *
 selected_label(ClawtLrgApp *app)
 {
     return (app->agent_id != NULL) ? app->agent_id : app->room_id;
+}
+
+/*
+ * Where a message typed now goes: the group room, the open named session,
+ * or the agent.  NULL in a peer conversation, which is read and not
+ * written.
+ */
+static const gchar *
+send_target(ClawtLrgApp *app)
+{
+    if (room_entry(app) != NULL)
+        return room_entry(app);
+
+    if (chat.session_room != NULL)
+        return chat.session_room;
+
+    return (chat.conversation == NULL) ? app->agent_id : NULL;
+}
+
+/*
+ * Something for the person about @target.  In its conversation while that
+ * is the one on screen; a toast once they have moved on, because a line
+ * in another agent's transcript reads as being about that agent.
+ */
+static void
+say_about(ClawtLrgApp *app, const gchar *target, const gchar *text)
+{
+    if (g_strcmp0(target, send_target(app)) == 0)
+        append_local(app, text);
+    else
+        clawt_lrg_toast(app, text);
 }
 
 static void
@@ -246,6 +279,9 @@ notice_connection(ClawtLrgApp *app)
     g_clear_pointer(&chat.session_sid, g_free);
     g_clear_pointer(&chat.session_name, g_free);
     chat.primed = FALSE;
+
+    /* a send still out is the last daemon's; it does not hold this one's */
+    chat.sending = FALSE;
 }
 
 /* ── A row that can be clicked ────────────────────────────────────── */
@@ -679,6 +715,49 @@ on_message_menu(GSimpleAction *action, GVariant *parameter,
         copy_as(chat.app, body, clawt_lrg_export_format(name), "Message");
 }
 
+/* ── What a session request was about ─────────────────────────────── */
+
+/*
+ * The selection when the request went out.  The person can click another
+ * agent, or open another session, before the reply; what the reply does to
+ * the view is only right for the one it was asked about.
+ */
+typedef struct {
+    gchar *agent;
+    gchar *sid;      /* the open session, or NULL */
+    gchar *name;     /* the session's name, or the one asked for */
+} SessionJob;
+
+static SessionJob *
+session_job_new(ClawtLrgApp *app, const gchar *name)
+{
+    SessionJob *job = g_new0(SessionJob, 1);
+
+    job->agent = g_strdup(app->agent_id);
+    job->sid = g_strdup(chat.session_sid);
+    job->name = g_strdup(name != NULL ? name : chat.session_name);
+    return job;
+}
+
+static void
+session_job_free(gpointer data)
+{
+    SessionJob *job = data;
+
+    g_free(job->agent);
+    g_free(job->sid);
+    g_free(job->name);
+    g_free(job);
+}
+
+/* Whether the session @job was about is still the one on screen. */
+static gboolean
+session_job_on_screen(ClawtLrgApp *app, SessionJob *job)
+{
+    return g_strcmp0(job->agent, app->agent_id) == 0 &&
+           g_strcmp0(job->sid, chat.session_sid) == 0;
+}
+
 /* ── Fork from here (VENTURE #152) ────────────────────────────────── */
 
 static void
@@ -720,8 +799,8 @@ on_message_fork(GSimpleAction *action, GVariant *parameter,
     clawt_lrg_request(chat.app, "session.fork",
                       clawt_ipc_payload_new("room", parts[0],
                                             "message_id", parts[1], NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_session_forked_reply, NULL,
-                      NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_session_forked_reply,
+                      session_job_new(chat.app, NULL), session_job_free);
 }
 
 /*
@@ -2832,11 +2911,14 @@ unread_rule_new(ClawtLrgApp *app)
 static void
 note_arrival(ClawtLrgApp *app)
 {
-    if (chat.following || chat.unread_rule != NULL || chat.transcript == NULL)
+    if (chat.following || chat.transcript == NULL)
         return;
 
-    chat.unread_rule = unread_rule_new(app);
-    clawt_lrg_take(chat.transcript, chat.unread_rule);
+    /* the one drawn on opening may still be up; the pill is news either way */
+    if (chat.unread_rule == NULL) {
+        chat.unread_rule = unread_rule_new(app);
+        clawt_lrg_take(chat.transcript, chat.unread_rule);
+    }
 
     if (chat.jump != NULL)
         lrg_widget_set_visible(chat.jump, TRUE);
@@ -3051,9 +3133,79 @@ history_load_free(gpointer data)
     if (chat.history_inflight > 0)
         chat.history_inflight--;
 
+    /* nothing is left that could draw over them */
+    if (chat.history_inflight == 0 && chat.arrived != NULL)
+        g_ptr_array_set_size(chat.arrived, 0);
+
     g_clear_pointer(&load->messages, json_node_unref);
     g_clear_pointer(&load->steps, g_ptr_array_unref);
     g_free(load);
+}
+
+/*
+ * Keeps what is heard while a history is on its way.  The reads take a few
+ * round trips and the transcript is emptied when the last one lands, so a
+ * message routed after the daemon answered the first was drawn, wiped, and
+ * gone until the next reload.
+ */
+static void
+hold_arrival(ClawtEvent *event)
+{
+    if (chat.history_inflight == 0)
+        return;
+
+    if (chat.arrived == NULL)
+        chat.arrived = g_ptr_array_new_with_free_func(
+            (GDestroyNotify)clawt_event_free);
+
+    g_ptr_array_add(chat.arrived, clawt_event_copy(event));
+}
+
+/* The steps the listing just answered for hold every step heard so far. */
+static void
+forget_held_steps(void)
+{
+    guint i;
+
+    for (i = (chat.arrived != NULL) ? chat.arrived->len : 0; i > 0; i--) {
+        ClawtEvent *event = g_ptr_array_index(chat.arrived, i - 1);
+
+        if (g_strcmp0(clawt_event_get_kind(event), "turn.step") == 0)
+            g_ptr_array_remove_index(chat.arrived, i - 1);
+    }
+}
+
+/*
+ * Draws what was held and the history did not have, under it.  The room is
+ * asked here rather than on arrival: until the history answers, a first
+ * load does not know which room it is for.
+ */
+static void
+replay_arrivals(ClawtLrgApp *app)
+{
+    g_autoptr(GPtrArray) held = g_steal_pointer(&chat.arrived);
+    guint i;
+
+    for (i = 0; held != NULL && i < held->len; i++) {
+        ClawtEvent *event = g_ptr_array_index(held, i);
+
+        if (g_strcmp0(clawt_event_get_kind(event), "turn.step") == 0) {
+            g_autoptr(ClawtTurnStep) step =
+                clawt_turn_step_new_from_event(event);
+
+            if (step != NULL && chat.room != NULL &&
+                g_strcmp0(clawt_turn_step_get_room_id(step),
+                          chat.room) == 0)
+                steps_add_live(app, step);
+        } else if (clawt_event_get_detail(event, "id") != NULL) {
+            draw_live_message(app, event);
+        }
+    }
+
+    /* the turn may have ended in the meantime, with nothing to seal then */
+    if (app->agent_id != NULL && chat.room != NULL &&
+        !clawt_lrg_typing_in_room(app->typing, app->agent_id, chat.room))
+        steps_seal();
 }
 
 /*
@@ -3496,8 +3648,12 @@ draw_history(ClawtLrgApp *app, JsonNode *history, GPtrArray *steps,
             clawt_ipc_payload_string(
                 json_array_get_object_element(messages, n - 1), "id"));
 
-    set_following(TRUE);
+    /*
+     * Following since reset_transcript(), and not set again here: that is
+     * what clears the rule, and it took away the one just drawn above.
+     */
     chat.jump_instantly = TRUE;
+    replay_arrivals(app);
     sync_selected_activity(app);
     clawt_lrg_app_wake(app);
 }
@@ -3550,6 +3706,8 @@ on_steps(ClawtLrgApp *app, JsonNode *reply, const GError *error,
             if (step != NULL)
                 g_ptr_array_add(steps, step);
         }
+
+        forget_held_steps();
     }
 
     /*
@@ -3725,16 +3883,41 @@ leave_session(ClawtLrgApp *app)
     fill_conversation_bar(app);
 }
 
+/*
+ * A session made for an agent that is no longer the one on screen is not
+ * opened: its room under another agent's name would send what is typed next
+ * to the wrong one.  Said instead, with where it is.
+ */
+static gboolean
+session_made_elsewhere(ClawtLrgApp *app, SessionJob *job, JsonObject *made)
+{
+    const gchar *name = clawt_ipc_payload_string(made, "name");
+    g_autofree gchar *said = NULL;
+
+    if (g_strcmp0(job->agent, app->agent_id) == 0)
+        return FALSE;
+
+    said = g_strdup_printf("\"%s\" is ready in %s's sessions.",
+                           name != NULL && *name != '\0' ? name
+                                                         : "New session",
+                           job->agent != NULL ? job->agent : "the agent");
+    clawt_lrg_toast(app, said);
+    return TRUE;
+}
+
 static void
 on_session_made(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                 gpointer user_data)
 {
+    SessionJob *job = user_data;
     JsonObject *root = clawt_ipc_reply_object(reply);
 
     (void)error;
-    (void)user_data;
 
     if (reply == NULL)
+        return;
+
+    if (session_made_elsewhere(app, job, root))
         return;
 
     adopt_session(app, clawt_ipc_payload_string(root, "room"),
@@ -3748,12 +3931,15 @@ on_session_forked_reply(ClawtLrgApp *app, JsonNode *reply,
                         const GError *error, gpointer user_data)
 {
     JsonObject *root = clawt_ipc_reply_object(reply);
+    SessionJob *job = user_data;
     g_autofree gchar *said = NULL;
 
     (void)error;
-    (void)user_data;
 
     if (reply == NULL || root == NULL)
+        return;
+
+    if (session_made_elsewhere(app, job, root))
         return;
 
     if (g_strcmp0(clawt_ipc_payload_string(root, "mode"), "native") == 0)
@@ -3775,9 +3961,9 @@ on_session_left(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                 gpointer user_data)
 {
     (void)error;
-    (void)user_data;
 
-    if (reply == NULL)
+    /* another one opened since is not the one that went */
+    if (reply == NULL || !session_job_on_screen(app, user_data))
         return;
 
     leave_session(app);
@@ -3787,18 +3973,18 @@ static void
 on_session_renamed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                    gpointer user_data)
 {
-    gchar *name = user_data;
+    SessionJob *job = user_data;
     JsonObject *root = clawt_ipc_reply_object(reply);
     const gchar *got;
 
     (void)error;
 
-    if (reply == NULL)
+    if (reply == NULL || !session_job_on_screen(app, job))
         return;
 
     got = clawt_ipc_payload_string(root, "name");
     g_free(chat.session_name);
-    chat.session_name = g_strdup(got != NULL ? got : name);
+    chat.session_name = g_strdup(got != NULL ? got : job->name);
     fill_session_bar(app);
 }
 
@@ -3836,18 +4022,22 @@ static void
 on_session_reset(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                  gpointer user_data)
 {
+    SessionJob *job = user_data;
     g_autofree gchar *note = NULL;
 
     (void)error;
-    (void)user_data;
 
     if (reply == NULL)
         return;
 
     note = g_strdup_printf(
         "Session \"%s\" reset. The main conversation was not cleared.",
-        chat.session_name != NULL ? chat.session_name : "this session");
-    append_local(app, note);
+        job->name != NULL ? job->name : "this session");
+
+    if (session_job_on_screen(app, job))
+        append_local(app, note);
+    else
+        clawt_lrg_toast(app, note);
 }
 
 static void
@@ -3927,7 +4117,8 @@ on_session_new_action(GSimpleAction *action, GVariant *parameter,
 
     clawt_lrg_request(app, "session.new",
                       clawt_ipc_payload_new("agent", app->agent_id, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_session_made, NULL, NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_session_made,
+                      session_job_new(app, NULL), session_job_free);
 }
 
 static void
@@ -3957,7 +4148,7 @@ on_session_rename_action(GSimpleAction *action, GVariant *parameter,
                                             "sid", chat.session_sid,
                                             "name", text, NULL),
                       CLAWT_LRG_REQUEST_NONE, on_session_renamed,
-                      g_strdup(text), g_free);
+                      session_job_new(app, text), session_job_free);
 }
 
 static void
@@ -3975,7 +4166,8 @@ on_session_archive_action(GSimpleAction *action, GVariant *parameter,
     clawt_lrg_request(app, "session.archive",
                       clawt_ipc_payload_new("agent", app->agent_id,
                                             "sid", chat.session_sid, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_session_left, NULL, NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_session_left,
+                      session_job_new(app, NULL), session_job_free);
 }
 
 static void
@@ -3998,7 +4190,8 @@ on_session_delete_action(GSimpleAction *action, GVariant *parameter,
                                             confirm ? "true" : NULL,
                                             NULL),
                       CLAWT_LRG_REQUEST_NONE,
-                      confirm ? on_session_left : NULL, NULL, NULL);
+                      confirm ? on_session_left : NULL,
+                      session_job_new(app, NULL), session_job_free);
 }
 
 /*
@@ -4154,8 +4347,8 @@ session_slash(ClawtLrgApp *app, const gchar *argument)
         clawt_lrg_request(app, "session.new",
                           clawt_ipc_payload_new("agent", app->agent_id,
                                                 "name", rest, NULL),
-                          CLAWT_LRG_REQUEST_NONE, on_session_made, NULL,
-                          NULL);
+                          CLAWT_LRG_REQUEST_NONE, on_session_made,
+                          session_job_new(app, rest), session_job_free);
         return;
     }
 
@@ -4175,7 +4368,7 @@ session_slash(ClawtLrgApp *app, const gchar *argument)
                                                 "sid", chat.session_sid,
                                                 "name", rest, NULL),
                           CLAWT_LRG_REQUEST_NONE, on_session_renamed,
-                          g_strdup(rest), g_free);
+                          session_job_new(app, rest), session_job_free);
         return;
     }
 
@@ -4184,8 +4377,8 @@ session_slash(ClawtLrgApp *app, const gchar *argument)
                           clawt_ipc_payload_new("agent", app->agent_id,
                                                 "sid", chat.session_sid,
                                                 NULL),
-                          CLAWT_LRG_REQUEST_NONE, on_session_left, NULL,
-                          NULL);
+                          CLAWT_LRG_REQUEST_NONE, on_session_left,
+                          session_job_new(app, NULL), session_job_free);
         return;
     }
 
@@ -4209,8 +4402,8 @@ session_slash(ClawtLrgApp *app, const gchar *argument)
                           clawt_ipc_payload_new("agent", app->agent_id,
                                                 "sid", chat.session_sid,
                                                 "confirm", "true", NULL),
-                          CLAWT_LRG_REQUEST_NONE, on_session_left, NULL,
-                          NULL);
+                          CLAWT_LRG_REQUEST_NONE, on_session_left,
+                          session_job_new(app, NULL), session_job_free);
         return;
     }
 
@@ -4449,6 +4642,20 @@ editor_text(void)
     return clawt_lrg_editor_text(chat.editor);
 }
 
+void
+clawt_lrg_chat_save_draft(ClawtLrgApp *app)
+{
+    g_autofree gchar *text = NULL;
+
+    /* the box is about chat.key only while the daemon is still that one */
+    if (chat.page == NULL || chat.key == NULL ||
+        chat.client_seen != app->client)
+        return;
+
+    text = editor_text();
+    chat_persist_draft(app, chat.key, text);
+}
+
 static void
 editor_focus_end(ClawtLrgApp *app)
 {
@@ -4572,6 +4779,15 @@ queue_attachment(ClawtLrgApp *app, const gchar *name, GBytes *bytes)
     file->bytes = g_bytes_ref(bytes);
     g_ptr_array_add(chat.pending, file);
     refresh_attachment_strip(app);
+}
+
+void
+clawt_lrg_chat_debug_attach(ClawtLrgApp *app, const gchar *name,
+                            const gchar *text)
+{
+    g_autoptr(GBytes) bytes = g_bytes_new(text, strlen(text));
+
+    queue_attachment(app, name, bytes);
 }
 
 static void
@@ -4740,11 +4956,70 @@ paste_image(ClawtLrgApp *app)
 
 /* ── Composing in $EDITOR ─────────────────────────────────────────── */
 
+/* What is being written, and whose message box it was opened from. */
+typedef struct {
+    gchar *path;
+    gchar *key;          /* chat.key then */
+    gchar *draft;        /* its key in the draft store */
+} ComposeJob;
+
+static void
+compose_job_free(ComposeJob *job)
+{
+    g_free(job->path);
+    g_free(job->key);
+    g_free(job->draft);
+    g_free(job);
+}
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ComposeJob, compose_job_free)
+
+/*
+ * Puts @text where it was started.  An editor is open for minutes, and the
+ * person looks at other conversations meanwhile: dropped into whichever box
+ * is on screen, it replaced that agent's draft with a message for another.
+ */
+static void
+compose_deliver(ClawtLrgApp *app, ComposeJob *job, const gchar *text)
+{
+    g_autofree gchar *now = NULL;
+    g_autofree gchar *held = NULL;
+    g_autofree gchar *said = NULL;
+
+    if (job->key == NULL) {
+        editor_set_text(app, text);
+        return;
+    }
+
+    if (chat.key != NULL)
+        now = clawt_draft_key(clawt_connection_get_name(app->connection),
+                              chat.key);
+
+    if (g_strcmp0(now, job->draft) == 0) {
+        editor_set_text(app, text);
+        return;
+    }
+
+    /* that conversation's draft, as if it had been typed there */
+    held = clawt_draft_key(clawt_connection_get_name(app->connection),
+                           job->key);
+
+    if (g_strcmp0(held, job->draft) == 0)
+        chat_persist_draft(app, job->key, text);
+    else
+        clawt_draft_store_set(NULL, job->draft, text, NULL);
+
+    said = g_strdup_printf("What you wrote is in %s's message box.",
+                           job->key);
+    clawt_lrg_toast(app, said);
+}
+
 static void
 on_compose_finished(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     ClawtLrgApp *app = chat.app;
-    g_autofree gchar *path = user_data;
+    g_autoptr(ComposeJob) job = user_data;
+    const gchar *path = job->path;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *written = NULL;
 
@@ -4761,7 +5036,7 @@ on_compose_finished(GObject *source, GAsyncResult *result, gpointer user_data)
      */
     if (g_file_get_contents(path, &written, NULL, NULL)) {
         g_strchomp(written);
-        editor_set_text(app, written);
+        compose_deliver(app, job, written);
     }
 
     g_unlink(path);
@@ -4783,6 +5058,7 @@ compose_in_editor(ClawtLrgApp *app)
     g_auto(GStrv) parts = NULL;
     g_autoptr(GPtrArray) argv = g_ptr_array_new_with_free_func(g_free);
     g_autoptr(GSubprocess) process = NULL;
+    ComposeJob *job;
     gint fd;
     guint i;
 
@@ -4826,8 +5102,15 @@ compose_in_editor(ClawtLrgApp *app)
         return;
     }
 
-    g_subprocess_wait_check_async(process, NULL, on_compose_finished,
-                                  g_steal_pointer(&path));
+    job = g_new0(ComposeJob, 1);
+    job->path = g_steal_pointer(&path);
+    job->key = g_strdup(chat.key);
+
+    if (chat.key != NULL)
+        job->draft = clawt_draft_key(
+            clawt_connection_get_name(app->connection), chat.key);
+
+    g_subprocess_wait_check_async(process, NULL, on_compose_finished, job);
 }
 
 /* ── Completion: "/" and "@" ──────────────────────────────────────── */
@@ -5466,17 +5749,19 @@ wrap_editor_keys(void)
 /* ── Slash commands ───────────────────────────────────────────────── */
 
 typedef struct {
+    gchar *target;      /* where it was typed, as send_target() names it */
     gchar *agent_id;
     gchar *command;
     gchar *argument;
 } CommandJob;
 
 static CommandJob *
-command_job_new(const gchar *agent_id, const gchar *command,
-                const gchar *argument)
+command_job_new(ClawtLrgApp *app, const gchar *agent_id,
+                const gchar *command, const gchar *argument)
 {
     CommandJob *job = g_new0(CommandJob, 1);
 
+    job->target = g_strdup(send_target(app));
     job->agent_id = g_strdup(agent_id);
     job->command = g_strdup(command);
     job->argument = g_strdup(argument);
@@ -5488,10 +5773,24 @@ command_job_free(gpointer data)
 {
     CommandJob *job = data;
 
+    g_free(job->target);
     g_free(job->agent_id);
     g_free(job->command);
     g_free(job->argument);
     g_free(job);
+}
+
+/* The same command, for the request that carries it on. */
+static CommandJob *
+command_job_new_for(CommandJob *job)
+{
+    CommandJob *next = g_new0(CommandJob, 1);
+
+    next->target = g_strdup(job->target);
+    next->agent_id = g_strdup(job->agent_id);
+    next->command = g_strdup(job->command);
+    next->argument = g_strdup(job->argument);
+    return next;
 }
 
 static void
@@ -5518,7 +5817,7 @@ on_lifecycle_requested(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                                                  job->agent_id,
                                                  job->command + 1);
 
-        append_local(app, said);
+        say_about(app, job->target, said);
     }
 
     clawt_lrg_refresh_fleet(app);
@@ -5540,14 +5839,19 @@ on_interrupted(ClawtLrgApp *app, JsonNode *reply, const GError *error,
      * showing after a stop reads as the press having failed.
      */
     clawt_lrg_typing_forget(app->typing, job->agent_id);
-    set_activity(NULL);
-    sync_stop(FALSE);
+
+    /* the line and the button are about whoever is selected now */
+    if (g_strcmp0(job->agent_id, app->agent_id) == 0) {
+        set_activity(NULL);
+        sync_stop(FALSE);
+    }
+
     fleet_marks_changed(app);
 
     said = clawt_lrg_chat_interrupt_text(job->agent_id, reply);
 
     if (g_strcmp0(job->command, "/interrupt") == 0)
-        append_local(app, said);
+        say_about(app, job->target, said);
     else
         clawt_lrg_toast(app, said);
 
@@ -5558,11 +5862,12 @@ static void
 on_reset(ClawtLrgApp *app, JsonNode *reply, const GError *error,
          gpointer user_data)
 {
+    CommandJob *job = user_data;
     g_autofree gchar *said = NULL;
 
     if (reply != NULL) {
         said = clawt_lrg_chat_reset_text(reply);
-        append_local(app, said);
+        say_about(app, job->target, said);
     }
 
     clawt_lrg_refresh_fleet(app);
@@ -5604,7 +5909,9 @@ on_files_listed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     if (g_strcmp0(job->command, "/files") == 0 || job->argument == NULL) {
         g_autofree gchar *text = clawt_lrg_chat_files_text(reply);
 
-        append_local(app, text);
+        /* a listing nobody is there to read is not worth a toast */
+        if (g_strcmp0(job->target, send_target(app)) == 0)
+            append_local(app, text);
         return;
     }
 
@@ -5621,7 +5928,7 @@ on_files_listed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
             "%s has no file called '%s'. /files lists them.", job->agent_id,
             job->argument);
 
-        append_local(app, said);
+        say_about(app, job->target, said);
     }
 }
 
@@ -5636,6 +5943,27 @@ on_memories(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     text = clawt_lrg_chat_memory_text(reply);
     append_local(app, text);
+}
+
+/* A skill's prompt went to the conversation it was typed in. */
+static void
+on_sent_elsewhere(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                  gpointer user_data)
+{
+    CommandJob *job = user_data;
+    g_autofree gchar *said = NULL;
+    gboolean waiting = FALSE;
+
+    if (reply == NULL)
+        return;
+
+    said = clawt_lrg_chat_send_note(job->target, reply, &waiting);
+
+    if (said == NULL)
+        said = g_strdup_printf("%s was sent to %s.", job->command,
+                               job->agent_id);
+
+    clawt_lrg_toast(app, said);
 }
 
 static void
@@ -5654,7 +5982,7 @@ on_skill_expanded(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     if (reply == NULL || prompt == NULL) {
         g_autofree gchar *said = clawt_lrg_slash_unknown_text(job->command);
 
-        append_local(app, said);
+        say_about(app, job->target, said);
         return;
     }
 
@@ -5663,7 +5991,22 @@ on_skill_expanded(ClawtLrgApp *app, JsonNode *reply, const GError *error,
      * identical text, and then sent down the ordinary path: one send,
      * with its attachments, drafts and stopped-agent handling.
      */
-    send_text(app, prompt);
+    if (g_strcmp0(job->target, send_target(app)) == 0 && !chat.sending) {
+        send_text(app, prompt);
+        return;
+    }
+
+    /*
+     * The person has gone to another conversation: it still goes to the
+     * one it was typed in, and takes nothing from the box now on screen --
+     * not its text, not its attachments, not what the operator sees there.
+     */
+    clawt_lrg_request(app, "msg.send",
+                      clawt_ipc_payload_new("target", job->target,
+                                            "body", prompt, "from", "user",
+                                            NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_sent_elsewhere,
+                      command_job_new_for(job), command_job_free);
 }
 
 /*
@@ -5707,7 +6050,7 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
             clawt_lrg_request(app, "skill.expand",
                               json_builder_get_root(builder), CLAWT_LRG_QUIET,
                               on_skill_expanded,
-                              command_job_new(agent, name, rest),
+                              command_job_new(app, agent, name, rest),
                               command_job_free);
         }
 
@@ -5779,7 +6122,7 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
         clawt_lrg_request(app, "agent.start",
                           clawt_ipc_payload_new("agent", agent, NULL),
                           CLAWT_LRG_REQUEST_NONE, on_lifecycle_requested,
-                          command_job_new(agent, name, NULL),
+                          command_job_new(app, agent, name, NULL),
                           command_job_free);
         return;
     }
@@ -5788,7 +6131,7 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
         clawt_lrg_request(app, "agent.stop",
                           clawt_ipc_payload_new("agent", agent, NULL),
                           CLAWT_LRG_REQUEST_NONE, on_lifecycle_requested,
-                          command_job_new(agent, name, NULL),
+                          command_job_new(app, agent, name, NULL),
                           command_job_free);
         return;
     }
@@ -5797,7 +6140,7 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
         clawt_lrg_request(app, "agent.restart",
                           clawt_ipc_payload_new("agent", agent, NULL),
                           CLAWT_LRG_REQUEST_NONE, on_lifecycle_requested,
-                          command_job_new(agent, name, NULL),
+                          command_job_new(app, agent, name, NULL),
                           command_job_free);
         return;
     }
@@ -5806,7 +6149,7 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
         clawt_lrg_request(app, "agent.interrupt",
                           clawt_ipc_payload_new("agent", agent, NULL),
                           CLAWT_LRG_REQUEST_NONE, on_interrupted,
-                          command_job_new(agent, name, NULL),
+                          command_job_new(app, agent, name, NULL),
                           command_job_free);
         return;
     }
@@ -5822,13 +6165,15 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
                                                     "sid", chat.session_sid,
                                                     NULL),
                               CLAWT_LRG_REQUEST_NONE, on_session_reset,
-                              NULL, NULL);
+                              session_job_new(app, NULL), session_job_free);
             return;
         }
 
         clawt_lrg_request(app, "agent.reset",
                           clawt_ipc_payload_new("agent", agent, NULL),
-                          CLAWT_LRG_REQUEST_NONE, on_reset, NULL, NULL);
+                          CLAWT_LRG_REQUEST_NONE, on_reset,
+                          command_job_new(app, agent, name, NULL),
+                          command_job_free);
         return;
     }
 
@@ -5862,7 +6207,7 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
         clawt_lrg_request(app, "agent.files",
                           clawt_ipc_payload_new("agent", agent, NULL),
                           CLAWT_LRG_REQUEST_NONE, on_files_listed,
-                          command_job_new(agent, name, rest),
+                          command_job_new(app, agent, name, rest),
                           command_job_free);
         return;
     }
@@ -5872,12 +6217,12 @@ run_slash_command(ClawtLrgApp *app, const gchar *text)
             clawt_lrg_request(app, "memory.search",
                               clawt_ipc_payload_new("agent", agent,
                                                     "query", rest, NULL),
-                              CLAWT_LRG_REQUEST_NONE, on_memories, NULL,
+                              CLAWT_LRG_GUARDED, on_memories, NULL,
                               NULL);
         else
             clawt_lrg_request(app, "memory.list",
                               clawt_ipc_payload_new("agent", agent, NULL),
-                              CLAWT_LRG_REQUEST_NONE, on_memories, NULL,
+                              CLAWT_LRG_GUARDED, on_memories, NULL,
                               NULL);
         return;
     }
@@ -5892,6 +6237,7 @@ typedef struct {
     gchar     *body;       /* what goes, before the attachment block */
     GPtrArray *files;      /* ClawtLrgSentFile, in queue order */
     guint      waiting;    /* files not yet answered for */
+    guint      fleet;      /* app->fleet when Send was pressed */
 } SendJob;
 
 static void
@@ -5911,8 +6257,12 @@ on_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 {
     SendJob *job = user_data;
     g_autofree gchar *note = NULL;
-    g_autofree gchar *now = NULL;
+    gboolean here = g_strcmp0(chat.key, job->draft_key) == 0;
     gboolean waiting = FALSE;
+
+    /* the last daemon's, whose drafts and send in flight are not these */
+    if (job->fleet != app->fleet)
+        return;
 
     chat.sending = FALSE;
 
@@ -5926,22 +6276,28 @@ on_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
      * if it still holds what was sent -- somebody may have gone on typing
      * while the reply was on its way.
      */
-    now = editor_text();
+    {
+        g_autofree gchar *now = here ? editor_text()
+                                     : stored_draft(app, job->draft_key);
 
-    if (g_strcmp0(now, job->typed) == 0 &&
-        g_strcmp0(chat.key, job->draft_key) == 0)
-        lrg_text_editor_set_text(LRG_TEXT_EDITOR(chat.editor), "");
+        if (g_strcmp0(now, job->typed) == 0) {
+            if (here)
+                lrg_text_editor_set_text(LRG_TEXT_EDITOR(chat.editor), "");
 
-    chat_persist_draft(app, job->draft_key, NULL);
+            chat_persist_draft(app, job->draft_key, NULL);
+        }
+    }
 
     note = clawt_lrg_chat_send_note(job->target, reply, &waiting);
 
     if (note != NULL)
         clawt_lrg_toast(app, note);
 
-    if (g_strcmp0(chat.key, job->draft_key) == 0)
-        set_activity(waiting ? "delivered -- waiting for a reply" : NULL);
+    /* another conversation is on screen: neither its line nor its place */
+    if (!here)
+        return;
 
+    set_activity(waiting ? "delivered -- waiting for a reply" : NULL);
     set_following(TRUE);
     chat.auto_scrolling = FALSE;
 }
@@ -5949,9 +6305,27 @@ on_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 static void
 send_now(ClawtLrgApp *app, SendJob *job)
 {
+    g_autofree gchar *expanded = NULL;
+    g_autofree gchar *full = NULL;
+
+    /*
+     * The window went to another daemon while the files were on their
+     * way: the target is an id, and that daemon may have an agent of the
+     * same one.  The text is that conversation's draft by now.
+     */
+    if (job->fleet != app->fleet) {
+        g_autofree gchar *line = g_strdup_printf(
+            "Not sent to %s: the connection changed while its files were "
+            "going out. The text is kept as a draft there.", job->target);
+
+        clawt_lrg_toast(app, line);
+        send_job_free(job);
+        return;
+    }
+
     /* a complete :shortcode: typed and never picked is its emoji (0.83.0) */
-    g_autofree gchar *expanded = clawt_emoji_expand(job->body);
-    g_autofree gchar *full = clawt_lrg_body_with_attachments(
+    expanded = clawt_emoji_expand(job->body);
+    full = clawt_lrg_body_with_attachments(
         expanded != NULL ? expanded : job->body, job->files);
 
     /*
@@ -6286,17 +6660,11 @@ build_view_controls(ClawtLrgApp *app, LrgWidget *entry_row)
 static void
 send_text(ClawtLrgApp *app, const gchar *text)
 {
-    const gchar *target = (room_entry(app) != NULL) ? room_entry(app)
-                          : (chat.session_room != NULL) ? chat.session_room
-                          : app->agent_id;
+    const gchar *target = send_target(app);
     SendJob *job;
 
     /* a room is somewhere to send to, exactly as an agent is */
     if (target == NULL || text == NULL || *text == '\0')
-        return;
-
-    if (chat.conversation != NULL && room_entry(app) == NULL &&
-        chat.session_room == NULL)
         return;
 
     completion_hide();
@@ -6317,7 +6685,19 @@ send_text(ClawtLrgApp *app, const gchar *text)
     job = g_new0(SendJob, 1);
     job->target = g_strdup(target);
     job->draft_key = g_strdup(chat.key);
-    job->typed = editor_text();
+    job->fleet = app->fleet;
+
+    /*
+     * Only what the box holds is cleared by the reply.  A skill's prompt
+     * was never in it, and whatever is there by now was typed since.
+     */
+    {
+        g_autofree gchar *now = editor_text();
+
+        if (g_strcmp0(now, text) == 0)
+            job->typed = g_steal_pointer(&now);
+    }
+
     /* While this client serves remote view, what the operator sees. */
     job->body = view_decorate(app, text);
     send_with_attachments(app, job);
@@ -6347,7 +6727,7 @@ on_stop_turn_clicked(LrgButton *button, gpointer user_data)
     clawt_lrg_request(app, "agent.interrupt",
                       clawt_ipc_payload_new("agent", app->agent_id, NULL),
                       CLAWT_LRG_REQUEST_NONE, on_interrupted,
-                      command_job_new(app->agent_id, "stop-button", NULL),
+                      command_job_new(app, app->agent_id, "stop-button", NULL),
                       command_job_free);
 }
 
@@ -6802,15 +7182,17 @@ refresh(ClawtLrgApp *app)
     clawt_lrg_app_wake(app);
 }
 
+/*
+ * A message as it arrived, into the transcript on screen.  Nothing when it
+ * is for another room or already there.
+ */
 static void
-on_message_event(ClawtLrgApp *app, ClawtEvent *event)
+draw_live_message(ClawtLrgApp *app, ClawtEvent *event)
 {
     const gchar *room = clawt_event_get_subject(event);
     const gchar *from = clawt_event_get_detail(event, "from");
     const gchar *body = clawt_event_get_detail(event, "body");
     const gchar *id = clawt_event_get_detail(event, "id");
-    JsonObject *agent = clawt_lrg_selected_agent(app);
-    g_autoptr(GHashTable) rows = NULL;
 
     /*
      * Matched on the room and only the room: matching the sender drew an
@@ -6874,6 +7256,27 @@ on_message_event(ClawtLrgApp *app, ClawtEvent *event)
          */
         if (chat.conversation == NULL && g_strcmp0(from, "user") != 0)
             clawt_lrg_mark_room_read(app, chat.room, id);
+    }
+}
+
+static void
+on_message_event(ClawtLrgApp *app, ClawtEvent *event)
+{
+    const gchar *room = clawt_event_get_subject(event);
+    const gchar *from = clawt_event_get_detail(event, "from");
+    JsonObject *agent = clawt_lrg_selected_agent(app);
+    g_autoptr(GHashTable) rows = NULL;
+
+    hold_arrival(event);
+
+    if (chat.transcript != NULL && chat.room != NULL &&
+        g_strcmp0(room, chat.room) == 0) {
+        gboolean noted = clawt_event_get_detail(event, "change") != NULL;
+
+        draw_live_message(app, event);
+
+        if (noted)
+            return;
     } else if (chat.history_inflight == 0 && chat.conversation == NULL &&
                app->agent_id != NULL && room != NULL &&
                g_strcmp0(room, chat.room) != 0 &&
@@ -7076,6 +7479,8 @@ on_event(ClawtLrgApp *app, ClawtEvent *event)
          * three rooms at once, and a peer exchange's tool calls under the
          * operator's chat would read as work nobody asked for.
          */
+        hold_arrival(event);
+
         if (step != NULL && chat.room != NULL &&
             g_strcmp0(clawt_turn_step_get_room_id(step), chat.room) == 0)
             steps_add_live(app, step);

@@ -590,7 +590,7 @@ on_created(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     select_new_agent(app, agent_id);
 
     if (dialog->dialog != NULL)
-        lrg_dialog_close(dialog->dialog);
+        clawt_lrg_dialog_close(dialog->dialog);
 }
 
 /* An empty choice is "not set", which the create frame says by omission. */
@@ -695,7 +695,7 @@ on_committed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
      * agent open over a fleet that already contained it.
      */
     if (outer->dialog != NULL)
-        lrg_dialog_close(outer->dialog);
+        clawt_lrg_dialog_close(outer->dialog);
 }
 
 /*
@@ -1151,7 +1151,7 @@ on_adopted(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     select_new_agent(app, adopt->agent_id);
 
     if (adopt->import->dialog != NULL)
-        lrg_dialog_close(adopt->import->dialog);
+        clawt_lrg_dialog_close(adopt->import->dialog);
 }
 
 /*
@@ -1303,7 +1303,7 @@ on_imported(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     select_new_agent(app, adopt->agent_id);
 
     if (adopt->import->dialog != NULL)
-        lrg_dialog_close(adopt->import->dialog);
+        clawt_lrg_dialog_close(adopt->import->dialog);
 }
 
 static void
@@ -1487,7 +1487,7 @@ on_room_created(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                              created->n_members));
 
     if (created->dialog != NULL)
-        lrg_dialog_close(created->dialog);
+        clawt_lrg_dialog_close(created->dialog);
 
     room_id = clawt_ipc_payload_string(clawt_ipc_reply_object(reply),
                                        "room");
@@ -1534,8 +1534,8 @@ on_room_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     created->n_members = chosen->len - 1;
     g_set_weak_pointer(&created->dialog, dialog);
 
-    clawt_lrg_request(app, "room.create", payload, CLAWT_LRG_REQUEST_NONE,
-                      on_room_created, created, room_created_free);
+    clawt_lrg_dialog_request(app, dialog, "room.create", payload,
+                             on_room_created, created, room_created_free);
 
     /* closed by the reply, so a refused id is still there to fix */
     return FALSE;

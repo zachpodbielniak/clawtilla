@@ -117,6 +117,18 @@ test_layout_in_and_out(void)
         clawt_office_scene_update(scene, 1.0f / 30.0f);
     g_assert_cmpuint(clawt_office_scene_n_participants(scene), ==, 1);
 
+    /* somebody called back halfway out is all there again */
+    clawt_office_scene_set_layout(scene, first);
+    clawt_office_scene_set_layout(scene, second);
+    for (frames = 0; frames < 600 &&
+         clawt_office_scene_participant_fade(scene, "kudu") == 1.0f; frames++)
+        clawt_office_scene_update(scene, 1.0f / 30.0f);
+    g_assert_cmpfloat(clawt_office_scene_participant_fade(scene, "kudu"), >, 0.0f);
+    g_assert_cmpfloat(clawt_office_scene_participant_fade(scene, "kudu"), <, 1.0f);
+    clawt_office_scene_set_layout(scene, first);
+    g_assert_cmpfloat(clawt_office_scene_participant_fade(scene, "kudu"), ==, 1.0f);
+    clawt_office_scene_set_layout(scene, second);
+
     /* and nobody stands still forever animating: a settled room is idle */
     for (frames = 0; frames < 120; frames++)
         clawt_office_scene_update(scene, 1.0f / 30.0f);
@@ -188,6 +200,18 @@ test_world_adapters(void)
     for (frames = 0; frames < 30; frames++)
         moving = clawt_office_scene_update(scene, 1.0f / 30.0f) || moving;
     g_assert_true(moving);
+
+    /*
+     * And the scene's own view is the one it is seen through: at 1x with
+     * them followed, they stand at the middle of the view (a pixel, with
+     * no window), a drag takes them along, and they can be found there.
+     */
+    clawt_office_scene_set_zoom(scene, CLAWT_OFFICE_ZOOM_1X);
+    clawt_office_scene_set_focus(scene, "chief");
+    g_assert_cmpstr(clawt_office_scene_pointer(scene, 0.0f, 0.0f), ==, "chief");
+    clawt_office_scene_pan(scene, 200.0f, 0.0f);
+    g_assert_null(clawt_office_scene_pointer(scene, 0.0f, 0.0f));
+    g_assert_cmpstr(clawt_office_scene_pointer(scene, 200.0f, 0.0f), ==, "chief");
     clawt_office_scene_free(scene);
 
     scene = clawt_office_scene_new();

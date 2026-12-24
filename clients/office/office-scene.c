@@ -265,6 +265,7 @@ struct _ClawtOfficeScene {
     GHashTable           *actors;     /* id -> Actor */
     GHashTable           *colors;     /* id -> "#rrggbb" */
     GHashTable           *beams;      /* "a|b" -> LrgBeam */
+    gboolean              beams_3d;   /* the view they were made for */
     GHashTable           *sheets;     /* id -> Sheet */
     GHashTable           *bodies;     /* default body id -> Sheet */
     JsonArray            *body_list;  /* the bodies' layouts, for clawt_office_body_pick() */
@@ -323,6 +324,7 @@ typedef struct {
 } View2D;
 
 static View2D view_2d(ClawtOfficeScene *self, gfloat width, gfloat height);
+static void aim_2d(ClawtOfficeScene *self, gint width, gint height);
 static void pan_2d(ClawtOfficeScene *self, gfloat view_w, gfloat view_h,
                    gfloat dx, gfloat dy);
 static void frame_office_3d(ClawtOfficeScene *self, gfloat yaw, gfloat aspect,
@@ -663,7 +665,22 @@ use_adapter(ClawtOfficeScene *self, const gchar *pack_dir, JsonObject *spec, GEr
     }
     if (!lrg_world_adapter_load(adapter, in_pack != NULL ? in_pack : source, error))
         return FALSE;
-    lrg_world_adapter_set_camera(adapter, LRG_WORLD_CAMERA_OVERVIEW);
+    /*
+     * The Tiled adapter's camera is the scene's to aim (aim_adapter()),
+     * over the map the adapter loaded, which need not be the pack's own.
+     */
+    if (LRG_IS_TILED_WORLD(adapter)) {
+        LrgTiledMap *map = lrg_tiled_world_get_map(LRG_TILED_WORLD(adapter));
+        guint tw = 0;
+        guint th = 0;
+
+        lrg_world_adapter_set_camera(adapter, LRG_WORLD_CAMERA_FREE);
+        lrg_tiled_map_get_tile_size(map, &tw, &th);
+        self->map_w = (gfloat)(lrg_tiled_map_get_width(map) * tw);
+        self->map_h = (gfloat)(lrg_tiled_map_get_height(map) * th);
+    } else {
+        lrg_world_adapter_set_camera(adapter, LRG_WORLD_CAMERA_OVERVIEW);
+    }
     g_clear_object(&self->adapter);
     self->adapter = g_steal_pointer(&adapter);
     g_free(self->adapter_name);
@@ -922,6 +939,8 @@ clawt_office_scene_set_layout(ClawtOfficeScene *self, JsonObject *layout)
         a = actor_for(self, id);
         a->seen = TRUE;
         a->leaving = FALSE;
+        /* back before it had faded out: all of it, not what was left */
+        a->fade = 1.0f;
         replace(&a->name, p != NULL && member(p, "name") != NULL ? member(p, "name") : id);
         replace(&a->kind, p != NULL ? member(p, "kind") : NULL);
         replace(&a->own_color, p != NULL ? member(p, "color") : NULL);
@@ -954,7 +973,6 @@ clawt_office_scene_set_layout(ClawtOfficeScene *self, JsonObject *layout)
             a->y = g_hash_table_size(self->actors) > 0 && self->clock > 1.0f
                 ? self->entrance_y : a->ty;
             a->placed = TRUE;
-            a->fade = 1.0f;
         }
 
         mark = mark_for(a->activity, a->emote);
@@ -1393,6 +1411,14 @@ guint
 clawt_office_scene_n_participants(ClawtOfficeScene *self)
 {
     return g_hash_table_size(self->actors);
+}
+
+gfloat
+clawt_office_scene_participant_fade(ClawtOfficeScene *self, const gchar *id)
+{
+    Actor *a = g_hash_table_lookup(self->actors, id);
+
+    return a != NULL ? a->fade : 0.0f;
 }
 
 void
@@ -2001,6 +2027,17 @@ sync_beams(ClawtOfficeScene *self, gboolean three_d)
     g_autoptr(GPtrArray) stale = g_ptr_array_new_with_free_func(g_free);
     gpointer key;
     guint i;
+
+    /*
+     * A call outlives a change of view, and the two draw in different
+     * units: a beam made for one is a hair or a wall in the other.  Made
+     * again rather than restyled each frame, since setting a dash starts
+     * its flow over.
+     */
+    if (self->beams_3d != three_d) {
+        g_hash_table_remove_all(self->beams);
+        self->beams_3d = three_d;
+    }
 
     g_hash_table_iter_init(&iter, self->actors);
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
@@ -2998,11 +3035,10 @@ pan_2d(ClawtOfficeScene *self, gfloat view_w, gfloat view_h, gfloat dx, gfloat d
                                    &self->centre_x, &self->centre_y);
 }
 
+/* camera2d and the people's scale, for a frame of @width by @height. */
 static void
-draw_2d(ClawtOfficeScene *self, gint width, gint height)
+aim_2d(ClawtOfficeScene *self, gint width, gint height)
 {
-    g_autoptr(GPtrArray) people = sorted_actors(self);
-    g_autofree Vector2 *at = NULL;
     /*
      * From this frame's size, not a cached scale.  The GTK embed draws
      * at the size of the latest resize message, the window at the
@@ -3011,16 +3047,26 @@ draw_2d(ClawtOfficeScene *self, gint width, gint height)
      */
     View2D v = view_2d(self, (gfloat)width, (gfloat)height);
     gfloat zoom = v.zoom;
-    gfloat cx = v.cx;
-    gfloat cy = v.cy;
-    guint i;
+
     self->camera2d.offset = (Vector2){ floorf(width / 2.0f), floorf(height / 2.0f) };
-    self->camera2d.target = snap_camera_target(cx, cy, zoom);
+    self->camera2d.target = snap_camera_target(v.cx, v.cy, zoom);
     self->camera2d.rotation = 0.0f;
     self->camera2d.zoom = zoom;
     /* people stay legible in a small view: never under ~a 16 logical px head on screen */
     self->person_scale = CLAMP(MAX(PERSON_SCALE, 0.95f * self->ui_scale / MAX(zoom, 0.01f)),
                                PERSON_SCALE, 4.0f * self->ui_scale);
+}
+
+static void
+draw_2d(ClawtOfficeScene *self, gint width, gint height)
+{
+    g_autoptr(GPtrArray) people = sorted_actors(self);
+    g_autofree Vector2 *at = NULL;
+    gfloat zoom;
+    guint i;
+
+    aim_2d(self, width, height);
+    zoom = self->camera2d.zoom;
 
     sync_beams(self, FALSE);
     BeginMode2D(self->camera2d);
@@ -3333,6 +3379,24 @@ draw_3d(ClawtOfficeScene *self, gint width, gint height)
 }
 
 /*
+ * Aims the Tiled adapter's camera where the scene's own 2D view looks,
+ * and keeps camera2d saying the same.  The adapter fitted its map by
+ * itself, so the zoom buttons, a drag and the wheel moved a view nobody
+ * drew, and the pointer was looked up through a camera that was never
+ * filled in: nobody could be hovered or clicked.
+ */
+static void
+aim_adapter(ClawtOfficeScene *self, gint width, gint height)
+{
+    LrgCamera2D *camera = lrg_tiled_world_get_camera(LRG_TILED_WORLD(self->adapter));
+
+    aim_2d(self, width, height);
+    lrg_camera2d_set_offset_xy(camera, self->camera2d.offset.x, self->camera2d.offset.y);
+    lrg_camera2d_set_target_xy(camera, self->camera2d.target.x, self->camera2d.target.y);
+    lrg_camera2d_set_zoom(camera, self->camera2d.zoom);
+}
+
+/*
  * A world adapter draws the world and its actors; the scene adds what
  * floats over them where it can place it.  The Tiled adapter's camera
  * says where an actor is on screen; an adapter with no camera of this
@@ -3347,8 +3411,10 @@ draw_adapter(ClawtOfficeScene *self, gint width, gint height)
     LrgCamera2D *camera;
     guint i;
 
-    if (LRG_IS_TILED_WORLD(self->adapter))
+    if (LRG_IS_TILED_WORLD(self->adapter)) {
         lrg_tiled_world_set_viewport(LRG_TILED_WORLD(self->adapter), width, height);
+        aim_adapter(self, width, height);
+    }
     lrg_world_adapter_draw(self->adapter);
     if (!LRG_IS_TILED_WORLD(self->adapter))
         return;
@@ -3442,6 +3508,8 @@ clawt_office_scene_pointer(ClawtOfficeScene *self, gfloat x, gfloat y)
      */
     self->board_hovered = on_layout(self->board_layout, x, y);
     self->panel_hovered = on_layout(self->panel_layout, x, y);
+    /* the view as it is now: input may have moved it since it was drawn */
+    aim_2d(self, MAX(self->last_w, 1), MAX(self->last_h, 1));
     if (!self->board_hovered && !self->panel_hovered)
         self->hover_quiet = FALSE;
     if (self->panel_hovered) {
@@ -3462,6 +3530,9 @@ clawt_office_scene_pointer(ClawtOfficeScene *self, gfloat x, gfloat y)
             at = GetWorldToScreenEx((Vector3){ a->x / self->tile, 0.8f, a->y / self->tile },
                                     self->camera3d, MAX(self->last_w, 1), MAX(self->last_h, 1));
             reach = 22.0f * self->ui_scale;
+        } else if (self->adapter != NULL && !LRG_IS_TILED_WORLD(self->adapter)) {
+            /* a camera of the adapter's own: where they are is not known here */
+            continue;
         } else {
             at = GetWorldToScreen2D((Vector2){ a->x, a->y - 10.0f * self->person_scale },
                                     self->camera2d);

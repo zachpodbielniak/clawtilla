@@ -208,7 +208,7 @@ on_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     refresh_list(app, CLAWT_LRG_QUIET);
 
     if (editor->dialog != NULL && lrg_dialog_get_presented(editor->dialog))
-        lrg_dialog_close(editor->dialog);
+        clawt_lrg_dialog_close(editor->dialog);
 }
 
 /* The extra schema fields, typed, or NULL with a toast if one is not. */
@@ -368,7 +368,7 @@ on_removed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     refresh_list(app, CLAWT_LRG_QUIET);
 
     if (editor->dialog != NULL && lrg_dialog_get_presented(editor->dialog))
-        lrg_dialog_close(editor->dialog);
+        clawt_lrg_dialog_close(editor->dialog);
 }
 
 static void
@@ -740,8 +740,17 @@ open_editor(ClawtLrgApp *app, JsonObject *existing)
 
 typedef struct {
     ClawtLrgApp *app;
-    LrgDialog   *dialog;
+    LrgDialog   *dialog;    /* weak */
 } RoutinePick;
+
+static void
+routine_pick_free(gpointer data)
+{
+    RoutinePick *pick = data;
+
+    g_clear_weak_pointer(&pick->dialog);
+    g_free(pick);
+}
 
 static void
 on_pick_simple(LrgButton *button, gpointer user_data)
@@ -753,7 +762,7 @@ on_pick_simple(LrgButton *button, gpointer user_data)
     (void)button;
 
     if (dialog != NULL)
-        lrg_dialog_close(dialog);
+        clawt_lrg_dialog_close(dialog);
 
     open_editor(app, NULL);
 }
@@ -768,7 +777,7 @@ on_pick_conditional(LrgButton *button, gpointer user_data)
     (void)button;
 
     if (dialog != NULL)
-        lrg_dialog_close(dialog);
+        clawt_lrg_dialog_close(dialog);
 
     clawt_lrg_open_conditional(app, NULL);
 }
@@ -804,10 +813,11 @@ on_new_clicked(LrgButton *button, gpointer user_data)
                                          G_CALLBACK(on_pick_conditional),
                                          pick));
     dialog = clawt_lrg_dialog(pick->app, "New routine", NULL, box, "Cancel",
-                              FALSE, on_pick_cancel, pick, g_free);
-    pick->dialog = dialog;
-    g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&pick->dialog);
+                              FALSE, on_pick_cancel, pick,
+                              routine_pick_free);
+    g_set_weak_pointer(&pick->dialog, dialog);
     g_object_unref(dialog);
+    g_object_unref(box);
 }
 
 static void

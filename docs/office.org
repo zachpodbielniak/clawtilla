@@ -241,7 +241,7 @@ One rule, =clawt_office_face_resolve()= in libclawt, decides the face.  The web 
 The order, first match:
 
 1. A *character sheet or mesh* the custodial team made (below).  The picture is still remembered (=has_picture=) but it is not what is drawn.
-2. A *profile picture*, when ~agent.list~ says =has_avatar=.  The web page uses =/a/<id>/avatar=.  The native office fetches the bytes with ~agent.avatar~ (the same call the GTK sidebar uses), keeps a bounded cache keyed by the agent and the picture's etag, and refreshes it on ~agent.changed~ and on any ~agent.avatar*~ event, so a new picture shows up without restarting the office.  Each list request carries a sequence number, and a reply older than the newest one already applied changes nothing, so a slow list that still says there is no picture cannot clear one a newer list has shown.  The fetch and the decode never run on the render loop.
+2. A *profile picture*, when ~agent.list~ says =has_avatar=.  The web page uses =/a/<id>/avatar=.  The native office fetches the bytes with ~agent.avatar~ (the same call the GTK sidebar uses), keeps a cache keyed by the agent and the picture's etag (every agent of the fleet, up to 512; past that an agent keeps its generated face, and one that leaves the fleet gives its place up), and refreshes it on ~agent.changed~ and on any ~agent.avatar*~ event, so a new picture shows up without restarting the office.  Each list request carries a sequence number, and a reply older than the newest one already applied changes nothing, so a slow list that still says there is no picture cannot clear one a newer list has shown.  The fetch and the decode never run on the render loop.
 3. A *generated face*, the shape of the id.  A Grok bot is in ~agent.list~ with ~has_avatar~ false, and a visitor from another fleet is not in ~agent.list~; both wear this face, which is what the web office already did.
 4. The *letter disc*, the colour blob, when the configured face is =initials= (or a shape name this build does not know).
 
@@ -356,7 +356,7 @@ If a step shows something different, the board is wrong in that client; compare 
 
 *** World adapters
 
-A pack can name a world adapter -- code that owns its world and walks people through it -- instead of being drawn by the office: libregnum's =tiled= adapter (walls and path-finding), or a module of your own.  See [[file:office-adapters.org][office-adapters.org]].
+A pack can name a world adapter -- code that owns its world and walks people through it -- instead of being drawn by the office: libregnum's =tiled= adapter (walls and path-finding), or a module of your own.  See [[file:office-adapters.org][office-adapters.org]].  A =tiled= world is seen through the office's own 2D view, so zoom, pan, hover and click work in it as in any other.  An adapter that keeps a camera of its own is drawn through that camera, and the office does not guess who is under the pointer there.
 
 *** Opening on the office
 

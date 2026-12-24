@@ -727,6 +727,7 @@ clawt_lrg_app_switch_connection(ClawtLrgApp *app, ClawtConnection *connection)
     g_return_if_fail(app != NULL);
     g_return_if_fail(connection != NULL);
 
+    clawt_lrg_chat_save_draft(app);
     clawt_lrg_view_detach(app);
     g_signal_handlers_disconnect_by_data(app->client, app);
     clawt_client_disconnect(app->client);
@@ -744,6 +745,7 @@ clawt_lrg_app_switch_connection(ClawtLrgApp *app, ClawtConnection *connection)
     clawt_lrg_view_attach(app);
 
     /* everything the window holds describes the old daemon */
+    clawt_lrg_avatars_forget();
     g_clear_pointer(&app->agents, json_node_unref);
     g_clear_pointer(&app->rooms, json_node_unref);
     g_hash_table_remove_all(app->unread);
@@ -751,6 +753,7 @@ clawt_lrg_app_switch_connection(ClawtLrgApp *app, ClawtConnection *connection)
     g_clear_pointer(&app->agent_id, g_free);
     g_clear_pointer(&app->room_id, g_free);
     app->generation++;
+    app->fleet++;
 
     /*
      * Told to the other clients now it is pointed there, connected or
@@ -1055,6 +1058,7 @@ clawt_lrg_app_free(ClawtLrgApp *app)
     if (app == NULL)
         return;
 
+    clawt_lrg_chat_save_draft(app);
     clawt_lrg_point_uninstall(app);
 
     if (app->client != NULL)

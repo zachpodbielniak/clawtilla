@@ -878,7 +878,7 @@ scalar_text(JsonNode *node)
 			text = g_strdup_printf("%" G_GINT64_FORMAT,
 			                       json_node_get_int(node));
 		else if (json_node_get_value_type(node) == G_TYPE_DOUBLE)
-			text = g_strdup_printf("%g", json_node_get_double(node));
+			text = clawt_number_to_text(json_node_get_double(node));
 	}
 
 	if (text == NULL) {

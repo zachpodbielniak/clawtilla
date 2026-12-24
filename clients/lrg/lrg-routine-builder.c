@@ -41,7 +41,8 @@ struct _CondEditor {
 	ClawtLrgApp		*app;
 	LrgDialog		*dialog;
 	gboolean		 creating;
-	gboolean		 busy;
+	gboolean		 busy;		/* a request is out */
+	gboolean		 filling;	/* the form is being drawn */
 	gboolean		 form_dirty;
 	gchar			*id;
 	gchar			*yaml_snapshot;
@@ -96,6 +97,7 @@ editor_free(CondEditor *editor)
 	g_clear_pointer(&editor->fors, g_ptr_array_unref);
 	g_free(editor->id);
 	g_free(editor->yaml_snapshot);
+	g_clear_weak_pointer(&editor->dialog);
 
 	if (editor->content != NULL)
 		g_object_unref(editor->content);
@@ -120,10 +122,18 @@ mark_form(GObject *control, gpointer user_data)
 
 	(void)control;
 
-	if (editor->busy)
+	if (editor->filling)
 		return;
 
 	editor->form_dirty = TRUE;
+}
+
+/* The same for a switch, whose signal carries what it now is. */
+static void
+mark_form_toggled(LrgCheckbox *toggle, gboolean active, gpointer user_data)
+{
+	(void)active;
+	mark_form(G_OBJECT(toggle), user_data);
 }
 
 static void
@@ -220,7 +230,11 @@ on_shape(GObject *control, gpointer user_data)
 
 	(void)control;
 
-	if (live->editor->busy)
+	/*
+	 * Not `busy`: with a save or a test out, the combo already shows the
+	 * new shape, and a node left at the old one is what gets saved next.
+	 */
+	if (live->editor->filling)
 		return;
 
 	pull_live(live->editor);
@@ -335,6 +349,8 @@ add_fields(CondEditor *editor, LrgWidget *card, ClawtLrgCondNode *node)
 
 			live->control = clawt_lrg_editor(text, language);
 			live->editor_control = TRUE;
+			g_signal_connect(live->control, "changed",
+					 G_CALLBACK(mark_form), editor);
 		} else {
 			live->control = clawt_lrg_entry(text, fields[i].hint);
 			g_signal_connect(live->control, "text-changed",
@@ -451,7 +467,7 @@ sync_for(CondEditor *editor)
 static void
 rebuild(CondEditor *editor)
 {
-	editor->busy = TRUE;
+	editor->filling = TRUE;
 	sync_for(editor);
 	g_ptr_array_set_size(editor->fors, 0);
 	g_ptr_array_set_size(editor->live, 0);
@@ -460,7 +476,7 @@ rebuild(CondEditor *editor)
 	if (editor->when != NULL)
 		add_node(editor, editor->tree, editor->when, NULL, 0);
 
-	editor->busy = FALSE;
+	editor->filling = FALSE;
 	show_error(editor);
 	clawt_lrg_app_wake(editor->app);
 }
@@ -522,7 +538,7 @@ fill_form(CondEditor *editor, JsonObject *object)
 	g_autofree gchar *limit = NULL;
 	g_autofree gchar *jitter = NULL;
 
-	editor->busy = TRUE;
+	editor->filling = TRUE;
 	lrg_text_input_set_text(LRG_TEXT_INPUT(editor->id_entry),
 				json_text(object, "id", ""));
 	lrg_text_input_set_text(LRG_TEXT_INPUT(editor->description),
@@ -592,7 +608,7 @@ fill_form(CondEditor *editor, JsonObject *object)
 	lrg_checkbox_set_checked(LRG_CHECKBOX(editor->once),
 				 clawt_ipc_payload_boolean(object, "once",
 							   FALSE));
-	editor->busy = FALSE;
+	editor->filling = FALSE;
 }
 
 static gboolean
@@ -887,7 +903,7 @@ on_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 	clawt_lrg_routines_refresh(app);
 
 	if (editor->dialog != NULL && lrg_dialog_get_presented(editor->dialog))
-		lrg_dialog_close(editor->dialog);
+		clawt_lrg_dialog_close(editor->dialog);
 }
 
 static gboolean
@@ -978,6 +994,8 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 							    "instructions")
 				 : "",
 		NULL);
+	g_signal_connect(editor->instructions, "changed", G_CALLBACK(mark_form),
+			 editor);
 	clawt_lrg_form_add(form, "Instructions", editor->instructions,
 			   "What the agent is asked when the condition fires.");
 	clawt_lrg_take(content, form);
@@ -1038,7 +1056,6 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 				   : "",
 		  NULL);
 	clawt_lrg_take(content, form);
-	(void)i;
 
 	clawt_lrg_take(content, clawt_lrg_section("Firing"));
 	form = clawt_lrg_form_new();
@@ -1046,6 +1063,7 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 		FIRE_IDS, FIRE_LABELS,
 		existing != NULL ? clawt_ipc_payload_string(existing, "fire")
 				 : "on_change");
+	g_signal_connect(editor->fire, "changed", G_CALLBACK(mark_form), editor);
 	clawt_lrg_form_add(form, "Wake", editor->fire, NULL);
 	add_entry(form, editor, "Cooldown", &editor->cooldown,
 		  existing != NULL
@@ -1090,6 +1108,8 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 							 "max_start_failures",
 							 3)
 			: 3);
+	g_signal_connect(editor->max_failures, "value-changed",
+			 G_CALLBACK(mark_form), editor);
 	clawt_lrg_form_add(form, "Turn off after failed starts",
 			   editor->max_failures, NULL);
 	editor->once = clawt_lrg_switch(
@@ -1115,6 +1135,20 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 		"Locked", existing != NULL &&
 			      clawt_ipc_payload_boolean(existing, "locked",
 							FALSE));
+
+	/* every control says so, or a YAML edit beside it wins and drops it */
+	{
+		LrgWidget *const switches[] = {
+			editor->worktree, editor->once, editor->enabled,
+			editor->catch_up, editor->read_only, editor->proactive,
+			editor->locked
+		};
+
+		for (i = 0; i < G_N_ELEMENTS(switches); i++)
+			g_signal_connect(switches[i], "toggled",
+					 G_CALLBACK(mark_form_toggled), editor);
+	}
+
 	clawt_lrg_form_add(form, "Once", editor->once, NULL);
 	clawt_lrg_form_add(form, "Enabled", editor->enabled, NULL);
 	clawt_lrg_form_add(form, "Catch up", editor->catch_up,
@@ -1164,8 +1198,7 @@ clawt_lrg_open_conditional(ClawtLrgApp *app, JsonObject *existing)
 				  scroll, editor->creating ? "Create" : "Save",
 				  FALSE, on_save, editor,
 				  (GDestroyNotify)editor_unref);
-	editor->dialog = dialog;
-	g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&editor->dialog);
+	g_set_weak_pointer(&editor->dialog, dialog);
 	g_object_unref(dialog);
 	g_object_unref(content);
 }

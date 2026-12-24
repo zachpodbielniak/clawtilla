@@ -123,7 +123,6 @@ on_form_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     g_autofree gchar *refusal = NULL;
     JsonNode *payload;
 
-    (void)dialog;
     (void)response;
 
     payload = clawt_lrg_rehearsal_start_payload(
@@ -135,9 +134,8 @@ on_form_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "rehearsal.start", payload,
-                      CLAWT_LRG_REQUEST_NONE, on_started, NULL, NULL);
-    return TRUE;
+    return clawt_lrg_dialog_request(app, dialog, "rehearsal.start", payload,
+                                    on_started, NULL, NULL);
 }
 
 void

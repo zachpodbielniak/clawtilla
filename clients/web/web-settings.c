@@ -628,7 +628,7 @@ project_field_text(JsonObject *project, const gchar *key)
     }
 
     if (json_node_get_value_type(node) == G_TYPE_DOUBLE)
-        return g_strdup_printf("%g", json_node_get_double(node));
+        return clawt_number_to_text(json_node_get_double(node));
     if (json_node_get_value_type(node) == G_TYPE_INT64)
         return g_strdup_printf("%" G_GINT64_FORMAT, json_node_get_int(node));
     if (json_node_get_value_type(node) == G_TYPE_STRING)
@@ -3910,6 +3910,10 @@ on_connection_pair(HtmxRequest *request, GHashTable *params,
     if (wanted != NULL && clawt_connection_list_find(list, wanted) != NULL)
         return connections_response(app, request, name_is_taken, TRUE);
 
+    /* a code works once: not spent on a token that could not be saved */
+    if (!clawt_connection_list_check(path, &error))
+        return connections_response(app, request, error->message, TRUE);
+
     job = g_new0(DialJob, 1);
     job->name = g_strdup(name);
     job->host = g_strdup(host);
@@ -4050,7 +4054,9 @@ on_connection_forget(HtmxRequest *request, GHashTable *params,
         break;
     }
 
-    if (list != NULL && !clawt_connection_list_save(path, list, &error)) {
+    /* "Forgotten" about a file that could not be read would be untrue */
+    if (list == NULL ? !clawt_connection_list_check(path, &error)
+                     : !clawt_connection_list_save(path, list, &error)) {
         g_autofree gchar *failure = g_strdup(error->message);
 
         content = connections_content(app);

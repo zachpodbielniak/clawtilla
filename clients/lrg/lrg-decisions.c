@@ -32,11 +32,120 @@ typedef struct {
     guint                 seq;
     ClawtLrgRequestFlags  flags;       /* the refresh's, for decision.list */
     JsonNode             *proposals;   /* the last skill.proposals reply */
+    GHashTable           *boxes;       /* decision id -> its entry, borrowed */
+    GHashTable           *typed;       /* decision id -> Typed, unsent */
 } Decisions;
+
+/* What is in a card's answer box, across the card being drawn again. */
+typedef struct {
+    gchar    *text;
+    gint      cursor;
+    gboolean  focused;
+} Typed;
 
 static Decisions decisions;
 
 static void refresh_list(ClawtLrgApp *app, ClawtLrgRequestFlags flags);
+
+/* ── What is typed and not sent ───────────────────────────────────── */
+
+static void
+typed_free(gpointer data)
+{
+    Typed *typed = data;
+
+    g_free(typed->text);
+    g_free(typed);
+}
+
+/*
+ * Every card is drawn again when any decision changes, so what is in the
+ * boxes is taken out before they go.  Another agent asking something wiped
+ * the answer being typed to this one, and took the keyboard with it.
+ */
+static void
+typed_harvest(ClawtLrgApp *app)
+{
+    LrgWidget *focused = lrg_canvas_get_focused_widget(app->canvas);
+    GHashTableIter iter;
+    gpointer id;
+    gpointer box;
+
+    if (decisions.boxes == NULL)
+        return;
+
+    g_hash_table_iter_init(&iter, decisions.boxes);
+
+    while (g_hash_table_iter_next(&iter, &id, &box)) {
+        const gchar *text = clawt_lrg_entry_text(box);
+        Typed *typed;
+
+        if ((text == NULL || *text == '\0') && focused != box) {
+            g_hash_table_remove(decisions.typed, id);
+            continue;
+        }
+
+        typed = g_new0(Typed, 1);
+        typed->text = g_strdup(text);
+        typed->cursor = lrg_text_input_get_cursor_position(
+            LRG_TEXT_INPUT(box));
+        typed->focused = (focused == box);
+        g_hash_table_insert(decisions.typed, g_strdup(id), typed);
+    }
+
+    g_hash_table_remove_all(decisions.boxes);
+}
+
+/* @box is @id's answer box or note: remembered, and given its text back. */
+static void
+typed_restore(const gchar *id, LrgWidget *box)
+{
+    Typed *typed;
+
+    if (decisions.boxes == NULL) {
+        decisions.boxes = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, NULL);
+        decisions.typed = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, typed_free);
+    }
+
+    g_hash_table_insert(decisions.boxes, g_strdup(id), box);
+    typed = g_hash_table_lookup(decisions.typed, id);
+
+    if (typed == NULL || typed->text == NULL)
+        return;
+
+    lrg_text_input_set_text(LRG_TEXT_INPUT(box), typed->text);
+    lrg_text_input_set_cursor_position(LRG_TEXT_INPUT(box), typed->cursor);
+}
+
+/*
+ * Once the cards are up: the keyboard back in the box it was in, and
+ * nothing kept for a decision the daemon no longer lists.
+ */
+static void
+typed_settle(ClawtLrgApp *app)
+{
+    GHashTableIter iter;
+    gpointer id;
+    gpointer value;
+
+    if (decisions.typed == NULL)
+        return;
+
+    g_hash_table_iter_init(&iter, decisions.typed);
+
+    while (g_hash_table_iter_next(&iter, &id, &value)) {
+        LrgWidget *box = g_hash_table_lookup(decisions.boxes, id);
+
+        if (box == NULL)
+            g_hash_table_iter_remove(&iter);
+        else if (((Typed *)value)->focused &&
+                 app->page == CLAWT_PAGE_DECISIONS &&
+                 lrg_canvas_get_focused_widget(app->canvas) == NULL)
+            lrg_canvas_set_focused_widget(app->canvas, box);
+    }
+}
 
 /* ── Answering ────────────────────────────────────────────────────── */
 
@@ -189,10 +298,9 @@ on_proposal_edit_response(ClawtLrgApp *app, LrgDialog *dialog,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "skill.proposal_resolve", payload,
-                      CLAWT_LRG_REQUEST_NONE, on_settled,
-                      (gpointer)"Edited and approved", NULL);
-    return TRUE;
+    return clawt_lrg_dialog_request(app, dialog, "skill.proposal_resolve",
+                                    payload, on_settled,
+                                    (gpointer)"Edited and approved", NULL);
 }
 
 /*
@@ -293,6 +401,7 @@ lrg_proposal_review(LrgWidget *body, const gchar *id, JsonObject *proposal)
 
     note = clawt_lrg_entry(NULL, "Why (optional, sent to the agent)");
     lrg_widget_set_fill_weight(note, 1.0f);
+    typed_restore(id, note);
     clawt_lrg_take(body, note);
 
     clawt_lrg_take(buttons, proposal_button(
@@ -482,6 +591,7 @@ decision_card(JsonObject *decision, gint64 now_us)
         entry = clawt_lrg_entry(NULL, "\"neither, do X\" is a perfectly good "
                                       "answer");
         lrg_widget_set_fill_weight(entry, 1.0f);
+        typed_restore(id, entry);
     }
 
     for (i = 0; options[i] != NULL; i++)
@@ -571,6 +681,7 @@ on_decisions(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         decisions.list == NULL)
         return;
 
+    typed_harvest(app);
     clawt_lrg_clear(decisions.list);
 
     if (reply == NULL) {
@@ -593,6 +704,7 @@ on_decisions(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_set_page_badge(app, CLAWT_PAGE_DECISIONS, open, "warn");
 
     if (items == NULL || json_array_get_length(items) == 0) {
+        typed_settle(app);
         clawt_lrg_take(decisions.list,
                        clawt_lrg_empty_state(
                            "Nothing is waiting on you",
@@ -613,6 +725,8 @@ on_decisions(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         clawt_lrg_appear(app, card, i);
         clawt_lrg_take(decisions.list, card);
     }
+
+    typed_settle(app);
 }
 
 /*
@@ -654,6 +768,10 @@ build(ClawtLrgApp *app)
 {
     LrgWidget *page = clawt_lrg_page_new(
         "Decisions", "Choices agents are waiting on you for");
+
+    /* a second window in one process: the first one's boxes went with it */
+    if (decisions.boxes != NULL)
+        g_hash_table_remove_all(decisions.boxes);
 
     decisions.app = app;
     decisions.list = clawt_lrg_vbox(12.0f);

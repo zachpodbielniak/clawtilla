@@ -189,7 +189,7 @@ navigation_finish(void)
         nav.dialog = NULL;
 
         if (lrg_dialog_get_presented(dialog))
-            lrg_dialog_close(dialog);
+            clawt_lrg_dialog_close(dialog);
     }
 
     clawt_lrg_app_wake(nav.app);

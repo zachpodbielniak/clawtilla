@@ -431,8 +431,13 @@ member_boolean(YamlMapping *mapping, const gchar *key)
     return g_strcmp0(text, "true") == 0 || g_strcmp0(text, "yes") == 0;
 }
 
-GPtrArray *
-clawt_connection_list_parse(const gchar *text, GError **error)
+/*
+ * Reads the profiles, and says in @unread how many entries of the file
+ * they leave out.  A caller that writes the file back has to know: what
+ * was not read is what the write would delete.
+ */
+static GPtrArray *
+parse_connections(const gchar *text, guint *unread, GError **error)
 {
     g_autoptr(YamlParser) parser = NULL;
     g_autoptr(GPtrArray) connections = NULL;
@@ -442,7 +447,7 @@ clawt_connection_list_parse(const gchar *text, GError **error)
     gsize i;
     gsize length;
 
-    g_return_val_if_fail(text != NULL, NULL);
+    *unread = 0;
 
     connections = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_connection_free);
@@ -458,13 +463,24 @@ clawt_connection_list_parse(const gchar *text, GError **error)
 
     root = yaml_parser_get_root(parser);
 
-    if (root == NULL || yaml_node_get_node_type(root) != YAML_NODE_MAPPING)
+    /* comments alone, or a bare "null", hold nothing to lose */
+    if (root == NULL || yaml_node_get_node_type(root) == YAML_NODE_NULL)
         return g_steal_pointer(&connections);
+
+    if (yaml_node_get_node_type(root) != YAML_NODE_MAPPING) {
+        *unread = 1;
+        return g_steal_pointer(&connections);
+    }
 
     list = yaml_mapping_get_member(yaml_node_get_mapping(root), "connections");
 
-    if (list == NULL || yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE)
+    if (list == NULL || yaml_node_get_node_type(list) == YAML_NODE_NULL)
         return g_steal_pointer(&connections);
+
+    if (yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE) {
+        *unread = 1;
+        return g_steal_pointer(&connections);
+    }
 
     sequence = yaml_node_get_sequence(list);
     length = yaml_sequence_get_length(sequence);
@@ -477,8 +493,10 @@ clawt_connection_list_parse(const gchar *text, GError **error)
         const gchar *port_text;
 
         if (element == NULL ||
-            yaml_node_get_node_type(element) != YAML_NODE_MAPPING)
+            yaml_node_get_node_type(element) != YAML_NODE_MAPPING) {
+            (*unread)++;
             continue;
+        }
 
         entry = yaml_node_get_mapping(element);
         host = member_string(entry, "host");
@@ -497,8 +515,10 @@ clawt_connection_list_parse(const gchar *text, GError **error)
              * refusal that reads as "the daemon is not running there",
              * which sends a person to the wrong machine.
              */
-            if (port <= 0 || port > G_MAXUINT16)
+            if (port <= 0 || port > G_MAXUINT16) {
+                (*unread)++;
                 continue;
+            }
 
             connection = clawt_connection_new_remote(
                 member_string(entry, "name"), host, (guint16)port,
@@ -516,6 +536,16 @@ clawt_connection_list_parse(const gchar *text, GError **error)
     }
 
     return g_steal_pointer(&connections);
+}
+
+GPtrArray *
+clawt_connection_list_parse(const gchar *text, GError **error)
+{
+    guint unread;
+
+    g_return_val_if_fail(text != NULL, NULL);
+
+    return parse_connections(text, &unread, error);
 }
 
 /* ── Writing ─────────────────────────────────────────────────────── */
@@ -625,6 +655,47 @@ clawt_connection_list_load(const gchar *path, GError **error)
 }
 
 gboolean
+clawt_connection_list_check(const gchar *path, GError **error)
+{
+    g_autofree gchar *resolved = NULL;
+    g_autofree gchar *text = NULL;
+    g_autoptr(GPtrArray) connections = NULL;
+    g_autoptr(GError) local = NULL;
+    guint unread = 0;
+
+    resolved = path != NULL ? clawt_expand_path(path)
+                            : clawt_connection_list_default_path();
+
+    if (!g_file_get_contents(resolved, &text, NULL, &local)) {
+        /* asked of the read itself: a file that cannot be seen is not absent */
+        if (g_error_matches(local, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+            return TRUE;
+    } else {
+        connections = parse_connections(text, &unread, &local);
+    }
+
+    if (local != NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_PARSE,
+                    "%s was left as it is, because it could not be read and "
+                    "writing it would lose the connections in it (%s). "
+                    "Correct it or move it aside, then try again.",
+                    resolved, local->message);
+        return FALSE;
+    }
+
+    if (unread > 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "%s was left as it is, because it holds an entry "
+                    "clawtilla cannot use (a host needs a port) and writing "
+                    "the file would drop it. Correct that entry or remove "
+                    "it, then try again.", resolved);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
 clawt_connection_list_save(const gchar *path, GPtrArray *connections,
                            GError **error)
 {
@@ -635,6 +706,14 @@ clawt_connection_list_save(const gchar *path, GPtrArray *connections,
     resolved = path != NULL ? clawt_expand_path(path)
                             : clawt_connection_list_default_path();
     dir = g_path_get_dirname(resolved);
+
+    /*
+     * Here and not in each client: they all read a file with an error in
+     * it as a list with nothing in it, and a save from that list was the
+     * end of every token the file held.
+     */
+    if (!clawt_connection_list_check(resolved, error))
+        return FALSE;
 
     if (!clawt_ensure_dir(dir, 0700, error))
         return FALSE;

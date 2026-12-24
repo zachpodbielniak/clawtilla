@@ -402,7 +402,7 @@ Four sections, each drawn only when it has rows: *Chats* (conversations with unr
 | Right-click a decision | Open Decisions | -- |
 | Right-click a Grok job | Open Grok, Remove… (confirmed in the daemon's =remove_question=) | ~grok.remove~ |
 | Right-click an alert | Mark read (when unread), Dismiss, Mute notifications | ~notice.read~, ~notice.dismiss~, ~notice.mute~ |
-| *Earlier, from the daemon's log* | reads the 50 most recent events from the daemon's own log (~event.list~, narrowed to the agent when the drawer is) -- the routine stream, which the drawer no longer keeps | ~event.list~ |
+| *Earlier, from the daemon's log* | reads the 50 most recent events from the daemon's own log (~event.list~, narrowed to the agent when the drawer is, and read again when that changes; it stays open while notices arrive, and is folded when the window goes to another daemon) -- the routine stream, which the drawer no longer keeps | ~event.list~ |
 
 Each row's menu is its own =lrg_widget_set_context_menu()= with an action group ("notice") whose verbs carry their target as a string parameter, so the menu acts on the row it was opened on however the drawer has been rebuilt since.
 
@@ -439,7 +439,7 @@ While the list sits beside the page it is the start pane of a horizontal splitte
 | Right-click an agent: Mark as read (N) | the operator's conversation with it, read up to its newest message; the label is =clawt_agent_menu_read_label()= and the item is greyed out with nothing unread | ~room.read~ (=room=, the agent's =dm_room=) |
 | Right-click: Mark all as read | every conversation at once (=clawt_lrg_mark_all_read()=); greyed out when nothing is unread | ~room.read~ (=all: true=) |
 | Right-click: Mute notifications / Unmute | silences the agent everywhere -- its alerts arrive read, it leaves every total, its pill dims, the push and desktop notifiers skip it -- or lets it through again; the label flips (=clawt_agent_menu_mute_label()=) | ~notice.mute~, ~notice.unmute~ |
-| Right-click: Delete… | asked twice; the second dialog offers "Also delete its container/virtual machine" (for those types) and "Also delete everything it owns", both off | ~agent.remove~ |
+| Right-click: Delete… | asked twice; the second dialog offers "Also delete its container/virtual machine/distrobox" (for a type that leaves one behind) and "Also delete everything it owns", both off | ~agent.remove~ |
 | Drag a row onto a row | reorders: the whole order is sent, the dragged row placed above or below by which half was dropped on; dropped among another team's rows, it joins that team first and the order is sent only if that was accepted | ~fleet.reorder~ (after ~agent.set~ / ~room.set~) |
 | Drag a row onto a team heading | puts it on that team (the team only; a heading names no position). Already there is accepted, not refused | ~agent.set~, ~room.set~ |
 
@@ -512,7 +512,7 @@ The completion list shows at most twelve rows -- built-in commands first, then t
 
 - *Sending*: ~msg.send~ with =target= (the room, or the agent for its direct conversation), =body=, =from: user=. Queued files are first put with ~attachment.put~ and named in the body with both paths, host first (=clawt_lrg_body_with_attachments()=). Not drawn on send: the daemon's =message= event draws it. The composer is emptied only if it still holds what was sent. A steer ("mid-turn -- held, and sent when this turn ends") and a stopped target ("held in its mailbox until it starts") are toasted; otherwise the activity line says it was delivered.
 - *Stop turn*: shown only while the selected agent is mid-turn and declares =interrupt=; ~agent.interrupt~, which ends the turn and leaves the agent running. The toast says how many processes ended, or that it was between turns.
-- *Drafts*: per conversation, kept in memory and in the client's draft store (=clawt_draft_store_*()=, keyed with =clawt_draft_key()= on the connection's name and the agent or room id), saved on leaving a conversation and restored on returning, cleared on send.
+- *Drafts*: per conversation, kept in memory and in the client's draft store (=clawt_draft_store_*()=, keyed with =clawt_draft_key()= on the connection's name and the agent or room id), saved on leaving a conversation and restored on returning, cleared on send.  The one being typed is also saved when the window goes to another daemon and when it closes.
 - *Attachments*: =Attach= (and =/attach=) opens an =LrgFileDialog= for several files; queued files show as chips above the entry with × to drop one; one over 32 MiB is refused when it is picked, unread, with a pointer to shared folders (=clawt_attachment_load()=). They go through =clawt_lrg_put_attachment()= and come back through =clawt_lrg_get_attachment()=, which send and read a large file in pieces without stopping the frame loop.
 - *Files* (since 0.52.0): the button beside =Attach= opens a dialog of every file this conversation carried, newest first -- ~attachment.list~ with =room= (the transcript's room) or =agent=, turned into tiles by =clawt_lrg_gallery_rows()= (=lrg-chat-model.c=, tested without libregnum).  Each tile shows the file's kind until its picture arrives: an image's own bytes (from the transcript's attachment cache, or ~attachment.get~), and ~attachment.thumbnail~ for a PDF's first page and a text file's first lines; only the first sixty tiles ask, and the asking is quiet, so a build without poppler leaves PDF tiles on their kind rather than toasting.  A click fetches the file into =$XDG_CACHE_HOME/clawtilla/attachments= if it is not there and opens it with the desktop's handler; right-click offers Open, Save a copy… and Copy path.  A file deleted since it was sent is a dimmed tile marked GONE.  See [[file:clients.org::*Files in a conversation][clients.org]].
 - *@ completion* (rooms only): the room's members from ~room.list~ (=clawt_mention_prefix_at()=, =clawt_mention_candidates()=), with =@all= last when it fits the prefix and no member is called that. Choosing one replaces only the half-typed name.
@@ -555,10 +555,18 @@ A command about one agent typed in a room says it is about one agent; an unknown
 *** Reactions (since 0.83.0)
 Under a message with reactions: one chip per emoji (=👍 2=), the operator's own as a primary button, and -- lrg has no tooltips -- a caption under them naming who reacted with what (=clawt_reaction_summary()=).  Clicking your own chip takes it back; clicking anybody else's adds yours.  The emoji are drawn in colour by libregnum's paint text (0.14.1, cairo + HarfBuzz at run time, with =google-noto-color-emoji-fonts=), monochrome without.  =clawt_lrg_chat_debug_reactions()= builds the row for tests.
 
+*** Where a reply goes
+A request started in one conversation belongs to it, whatever is on screen when the answer comes:
+
+- a skill command is sent to the conversation it was typed in, and takes nothing from the box now showing; a toast says it was sent.
+- =/session new=, rename, archive, delete and a fork change the transcript only while the conversation they were asked from is still the one selected.  A session made or forked for one you have left is not opened; a toast names it.
+- =/compose= puts the edited text in the box it was opened from; if that conversation is no longer showing, the text becomes its draft and a toast names it.
+- a message that arrives while the history is loading is held and drawn after it.
+
 *** Events handled
 - =message=: drawn when it is for the room on screen and not already shown (deduplicated by message id, so a replay after connecting draws nothing twice); otherwise, when it is for the selected agent's own conversation while the transcript is on a different room, the history is reloaded. Every message is offered to =clawt_lrg_unread_note()= (=clawt_unread_should_count()=: not the operator's own, not the room on screen, not a replay from before this client connected, only rooms the sidebar draws).  A message drawn in the operator's conversation on screen (not a peer conversation) sends ~room.read~ up to it, so the daemon's count does not climb for a conversation being watched.
 
-*The "New messages" rule on opening* (since 0.52.0): =draw_history()= reads =read_upto= from ~room.history~ and draws the rule above the message =clawt_unread_rule_index()= picks -- the first one after the read mark from somebody else -- then sends ~room.read~ up to the last message drawn.  The rule is the same ~chat.unread_rule~ the live arrivals use, so reaching the bottom clears either.
+*The "New messages" rule on opening* (since 0.52.0): =draw_history()= reads =read_upto= from ~room.history~ and draws the rule above the message =clawt_unread_rule_index()= picks -- the first one after the read mark from somebody else -- then sends ~room.read~ up to the last message drawn.  The rule is the same ~chat.unread_rule~ the live arrivals use, so reaching the bottom clears either.  Opening at the end does not count as reaching it: the rule goes when you scroll away and come back, press *↓ New messages*, send something, or open the chat again.
 - ~agent.typing~: folded into =app->typing= as a set of rooms per agent (=clawt_lrg_typing_note()=); only the set's edge redraws the sidebar. For the selected agent it drives the activity line and Stop, and a frame lowering the turn in the room on screen seals its steps.
 - ~turn.step~: the live block, for the room on screen only.
 - ~message.reaction~ (0.83.0): the history is reloaded when it is the room on screen, so the chips are the daemon's.
@@ -670,7 +678,7 @@ For a computer type that takes mounts (=clawt_computer_type_takes_mounts()=) and
 
 *** Danger zone
 
-Reset session asks first and sends ~agent.reset~; the toast reports how many stored sessions were cleared and whether the agent restarted (=restarted= read as the JSON boolean it is). Delete this agent asks twice: "Are you sure?", then a louder dialog with two switches, off by default -- delete its container or VM (shown only for those types) and delete everything it owns -- read off that dialog, not the window. It sends ~agent.remove~ with =remove_computer= and =remove_files=, and the toast reports the computer's actual fate.
+Reset session asks first and sends ~agent.reset~; the toast reports how many stored sessions were cleared and whether the agent restarted (=restarted= read as the JSON boolean it is). Delete this agent asks twice: "Are you sure?", then a louder dialog with two switches, off by default -- delete its container, virtual machine or distrobox (=clawt_computer_type_delete_label()=, shown only for a type that leaves one behind) and delete everything it owns -- read off that dialog, not the window. It sends ~agent.remove~ with =remove_computer= and =remove_files=, and the toast reports the computer's actual fate.
 
 ** Mailbox
 
@@ -692,7 +700,7 @@ Start machine, Stop machine and Restart machine (~computer.start~, ~computer.sto
 
 *** Shell
 
-A command run inside the computer with ~computer.exec~, its echo, stdout, stderr and a non-zero exit status appended to a read-only =clawt-terminal= editor. Return in the entry or Run sends it. The string form is a command, not a shell line: a line with =|=, =>=, =&&= or =$VAR= is refused in the console with the library's own sentence (=clawt_command_shell_syntax_refusal()=, the check the daemon applies to the same string), naming =bash -c=.
+A command run inside the computer with ~computer.exec~, its echo, stdout, stderr and a non-zero exit status appended to a read-only =clawt-terminal= editor. Return in the entry or Run sends it. The string form is a command, not a shell line: a line with =|=, =>=, =&&= or =$VAR= is refused in the console with the library's own sentence (=clawt_command_shell_syntax_refusal()=, the check the daemon applies to the same string), naming =bash -c=.  The console is one per agent, kept until the window goes to another daemon: a command answered after you picked another agent prints in the console it was run in.
 
 *** Screen
 
@@ -844,7 +852,7 @@ Each decision is a card: who asked and how long ago (=created_at= is seconds, co
 
 A decision raised inside delegated work carries an info badge with =clawt_decision_routed_label()= (=routed_to=, =answered_by=): it was put to the delegator first, and the operator may still answer it.
 
-The same decision is also drawn inline in the chat of the room it was asked from (see Chat); answering it in either place redraws both, because both fold the same ~decision.settled~.
+The same decision is also drawn inline in the chat of the room it was asked from (see Chat); answering it in either place redraws both, because both fold the same ~decision.settled~.  An answer half typed on the page, and the place in it, survive the redraw another decision causes.
 
 A policy ask is a decision like any other on the wire; the daemon writes the action and the matched action rule into the question, which is why the question is drawn whole rather than as a one-line title.
 
@@ -951,7 +959,7 @@ A section under the cards: the age of the last sentinel report (=clawt_sentinel_
 =build_browser_view()= in =clients/lrg/lrg-computer.c=: an address entry with Open and "Stop the browser", the line from =clawt_browser_session_line()=, the picture (decoded no wider than the panel, as the Screen view's is) and a "Click at x,y" entry, because an =LrgImage= takes no pointer. It reads ~browser.frame~ every three seconds while it is showing, on a source attached to the app's context by name, with one read in flight; the tab is shown only for an agent whose row says it has a browser. See [[file:browser.org][browser.org]].
 
 ** Fleet
-=clients/lrg/lrg-fleet-page.c=, the third drawing of [[file:clients.org::#fleet-tab][the Fleet tab]]. A period combo, the period's total and the day's cap (=clawt_usage_fleet_summary()=, =clawt_usage_fleet_budget_line()=), the fourteen-day strip as one monospace label, and a lifted row per agent with its subtitle (=clawt_usage_fleet_row_subtitle()=), an idle badge in =clawt_usage_idle_tone()=, and Stop when =clawt_usage_fleet_row_stoppable()= says so. "Stop the idle ones" asks first with the count from =clawt_usage_fleet_stoppable_count()=.
+=clients/lrg/lrg-fleet-page.c=, the third drawing of [[file:clients.org::#fleet-tab][the Fleet tab]]. A period combo, the period's total and the day's cap (=clawt_usage_fleet_summary()=, =clawt_usage_fleet_budget_line()=), the fourteen-day strip as one monospace label, and a lifted row per agent with its subtitle (=clawt_usage_fleet_row_subtitle()=), an idle badge in =clawt_usage_idle_tone()=, and Stop when =clawt_usage_fleet_row_stoppable()= says so. "Stop the idle ones" asks first with the count from =clawt_usage_fleet_stoppable_count()=, and stops the agents it counted that are still idle -- never one that went idle while the question was open.
 
 The read is =clawt_lrg_request()= with a generation guard, at most one in flight with one queued behind it, so a period change while a read is out draws the newer period and never the older. Events (~message~, ~agent.state~, ~agent.idle_stopped~, ~spending.limit-reached~) re-read only while the page is showing; the shell's 250 ms coalescer is for its own lists, and this page's one request is already bounded by the in-flight flag.
 
@@ -1059,7 +1067,7 @@ Opened with Ctrl+, (~win.settings~), from the ☰ menu, or on the Connections pa
 
 The dialog is built once and kept; each page is built the first time it is shown, and its =refresh= runs every time it is shown -- which is when GTK reads its settings pages too, so nothing is asked of the daemon for a page nobody opens. Every list is requested asynchronously with a per-page generation, so an older reply landing after a newer one is dropped rather than drawn over it.
 
-Each page is a =clawt_lrg_page_new()= page (heading, subtitle, a toolbar for its add buttons, a scrolling body) holding =clawt-card= cards of =clawt-row= rows. Sub-dialogs (a team, an integration, a connector's actions) are =clawt_lrg_dialog()= popups over Settings; each is kept open while its request is in flight and closed by the reply, so a refused form keeps what was typed.
+Each page is a =clawt_lrg_page_new()= page (heading, subtitle, a toolbar for its add buttons, a scrolling body) holding =clawt-card= cards of =clawt-row= rows. Sub-dialogs (a team, an integration, a connector's actions) are =clawt_lrg_dialog()= popups over Settings; each is kept open while its request is in flight and closed by the reply, so a refused form keeps what was typed ([[#lrg-forms][Forms and unsaved values]]).
 
 Every sentence a row says and every payload a form sends is decided in =clients/lrg/lrg-settings-model.c= (no libregnum), tested by =tests/test-lrg-models-settings.c=.
 
@@ -1226,6 +1234,17 @@ Everything the client /decides/ lives in ~clients/lrg/*-model.c~, behind headers
 
 Rules every client shares go one level further down, in ~libclawt~: ~clawt_ipc_reply_object()~, ~clawt_ipc_payload_new()~ and ~clawt_ipc_reply_toast_text()~ moved there from the GTK client for this client, and GTK now calls them too.
 
+** Forms and unsaved values
+:PROPERTIES:
+:CUSTOM_ID: lrg-forms
+:END:
+
+- *A form waits for its answer.*  A dialog whose button asks the daemon uses =clawt_lrg_dialog_request()=: it stays up while the request is out, ignores a second press, closes when the daemon agrees and keeps everything typed when it does not (the refusal is a toast).
+- *Returning FALSE keeps a dialog open.*  libregnum's ~lrg_dialog_respond()~ always closes the dialog once it has emitted =response=, so =clawt_lrg_dialog()= puts its own handler on the primary button and responds only when the form was accepted.
+- *Closing a dialog leaves the ones over it.*  libregnum's ~lrg_dialog_close()~ closes everything stacked on a dialog too, which took away the question a confirmation leads to and a secret shown once.  Every dialog here is closed with =clawt_lrg_dialog_close()=, which puts them back.
+- *A refresh does not take back what was typed.*  A page's entries are filled with =clawt_lrg_entry_show()=, which leaves one alone while it holds something other than the last value the daemon gave.
+- *A page that keeps state asks whose it is.*  ~app->fleet~ moves when the window goes to another daemon; the flow page and the drawn office compare it and start again.
+
 ** Events
 :PROPERTIES:
 :CUSTOM_ID: lrg-events
@@ -1314,6 +1333,7 @@ Unlike GTK it has no custom-colour button: any other colour goes in ~agents.colo
 | ~tests/test-client-rules.c~ (~/client-rules/reply/*~) | nothing | the reply helpers all three clients share |
 | ~tests/test-lrgui-theme.c~ | ~LRG_BACKEND=1~ | libregnum loads every theme combination; zero contrast failures after the fix |
 | ~tests/test-lrgui-widgets.c~ | ~LRG_BACKEND=1~ | each page builds on a canvas with no window; guarded replies are dropped |
+| ~tests/test-lrgui-replies.c~ | ~LRG_BACKEND=1~ | what a reply, a refusal, an event or a switch of daemon does to what somebody is typing; a fake daemon on a unix socket answers when told to |
 | ~tests/test-client-parity.sh~ | nothing | the parity check fails for the third client at every layer |
 | ~tests/test-lrg-rooms.sh~ | ~CLAWT_TEST_INTEGRATION=1~, Xvfb, xdotool | a real daemon, a real window: rooms, sending, unread, a decision |
 

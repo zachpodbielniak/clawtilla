@@ -293,7 +293,7 @@ on_signed_in(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_toast(app, text);
 
     if (sign_in->dialog != NULL)
-        lrg_dialog_close(sign_in->dialog);
+        clawt_lrg_dialog_close(sign_in->dialog);
 }
 
 static gboolean
@@ -327,15 +327,15 @@ on_sign_in_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "integration.matrix_login",
-                      clawt_ipc_payload_new(
-                          "integration", editor->name,
-                          "homeserver", sign_in_homeserver(sign_in),
-                          "user", user,
-                          "password", password,
-                          NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_signed_in,
-                      g_rc_box_acquire(sign_in), sign_in_release);
+    clawt_lrg_dialog_request(app, dialog, "integration.matrix_login",
+                             clawt_ipc_payload_new(
+                                 "integration", editor->name,
+                                 "homeserver", sign_in_homeserver(sign_in),
+                                 "user", user,
+                                 "password", password,
+                                 NULL),
+                             on_signed_in,
+                             g_rc_box_acquire(sign_in), sign_in_release);
 
     memset(password, 0, strlen(password));
     return FALSE;
@@ -659,7 +659,7 @@ on_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     clawt_lrg_toast(app, "Saved.");
 
     if (editor->dialog != NULL)
-        lrg_dialog_close(editor->dialog);
+        clawt_lrg_dialog_close(editor->dialog);
 
     /* an integration binds to agents, so the selected agent's page too */
     refresh(app);
@@ -707,9 +707,9 @@ on_save(ClawtLrgApp *app, LrgDialog *dialog, gint response,
         return FALSE;
     }
 
-    clawt_lrg_request(app, "integration.update", payload,
-                      CLAWT_LRG_REQUEST_NONE, on_saved,
-                      g_rc_box_acquire(editor), editor_release);
+    clawt_lrg_dialog_request(app, dialog, "integration.update", payload,
+                             on_saved,
+                             g_rc_box_acquire(editor), editor_release);
 
     /* closed by the reply, with the form intact if it is refused */
     return FALSE;
@@ -805,7 +805,7 @@ on_removed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                          "on disk.");
 
     if (*dialog != NULL)
-        lrg_dialog_close(*dialog);
+        clawt_lrg_dialog_close(*dialog);
 
     refresh(app);
     clawt_lrg_show_page(app, app->page);
@@ -1228,7 +1228,7 @@ on_added(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
 
     if (add->dialog != NULL)
-        lrg_dialog_close(add->dialog);
+        clawt_lrg_dialog_close(add->dialog);
 
     refresh(app);
 
@@ -1262,11 +1262,11 @@ on_add_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
     add->chosen_name = g_strdup(name);
     add->chosen_type = g_strdup(type_id);
 
-    clawt_lrg_request(app, "integration.add",
-                      clawt_ipc_payload_new("name", name, "type", type_id,
-                                            NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_added,
-                      g_rc_box_acquire(add), add_release);
+    clawt_lrg_dialog_request(app, dialog, "integration.add",
+                             clawt_ipc_payload_new("name", name,
+                                                   "type", type_id, NULL),
+                             on_added,
+                             g_rc_box_acquire(add), add_release);
 
     return FALSE;
 }

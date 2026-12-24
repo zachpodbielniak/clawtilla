@@ -713,6 +713,64 @@ test_a_large_model_arrives(void)
     fixture_teardown(&fixture);
 }
 
+static JsonArray *
+fleet_of(guint from, guint to)
+{
+    JsonArray *agents = json_array_new();
+    guint i;
+
+    for (i = from; i < to; i++) {
+        g_autofree gchar *id = g_strdup_printf("agent-%u", i);
+        JsonObject *agent = json_object_new();
+
+        json_object_set_string_member(agent, "id", id);
+        json_array_add_object_element(agents, agent);
+    }
+
+    return agents;
+}
+
+/*
+ * A fleet larger than the old cache keeps every picture, or each list
+ * asked again for the ones the last had pushed out.  An agent that has
+ * left gives its place up, and nothing grows past the limit.
+ */
+static void
+test_a_large_fleet_keeps_its_pictures(void)
+{
+    FeedFixture fixture = { 0 };
+    g_autoptr(JsonArray) all = fleet_of(0, 60);
+    g_autoptr(JsonArray) half = fleet_of(0, 30);
+    guint i;
+
+    fixture_setup(&fixture);
+    pump(&fixture, 50);
+
+    for (i = 0; i < 60; i++) {
+        g_autofree gchar *id = g_strdup_printf("agent-%u", i);
+        Portrait *portrait = portrait_get(fixture.feed, id);
+
+        g_assert_nonnull(portrait);
+        portrait->rgba = g_malloc0(4);
+    }
+
+    portrait_forget_gone(fixture.feed, all);
+    g_assert_cmpuint(g_hash_table_size(fixture.feed->portraits), ==, 60);
+    portrait_forget_gone(fixture.feed, half);
+    g_assert_cmpuint(g_hash_table_size(fixture.feed->portraits), ==, 30);
+
+    for (i = 0; i < PORTRAIT_CACHE_MAX + 5; i++) {
+        g_autofree gchar *id = g_strdup_printf("more-%u", i);
+
+        portrait_get(fixture.feed, id);
+    }
+
+    g_assert_cmpuint(g_hash_table_size(fixture.feed->portraits), ==,
+                     PORTRAIT_CACHE_MAX);
+    g_assert_nonnull(portrait_get(fixture.feed, "agent-0"));
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -722,6 +780,8 @@ main(int argc, char *argv[])
     g_test_add_func("/office-feed/reaction-reaches-the-host", test_reaction_reaches_the_host);
     g_test_add_func("/office-feed/change-refreshes-picture", test_change_refreshes_picture);
     g_test_add_func("/office-feed/stale-list-keeps-picture", test_stale_list_keeps_picture);
+    g_test_add_func("/office-feed/a-large-fleet-keeps-its-pictures",
+                    test_a_large_fleet_keeps_its_pictures);
     g_test_add_func("/office-feed/free-during-avatar", test_free_during_avatar);
     g_test_add_func("/office-feed/free-during-decode", test_free_during_decode);
     g_test_add_func("/office-feed/large-model-arrives", test_a_large_model_arrives);

@@ -379,25 +379,25 @@ on_delete_confirmed_once(ClawtLrgApp *app, gpointer user_data)
 {
     const gchar *agent_id = user_data;
     JsonObject *agent = clawt_lrg_find_agent(app, agent_id);
-    const gchar *computer = clawt_ipc_payload_string(agent, "computer");
+    gint type = CLAWT_COMPUTER_NONE;
+    g_autofree gchar *label = NULL;
     DeleteAsk *ask = g_new0(DeleteAsk, 1);
     LrgWidget *content = clawt_lrg_vbox(10.0f);
 
     ask->agent_id = g_strdup(agent_id);
 
     /*
-     * The container or VM is a separate decision, off by default: it may
-     * hold work that was never anywhere else.  Removing the agent used to
-     * leave it running under a name derived from an agent that no longer
+     * The machine is a separate decision, off by default: it may hold
+     * work that was never anywhere else.  Removing the agent used to leave
+     * it running under a name derived from an agent that no longer
      * existed.
      */
-    if (g_strcmp0(computer, "container") == 0 ||
-        g_strcmp0(computer, "vm") == 0) {
-        g_autofree gchar *label = g_strdup_printf(
-            "Also delete its %s, clawt-%s",
-            g_strcmp0(computer, "vm") == 0 ? "virtual machine" : "container",
-            agent_id);
+    clawt_enum_from_nick(CLAWT_TYPE_COMPUTER_TYPE,
+                         clawt_ipc_payload_string(agent, "computer"), &type);
+    label = clawt_computer_type_delete_label((ClawtComputerType)type,
+                                             agent_id);
 
+    if (label != NULL) {
         ask->remove_computer = clawt_lrg_switch(label, FALSE);
         clawt_lrg_add(content, ask->remove_computer);
     }
@@ -1492,14 +1492,38 @@ fed_header(ClawtLrgApp *app, JsonObject *fleet, guint shown, gboolean folded)
     return header;
 }
 
+/* Where the window was when a remote conversation was asked for. */
+typedef struct {
+    guint     seq;
+    guint     generation;
+    ClawtPage page;
+    gboolean  nowhere;      /* nothing was selected: --open, at startup */
+} FedOpen;
+
+static guint fed_open_seq = 0;
+
 static void
 on_fed_opened(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_data)
 {
+    FedOpen *asked = user_data;
     JsonObject *o = clawt_ipc_reply_object(reply);
     const gchar *room = o != NULL ? clawt_ipc_payload_string(o, "room") : NULL;
 
     (void)error;
-    (void)user_data;
+
+    /*
+     * Opening is one step of somebody going somewhere.  If they have
+     * since gone elsewhere -- another conversation, another page, another
+     * remote agent -- the room is still made and in the list, and the
+     * window stays where they put it.  A refusal is toasted either way.
+     * At startup the window picks a first agent by itself, which is
+     * nobody going anywhere.
+     */
+    if (asked->seq != fed_open_seq ||
+        (!asked->nowhere && (asked->generation != app->generation ||
+                             asked->page != app->page)))
+        return;
+
     if (room != NULL)
         clawt_lrg_select_room(app, room);
 }
@@ -1510,11 +1534,16 @@ clawt_lrg_open_remote(ClawtLrgApp *app, const gchar *ref)
 {
     JsonObject *o = json_object_new();
     JsonNode *payload = json_node_new(JSON_NODE_OBJECT);
+    FedOpen *asked = g_new0(FedOpen, 1);
 
+    asked->seq = ++fed_open_seq;
+    asked->generation = app->generation;
+    asked->page = app->page;
+    asked->nowhere = app->agent_id == NULL && app->room_id == NULL;
     json_object_set_string_member(o, "ref", ref);
     json_node_take_object(payload, o);
     clawt_lrg_request(app, "federation.open", payload, CLAWT_LRG_REQUEST_NONE,
-                      on_fed_opened, NULL, NULL);
+                      on_fed_opened, asked, g_free);
 }
 
 /* A remote agent clicked: open the conversation with it, a `fed:` room. */

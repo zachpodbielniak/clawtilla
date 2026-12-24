@@ -93,6 +93,58 @@ test_nested_matches_engine(void)
 	g_assert_cmpstr(row_yaml, ==, engine_yaml);
 }
 
+/*
+ * A number put in a field is the number that was saved: a budget of
+ * 12345.67 was drawn as 12345.7 and written back as that.
+ */
+static void
+test_numbers_keep_their_digits(void)
+{
+	static const struct {
+		gdouble		 value;
+		const gchar	*text;
+	} numbers[] = {
+		{ 12345.67, "12345.67" }, { 5.0, "5" }, { 0.1, "0.1" },
+		{ 1234567.0, "1234567" }, { -2.5, "-2.5" }
+	};
+	g_autoptr(ClawtLrgCondNode) usage = clawt_lrg_condition_new("usage");
+	const ClawtLrgCondField *fields;
+	g_autofree gchar *third = clawt_number_to_text(1.0 / 3.0);
+	guint n = 0;
+	guint i;
+	gboolean seen = FALSE;
+
+	for (i = 0; i < G_N_ELEMENTS(numbers); i++) {
+		g_autofree gchar *text = clawt_number_to_text(numbers[i].value);
+
+		g_assert_cmpstr(text, ==, numbers[i].text);
+	}
+
+	g_assert_true(g_ascii_strtod(third, NULL) == 1.0 / 3.0);
+
+	/* the measure says which fields there are, and its own is a number */
+	if (usage->fields == NULL)
+		usage->fields = json_object_new();
+
+	json_object_set_string_member(usage->fields, "measure", "cost");
+	fields = clawt_lrg_condition_fields(usage, &n);
+
+	for (i = 0; i < n; i++) {
+		g_autofree gchar *text = NULL;
+
+		if (fields[i].kind != CLAWT_LRG_CF_NUMBER)
+			continue;
+
+		json_object_set_double_member(usage->fields, fields[i].name,
+					      12345.67);
+		text = clawt_lrg_condition_field_text(usage, &fields[i]);
+		g_assert_cmpstr(text, ==, "12345.67");
+		seen = TRUE;
+	}
+
+	g_assert_true(seen);
+}
+
 static ClawtLrgCondForm
 sample_form(ClawtLrgCondNode *when)
 {
@@ -625,6 +677,8 @@ main(int argc, char **argv)
 	g_test_add_func("/condition/lines", test_list_never_and_test_lines);
 	g_test_add_func("/condition/fields", test_days_and_tristate);
 	g_test_add_func("/condition/file-content", test_file_content_round_trip);
+	g_test_add_func("/condition/numbers-keep-their-digits",
+			test_numbers_keep_their_digits);
 	g_test_add_func("/condition/file-regex",
 			test_file_bad_regex_lands_on_its_row);
 	g_test_add_func("/condition/file-lines", test_file_content_test_lines);

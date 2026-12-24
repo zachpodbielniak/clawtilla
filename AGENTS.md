@@ -966,6 +966,12 @@ critical fired.
   and `LRG_CFLAGS` does the same.  The `-DLRG_HAS_*` set must match how
   the archive was built, or `<libregnum.h>` declares a different library
   from the one linked.
+- **`lrg_dialog_respond()` always closes the dialog**, after emitting
+  `response`, so a handler cannot keep a refused form open from there.
+  `clawt_lrg_dialog()` answers the primary button itself for that reason,
+  and a form that asks the daemon goes through
+  `clawt_lrg_dialog_request()`.  Every "return FALSE to keep it open" had
+  closed the form and lost the text until a test pressed the button.
 - **There is no application object.**  The client owns a raylib loop and
   drains the GLib context once a frame (`clients/lrg/lrg-app.c`).  So
   **nothing in `clients/lrg/` may call `clawt_client_request()`**: its

@@ -57,16 +57,22 @@ static void
 on_answered(ClawtLrgApp *app, JsonNode *reply, const GError *error,
             gpointer user_data)
 {
-	(void)app;
-	(void)reply;
+	LrgWidget *button = user_data;
+
 	(void)error;
-	(void)user_data;
 
 	/*
-	 * A refusal is the request's own toast.  An answer that took is
-	 * drawn when the card comes back with it as `sent`, or when the
-	 * flow ends -- the daemon's word, not this client's guess.
+	 * A refusal is the request's own toast, and the button comes back:
+	 * no card is redrawn for an answer the daemon did not take, so it
+	 * would have stayed grey.  An answer that took is drawn when the
+	 * card comes back with it as `sent`, or when the flow ends -- the
+	 * daemon's word, not this client's guess.
 	 */
+	if (reply != NULL)
+		return;
+
+	lrg_widget_set_enabled(button, TRUE);
+	clawt_lrg_app_wake(app);
 }
 
 static void
@@ -85,7 +91,8 @@ on_answer_clicked(LrgButton *button, gpointer user_data)
 	                                        "answer", wire,
 	                                        "via", CLAWT_DECISION_VIA_INBOX,
 	                                        NULL),
-	                  CLAWT_LRG_REQUEST_NONE, on_answered, NULL, NULL);
+	                  CLAWT_LRG_REQUEST_NONE, on_answered,
+	                  g_object_ref(button), g_object_unref);
 }
 
 /* ── Drawing ──────────────────────────────────────────────────────── */
@@ -281,7 +288,7 @@ prompt_close(ClawtLrgApp *app, ClawtVerifyChange *change)
 	if (dialog != NULL) {
 		closing_from_tracker = TRUE;
 		if (lrg_dialog_get_presented(dialog))
-			lrg_dialog_close(dialog);
+			clawt_lrg_dialog_close(dialog);
 		closing_from_tracker = FALSE;
 		g_hash_table_remove(verify.dialogs, id);
 	}

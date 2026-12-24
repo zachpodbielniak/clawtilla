@@ -188,7 +188,7 @@ on_setup_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
 
     if (*dialog != NULL)
-        lrg_dialog_close(*dialog);
+        clawt_lrg_dialog_close(*dialog);
 
     /* Said as shown-once, and as replaced, because the daemon said so. */
     lead = g_strdup_printf(
@@ -231,12 +231,12 @@ on_setup_response(ClawtLrgApp *app, LrgDialog *dialog, gint response,
 
     weak = g_new0(LrgDialog *, 1);
     g_set_weak_pointer(weak, dialog);
-    clawt_lrg_request(app, "grok.setup",
-                      clawt_ipc_payload_new("bot", form->bot,
-                                            "routine_url", url,
-                                            "routine_key", key, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_setup_done, weak,
-                      setup_weak_free);
+    clawt_lrg_dialog_request(app, dialog, "grok.setup",
+                             clawt_ipc_payload_new("bot", form->bot,
+                                                   "routine_url", url,
+                                                   "routine_key", key, NULL),
+                             on_setup_done, weak,
+                             setup_weak_free);
     memset(key, 0, strlen(key));
 
     return FALSE;

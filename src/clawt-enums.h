@@ -1891,6 +1891,22 @@ gboolean clawt_computer_type_takes_mounts(ClawtComputerType type);
 gboolean clawt_computer_type_has_machine(ClawtComputerType type);
 
 /**
+ * clawt_computer_type_delete_label:
+ * @type: a #ClawtComputerType
+ * @agent_id: the agent it belongs to
+ *
+ * The words a client offers when an agent is removed, for deleting its
+ * machine as well: "Also delete its container, clawt-ada".  %NULL when
+ * removing the agent leaves no machine behind -- `none`, `host` and
+ * `ssh`, whose machine is not clawtilla's to delete, and `display`, whose
+ * server is a process that ends with it.
+ *
+ * Returns: (transfer full) (nullable): the label, or %NULL to offer nothing
+ */
+gchar *clawt_computer_type_delete_label(ClawtComputerType  type,
+                                        const gchar       *agent_id);
+
+/**
  * ClawtComputerStart:
  * @CLAWT_COMPUTER_START_ON_AGENT_START: the machine comes up with the
  *   agent, before its first turn

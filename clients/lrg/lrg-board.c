@@ -300,7 +300,9 @@ draw_columns(ClawtLrgApp *app, LrgWidget *host, ClawtLrgBoard *model)
 
     lrg_scroll_box_set_hscroll(scroll, TRUE);
     lrg_scroll_box_set_vscroll(scroll, TRUE);
+    /* it takes its own reference; keeping ours lost every column per redraw */
     lrg_scroll_box_set_child(scroll, row);
+    g_object_unref(row);
     lrg_widget_set_height(LRG_WIDGET(scroll), 480.0f);
     clawt_lrg_take(host, LRG_WIDGET(scroll));
 }
@@ -476,6 +478,26 @@ payload_for(const gchar *agent, const gchar *team)
                                  NULL);
 }
 
+/*
+ * There is no board, and why -- in both hosts, since which of them is
+ * showing is the view's choice and the other keeps whatever it last drew.
+ * The model goes with the picture, or a step event draws it again.
+ */
+static void
+say_no_board(ClawtLrgApp *app, const gchar *why)
+{
+    g_clear_pointer(&board.model, clawt_lrg_board_free);
+
+    if (board.board_host == NULL || board.time_host == NULL)
+        return;
+
+    clawt_lrg_clear(board.board_host);
+    clawt_lrg_clear(board.time_host);
+    clawt_lrg_take(board.board_host, clawt_lrg_paragraph(why, "caption"));
+    clawt_lrg_take(board.time_host, clawt_lrg_paragraph(why, "caption"));
+    clawt_lrg_app_wake(app);
+}
+
 static void
 on_board(ClawtLrgApp *app, JsonNode *reply, const GError *error,
          gpointer user_data)
@@ -486,16 +508,12 @@ on_board(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
 
     board.fetching = FALSE;
-    g_clear_pointer(&board.model, clawt_lrg_board_free);
 
     if (root == NULL) {
-        clawt_lrg_clear(board.board_host);
-        clawt_lrg_take(board.board_host,
-                       clawt_lrg_paragraph(error != NULL
-                                              ? error->message
-                                              : "The board did not answer.",
-                                          "caption"));
+        say_no_board(app, error != NULL ? error->message
+                                        : "The board did not answer.");
     } else {
+        g_clear_pointer(&board.model, clawt_lrg_board_free);
         board.model = clawt_lrg_board_parse(root);
         draw_board(app);
     }
@@ -562,11 +580,10 @@ board_idle(gpointer user_data)
     payload = payload_for(agent, team);
 
     if (payload == NULL) {
-        clawt_lrg_clear(board.board_host);
-        clawt_lrg_take(board.board_host,
-                       clawt_lrg_paragraph(
-                           "Pick an agent, or a team with (team lead).",
-                           "caption"));
+        /* a board still on its way is of the filter that was cleared */
+        board.seq++;
+        board.fetching = FALSE;
+        say_no_board(app, "Pick an agent, or a team with (team lead).");
         return G_SOURCE_REMOVE;
     }
 
@@ -661,7 +678,8 @@ on_toggle(GObject *object, gpointer user_data)
 {
     (void)object;
 
-    if (board.filling)
+    /* with no board there is a sentence saying why, which stays */
+    if (board.filling || board.model == NULL)
         return;
 
     draw_board(user_data);
@@ -703,12 +721,17 @@ static void
 install_combo(LrgWidget **where, LrgWidget *slot, gchar **ids, gchar **labels,
               const gchar *keep, ClawtLrgApp *app)
 {
+    /*
+     * Copied before the slot is emptied: a caller keeping the choice made
+     * passes the id the old combo holds, and emptying the slot frees it.
+     */
+    g_autofree gchar *kept = g_strdup(keep);
     LrgWidget *combo;
 
     board.filling = TRUE;
     clawt_lrg_clear(slot);
     combo = clawt_lrg_combo((const gchar *const *)ids,
-                            (const gchar *const *)labels, keep);
+                            (const gchar *const *)labels, kept);
     g_signal_connect(combo, "changed", G_CALLBACK(on_filter), app);
     clawt_lrg_add(slot, combo);
     *where = combo;

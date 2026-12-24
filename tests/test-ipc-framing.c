@@ -756,6 +756,26 @@ test_a_number_in_a_string_is_a_number(void)
     g_assert_cmpint(clawt_ipc_payload_int(NULL, "limit", 50), ==, 50);
 }
 
+/*
+ * clawt_ipc_payload_new() writes strings, so a number a client sends with it
+ * is one.  Read as absent, a history limit of 5000 was the default fifty.
+ */
+static void
+test_a_number_sent_as_text_is_a_number(void)
+{
+    g_autoptr(JsonNode) node = clawt_ipc_payload_new(
+        "limit", "5000", "below", "-3", "units", "50x", "empty", "",
+        "big", "99999999999999999999", NULL);
+    JsonObject *payload = json_node_get_object(node);
+
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "limit", 50), ==, 5000);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "below", 50), ==, -3);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "units", 7), ==, 7);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "empty", 7), ==, 7);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "big", 7), ==, 7);
+    g_assert_cmpint(clawt_ipc_payload_int(payload, "absent", 7), ==, 7);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -782,6 +802,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/ipc-framing/number-in-a-string",
                     test_a_number_in_a_string_is_a_number);
+    g_test_add_func("/ipc-framing/number-sent-as-text",
+                    test_a_number_sent_as_text_is_a_number);
 
     return g_test_run();
 }

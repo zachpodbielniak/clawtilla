@@ -714,6 +714,92 @@ clawt_point_settings_save(ClawtPointSettings  *self,
     return clawt_write_file_atomic(resolved, text, -1, 0600, FALSE, error);
 }
 
+typedef struct {
+    gchar *path;
+    gchar *key;
+    gchar *text;
+} KeyWrite;
+
+static void
+key_write_free(gpointer data)
+{
+    KeyWrite *write = data;
+
+    g_free(write->path);
+    g_free(write->key);
+    g_free(write->text);
+    g_free(write);
+}
+
+static void
+key_write_run(gpointer data, gpointer user_data)
+{
+    g_autoptr(GTask) task = data;
+    KeyWrite *write = g_task_get_task_data(task);
+    ClawtPointSettings *settings;
+    GError *error = NULL;
+
+    (void)user_data;
+
+    if (g_task_return_error_if_cancelled(task))
+        return;
+
+    settings = clawt_point_settings_load(write->path, &error);
+
+    if (settings != NULL &&
+        clawt_point_settings_set_text(settings, write->key, write->text,
+                                      &error))
+        clawt_point_settings_save(settings, write->path, &error);
+
+    g_clear_pointer(&settings, clawt_point_settings_free);
+
+    if (error != NULL)
+        g_task_return_error(task, error);
+    else
+        g_task_return_boolean(task, TRUE);
+}
+
+void
+clawt_point_settings_set_key_async(const gchar         *path,
+                                   const gchar         *key,
+                                   const gchar         *text,
+                                   GCancellable        *cancellable,
+                                   GAsyncReadyCallback  callback,
+                                   gpointer             user_data)
+{
+    static gsize pool = 0;
+    KeyWrite *write;
+    GTask *task;
+
+    g_return_if_fail(key != NULL);
+    g_return_if_fail(text != NULL);
+
+    /*
+     * A pool of one: g_task_run_in_thread() starts them side by side, and
+     * a switch pressed twice could be left as the first press said.
+     */
+    if (g_once_init_enter(&pool))
+        g_once_init_leave(&pool, (gsize)g_thread_pool_new(
+            key_write_run, NULL, 1, FALSE, NULL));
+
+    write = g_new0(KeyWrite, 1);
+    write->path = g_strdup(path);
+    write->key = g_strdup(key);
+    write->text = g_strdup(text);
+
+    task = g_task_new(NULL, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_point_settings_set_key_async);
+    g_task_set_task_data(task, write, key_write_free);
+    g_thread_pool_push((GThreadPool *)pool, task, NULL);
+}
+
+gboolean
+clawt_point_settings_set_key_finish(GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), FALSE);
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
 /* ── Remote view, and one capture's request ──────────────────────── */
 
 const gchar *const *

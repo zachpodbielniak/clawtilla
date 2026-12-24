@@ -43,6 +43,8 @@ typedef struct {
     LrgWidget          *control;
     LrgWidget          *other;      /* the typed-value entry, or NULL */
     LrgWidget          *note;       /* a line under a chooser, or NULL */
+    gchar              *drawn_id;   /* what a chooser was drawn holding ... */
+    gchar              *drawn_other;    /* ... so a choice since then shows */
 } FieldView;
 
 typedef struct {
@@ -750,6 +752,11 @@ fill_chooser(FieldView *view, ClawtLrgAgentChoices *choices)
     clawt_lrg_add(view->slot, view->control);
     g_object_unref(view->control);
 
+    g_free(view->drawn_id);
+    view->drawn_id = g_strdup(clawt_lrg_combo_id(view->control));
+    g_free(view->drawn_other);
+    view->drawn_other = g_strdup(choices->other);
+
     if (other) {
         view->other = clawt_lrg_entry(
             choices->other,
@@ -778,9 +785,52 @@ fill_chooser(FieldView *view, ClawtLrgAgentChoices *choices)
                      G_CALLBACK(on_chooser_changed), view);
 }
 
-/* The model list belongs to a provider; it follows the provider combo. */
+/*
+ * The daemon's list for a chooser already on screen.  @choices is built
+ * from the saved value, and somebody may have chosen another while the
+ * list was on its way: that one is kept, and is what Save sends.
+ */
 static void
-refill_models(void)
+refill_chooser(FieldView *view, ClawtLrgAgentChoices *choices)
+{
+    g_autofree gchar *id = g_strdup(clawt_lrg_combo_id(view->control));
+    g_autofree gchar *other = view->other != NULL
+        ? g_strdup(clawt_lrg_entry_text(view->other)) : NULL;
+    g_autofree gchar *saved_id = NULL;
+    g_autofree gchar *saved_other = NULL;
+
+    if (id == NULL ||
+        (g_strcmp0(id, view->drawn_id) == 0 &&
+         g_strcmp0(other != NULL ? other : "",
+                   view->drawn_other != NULL ? view->drawn_other : "") == 0)) {
+        fill_chooser(view, choices);
+        return;
+    }
+
+    saved_id = g_steal_pointer(&choices->selected);
+    saved_other = g_steal_pointer(&choices->other);
+
+    if (!clawt_lrg_agent_choices_has(choices, id))
+        clawt_lrg_agent_choices_add(choices, id, id);
+
+    choices->selected = g_strdup(id);
+    choices->other = g_strdup(other);
+    fill_chooser(view, choices);
+
+    /* still a change from what is saved, for the list after this one */
+    g_free(view->drawn_id);
+    view->drawn_id = g_steal_pointer(&saved_id);
+    g_free(view->drawn_other);
+    view->drawn_other = g_steal_pointer(&saved_other);
+}
+
+/*
+ * The model list belongs to a provider; it follows the provider combo.
+ * @keep holds a model chosen meanwhile, which is right when it is the
+ * list that arrived and wrong when it is the provider that changed.
+ */
+static void
+refill_models(gboolean keep)
 {
     FieldView *provider = find_view(CLAWT_LRG_AGENT_FIELD_PROVIDER);
     FieldView *model = find_view(CLAWT_LRG_AGENT_FIELD_MODEL);
@@ -801,7 +851,11 @@ refill_models(void)
         ins.catalog, chosen,
         g_strcmp0(chosen, provider->field->value) == 0 ? model->field->value
                                                        : NULL);
-    fill_chooser(model, choices);
+
+    if (keep)
+        refill_chooser(model, choices);
+    else
+        fill_chooser(model, choices);
 }
 
 static void
@@ -817,7 +871,7 @@ on_chooser_changed(LrgComboBox *combo, gpointer user_data)
     update_note(view);
 
     if (view->field->kind == CLAWT_LRG_AGENT_FIELD_PROVIDER)
-        refill_models();
+        refill_models(FALSE);
 }
 
 static void
@@ -886,10 +940,10 @@ on_choices_reply(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
     }
 
-    fill_chooser(view, choices);
+    refill_chooser(view, choices);
 
     if (kind == CLAWT_LRG_AGENT_FIELD_PROVIDER) {
-        refill_models();
+        refill_models(TRUE);
 
         /* the fallback entries draw from the same catalogue */
         redraw_fallbacks(app);
@@ -1722,7 +1776,11 @@ on_save(LrgButton *button, gpointer user_data)
 static void
 field_view_free(gpointer data)
 {
-    g_free(data);
+    FieldView *view = data;
+
+    g_free(view->drawn_id);
+    g_free(view->drawn_other);
+    g_free(view);
 }
 
 static guint
@@ -3186,7 +3244,8 @@ static void
 on_remove_confirmed_once(ClawtLrgApp *app, gpointer user_data)
 {
     JsonObject *agent = clawt_lrg_find_agent(app, user_data);
-    const gchar *type = clawt_ipc_payload_string(agent, "computer");
+    gint type = CLAWT_COMPUTER_NONE;
+    g_autofree gchar *label = NULL;
     RemoveAsk *ask = g_new0(RemoveAsk, 1);
     LrgWidget *box = clawt_lrg_vbox(10.0f);
 
@@ -3197,12 +3256,12 @@ on_remove_confirmed_once(ClawtLrgApp *app, gpointer user_data)
      * may hold work that was never anywhere else, and removing the agent
      * used to leave it running under a name nobody remembered.
      */
-    if (g_strcmp0(type, "container") == 0 || g_strcmp0(type, "vm") == 0) {
-        g_autofree gchar *label = g_strdup_printf(
-            "Also delete its %s, clawt-%s",
-            g_strcmp0(type, "vm") == 0 ? "virtual machine" : "container",
-            ask->agent_id);
+    clawt_enum_from_nick(CLAWT_TYPE_COMPUTER_TYPE,
+                         clawt_ipc_payload_string(agent, "computer"), &type);
+    label = clawt_computer_type_delete_label((ClawtComputerType)type,
+                                             ask->agent_id);
 
+    if (label != NULL) {
         ask->remove_computer = clawt_lrg_switch(label, FALSE);
         clawt_lrg_add(box, ask->remove_computer);
     }

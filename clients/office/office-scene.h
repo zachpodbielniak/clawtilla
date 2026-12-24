@@ -508,6 +508,16 @@ gfloat clawt_office_scene_units_ratio(gfloat mesh_height, gfloat skeleton_height
 guint clawt_office_scene_n_participants(ClawtOfficeScene *self);
 
 /**
+ * clawt_office_scene_participant_fade:
+ * @self: a scene
+ * @id: who
+ *
+ * Returns: how much of them is drawn, 0 to 1; 0 for somebody not there
+ */
+gfloat clawt_office_scene_participant_fade(ClawtOfficeScene *self,
+                                           const gchar      *id);
+
+/**
  * clawt_office_simulate_layout:
  * @world: the world, as `office.world` answers it
  * @layout: (transfer none): a real layout; its participants are used

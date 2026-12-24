@@ -292,6 +292,61 @@ test_the_file_is_written_private(void)
 }
 
 /*
+ * A list read from a file with a mistake in it lacks what the file holds,
+ * so writing it back deletes that -- the saved daemons and their tokens.
+ * The save is refused and the file is left byte for byte.
+ */
+static void
+test_a_file_not_understood_is_not_overwritten(void)
+{
+    static const gchar *const broken[] = {
+        /* not YAML */
+        "connections:\n  - name: 'box\n    host: 10.0.0.1\n    token: keep\n",
+        /* YAML, with an entry the load leaves out */
+        "connections:\n"
+        "  - name: good\n    host: 10.0.0.1\n    port: 8792\n"
+        "  - name: box\n    host: 10.0.0.2\n    token: keep\n",
+        /* the list is a mapping */
+        "connections:\n  box:\n    host: 10.0.0.1\n    token: keep\n"
+    };
+    static const gchar *const fine[] = {
+        "", "# nothing saved yet\n", "connections:\n", "connections: []\n"
+    };
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-conn-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "conn.yaml", NULL);
+    g_autoptr(GPtrArray) list = empty_list();
+    guint i;
+
+    g_ptr_array_add(list, clawt_connection_new_remote("new", "10.0.0.9",
+                                                      8792, "fresh"));
+
+    for (i = 0; i < G_N_ELEMENTS(broken); i++) {
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *after = NULL;
+
+        g_assert_true(g_file_set_contents(path, broken[i], -1, NULL));
+        g_assert_false(clawt_connection_list_check(path, NULL));
+        g_assert_false(clawt_connection_list_save(path, list, &error));
+        g_assert_nonnull(error);
+        g_assert_nonnull(strstr(error->message, path));
+
+        g_assert_true(g_file_get_contents(path, &after, NULL, NULL));
+        g_assert_cmpstr(after, ==, broken[i]);
+    }
+
+    /* a file with nothing in it to lose is written as ever */
+    for (i = 0; i < G_N_ELEMENTS(fine); i++) {
+        g_autoptr(GError) error = NULL;
+
+        g_assert_true(g_file_set_contents(path, fine[i], -1, NULL));
+        g_assert_true(clawt_connection_list_save(path, list, &error));
+        g_assert_no_error(error);
+    }
+
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * The daemon a client was last switched to is remembered by name, and
  * nothing else: the token stays in connections.yaml.  Going back to the
  * local daemon forgets it, so the next start is local again.
@@ -2851,6 +2906,8 @@ main(int argc, char *argv[])
                     test_the_file_is_written_private);
     g_test_add_func("/connection/missing-file",
                     test_a_missing_file_is_not_an_error);
+    g_test_add_func("/connection/broken-file-is-not-overwritten",
+                    test_a_file_not_understood_is_not_overwritten);
     g_test_add_func("/connection/creates-a-client",
                     test_a_client_is_built_from_the_profile);
     g_test_add_func("/connection/copy", test_a_copy_is_independent);
