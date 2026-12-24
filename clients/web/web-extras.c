@@ -1229,32 +1229,6 @@ form_when_value(HtmxRequest *request, const gchar *type,
 }
 
 /*
- * Splits `env:NAME` into the three members the daemon writes a secret
- * from.
- *
- * There is deliberately no path that puts a secret's *value* into
- * clawtilla.yaml, so a client that sent one as a plain member would have
- * it silently dropped -- which is what this one did.
- *
- * Returns: %FALSE when it is not a reference at all
- */
-static gboolean
-set_secret_reference(ClawtWebPayload *payload, const gchar *key,
-                     const gchar *text)
-{
-    g_auto(GStrv) parts = g_strsplit(text, ":", 2);
-
-    if (parts[0] == NULL || parts[1] == NULL || *parts[1] == '\0')
-        return FALSE;
-
-    clawt_web_payload_set(payload, "secret_key", key);
-    clawt_web_payload_set(payload, "secret_backend", parts[0]);
-    clawt_web_payload_set(payload, "secret_locator", parts[1]);
-
-    return TRUE;
-}
-
-/*
  * Back to an integration's editor, with @problem on it when there is one.
  *
  * Every way of changing an integration ends here, so a refusal is said on
@@ -1321,6 +1295,7 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
      */
     {
         const ClawtIntegrationField *form_fields;
+        g_autoptr(JsonArray) secrets = json_array_new();
         gsize n = 0;
 
         form_fields = clawt_integration_fields(type, &n);
@@ -1368,27 +1343,16 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
                 continue;
 
             if (field->kind == CLAWT_FIELD_SECRET) {
-                /*
-                 * An empty secret field means "keep what is set" rather
-                 * than "clear it".  Clearing one by accident costs an
-                 * authorization nobody can see the reason for.
-                 */
-                if (*value == '\0')
-                    continue;
+                g_autoptr(GError) error = NULL;
 
-                if (!set_secret_reference(payload, field->key, value)) {
-                    /*
-                     * Refused rather than saved as-is.  The daemon would
-                     * drop a plain value silently, so saving would
-                     * report success and lose what somebody typed --
-                     * and they would go looking for a broken
-                     * integration rather than a rejected field.
-                     */
-                    return back_to_integration(
-                        request, name,
-                        "A secret is a reference like env:NAME, file:PATH "
-                        "or command:... -- not the value itself.");
-                }
+                /*
+                 * Refused rather than saved as-is: the daemon would drop
+                 * a plain value silently, and somebody would go looking
+                 * for a broken integration rather than a rejected field.
+                 */
+                if (!clawt_integration_field_add_secret(field, secrets, value,
+                                                        &error))
+                    return back_to_integration(request, name, error->message);
 
                 continue;
             }
@@ -1418,6 +1382,8 @@ on_integration_save(HtmxRequest *request, GHashTable *params,
 
             clawt_web_payload_set(payload, field->key, value);
         }
+
+        clawt_web_payload_set_secrets(payload, secrets);
     }
 
     reply = clawt_web_app_call(app, "integration.update",

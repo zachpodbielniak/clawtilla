@@ -797,6 +797,82 @@ test_an_empty_number_is_no_value(void)
     }
 }
 
+/*
+ * A form's references, written: one as the three members every daemon
+ * reads, a second beside it and not over it, an empty box as nothing.
+ */
+static void
+test_every_reference_is_written(void)
+{
+    const ClawtIntegrationField *fields;
+    const ClawtIntegrationField *secret[2] = { NULL, NULL };
+    gsize n = 0;
+    gsize i;
+    guint found = 0;
+    guint filled;
+
+    fields = clawt_integration_fields("agentmail", &n);
+
+    for (i = 0; i < n; i++) {
+        if (fields[i].kind == CLAWT_FIELD_SECRET && found < 2)
+            secret[found++] = &fields[i];
+    }
+
+    g_assert_cmpuint(found, ==, 2);
+
+    for (filled = 0; filled <= 2; filled++) {
+        g_autoptr(JsonArray) secrets = json_array_new();
+        g_autoptr(JsonBuilder) builder = json_builder_new();
+        g_autoptr(JsonNode) root = NULL;
+        g_autoptr(GError) error = NULL;
+        JsonObject *object;
+
+        for (i = 0; i < 2; i++)
+            g_assert_true(clawt_integration_field_add_secret(
+                secret[i], secrets,
+                i < filled ? "command:pass show a:b" : "", &error));
+
+        g_assert_no_error(error);
+        g_assert_false(clawt_integration_field_add_secret(
+            secret[0], secrets, "sk-a-value", &error));
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+        g_assert_cmpuint(json_array_get_length(secrets), ==, filled);
+
+        json_builder_begin_object(builder);
+        clawt_integration_secrets_write(secrets, builder);
+        json_builder_end_object(builder);
+        root = json_builder_get_root(builder);
+        object = json_node_get_object(root);
+
+        g_assert_true(json_object_has_member(object, "secret_key") ==
+                      (filled > 0));
+        g_assert_true(json_object_has_member(object, "secrets") ==
+                      (filled > 1));
+
+        if (filled > 0) {
+            g_assert_cmpstr(json_object_get_string_member(object,
+                                                          "secret_key"),
+                            ==, secret[0]->key);
+            g_assert_cmpstr(json_object_get_string_member(object,
+                                                          "secret_backend"),
+                            ==, "command");
+            g_assert_cmpstr(json_object_get_string_member(object,
+                                                          "secret_locator"),
+                            ==, "pass show a:b");
+        }
+
+        if (filled > 1) {
+            JsonArray *more = json_object_get_array_member(object,
+                                                           "secrets");
+
+            g_assert_cmpuint(json_array_get_length(more), ==, 1);
+            g_assert_cmpstr(json_object_get_string_member(
+                                json_array_get_object_element(more, 0),
+                                "key"), ==, secret[1]->key);
+        }
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -834,6 +910,8 @@ main(int argc, char *argv[])
                     test_initial_values_are_choices);
     g_test_add_func("/integration-field/an-empty-number-is-no-value",
                     test_an_empty_number_is_no_value);
+    g_test_add_func("/integration-field/every-reference-is-written",
+                    test_every_reference_is_written);
     g_test_add_func("/integration-field/matrix-starts-on-matrix-glib",
                     test_matrix_starts_on_matrix_glib);
 

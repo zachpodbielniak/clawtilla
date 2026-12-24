@@ -290,6 +290,8 @@ because a secret is written by naming its reference.
 ~integration.update~ either way, so layer one was satisfied. It is a
 declared affordance now.
 
+A type with two secrets (agentmail's =token= and =admin_token=) sends both when both are filled in: the first as =secret_key=, =secret_backend= and =secret_locator=, the rest in =secrets= (since 0.102.0; see [[file:ipc-protocol.org][ipc-protocol.org]]).
+
 *** On a phone
 
 The same views, laid out for a screen 375 pixels wide rather than for a

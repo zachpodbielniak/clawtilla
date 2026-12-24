@@ -394,6 +394,51 @@ test_update_is_not_blamed_for_what_was_there(
 }
 
 /*
+ * Two references sent at once are both written, beside the one the
+ * request's own members carry; one that names no secret is refused.
+ */
+static void
+test_update_writes_every_secret(
+	void
+){
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) edited = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	g_autoptr(ClawtSecretRef) token = NULL;
+	g_autoptr(ClawtSecretRef) admin = NULL;
+	ClawtIntegrationConfig *instance;
+
+	daemon_setup(&fixture,
+	             "integrations:\n"
+	             "  - name: inbox\n"
+	             "    type: agentmail\n"
+	             "    scope: none\n");
+
+	edited = ask(&fixture, "integration.update",
+	             "{\"name\":\"inbox\",\"secret_key\":\"token\","
+	             "\"secret_backend\":\"env\",\"secret_locator\":\"T1\","
+	             "\"secrets\":[{\"key\":\"admin_token\","
+	             "\"backend\":\"env\",\"locator\":\"T2\"}]}");
+	g_assert_true(reply_ok(edited));
+
+	instance = clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "inbox");
+	token = clawt_integration_config_get_secret(instance, NULL, "token");
+	admin = clawt_integration_config_get_secret(instance, NULL,
+	                                            "admin_token");
+	g_assert_nonnull(token);
+	g_assert_nonnull(admin);
+	g_assert_cmpstr(clawt_secret_ref_get_locator(token), ==, "T1");
+	g_assert_cmpstr(clawt_secret_ref_get_locator(admin), ==, "T2");
+
+	refused = ask(&fixture, "integration.update",
+	              "{\"name\":\"inbox\",\"secrets\":[7]}");
+	g_assert_false(reply_ok(refused));
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * null for a number takes the key out, which is how a client says its box
  * was left empty; 0 stays a number somebody can mean (VENTURE #1001).
  */
@@ -1194,6 +1239,8 @@ main(
 	                test_update_is_not_blamed_for_what_was_there);
 	g_test_add_func("/matrix-default/update/null-number-is-unset",
 	                test_update_null_number_is_unset);
+	g_test_add_func("/matrix-default/update/every-secret",
+	                test_update_writes_every_secret);
 	g_test_add_func("/matrix-default/set/embedded-refused",
 	                test_set_embedded_refused_on_matrix_glib);
 	g_test_add_func("/matrix-default/create/embedded-refused",

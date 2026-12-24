@@ -588,6 +588,43 @@ test_an_empty_number_is_not_zero(void)
 	fixture_teardown(&fixture);
 }
 
+/* Both of an integration's references go up when both were filled in. */
+static void
+test_every_secret_is_sent(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *saved = NULL;
+	g_autoptr(JsonNode) sent = NULL;
+	JsonObject *object;
+	JsonObject *second;
+	JsonArray *more;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "integration.list",
+	     "{\"integrations\":[{\"name\":\"inbox\",\"type\":\"agentmail\"}]}");
+	saved = post(&fixture, "/settings/integrations/inbox/save",
+	             "token=env%3AT1&admin_token=file%3AT2");
+	g_assert_true(status_is(saved, 303));
+
+	sent = asked(fixture.daemon, "integration.update");
+	object = json_node_get_object(sent);
+	g_assert_cmpstr(json_object_get_string_member(object, "secret_key"),
+	                ==, "token");
+	g_assert_cmpstr(json_object_get_string_member(object,
+	                                              "secret_locator"),
+	                ==, "T1");
+	more = json_object_get_array_member(object, "secrets");
+	g_assert_cmpuint(json_array_get_length(more), ==, 1);
+	second = json_array_get_object_element(more, 0);
+	g_assert_cmpstr(json_object_get_string_member(second, "key"), ==,
+	                "admin_token");
+	g_assert_cmpstr(json_object_get_string_member(second, "backend"), ==,
+	                "file");
+	g_assert_cmpstr(json_object_get_string_member(second, "locator"), ==,
+	                "T2");
+	fixture_teardown(&fixture);
+}
+
 /* What the daemon refused is on the page that comes back. */
 static void
 test_a_refused_save_says_so(void)
@@ -885,6 +922,8 @@ main(int argc, char *argv[])
 	                test_the_sidebar_keeps_its_selection);
 	g_test_add_func("/web-pages/room/selection", test_a_room_stays_selected);
 	g_test_add_func("/web-pages/export/dates", test_an_export_keeps_the_dates);
+	g_test_add_func("/web-pages/integration/every-secret",
+	                test_every_secret_is_sent);
 	g_test_add_func("/web-pages/connection/switched",
 	                test_a_switched_daemon_is_watched);
 

@@ -15622,6 +15622,44 @@ clawt_daemon_add_binding_object(JsonBuilder *builder,
     json_builder_end_object(builder);
 }
 
+/* One secret's reference, or FALSE when it names no such secret or backend. */
+static gboolean
+apply_integration_secret(ClawtIntegrationConfig *instance,
+                         const gchar *agent_id, const gchar *key,
+                         const gchar *backend_nick, const gchar *locator,
+                         GError **error)
+{
+    const ClawtSchemaEntry *entry = NULL;
+    gint backend = CLAWT_SECRET_BACKEND_FILE;
+
+    if (key != NULL) {
+        g_autofree gchar *full = g_strdup_printf("integrations.%s", key);
+
+        entry = clawt_config_schema_lookup(full);
+    }
+
+    if (entry == NULL || entry->type != CLAWT_SCHEMA_SECRET) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a secret an integration holds",
+                    key != NULL ? key : "");
+        return FALSE;
+    }
+
+    if (backend_nick != NULL &&
+        !clawt_enum_from_nick(CLAWT_TYPE_SECRET_BACKEND, backend_nick,
+                              &backend)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a secret backend: use file, env or "
+                    "command", backend_nick);
+        return FALSE;
+    }
+
+    clawt_integration_config_set_secret(instance, agent_id, key,
+                                        (ClawtSecretBackend)backend,
+                                        locator);
+    return TRUE;
+}
+
 /*
  * Applies whatever the client sent, ignoring what it did not.
  *
@@ -15757,42 +15795,34 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
     /*
      * A secret arrives as a reference and never as a value.  The client
      * says which backend and what to look up in it; the daemon reads it
-     * when it is needed.
+     * when it is needed.  A form with several sends the others in
+     * `secrets` (clawt_integration_secrets_write()).
      */
-    if (json_object_has_member(payload, "secret_key")) {
-        const gchar *key = clawt_ipc_payload_string(payload, "secret_key");
-        const gchar *backend_nick =
-            clawt_ipc_payload_string(payload, "secret_backend");
-        const gchar *locator =
-            clawt_ipc_payload_string(payload, "secret_locator");
-        const ClawtSchemaEntry *entry = NULL;
-        gint backend = CLAWT_SECRET_BACKEND_FILE;
+    if (json_object_has_member(payload, "secret_key") &&
+        !apply_integration_secret(
+            instance, agent_id,
+            clawt_ipc_payload_string(payload, "secret_key"),
+            clawt_ipc_payload_string(payload, "secret_backend"),
+            clawt_ipc_payload_string(payload, "secret_locator"), error))
+        return FALSE;
 
-        if (key != NULL) {
-            g_autofree gchar *full = g_strdup_printf("integrations.%s", key);
+    if (json_object_has_member(payload, "secrets")) {
+        JsonNode *node = json_object_get_member(payload, "secrets");
+        JsonArray *more = JSON_NODE_HOLDS_ARRAY(node)
+            ? json_node_get_array(node) : NULL;
 
-            entry = clawt_config_schema_lookup(full);
+        for (i = 0; more != NULL && i < json_array_get_length(more); i++) {
+            JsonNode *element = json_array_get_element(more, (guint)i);
+            JsonObject *one = JSON_NODE_HOLDS_OBJECT(element)
+                ? json_node_get_object(element) : NULL;
+
+            if (!apply_integration_secret(
+                    instance, agent_id,
+                    clawt_ipc_payload_string(one, "key"),
+                    clawt_ipc_payload_string(one, "backend"),
+                    clawt_ipc_payload_string(one, "locator"), error))
+                return FALSE;
         }
-
-        if (entry == NULL || entry->type != CLAWT_SCHEMA_SECRET) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                        "'%s' is not a secret an integration holds",
-                        key != NULL ? key : "");
-            return FALSE;
-        }
-
-        if (backend_nick != NULL &&
-            !clawt_enum_from_nick(CLAWT_TYPE_SECRET_BACKEND, backend_nick,
-                                  &backend)) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                        "'%s' is not a secret backend: use file, env or "
-                        "command", backend_nick);
-            return FALSE;
-        }
-
-        clawt_integration_config_set_secret(instance, agent_id, key,
-                                            (ClawtSecretBackend)backend,
-                                            locator);
     }
 
     return TRUE;

@@ -704,8 +704,9 @@ clawt_lrg_settings_when_value(const gchar *type_id, GHashTable *values,
 
 /* One field's member, or FALSE (with @error) when the form is refused. */
 static gboolean
-add_field(JsonBuilder *builder, const ClawtIntegrationField *field,
-          GHashTable *values, GError **error)
+add_field(JsonBuilder *builder, JsonArray *secrets,
+          const ClawtIntegrationField *field, GHashTable *values,
+          GError **error)
 {
     const gchar *value;
 
@@ -758,26 +759,10 @@ add_field(JsonBuilder *builder, const ClawtIntegrationField *field,
         /* empty is the default, never 0: the library's rule, not ours */
         return clawt_integration_field_add_int(field, builder, value, error);
 
-    case CLAWT_FIELD_SECRET: {
-        g_auto(GStrv) parts = NULL;
-
-        /* empty keeps what is set: clearing one by accident costs an
-         * authorization nobody can see the reason for */
-        if (*value == '\0')
-            return TRUE;
-
-        parts = g_strsplit(value, ":", 2);
-
-        if (parts[1] == NULL || *parts[1] == '\0')
-            return refuse(error, "A secret is a reference: env:NAME, "
-                                 "file:PATH or command:... -- not the "
-                                 "value itself.");
-
-        add_string(builder, "secret_key", field->key);
-        add_string(builder, "secret_backend", parts[0]);
-        add_string(builder, "secret_locator", parts[1]);
-        return TRUE;
-    }
+    case CLAWT_FIELD_SECRET:
+        /* empty keeps what is set; the library's rule, and collected */
+        return clawt_integration_field_add_secret(field, secrets, value,
+                                                  error);
 
     case CLAWT_FIELD_TEXT:
     case CLAWT_FIELD_FLAGS:
@@ -793,6 +778,7 @@ clawt_lrg_settings_integration_payload(const ClawtLrgIntegrationForm *form,
                                        GError **error)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(JsonArray) secrets = json_array_new();
     const ClawtIntegrationField *list;
     gsize n = 0;
     gsize i;
@@ -819,10 +805,11 @@ clawt_lrg_settings_integration_payload(const ClawtLrgIntegrationForm *form,
         if (!clawt_integration_field_applies(&list[i], when))
             continue;
 
-        if (!add_field(builder, &list[i], form->values, error))
+        if (!add_field(builder, secrets, &list[i], form->values, error))
             return NULL;
     }
 
+    clawt_integration_secrets_write(secrets, builder);
     json_builder_end_object(builder);
 
     return json_builder_get_root(builder);

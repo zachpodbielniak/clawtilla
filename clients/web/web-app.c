@@ -1499,6 +1499,14 @@ clawt_web_payload_set_int_field(ClawtWebPayload             *self,
 }
 
 void
+clawt_web_payload_set_secrets(ClawtWebPayload *self, JsonArray *secrets)
+{
+    g_return_if_fail(self != NULL);
+
+    clawt_integration_secrets_write(secrets, self->builder);
+}
+
+void
 clawt_web_payload_set_bool(ClawtWebPayload *self, const gchar *key,
                            gboolean value)
 {

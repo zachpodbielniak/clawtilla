@@ -622,6 +622,17 @@ gboolean clawt_web_payload_set_int_field(ClawtWebPayload             *self,
                                          const ClawtIntegrationField *field,
                                          const gchar                 *text,
                                          GError                     **error);
+
+/**
+ * clawt_web_payload_set_secrets:
+ * @self: a #ClawtWebPayload
+ * @secrets: an integration form's references, from
+ *   clawt_integration_field_add_secret()
+ *
+ * clawt_integration_secrets_write() on a payload: every one of them, once.
+ */
+void             clawt_web_payload_set_secrets(ClawtWebPayload *self,
+                                               JsonArray       *secrets);
 void             clawt_web_payload_set_bool(ClawtWebPayload *self,
                                             const gchar     *key,
                                             gboolean         value);

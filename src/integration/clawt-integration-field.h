@@ -219,6 +219,46 @@ gboolean clawt_integration_field_add_int(const ClawtIntegrationField *field,
                                          GError                     **error);
 
 /**
+ * clawt_integration_field_add_secret:
+ * @field: a #ClawtIntegrationField of kind %CLAWT_FIELD_SECRET
+ * @secrets: the references read from this form so far
+ * @text: (nullable): what the form's box holds
+ * @error: (out) (optional): why it was refused
+ *
+ * Reads one secret box of an integration's form into @secrets.
+ *
+ * What somebody types is a reference -- `env:NAME`, `file:PATH`,
+ * `command:...` -- and never the value.  An empty box adds nothing: it
+ * means "keep what is set", because clearing one by accident costs an
+ * authorization nobody can see the reason for.  Hand @secrets to
+ * clawt_integration_secrets_write() once the form has been read.
+ * Since: 0.102.0
+ *
+ * Returns: %FALSE with @error set when @text is not a reference
+ */
+gboolean clawt_integration_field_add_secret(const ClawtIntegrationField *field,
+                                            JsonArray                   *secrets,
+                                            const gchar                 *text,
+                                            GError                     **error);
+
+/**
+ * clawt_integration_secrets_write:
+ * @secrets: what clawt_integration_field_add_secret() collected
+ * @builder: a #JsonBuilder inside the `integration.*` payload's object
+ *
+ * Writes every reference in @secrets into an `integration.add` or
+ * `integration.update` payload: the first as `secret_key`,
+ * `secret_backend` and `secret_locator`, the others in `secrets`.
+ *
+ * A form writes its secrets through this once, not one at a time.  Those
+ * three members describe one secret, so a second one written the same way
+ * replaced the first and the daemon never heard of it (VENTURE #1002).
+ * Since: 0.102.0
+ */
+void clawt_integration_secrets_write(JsonArray   *secrets,
+                                     JsonBuilder *builder);
+
+/**
  * clawt_integration_needs_summary:
  * @type: an integration type id
  *
