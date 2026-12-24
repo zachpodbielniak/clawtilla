@@ -420,6 +420,53 @@ test_only_past_deadlines_are_due(void)
 }
 
 /*
+ * Replies go with the jobs, once the bot has read them: each holds a whole
+ * message and nothing reads it twice.  One still waiting for its bot stays.
+ */
+static void
+test_the_prune_takes_read_replies(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-grok-rp-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "grok-jobs.db", NULL);
+    g_autoptr(ClawtGrokStore) store = clawt_grok_store_new(path, NULL);
+    g_autoptr(JsonArray) waiting = NULL;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    gint64 read;
+
+    read = clawt_grok_store_add_reply(store, "chief", "scout", "r", "read", 0,
+                                      NULL);
+    g_assert_cmpint(read, >, 0);
+    clawt_grok_store_mark_reply_read(store, read);
+    g_assert_cmpint(clawt_grok_store_add_reply(store, "chief", "scout", "r",
+                                               "waiting", 0, NULL), >, 0);
+
+    /* older than nothing yet, then older than the cut */
+    clawt_grok_store_prune(store, g_get_real_time() -
+                                  (gint64)3600 * G_USEC_PER_SEC);
+    g_assert_cmpint(sqlite3_open(path, &db), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_prepare_v2(db, "SELECT count(*) FROM replies", -1,
+                                       &stmt, NULL), ==, SQLITE_OK);
+    g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+    g_assert_cmpint(sqlite3_column_int(stmt, 0), ==, 2);
+    sqlite3_reset(stmt);
+
+    clawt_grok_store_prune(store, g_get_real_time() + G_USEC_PER_SEC);
+    g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+    g_assert_cmpint(sqlite3_column_int(stmt, 0), ==, 1);
+    sqlite3_finalize(stmt);
+    sqlite3_close_v2(db);
+
+    waiting = clawt_grok_store_take_replies(store, "chief", NULL, 10);
+    g_assert_cmpuint(json_array_get_length(waiting), ==, 1);
+    g_assert_cmpstr(json_object_get_string_member(
+        json_array_get_object_element(waiting, 0), "body"), ==, "waiting");
+
+    g_clear_object(&store);
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * Removing is for settled jobs only.  An open job has an agent waiting
  * on it; dropping its row would leave that agent waiting forever, so
  * the store refuses and the daemon settles it first (tested below).
@@ -5701,6 +5748,8 @@ main(int argc, char **argv)
     g_test_add_func("/grok/store/due", test_only_past_deadlines_are_due);
     g_test_add_func("/grok/store/remove-settled-only",
                     test_the_store_removes_settled_jobs_only);
+    g_test_add_func("/grok/store/prune-takes-read-replies",
+                    test_the_prune_takes_read_replies);
     g_test_add_func("/grok/store/update-does-not-revive",
                     test_an_update_does_not_revive_a_settled_job);
     g_test_add_func("/grok/store/accept-compare-and-set",

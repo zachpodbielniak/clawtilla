@@ -929,7 +929,7 @@ buys a process and a PATH dependency and nothing else, and a daemon
 running as a systemd user service has a more certain session bus than it
 has a PATH.
 
-Every backend sends asynchronously: a notification is handed over and the task that raised it settles without waiting.  =desktop= finds the session bus asynchronously too (since 0.83.6, VENTURE #245; it used to connect to the bus on the daemon's main loop), and =command= and =apprise= run their program without waiting for it.
+Every backend sends asynchronously: a notification is handed over and the task that raised it settles without waiting.  =desktop= finds the session bus asynchronously too (since 0.83.6, VENTURE #245; it used to connect to the bus on the daemon's main loop), and =command= and =apprise= run their program without waiting for it.  Two notifications that say the same thing are two messages, in Matrix too.
 
 =matrix= on a bridged homeserver is often the best of these -- it arrives
 wherever you already read messages, and a room with nobody else in it
@@ -1272,7 +1272,9 @@ secret is =access_token=env:NAME= -- a *reference*, never a literal.
 
 Removing an integration leaves any credential file it wrote where it is.
 Removing one by mistake should cost a retype of the config, not another
-sign-in.
+sign-in.  A connector added again under that name takes it up only when it names the same server; for any other it starts not connected ([[file:connectors.org::*A credential belongs to the server it was issued for][connectors.org]]).
+
+An ~integration.update~ that is refused changes nothing: the fields before the one it objected to are not kept either.
 
 ** Adding a type
 

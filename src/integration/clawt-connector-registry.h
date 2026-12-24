@@ -33,6 +33,7 @@
 #include <gio/gio.h>
 #include <glib-object.h>
 #include <json-glib/json-glib.h>
+#include <libsoup/soup.h>
 
 #include "integration/clawt-connector.h"
 
@@ -142,6 +143,16 @@ void clawt_connector_catalog_merge_registry(GPtrArray *catalog,
  * Returns: (transfer full) (nullable): the timestamp, or %NULL
  */
 gchar *clawt_connector_registry_updated_since_for(gint64 fetched_at);
+
+/**
+ * clawt_connector_registry_set_session: (skip)
+ * @session: (nullable): the session every import's requests go out on, or
+ *   %NULL for one of its own
+ *
+ * For tests, which point @session's `remote-connectable` at a server on a
+ * unix socket.  The daemon never calls this.
+ */
+void clawt_connector_registry_set_session(SoupSession *session);
 
 /**
  * clawt_connector_registry_refresh_async:

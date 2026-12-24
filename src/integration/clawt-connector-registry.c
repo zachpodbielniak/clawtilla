@@ -6,16 +6,20 @@
  *
  * This file is part of clawtilla.
  *
- * Verified against https://registry.modelcontextprotocol.io/v0.1/servers
- * on 2026-08-29: `GET /v0.1/servers` takes `cursor`, `limit`,
+ * Written against https://registry.modelcontextprotocol.io/v0.1/servers:
+ * `GET /v0.1/servers` takes `cursor`, `limit`,
  * `updated_since` (RFC 3339) and `search`; a response is
- * `{"servers": [...], "metadata": {"nextCursor": ..., "count": ...}}`;
+ * `{"servers": [...], "metadata": {"nextCursor": ..., "count": ...}}`,
+ * each element either the server itself or that server wrapped as
+ * `{"server": {...}, "_meta": {...}}` -- wrapped is what the live
+ * registry sent on 2026-12-23, one element for each version of a server
+ * -- and both are read;
  * a server names either a `packages` array (`registryType`,
  * `identifier`, `runtimeHint`, `packageArguments`, `environmentVariables`
  * with `name`/`isRequired`/`isSecret`) or a `remotes` array (`type`,
  * `url`).  This is a *preview* API and the one place in this file that
  * is somebody else's decision rather than clawtilla's: the field names
- * above are what was true on the date at the top of this comment, not a
+ * above are what was true when this was written, not a
  * promise about what will be true afterwards -- which is exactly why the
  * catalogue's own overlay mechanism exists, and why this importer only
  * ever *adds* to it rather than replacing anything a person or the
@@ -34,6 +38,9 @@
 /* A page that never answers should not hang a refresh forever. */
 #define REGISTRY_TIMEOUT_SECONDS (30)
 #define REGISTRY_PAGE_LIMIT      (100)
+
+/* Far past any registry: a walk that long is one that is not ending. */
+#define REGISTRY_MAX_PAGES       (2000)
 
 /* ── Reading JSON defensively ─────────────────────────────────────── */
 
@@ -366,6 +373,28 @@ entry_from_server_object(JsonObject *server, GError **error)
     return out;
 }
 
+/*
+ * Whether a wrapped entry is a version its server has since replaced.
+ *
+ * The registry lists every version it ever published as an entry of its
+ * own, under one name.  They are one connector here, so without this the
+ * last one listed won -- by the spelling of its version, where 1.9.0
+ * comes after 1.10.0.
+ */
+static gboolean
+is_superseded(JsonObject *wrapped)
+{
+    JsonObject *meta = obj_object(wrapped, "_meta");
+    JsonObject *official = obj_object(
+        meta, "io.modelcontextprotocol.registry/official");
+    JsonNode *latest = (official != NULL)
+        ? json_object_get_member(official, "isLatest") : NULL;
+
+    return latest != NULL && JSON_NODE_HOLDS_VALUE(latest) &&
+           json_node_get_value_type(latest) == G_TYPE_BOOLEAN &&
+           !json_node_get_boolean(latest);
+}
+
 gboolean
 clawt_connector_registry_parse_page(JsonNode   *root,
                                     GPtrArray  *out_entries,
@@ -403,6 +432,7 @@ clawt_connector_registry_parse_page(JsonNode   *root,
     for (i = 0; i < length; i++) {
         JsonNode *element = json_array_get_element(servers, i);
         g_autoptr(GError) entry_error = NULL;
+        JsonObject *server;
         ClawtConnectorInfo *entry;
 
         if (element == NULL || !JSON_NODE_HOLDS_OBJECT(element)) {
@@ -410,8 +440,18 @@ clawt_connector_registry_parse_page(JsonNode   *root,
             continue;
         }
 
-        entry = entry_from_server_object(json_node_get_object(element),
-                                         &entry_error);
+        server = json_node_get_object(element);
+
+        /* Wrapped, with the registry's own word on it beside it. */
+        if (json_object_has_member(server, "server") &&
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(server, "server"))) {
+            if (is_superseded(server))
+                continue;
+
+            server = json_object_get_object_member(server, "server");
+        }
+
+        entry = entry_from_server_object(server, &entry_error);
 
         if (entry == NULL) {
             g_warning("mcp registry: entry %u skipped: %s", i,
@@ -748,8 +788,18 @@ typedef struct {
     GCancellable *cancellable;
     SoupSession  *session;
     GHashTable   *merged;         /* id -> ClawtConnectorInfo* (owned) */
+    GHashTable   *cursors;        /* every cursor followed so far */
+    guint         listed;         /* servers the registry named, all pages */
     GTask        *task;
 } RegistryRefresh;
+
+static SoupSession *registry_session_override = NULL;
+
+void
+clawt_connector_registry_set_session(SoupSession *session)
+{
+    g_set_object(&registry_session_override, session);
+}
 
 static void registry_fetch_page(RegistryRefresh *self);
 
@@ -769,23 +819,14 @@ registry_refresh_free(RegistryRefresh *self)
     if (self->merged != NULL)
         g_hash_table_unref(self->merged);
 
+    g_hash_table_unref(self->cursors);
     g_free(self);
 }
 
-/*
- * Replaces whatever the merge already has for this id, freeing the
- * value that loses -- the hash table's own value-destroy is left unset
- * because a straight destroy-on-replace would also fire during the
- * final handoff into the array this refresh returns.
- */
+/* Takes @entry, over whatever the merge already has for its id. */
 static void
 merged_put(GHashTable *merged, ClawtConnectorInfo *entry)
 {
-    ClawtConnectorInfo *old = g_hash_table_lookup(merged, entry->id);
-
-    if (old != NULL && old != entry)
-        clawt_connector_info_free(old);
-
     g_hash_table_replace(merged, g_strdup(entry->id), entry);
 }
 
@@ -795,9 +836,8 @@ registry_refresh_done(RegistryRefresh *self, GError *error)
     if (error != NULL) {
         g_task_return_error(self->task, error);
     } else {
-        g_autoptr(GPtrArray) final =
-            g_ptr_array_new_with_free_func((GDestroyNotify)
-                                           clawt_connector_info_free);
+        /* Borrowed: the merge owns every entry, on every way out. */
+        g_autoptr(GPtrArray) final = g_ptr_array_new();
         g_autoptr(GError) save_error = NULL;
         GHashTableIter iter;
         gpointer key, value;
@@ -828,14 +868,26 @@ on_registry_page(GObject *source, GAsyncResult *result, gpointer user_data)
     g_autoptr(JsonParser) parser = NULL;
     g_autoptr(GPtrArray) page_entries = NULL;
     g_autofree gchar *next_cursor = NULL;
+    SoupMessage *sent;
     const gchar *text;
     gsize length = 0;
+    guint status;
     guint i;
 
+    sent = soup_session_get_async_result_message(SOUP_SESSION(source), result);
+    status = (sent != NULL) ? soup_message_get_status(sent) : 0;
     body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
                                            &error);
 
     if (body == NULL) {
+        registry_refresh_done(self, g_steal_pointer(&error));
+        return;
+    }
+
+    /* A failure is not a page, however well its body parses. */
+    if (status != SOUP_STATUS_OK) {
+        g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the registry answered HTTP %u", status);
         registry_refresh_done(self, g_steal_pointer(&error));
         return;
     }
@@ -859,14 +911,45 @@ on_registry_page(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
     }
 
+    self->listed += json_array_get_length(
+        obj_array(json_node_get_object(json_parser_get_root(parser)),
+                  "servers"));
+
     for (i = 0; i < page_entries->len; i++)
         merged_put(self->merged, g_ptr_array_index(page_entries, i));
 
     g_free(self->cursor);
     self->cursor = g_steal_pointer(&next_cursor);
 
+    /*
+     * On to the next page -- unless it is one already read, or there have
+     * been more than any registry has: followed, either never ends.
+     */
     if (self->cursor != NULL) {
+        if (!g_hash_table_add(self->cursors, g_strdup(self->cursor)) ||
+            g_hash_table_size(self->cursors) > REGISTRY_MAX_PAGES) {
+            g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                        "the registry's list does not end: it went back to a "
+                        "page already read, or past %d pages",
+                        REGISTRY_MAX_PAGES);
+            registry_refresh_done(self, g_steal_pointer(&error));
+            return;
+        }
+
         registry_fetch_page(self);
+        return;
+    }
+
+    /*
+     * Servers were listed and not one could be read: the registry has
+     * changed its shape, and an empty catalogue saved as a success would
+     * say it has nothing to offer.
+     */
+    if (self->listed > 0 && g_hash_table_size(self->merged) == 0) {
+        g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                    "the registry listed %u servers and none of them could "
+                    "be read", self->listed);
+        registry_refresh_done(self, g_steal_pointer(&error));
         return;
     }
 
@@ -937,10 +1020,16 @@ clawt_connector_registry_refresh_async(const gchar         *base_url,
     self->cache_path = g_strdup(cache_path);
     self->cancellable = (cancellable != NULL) ? g_object_ref(cancellable)
                                               : NULL;
-    self->session = clawt_http_session_new_with_options(
-        "user-agent", USER_AGENT, "timeout", REGISTRY_TIMEOUT_SECONDS, NULL);
+    self->session = (registry_session_override != NULL)
+        ? g_object_ref(registry_session_override)
+        : clawt_http_session_new_with_options(
+              "user-agent", USER_AGENT, "timeout", REGISTRY_TIMEOUT_SECONDS,
+              NULL);
     self->merged = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                         NULL);
+                                         (GDestroyNotify)
+                                             clawt_connector_info_free);
+    self->cursors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                          NULL);
     self->started_at = g_get_real_time() / G_USEC_PER_SEC;
     self->task = g_task_new(NULL, cancellable, callback, user_data);
 

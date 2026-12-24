@@ -2602,8 +2602,6 @@ describe_integration(GString *out, ClawtIntegrationBinding *binding,
             clawt_integration_binding_get_string(binding, "account");
         const gchar *scopes =
             clawt_integration_binding_get_string(binding, "scopes");
-        const gchar *token_file =
-            clawt_integration_binding_get_string(binding, "token_file");
         g_autoptr(ClawtOauthToken) token = NULL;
         g_auto(GStrv) tools =
             clawt_integration_binding_get_string_list(binding, "tools");
@@ -2759,8 +2757,7 @@ describe_integration(GString *out, ClawtIntegrationBinding *binding,
          * in the same struct must never reach a file an agent reads,
          * and the autoptr free wipes it either way.
          */
-        if (token_file != NULL && *token_file != '\0')
-            token = clawt_oauth_token_load(token_file, NULL);
+        token = clawt_connector_load_token(binding, NULL, NULL);
 
         if (token != NULL && token->scopes != NULL && *token->scopes != '\0')
             g_string_append_printf(out,

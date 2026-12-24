@@ -400,6 +400,7 @@ struct _ClawtDaemon {
      * that restarted learns it again on the next refused call.
      */
     GHashTable *connector_sign_in_wanted;
+    GHashTable *connector_renewals; /* name -> RefreshJob* in flight, borrowed */
     GSource    *connector_refresh;
     /*
      * Matrix SSO and OIDC sign-ins in progress (daemon-matrix-sso.c).
@@ -1203,6 +1204,7 @@ typedef struct {
     gchar           *message;
     gint64           settled_at;
     GCancellable    *redirect_cancel;  /* its loopback wait, while it has one */
+    gchar           *server;       /* clawt_connector_server_id() at the start */
 } ConnectorFlow;
 
 /*
@@ -1239,11 +1241,17 @@ typedef struct {
  * A renewal, which may or may not have somebody waiting on it: the timer
  * starts these with no client attached, and `connector.refresh` starts
  * one with a deferred request to answer.
+ *
+ * One is out for a credential at a time (self->connector_renewals): a
+ * provider that rotates refresh tokens takes the second use of one for
+ * theft and withdraws the grant.  Whoever asks meanwhile is answered with
+ * the one that is out.
  */
 typedef struct {
-    ClawtDaemon     *daemon;
+    ClawtDaemon     *daemon;    /* weak: NULL once the daemon has gone */
     gchar           *name;
-    ClawtIpcPending *pending;
+    ClawtOauthToken *sent;      /* what is being renewed, as it was read */
+    GPtrArray       *pending;   /* ClawtIpcPending*: who asked, if anybody */
 } RefreshJob;
 
 /*
@@ -1944,6 +1952,26 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
 void
 clawt_daemon_refresh_job_free(RefreshJob *job);
 
+/*
+ * The renewal of @name's @token already out, or %NULL.  One for a
+ * credential since replaced is no answer to a request about the new one.
+ */
+RefreshJob *
+clawt_daemon_connector_renewal(ClawtDaemon *self, const gchar *name,
+                               const ClawtOauthToken *token);
+
+/*
+ * Starts renewing @token (transfer full) for connector @name, for the
+ * server @server (transfer full; used when the token records none), and
+ * returns the job, for a caller with a request to answer from it.
+ */
+RefreshJob *
+clawt_daemon_connector_renew(ClawtDaemon *self, const gchar *name,
+                             ClawtOauthToken *token, gchar *server,
+                             const gchar *token_url, const gchar *client_id,
+                             const gchar *client_secret,
+                             const gchar *resource, gboolean basic);
+
 void
 clawt_daemon_reload_skills(ClawtDaemon *self);
 
@@ -2200,6 +2228,23 @@ gboolean clawt_daemon_render_is_purging(ClawtDaemon *self,
 gboolean
 clawt_daemon_setting_needs_a_new_session(const gchar *key);
 
+/*
+ * The credential connector @instance presents, or NULL when it is not
+ * connected (clawt_connector_load_token()).
+ */
+ClawtOauthToken *
+clawt_daemon_connector_token(ClawtDaemon             *self,
+                             ClawtIntegrationConfig  *instance,
+                             GError                 **error);
+
+/* clawt_connector_server_id() of @instance as it is configured now. */
+gchar *
+clawt_daemon_connector_server(ClawtIntegrationConfig *instance);
+
+/*
+ * @token->server, when set, is the server the token was asked of; a
+ * connector that names another one by now is refused it.
+ */
 gboolean
 clawt_daemon_store_connector_token(ClawtDaemon      *self,
                                    const gchar      *name,
@@ -3148,6 +3193,16 @@ JsonNode *clawt_daemon_handle_grok(ClawtDaemon *self,
 void clawt_daemon_venture_replay_tick(ClawtDaemon *self);
 
 /*
+ * clawt_daemon_venture_replay_set_session:
+ * @self: the daemon
+ * @session: the session the feed is read on from now on
+ *
+ * For tests: points the replay at a socket the test serves.
+ */
+void clawt_daemon_venture_replay_set_session(ClawtDaemon *self,
+                                             SoupSession *session);
+
+/*
  * clawt_daemon_venture_replay_page:
  * @self: the daemon
  * @trigger_id: the trigger the page was read for
@@ -3158,10 +3213,11 @@ void clawt_daemon_venture_replay_tick(ClawtDaemon *self);
  * @error: (out) (optional): why the page was not taken
  *
  * Delivers one page through clawt_daemon_trigger_deliver() and then, and
- * only then, saves its cursor.  Split from the HTTP so a test can drive
+ * only then, saves its cursor.  A baseline page that is full is not the
+ * end, and its cursor is returned without being saved.  Split from the HTTP so a test can drive
  * the whole of the catch-up without a server.
  *
- * Returns: (transfer full) (nullable): the cursor now saved, or %NULL if
+ * Returns: (transfer full) (nullable): where the next page starts, or %NULL if
  *   the page was not taken and must be read again
  */
 gchar *clawt_daemon_venture_replay_page(ClawtDaemon  *self,

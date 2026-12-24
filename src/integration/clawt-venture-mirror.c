@@ -156,6 +156,9 @@ struct _ClawtVentureMirror {
     GArray                       *context_goals;       /* gint64 */
     gint64                        context_read_at;
     gchar                        *started;   /* ISO time the mirror began */
+    gboolean                      polled;    /* a pass has begun since */
+    GHashTable                   *since;     /* since_key() -> ISO time the account
+                                              * or its organization appeared */
 
     GQueue         *rows;           /* ClawtVentureOutboxRow, being drained */
     gboolean        busy;
@@ -202,6 +205,7 @@ typedef enum {
     STEP_WHOAMI_WRITER,
     STEP_REPO,
     STEP_BIND,
+    STEP_REVISIT,
     STEP_CREATE,
     STEP_ADOPT,
     STEP_UPDATE,
@@ -686,6 +690,24 @@ job_send(Job *job, Account *account, const gchar *method, const gchar *path,
                   on_answer, job, self->request_data);
 }
 
+/*
+ * The Idempotency-Key of a create that carries no reference of its own to
+ * be found by: the same for the same task and body, so the retry of a
+ * POST whose answer was lost is answered with the first record, and
+ * different when the body is -- a key reused for another request is
+ * refused, not answered.
+ */
+static gchar *
+create_key(Job *job, const gchar *what, JsonNode *body)
+{
+    g_autofree gchar *text = json_to_string(body, FALSE);
+    g_autofree gchar *digest = g_compute_checksum_for_string(
+        G_CHECKSUM_SHA256, text, -1);
+
+    return g_strdup_printf("clawtilla-%s-%s-%.16s", what, job->row->task_id,
+                           digest);
+}
+
 /* ── The ticket's fields ─────────────────────────────────────────── */
 
 /*
@@ -924,6 +946,64 @@ step_bind(Job *job)
 
     job->step = STEP_BIND;
     job_send(job, job->writer, "GET", path, NULL, NULL);
+}
+
+/*
+ * The ticket was given up on as deleted (confirm_gone()), and here is
+ * another row of its task: a later change, or the operator's Retry.  It
+ * is read back rather than written to.  Taking this for a task with no
+ * ticket recorded "no repository" over the real reason and lost the
+ * ticket's number, after which the next change filed a second ticket for
+ * work whose ticket a person had deleted (VENTURE #1002).
+ */
+static void
+step_revisit(Job *job)
+{
+    g_autofree gchar *path = g_strdup_printf(
+        "/api/v1/ticket/%" G_GINT64_FORMAT, job->ref->ticket_id);
+
+    job->step = STEP_REVISIT;
+    job_send(job, job->writer, "GET", path, NULL, NULL);
+}
+
+static void
+on_revisited(Job *job, guint status, const gchar *body)
+{
+    g_autoptr(JsonNode) holder = NULL;
+    JsonObject *o = NULL;
+    JsonNode *deleted = NULL;
+
+    if (status == 403) {
+        job_forbidden(job, body, "re-reading the ticket");
+        return;
+    }
+
+    if (status != 200 && status != 404) {
+        job_refused(job, status, body, "re-reading the ticket");
+        return;
+    }
+
+    if (status == 200) {
+        o = answer_object(body, &holder);
+        deleted = (o != NULL) ? json_object_get_member(o, "deleted_at")
+                              : NULL;
+    }
+
+    /* Still gone: the row ends, and the ref keeps saying why. */
+    if (o == NULL || (deleted != NULL && !JSON_NODE_HOLDS_NULL(deleted))) {
+        job_done(job);
+        return;
+    }
+
+    /* Restored in VENTURE: kept current again from where it stands. */
+    job->ref->version = json_object_get_int_member_with_default(
+        o, "version", job->ref->version);
+    g_free(job->ref->state);
+    job->ref->state = g_strdup("synced");
+    g_clear_pointer(&job->ref->reason, g_free);
+    clawt_task_store_put_venture_ref(job->mirror->store, job->ref, NULL);
+
+    step_update(job);
 }
 
 static void
@@ -1366,6 +1446,13 @@ job_next(Job *job)
         return;
     }
 
+    /* A ticket of its own, given up on as deleted: never a second one. */
+    if (job->ref != NULL && g_strcmp0(job->ref->state, "dead") == 0 &&
+        job->ref->ticket_id > 0) {
+        step_revisit(job);
+        return;
+    }
+
     if (job->ref == NULL || g_strcmp0(job->ref->state, "synced") != 0 ||
         job->ref->ticket_id == 0) {
         step_repo(job);
@@ -1392,6 +1479,7 @@ step_run(Job *job)
     ClawtVentureMirror *self = job->mirror;
     gint64 run = receipt_int(job, "_run");
     g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *key = NULL;
     JsonObject *o;
     const gchar *branch = clawt_task_get_checkout_branch(job->task);
 
@@ -1411,7 +1499,8 @@ step_run(Job *job)
             json_object_set_string_member(o, "branch", branch);
 
         job->step = STEP_RUN_START;
-        job_send(job, job->writer, "POST", "/api/v1/runs/external", NULL,
+        key = create_key(job, "run", node);
+        job_send(job, job->writer, "POST", "/api/v1/runs/external", key,
                  node);
         return;
     }
@@ -1641,6 +1730,7 @@ step_link(Job *job)
     const gchar *branch = clawt_task_get_checkout_branch(job->task);
     gint64 repo = receipt_int(job, "_repo");
     g_autoptr(JsonNode) node = NULL;
+    g_autofree gchar *key = NULL;
     JsonObject *o;
 
     /*
@@ -1667,7 +1757,8 @@ step_link(Job *job)
     json_object_set_string_member(o, "origin", "venture");
 
     job->step = STEP_LINK;
-    job_send(job, job->writer, "POST", "/api/v1/ticket_link", NULL, node);
+    key = create_key(job, "link", node);
+    job_send(job, job->writer, "POST", "/api/v1/ticket_link", key, node);
 }
 
 static void
@@ -1748,6 +1839,63 @@ on_run_finished(Job *job, guint status, const gchar *body)
 
     receipt_mark(job, "_run_done", 1);
     job_done(job);
+}
+
+static gchar *iso_seconds_ago(gint64 seconds);
+
+/* ── Since when ──────────────────────────────────────────────────── */
+
+static gchar *
+since_key(Account *account, gint64 organization_id)
+{
+    return g_strdup_printf("%s|%s|%" G_GINT64_FORMAT, account->base,
+                           account->agent_id, organization_id);
+}
+
+/*
+ * Since when the mirror has had this account: where its first read of a
+ * list of comments starts (organization 0).
+ *
+ * An account the mirror starts with counts from the mirror's start --
+ * its first pass is a minute away, and a comment made meanwhile is news.
+ * One added while the daemon runs counts from now: everything before is
+ * the history a first pass never replays, and other accounts may have
+ * delivered it already.  Kept apart from the account, which every reload
+ * makes afresh.
+ */
+static void
+note_account_since(ClawtVentureMirror *self, Account *account)
+{
+    g_autofree gchar *key = since_key(account, 0);
+
+    if (!g_hash_table_contains(self->since, key))
+        g_hash_table_insert(self->since, g_steal_pointer(&key),
+                            self->polled ? iso_seconds_ago(0)
+                                         : g_strdup(self->started));
+}
+
+/*
+ * The same for each organization whoami named: those of its first answer
+ * came with the account, and one that joins them later counts from then.
+ */
+static void
+note_organizations_since(ClawtVentureMirror *self, Account *account,
+                         gboolean first)
+{
+    g_autofree gchar *own = since_key(account, 0);
+    const gchar *since = g_hash_table_lookup(self->since, own);
+    guint i;
+
+    for (i = 0; account->organizations != NULL &&
+                i < account->organizations->len; i++) {
+        g_autofree gchar *key = since_key(
+            account, g_array_index(account->organizations, gint64, i));
+
+        if (!g_hash_table_contains(self->since, key))
+            g_hash_table_insert(self->since, g_steal_pointer(&key),
+                                (first && since != NULL)
+                                    ? g_strdup(since) : iso_seconds_ago(0));
+    }
 }
 
 /* ── Answers ─────────────────────────────────────────────────────── */
@@ -1834,9 +1982,19 @@ account_learn(ClawtVentureMirror *self, Account *account, JsonObject *o)
         ? json_object_get_int_member_with_default(user, "id", 0) : 0;
     account->known = TRUE;
 
-    account_learn_organizations(account, o);
+    {
+        g_autofree gchar *learned = g_strdup_printf(
+            "%s|%s|learned", account->base, account->agent_id);
+        gboolean first = !g_hash_table_contains(self->since, learned);
 
-    if (changed && self != NULL)
+        account_learn_organizations(account, o);
+        note_organizations_since(self, account, first);
+        if (first)
+            g_hash_table_insert(self->since, g_steal_pointer(&learned),
+                                g_strdup(""));
+    }
+
+    if (changed)
         g_signal_emit(self, mirror_signals[SIGNAL_ACCOUNT_LEARNED], 0,
                       account->agent_id, account->user);
 }
@@ -2337,6 +2495,8 @@ on_refreshed(Job *job, guint status, const gchar *body)
     step_update(job);
 }
 
+static void note_written(ClawtVentureMirror *self, Job *job);
+
 static void
 on_commented(Job *job, guint status, const gchar *body)
 {
@@ -2379,6 +2539,7 @@ on_commented(Job *job, guint status, const gchar *body)
                                              job->row->task_id,
                                              json_object_get_int_member(o, "id"));
 
+    note_written(job->mirror, job);
     job_done(job);
 }
 
@@ -2410,6 +2571,9 @@ on_answer(guint status, const gchar *body, gpointer data)
         break;
     case STEP_BIND:
         on_bound(job, status, body);
+        break;
+    case STEP_REVISIT:
+        on_revisited(job, status, body);
         break;
     case STEP_CREATE:
         on_created(job, status, body);
@@ -2476,9 +2640,30 @@ note_wanted(ClawtVentureMirror *self, Job *job)
         now - (gint64)GPOINTER_TO_SIZE(last) < CLAWT_VENTURE_MIRROR_PROGRESS_GAP)
         return FALSE;
 
-    g_hash_table_replace(self->last_progress, g_strdup(job->row->task_id),
-                         GSIZE_TO_POINTER((gsize)now));
     return TRUE;
+}
+
+/*
+ * Starts the gap, once VENTURE has the comment.  Started when the job
+ * began, a send that failed came back thirty seconds later, found its own
+ * mark, and dropped the note it was carrying.  One job runs at a time, so
+ * no second note can slip in between.
+ */
+static void
+note_written(ClawtVentureMirror *self, Job *job)
+{
+    const gchar *kind;
+
+    if (job->note == NULL)
+        return;
+
+    kind = json_object_get_string_member_with_default(
+        json_node_get_object(job->note), "kind", "");
+
+    if (g_strcmp0(kind, "progress") == 0)
+        g_hash_table_replace(self->last_progress,
+                             g_strdup(job->row->task_id),
+                             GSIZE_TO_POINTER((gsize)now_seconds()));
 }
 
 /*
@@ -2899,7 +3084,7 @@ poll_cursor_key(PollJob *poll, const gchar *what)
 /*
  * The cursor's value, or %NULL.  An organization never read on its own
  * has none, and is read as an account's first pass is: changes from a
- * day back, comments from where they stood when the mirror started.  The
+ * day back, comments from where they stood when the mirror first had it.  The
  * account's cursor from before is not carried over: it says where the
  * default organization was up to, which is nothing to another one -- its
  * comments would be replayed from there, the history a first pass never
@@ -3133,14 +3318,17 @@ poll_comments(PollJob *poll)
 
     /*
      * Never read before: start from the newest comment made before the
-     * mirror started, delivering nothing older -- an account's first
-     * pass must not replay every comment ever written on its tickets,
-     * and must not lose one made while the daemon was starting (the
-     * first pass is a minute away).
+     * mirror had this account here, delivering nothing older -- an account's
+     * first pass must not replay every comment ever written on its
+     * tickets, and must not lose one made while the daemon was starting
+     * (the first pass is a minute away).
      */
     if (cursor == NULL) {
+        g_autofree gchar *key = since_key(poll->account,
+                                          poll_organization(poll));
+        const gchar *since = g_hash_table_lookup(poll->mirror->since, key);
         g_autofree gchar *before = g_uri_escape_string(
-            poll->mirror->started, NULL, FALSE);
+            since != NULL ? since : poll->mirror->started, NULL, FALSE);
         g_autofree gchar *baseline = g_strdup_printf(
             "/api/v1/ticket_comment?created_at__lt=%s&order=-id&limit=1%s",
             before, scope);
@@ -3218,6 +3406,57 @@ is_assignees_own(ClawtVentureMirror *self, const gchar *task_id,
             g_strcmp0(author, owner->actor) == 0);
 }
 
+/* How many of a ticket's delivered comments are remembered. */
+#define COMMENTS_REMEMBERED (100)
+
+/*
+ * The comments already said on @ticket, newest last, as "1,2,3".  A list
+ * and not the highest: one account can be behind another -- its reads
+ * failed for a while -- and a comment only it has yet to read must not be
+ * passed over because a later one was said.
+ */
+static gchar *
+said_key(PollJob *poll, const gchar *ticket)
+{
+    return g_strdup_printf("%s|ticket|%s|said", poll->account->base, ticket);
+}
+
+static gboolean
+comment_was_said(PollJob *poll, const gchar *ticket, gint64 id)
+{
+    g_autofree gchar *key = said_key(poll, ticket);
+    g_autofree gchar *said = clawt_task_store_venture_cursor(
+        poll->mirror->store, key);
+    g_autofree gchar *text = g_strdup_printf("%" G_GINT64_FORMAT, id);
+    g_auto(GStrv) ids = NULL;
+
+    if (said == NULL)
+        return FALSE;
+
+    ids = g_strsplit(said, ",", -1);
+    return g_strv_contains((const gchar *const *)ids, text);
+}
+
+static void
+comment_said(PollJob *poll, const gchar *ticket, gint64 id)
+{
+    g_autofree gchar *key = said_key(poll, ticket);
+    g_autofree gchar *said = clawt_task_store_venture_cursor(
+        poll->mirror->store, key);
+    g_auto(GStrv) ids = g_strsplit(said != NULL ? said : "", ",", -1);
+    guint held = g_strv_length(ids);
+    guint from = (held >= COMMENTS_REMEMBERED)
+        ? held - COMMENTS_REMEMBERED + 1 : 0;
+    g_autoptr(GString) value = g_string_new(NULL);
+    guint i;
+
+    for (i = from; i < held; i++)
+        g_string_append_printf(value, "%s,", ids[i]);
+
+    g_string_append_printf(value, "%" G_GINT64_FORMAT, id);
+    clawt_task_store_put_venture_cursor(poll->mirror->store, key, value->str);
+}
+
 static void
 on_poll_comments(PollJob *poll, guint status, const gchar *body)
 {
@@ -3258,11 +3497,21 @@ on_poll_comments(PollJob *poll, guint status, const gchar *body)
             is_assignees_own(self, task_id, author))
             continue;
 
-        if (self->inbound_on && self->inbound.comment != NULL)
+        /*
+         * Once ever, too: accounts keep cursors of their own, and one
+         * whose read failed for a pass, or that came later, reads again
+         * what another has already delivered.
+         */
+        if (comment_was_said(poll, ticket, id))
+            continue;
+
+        if (self->inbound_on && self->inbound.comment != NULL) {
             self->inbound.comment(self->inbound_data, task_id,
                                   author != NULL ? author : "somebody",
                                   json_object_get_string_member_with_default(
                                       c, "body", ""));
+            comment_said(poll, ticket, id);
+        }
     }
 
     if (newest > 0) {
@@ -3612,8 +3861,8 @@ ticket_end_unwritten(ClawtVentureMirror *self, gint64 ticket)
             written = json_object_get_string_member_with_default(
                 json_node_get_object(snap), "status", NULL);
 
-        if (g_strcmp0(written, clawt_venture_mirror_ticket_status(
-                          clawt_task_get_state(task))) != 0)
+        /* The writer's own word for it: an inferred result is `review`. */
+        if (g_strcmp0(written, task_ticket_status(task)) != 0)
             return TRUE;
     }
 
@@ -4516,6 +4765,7 @@ poll_begin(ClawtVentureMirror *self)
 
     self->busy = TRUE;
     self->poll_wanted = FALSE;
+    self->polled = TRUE;
 
     poll->mirror = g_object_ref(self);
     poll->agents = g_ptr_array_new_with_free_func(g_free);
@@ -4941,6 +5191,7 @@ clawt_venture_mirror_set_account(ClawtVentureMirror *self,
         old->token = g_strdup(token);
         old->known = FALSE;
         old->reach_at = 0;
+        note_account_since(self, old);
         return;
     }
 
@@ -4949,6 +5200,8 @@ clawt_venture_mirror_set_account(ClawtVentureMirror *self,
     account->instance = g_strdup(instance);
     account->base = g_strdup(base_url);
     account->token = g_strdup(token);
+
+    note_account_since(self, account);
 
     /*
      * The same account a busy sync retired a moment ago keeps what whoami
@@ -5283,6 +5536,7 @@ clawt_venture_mirror_finalize(GObject *object)
         self->context_notify(self->context_data);
 
     g_free(self->started);
+    g_hash_table_unref(self->since);
     g_array_unref(self->context_milestones);
     g_array_unref(self->context_goals);
 
@@ -5366,6 +5620,8 @@ clawt_venture_mirror_init(ClawtVentureMirror *self)
                                          NULL);
     self->context_milestones = g_array_new(FALSE, FALSE, sizeof(gint64));
     self->started = iso_seconds_ago(0);
+    self->since = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                        g_free);
     self->context_goals = g_array_new(FALSE, FALSE, sizeof(gint64));
     self->team_linked = g_hash_table_new_full(g_str_hash, g_str_equal,
         g_free, (GDestroyNotify)g_array_unref);

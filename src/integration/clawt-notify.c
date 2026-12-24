@@ -314,6 +314,30 @@ clawt_notify_priority_for_desktop(const gchar *priority)
     return 1;
 }
 
+/*
+ * A homeserver answers a transaction id it has seen with the first event
+ * and posts nothing, so one derived from the text swallowed every later
+ * notification that said the same thing -- an agent stopping twice for
+ * one reason, the test button pressed twice -- and each was reported as
+ * sent.  Nothing here sends a notification a second time, so there is no
+ * retry for a repeated id to serve.
+ */
+gchar *
+clawt_notify_matrix_send_url(const gchar *base, const gchar *room)
+{
+    g_autofree gchar *escaped = NULL;
+    g_autofree gchar *serial = NULL;
+
+    g_return_val_if_fail(base != NULL && room != NULL, NULL);
+
+    escaped = g_uri_escape_string(room, NULL, FALSE);
+    serial = g_uuid_string_random();
+
+    return g_strdup_printf(
+        "%s/_matrix/client/v3/rooms/%s/send/m.room.message/clawt-%s", base,
+        escaped, serial);
+}
+
 /* ── The command backend ─────────────────────────────────────────── */
 
 static gchar *
@@ -603,7 +627,6 @@ send_matrix(GTask *task, ClawtIntegrationBinding *binding,
         clawt_integration_binding_get_string(binding, "homeserver");
     const gchar *room = clawt_integration_binding_get_string(binding, "room");
     g_autofree gchar *base = NULL;
-    g_autofree gchar *escaped = NULL;
     g_autofree gchar *url = NULL;
     g_autofree gchar *payload = NULL;
     g_autofree gchar *text = NULL;
@@ -644,26 +667,7 @@ send_matrix(GTask *task, ClawtIntegrationBinding *binding,
         return;
     }
 
-    escaped = g_uri_escape_string(room, NULL, FALSE);
-
-    /*
-     * The transaction id is derived from the notification rather than
-     * random, so a retry of the same notification is deduplicated by the
-     * homeserver instead of arriving twice.
-     */
-    {
-        g_autofree gchar *seed = g_strdup_printf(
-            "%s\n%s\n%s", notification->agent_id != NULL
-                              ? notification->agent_id : "",
-            notification->title != NULL ? notification->title : "",
-            notification->body != NULL ? notification->body : "");
-        g_autofree gchar *digest =
-            g_compute_checksum_for_string(G_CHECKSUM_SHA256, seed, -1);
-
-        url = g_strdup_printf(
-            "%s/_matrix/client/v3/rooms/%s/send/m.room.message/clawt%.16s",
-            base, escaped, digest);
-    }
+    url = clawt_notify_matrix_send_url(base, room);
 
     text = (notification->body != NULL && *notification->body != '\0')
         ? g_strdup_printf("%s\n\n%s", notification->title, notification->body)

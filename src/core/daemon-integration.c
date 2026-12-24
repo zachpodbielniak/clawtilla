@@ -148,6 +148,56 @@ check_matrix_glib_embedded(GPtrArray *before, GPtrArray *after,
     return FALSE;
 }
 
+/*
+ * Puts memory back to the configuration as last saved, after a refused
+ * integration.update.
+ *
+ * The edit is already in the instance -- its fields are written one by
+ * one, ahead of the check that refused -- and an instance has no undo;
+ * the config as last saved is what this request found.  Left in place,
+ * the refused change would be saved by whatever saved next.
+ */
+static void
+undo_refused_update(ClawtDaemon *self)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!clawt_daemon_reload_from_saved(self, &error))
+        g_warning("integration.update: undoing a refused change: %s",
+                  error->message);
+}
+
+/*
+ * A connector added under a name whose credential was left on disk when
+ * the last one was removed: named in the new instance when it was issued
+ * for the same server, so every reader agrees it is connected -- the
+ * relay finds the file whether the configuration names it or not.
+ */
+static void
+adopt_kept_credential(ClawtDaemon *self, ClawtIntegrationConfig *instance)
+{
+    g_autofree gchar *secrets_dir =
+        clawt_config_get_path_value(self->config, "secrets.dir");
+    g_autofree gchar *path = NULL;
+    g_autoptr(ClawtOauthToken) token = NULL;
+
+    if (secrets_dir == NULL ||
+        g_strcmp0(clawt_integration_config_get_type_id(instance),
+                  "connector") != 0 ||
+        clawt_integration_config_get_string(instance, NULL,
+                                            "token_file") != NULL)
+        return;
+
+    token = clawt_daemon_connector_token(self, instance, NULL);
+
+    if (token == NULL)
+        return;
+
+    path = clawt_connector_token_path(
+        secrets_dir, clawt_integration_config_get_name(instance));
+    clawt_integration_config_set_string(instance, NULL, "token_file", path);
+}
+
 JsonNode *
 clawt_daemon_handle_integration(
     ClawtDaemon  *self,
@@ -364,6 +414,8 @@ clawt_daemon_handle_integration(
             return clawt_ipc_error_new(request, error->code, error->message);
         }
 
+        adopt_kept_credential(self, instance);
+
         if (!clawt_config_save(self->config, &error)) {
             clawt_config_remove_integration(self->config, name);
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -389,6 +441,8 @@ clawt_daemon_handle_integration(
 
         g_autoptr(GPtrArray) broken_before = NULL;
         g_autoptr(GPtrArray) broken_after = NULL;
+        g_autofree gchar *server_before = NULL;
+        g_autofree gchar *server_after = NULL;
 
         if (instance == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -399,30 +453,31 @@ clawt_daemon_handle_integration(
 
         broken_before = matrix_glib_embedded_agents(self->config, instance);
 
-        if (!clawt_daemon_apply_integration_fields(instance, payload, &error))
-            return clawt_ipc_error_new(request, error->code, error->message);
+        server_before = clawt_daemon_connector_server(instance);
 
+        if (!clawt_daemon_apply_integration_fields(instance, payload,
+                                                   &error)) {
+            undo_refused_update(self);
+            return clawt_ipc_error_new(request, error->code, error->message);
+        }
+
+        server_after = clawt_daemon_connector_server(instance);
         broken_after = matrix_glib_embedded_agents(self->config, instance);
 
         if (!check_matrix_glib_embedded(broken_before, broken_after,
                                         &error)) {
-            g_autoptr(GError) reload_error = NULL;
-
-            /*
-             * The edit is already in the instance, and an instance has no
-             * undo; the config as last saved is what this request found,
-             * so that is what memory goes back to.  Left in place, the
-             * refused change would be saved by whatever saved next.
-             */
-            if (!clawt_daemon_reload_from_saved(self, &reload_error))
-                g_warning("integration.update: undoing a refused change: %s",
-                          reload_error->message);
-
+            undo_refused_update(self);
             return clawt_ipc_error_new(request, error->code, error->message);
         }
 
-        if (!clawt_config_save(self->config, &error))
+        if (!clawt_config_save(self->config, &error)) {
+            undo_refused_update(self);
             return clawt_ipc_error_new(request, error->code, error->message);
+        }
+
+        /* The 401 was another server's. */
+        if (g_strcmp0(server_before, server_after) != 0)
+            g_hash_table_remove(self->connector_sign_in_wanted, name);
 
         /* Reloaded once the save lands (VENTURE #249), then announced. */
         if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
@@ -440,7 +495,9 @@ clawt_daemon_handle_integration(
          * Copied before the instance is gone. A Matrix access file and
          * its .refresh sibling are the exception to the rule below: a
          * leftover sidecar is renewed, so the old account would come
-         * back. Every other credential stays on disk.
+         * back. Every other credential stays on disk: a connector's
+         * names the server it was issued for, so one added later under
+         * this name takes it up only for that same server.
          */
         matrix_paths = clawt_daemon_matrix_integration_token_paths(self,
                                                                    name);
@@ -455,6 +512,7 @@ clawt_daemon_handle_integration(
 
         clawt_daemon_matrix_forget_async(self,
                                          (const gchar *const *)matrix_paths);
+        g_hash_table_remove(self->connector_sign_in_wanted, name);
 
         if (!clawt_daemon_reload_after_save_emit(self, "integration.changed",
                                                  name, &error))

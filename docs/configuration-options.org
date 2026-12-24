@@ -5082,6 +5082,7 @@ removed. Clamped to 0..365.
 
 Days a settled job is kept for the Grok page and `grok jobs`.
 
+An agent's reply goes at the same age once the bot has read it.
 Pruned at start and then hourly. A job still open is never pruned:
 it expires through grok.job_ttl_minutes first, and its agent is
 told. Clamped to 1..3650.

@@ -198,9 +198,10 @@ GPtrArray *clawt_grok_store_due(ClawtGrokStore *self, gint64 now);
 /**
  * clawt_grok_store_prune:
  * @self: a #ClawtGrokStore
- * @before: microseconds; settled jobs last changed before it go
+ * @before: microseconds; settled jobs last changed before it go, and
+ *   replies written before it that their bot has read
  *
- * Returns: how many rows were removed
+ * Returns: how many jobs were removed
  */
 guint clawt_grok_store_prune(ClawtGrokStore *self, gint64 before);
 

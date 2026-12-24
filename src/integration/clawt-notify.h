@@ -153,6 +153,19 @@ gint clawt_notify_priority_for_gotify(const gchar *priority);
 guchar clawt_notify_priority_for_desktop(const gchar *priority);
 
 /**
+ * clawt_notify_matrix_send_url:
+ * @base: the homeserver's base URL, with no trailing slash
+ * @room: the room id
+ *
+ * Where one notification is sent in a Matrix room.  Every call names a
+ * transaction id of its own, so two notifications that say the same
+ * thing are two messages.
+ *
+ * Returns: (transfer full): the URL to PUT to
+ */
+gchar *clawt_notify_matrix_send_url(const gchar *base, const gchar *room);
+
+/**
  * clawt_notify_expand_argv:
  * @command: the program to run
  * @args: (nullable) (array zero-terminated=1): its arguments

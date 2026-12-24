@@ -435,7 +435,6 @@ clawt_venture_query_account(
 	for (i = 0; bindings != NULL && i < bindings->len; i++) {
 		ClawtIntegrationBinding *binding = g_ptr_array_index(bindings, i);
 		const ClawtConnectorInfo *info;
-		const gchar *token_file;
 		g_autoptr(ClawtOauthToken) token = NULL;
 
 		if (g_strcmp0(clawt_integration_binding_get_info(binding)->id,
@@ -461,10 +460,7 @@ clawt_venture_query_account(
 		 * venture tools are started with.  service_token_file is the
 		 * operator's and is not looked at.
 		 */
-		token_file = clawt_integration_binding_get_string(binding,
-		                                                  "token_file");
-		token = (token_file != NULL)
-		        ? clawt_oauth_token_load(token_file, NULL) : NULL;
+		token = clawt_connector_load_token(binding, NULL, NULL);
 
 		if (token == NULL || token->access_token == NULL ||
 		    *token->access_token == '\0') {

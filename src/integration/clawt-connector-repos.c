@@ -1188,6 +1188,23 @@ any_identity(JsonObject *arguments)
     return FALSE;
 }
 
+/*
+ * Whether `id` is the number of something in the repository -- a label, a
+ * milestone, a release -- and not a repository.  It is on a tool that
+ * names its repository by owner and repo, on a forge where a repository
+ * is never a number (gitlab's `id` is the project, and stays judged).
+ */
+static gboolean
+id_is_a_record(const RepoPack *pack, JsonObject *arguments)
+{
+    g_autofree gchar *text = NULL;
+    gboolean present = FALSE;
+
+    return !pack->numeric_ids &&
+           take_string(arguments, "id", &present, &text) && present &&
+           text != NULL && *text != '\0' && all_digits(text);
+}
+
 enum {
     MODE_PAIR = 1,
     MODE_ID,
@@ -1277,6 +1294,10 @@ admit_mode(const RepoPack *pack,
     path = NULL;
 
     for (i = 0; id_keys[i] != NULL; i++) {
+        if (mode == MODE_PAIR && g_strcmp0(id_keys[i], "id") == 0 &&
+            id_is_a_record(pack, arguments))
+            continue;
+
         if (note_identity_key(pack, arguments, id_keys[i],
                               pack->numeric_ids, &primary, &set,
                               &primary_numeric, &other, &bad))

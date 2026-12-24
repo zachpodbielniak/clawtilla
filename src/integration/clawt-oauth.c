@@ -49,16 +49,29 @@
  * User-Agent by default and a fair number of deployments answer that
  * with a 403 whose body parses into nothing that names the cause.
  */
+static SoupSession *oauth_session_override = NULL;
+
 static SoupSession *
 oauth_session(void)
 {
     static SoupSession *session = NULL;
+
+    if (oauth_session_override != NULL)
+        return oauth_session_override;
 
     if (session == NULL)
         session = clawt_http_session_new_with_options("user-agent", USER_AGENT,
                                                 "timeout", 30, NULL);
 
     return session;
+}
+
+void
+clawt_oauth_set_session(SoupSession *session)
+{
+    g_return_if_fail(session == NULL || SOUP_IS_SESSION(session));
+
+    g_set_object(&oauth_session_override, session);
 }
 
 /*
@@ -195,6 +208,7 @@ clawt_oauth_token_free(ClawtOauthToken *self)
     g_free(self->refresh_token);
     g_free(self->token_type);
     g_free(self->scopes);
+    g_free(self->server);
 
     g_free(self);
 }
@@ -213,6 +227,7 @@ clawt_oauth_token_copy(ClawtOauthToken *self)
     out->token_type = g_strdup(self->token_type);
     out->scopes = g_strdup(self->scopes);
     out->expires_at = self->expires_at;
+    out->server = g_strdup(self->server);
 
     return out;
 }
@@ -402,6 +417,12 @@ clawt_oauth_token_save(ClawtOauthToken *self, const gchar *path,
     json_builder_set_member_name(builder, "expires_at");
     json_builder_add_int_value(builder, self->expires_at);
 
+    /* Whose it is, so it is never presented to a server that replaced it. */
+    if (self->server != NULL) {
+        json_builder_set_member_name(builder, "server");
+        json_builder_add_string_value(builder, self->server);
+    }
+
     json_builder_end_object(builder);
 
     root = json_builder_get_root(builder);
@@ -455,6 +476,7 @@ clawt_oauth_token_load(const gchar *path, GError **error)
     out->token_type = g_strdup(object_string(object, "token_type"));
     out->scopes = g_strdup(object_string(object, "scope"));
     out->expires_at = object_int(object, "expires_at", 0);
+    out->server = g_strdup(object_string(object, "server"));
 
     wipe(text);
 
@@ -779,6 +801,45 @@ device_poll_later(DevicePoll *poll)
                                             on_poll_timer, poll);
 }
 
+/*
+ * Waits for the next poll, or ends the flow when the code has run out.
+ * @trouble is what went wrong with the poll just made, when something
+ * did, so an expiry nobody caused by being slow says so.
+ */
+static void
+device_poll_again(DevicePoll *poll, const gchar *trouble)
+{
+    if (g_get_real_time() / G_USEC_PER_SEC >= poll->expires_at) {
+        if (trouble != NULL)
+            g_task_return_new_error(poll->task, CLAWT_ERROR,
+                                    CLAWT_ERROR_TIMEOUT,
+                                    "the code expired before the sign-in was "
+                                    "confirmed; the last poll failed: %s",
+                                    trouble);
+        else
+            g_task_return_new_error(poll->task, CLAWT_ERROR,
+                                    CLAWT_ERROR_TIMEOUT,
+                                    "the code expired before it was entered");
+        device_poll_free(poll);
+        return;
+    }
+
+    device_poll_later(poll);
+}
+
+/*
+ * Whether a poll that got no answer may get one next time.  A dropped
+ * connection or a timeout says nothing about the code; a certificate
+ * that does not verify, a refused redirect or an oversize answer will be
+ * the same in five seconds, and a cancelled flow is over.
+ */
+static gboolean
+poll_may_recover(const GError *error)
+{
+    return error->domain != CLAWT_ERROR && error->domain != G_TLS_ERROR &&
+           !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+}
+
 static void
 on_poll_response(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -787,23 +848,48 @@ on_poll_response(GObject *source, GAsyncResult *result, gpointer user_data)
     g_autoptr(GError) error = NULL;
     g_autofree gchar *message = NULL;
     ClawtOauthToken *token = NULL;
+    ClawtOauthPollResult outcome;
+    SoupMessage *sent;
     const gchar *text;
     gsize length = 0;
+    guint status;
 
+    sent = soup_session_get_async_result_message(SOUP_SESSION(source), result);
+    status = (sent != NULL) ? soup_message_get_status(sent) : 0;
     body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
                                            &error);
 
+    /*
+     * The code outlives one bad answer.  A person takes minutes to
+     * approve, and one dropped connection or a proxy's 502 meanwhile used
+     * to end a sign-in they were about to finish -- or had finished.
+     */
     if (body == NULL) {
+        if (poll_may_recover(error)) {
+            device_poll_again(poll, error->message);
+            return;
+        }
+
         g_task_return_error(poll->task, g_steal_pointer(&error));
         device_poll_free(poll);
         return;
     }
 
     text = g_bytes_get_data(body, &length);
+    outcome = clawt_oauth_read_poll(text, (gssize)length,
+                                    g_get_real_time() / G_USEC_PER_SEC,
+                                    &token, &message);
 
-    switch (clawt_oauth_read_poll(text, (gssize)length,
-                                  g_get_real_time() / G_USEC_PER_SEC,
-                                  &token, &message)) {
+    /* The server in trouble or asking for time, not the provider's no. */
+    if (outcome == CLAWT_OAUTH_POLL_FAILED &&
+        (status == 408 || status == 429 || status >= 500)) {
+        g_autofree gchar *trouble = g_strdup_printf("HTTP %u", status);
+
+        device_poll_again(poll, trouble);
+        return;
+    }
+
+    switch (outcome) {
     case CLAWT_OAUTH_POLL_GRANTED:
         g_task_return_pointer(poll->task, token,
                               (GDestroyNotify)clawt_oauth_token_free);
@@ -822,15 +908,7 @@ on_poll_response(GObject *source, GAsyncResult *result, gpointer user_data)
         /* fall through */
 
     case CLAWT_OAUTH_POLL_PENDING:
-        if (g_get_real_time() / G_USEC_PER_SEC >= poll->expires_at) {
-            g_task_return_new_error(poll->task, CLAWT_ERROR,
-                                    CLAWT_ERROR_TIMEOUT,
-                                    "the code expired before it was entered");
-            device_poll_free(poll);
-            return;
-        }
-
-        device_poll_later(poll);
+        device_poll_again(poll, NULL);
         return;
 
     case CLAWT_OAUTH_POLL_DENIED:
@@ -2027,42 +2105,195 @@ clawt_oauth_refresh_finish(GAsyncResult *result, GError **error)
 
 /* ── Revocation ──────────────────────────────────────────────────── */
 
+/*
+ * One revocation: the refresh token first, then the access token.  In
+ * that order because the refresh token is the grant -- RFC 7009 has a
+ * provider drop the access tokens with it -- and because an access token
+ * revoked on its own leaves whoever holds the other able to mint the
+ * next one.
+ */
+typedef struct {
+    gchar       *url;
+    gchar       *client_id;
+    gchar       *client_secret;
+    gboolean     basic;
+    gchar       *refresh_token;    /* taken when its request is made */
+    gchar       *access_token;     /* likewise */
+    SoupMessage *message;
+    GError      *refused;          /* the first refusal; the rest still run */
+} Revocation;
+
+static void
+revocation_free(gpointer data)
+{
+    Revocation *self = data;
+
+    wipe(self->client_secret);
+    wipe(self->refresh_token);
+    wipe(self->access_token);
+    g_free(self->url);
+    g_free(self->client_id);
+    g_free(self->client_secret);
+    g_free(self->refresh_token);
+    g_free(self->access_token);
+    g_clear_object(&self->message);
+    g_clear_error(&self->refused);
+    g_free(self);
+}
+
+gboolean
+clawt_oauth_parse_revocation(guint status, const gchar *body, gssize length,
+                             GError **error)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    JsonObject *object = NULL;
+    const gchar *code = NULL;
+
+    /* A success has no body worth reading: RFC 7009 gives it none. */
+    if (status == SOUP_STATUS_OK || status == SOUP_STATUS_NO_CONTENT)
+        return TRUE;
+
+    if (body != NULL)
+        object = parse_object(parser, body, length, NULL);
+
+    if (object != NULL)
+        code = object_string(object, "error");
+
+    /*
+     * A token that was already dead is a success -- the caller asked for
+     * it to stop working, and it has.  RFC 7009 says 200 for that, and
+     * some providers answer 400 with this one code instead.  Any other
+     * 400 is a refusal: the provider did not know the client, or did not
+     * understand the request, and the token still works.
+     */
+    if (status == SOUP_STATUS_BAD_REQUEST &&
+        g_strcmp0(code, "invalid_token") == 0)
+        return TRUE;
+
+    if (code != NULL)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the provider answered %u: %.64s", status, code);
+    else
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "the provider answered %u", status);
+
+    return FALSE;
+}
+
+static void revoke_next(GTask *task);
+
 static void
 on_revoke_response(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     g_autoptr(GTask) task = user_data;
     g_autoptr(GBytes) body = NULL;
     g_autoptr(GError) error = NULL;
-    SoupMessage *message = g_task_get_task_data(task);
-    guint status;
+    Revocation *self = g_task_get_task_data(task);
+    gconstpointer data = NULL;
+    gsize length = 0;
 
-    body = clawt_http_send_and_read_finish(SOUP_SESSION(source), result,
-                                           &error);
+    body = clawt_http_send_and_read_bounded_finish(result, &error);
 
-    if (body == NULL) {
-        g_task_return_error(task, g_steal_pointer(&error));
+    if (body != NULL) {
+        data = g_bytes_get_data(body, &length);
+        (void)clawt_oauth_parse_revocation(
+            soup_message_get_status(self->message), data, (gssize)length,
+            &error);
+    }
+
+    if (error != NULL && self->refused == NULL)
+        self->refused = g_steal_pointer(&error);
+
+    revoke_next(g_steal_pointer(&task));
+}
+
+/* Takes the task: sends the next token, or answers when there is none. */
+static void
+revoke_next(GTask *task)
+{
+    Revocation *self = g_task_get_task_data(task);
+    g_autofree gchar *token = NULL;
+    const gchar *hint = NULL;
+
+    if (self->refresh_token != NULL) {
+        token = g_steal_pointer(&self->refresh_token);
+        hint = "refresh_token";
+    } else if (self->access_token != NULL) {
+        token = g_steal_pointer(&self->access_token);
+        hint = "access_token";
+    } else {
+        if (self->refused != NULL)
+            g_task_return_error(task, g_steal_pointer(&self->refused));
+        else
+            g_task_return_boolean(task, TRUE);
+
+        g_object_unref(task);
         return;
     }
 
-    status = soup_message_get_status(message);
+    g_clear_object(&self->message);
+    self->message = form_post(
+        self->url,
+        form_encode("token", token,
+                    "token_type_hint", hint,
+                    "client_id", self->client_id,
+                    "client_secret", self->basic ? NULL : self->client_secret,
+                    NULL));
+    wipe(token);
 
-    /*
-     * Judged on the status rather than the body, which is the one place
-     * in this file where that is right: RFC 7009 says a successful
-     * revocation returns 200 with no content, and providers differ on
-     * what they put there when they bother at all.
-     *
-     * A token that was already invalid is also a success -- the caller
-     * asked for it to stop working, and it has.
-     */
-    if (status == SOUP_STATUS_OK || status == SOUP_STATUS_NO_CONTENT ||
-        status == SOUP_STATUS_BAD_REQUEST) {
-        g_task_return_boolean(task, TRUE);
+    if (self->message == NULL) {
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                                "'%s' is not a URL that can be dialled",
+                                self->url);
+        g_object_unref(task);
         return;
     }
 
-    g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                            "the provider answered %u", status);
+    if (self->basic && self->client_id != NULL) {
+        g_autofree gchar *header = clawt_oauth_basic_credentials(
+            self->client_id, self->client_secret);
+
+        soup_message_headers_replace(
+            soup_message_get_request_headers(self->message),
+            "Authorization", header);
+        wipe(header);
+    }
+
+    clawt_http_send_and_read_bounded_async(oauth_session(), self->message,
+                                           OAUTH_TOKEN_BODY_MAX,
+                                           G_PRIORITY_DEFAULT,
+                                           g_task_get_cancellable(task),
+                                           on_revoke_response, task);
+}
+
+void
+clawt_oauth_revoke_grant_async(const gchar         *revoke_url,
+                               const gchar         *client_id,
+                               const gchar         *client_secret,
+                               gboolean             basic_auth,
+                               const gchar         *refresh_token,
+                               const gchar         *access_token,
+                               GCancellable        *cancellable,
+                               GAsyncReadyCallback  callback,
+                               gpointer             user_data)
+{
+    GTask *task;
+    Revocation *self;
+
+    g_return_if_fail(revoke_url != NULL);
+    g_return_if_fail(access_token != NULL);
+
+    task = g_task_new(NULL, cancellable, callback, user_data);
+    self = g_new0(Revocation, 1);
+    self->url = g_strdup(revoke_url);
+    self->client_id = g_strdup(client_id);
+    self->client_secret = g_strdup(client_secret);
+    self->basic = basic_auth;
+    self->refresh_token = g_strdup(refresh_token);
+    self->access_token = g_strdup(access_token);
+    g_task_set_task_data(task, self, revocation_free);
+
+    revoke_next(task);
 }
 
 void
@@ -2074,32 +2305,9 @@ clawt_oauth_revoke_async(const gchar         *revoke_url,
                          GAsyncReadyCallback  callback,
                          gpointer             user_data)
 {
-    GTask *task = g_task_new(NULL, cancellable, callback, user_data);
-    SoupMessage *message;
-
-    g_return_if_fail(revoke_url != NULL);
-    g_return_if_fail(token != NULL);
-
-    message = form_post(revoke_url,
-                        form_encode("token", token,
-                                    "client_id", client_id,
-                                    "client_secret", client_secret,
-                                    NULL));
-
-    if (message == NULL) {
-        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
-                                "'%s' is not a URL that can be dialled",
-                                revoke_url);
-        g_object_unref(task);
-        return;
-    }
-
-    /* Kept alive for the callback, which reads its status. */
-    g_task_set_task_data(task, message, g_object_unref);
-
-    soup_session_send_and_read_async(oauth_session(), message,
-                                     G_PRIORITY_DEFAULT, cancellable,
-                                     on_revoke_response, task);
+    clawt_oauth_revoke_grant_async(revoke_url, client_id, client_secret,
+                                   FALSE, NULL, token, cancellable, callback,
+                                   user_data);
 }
 
 gboolean

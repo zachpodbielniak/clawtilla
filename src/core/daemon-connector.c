@@ -112,6 +112,7 @@ typedef struct {
     ClawtMcpAuthMetadata *metadata;
     ClawtMcpAuthClient   *registered;
     gboolean              discover_only;
+    gchar                *server;
 } SignIn;
 
 static void
@@ -128,6 +129,7 @@ sign_in_free(SignIn *sign_in)
     g_free(sign_in->client_secret);
     clawt_mcp_auth_metadata_free(sign_in->metadata);
     clawt_mcp_auth_client_free(sign_in->registered);
+    g_free(sign_in->server);
     g_free(sign_in);
 }
 
@@ -358,6 +360,7 @@ sign_in_continue(SignIn *sign_in)
         flow->daemon = self;
         flow->id = g_uuid_string_random();
         flow->name = g_strdup(sign_in->name);
+        flow->server = g_strdup(sign_in->server);
         flow->token_url = g_strdup(sign_in->metadata->token_endpoint);
         flow->client_id = g_strdup(client_id);
         flow->client_secret = g_strdup(
@@ -421,6 +424,7 @@ begin_discovered(ClawtDaemon              *self,
     sign_in->name = g_strdup(name);
     sign_in->mcp_url = g_strdup(mcp_url);
     sign_in->discover_only = discover_only;
+    sign_in->server = clawt_connector_server_id(binding);
     /*
      * The instance's scopes, then the catalogue entry's, then -- left
      * NULL here -- whatever the server publishes.  The entry's used to
@@ -456,8 +460,13 @@ begin_discovered(ClawtDaemon              *self,
      * Asked to look again: what was found before is not the answer, but
      * it stays on the struct until the new answer replaces it, so a
      * server that moved can be noticed and its registration dropped.
+     *
+     * And what was found for another URL is about another server: signing
+     * in there would hand this one a credential it was never meant to see.
      */
-    if (discover_only) {
+    if (discover_only ||
+        (sign_in->metadata != NULL &&
+         !clawt_mcp_auth_metadata_is_for(sign_in->metadata, mcp_url))) {
         const gchar *hint = g_hash_table_lookup(self->connector_sign_in_wanted,
                                                 name);
 
@@ -946,7 +955,6 @@ clawt_daemon_handle_connector(
         for (i = 0; integrations != NULL && i < integrations->len; i++) {
             ClawtIntegrationConfig *instance =
                 g_ptr_array_index(integrations, i);
-            const gchar *token_file;
             g_autoptr(ClawtOauthToken) token = NULL;
 
             if (g_strcmp0(clawt_integration_config_get_type_id(instance),
@@ -975,11 +983,7 @@ clawt_daemon_handle_connector(
             json_builder_add_boolean_value(
                 builder, clawt_integration_config_get_enabled(instance));
 
-            token_file = clawt_integration_config_get_string(instance, NULL,
-                                                             "token_file");
-
-            if (token_file != NULL)
-                token = clawt_oauth_token_load(token_file, NULL);
+            token = clawt_daemon_connector_token(self, instance, NULL);
 
             /*
              * Everything about the credential except the credential.
@@ -1034,6 +1038,12 @@ clawt_daemon_handle_connector(
                     path = clawt_daemon_connector_auth_path(
                         self, clawt_integration_config_get_name(instance));
                     clawt_mcp_auth_load(path, &metadata, NULL, NULL);
+
+                    /* Found for the server this connector used to name. */
+                    if (metadata != NULL && remote != NULL &&
+                        !clawt_mcp_auth_metadata_is_for(metadata, remote))
+                        g_clear_pointer(&metadata,
+                                        clawt_mcp_auth_metadata_free);
 
                     plan = clawt_mcp_auth_plan(
                         connector->auth == CLAWT_CONNECTOR_AUTH_DEVICE ||
@@ -1143,6 +1153,7 @@ clawt_daemon_handle_connector(
         flow->daemon = self;
         flow->id = g_uuid_string_random();
         flow->name = g_strdup(name);
+        flow->server = clawt_connector_server_id(binding);
         flow->token_url = g_steal_pointer(&token_url);
         flow->client_id = g_strdup(client_id);
         flow->client_secret =
@@ -1400,7 +1411,7 @@ clawt_daemon_handle_connector(
         g_autofree gchar *resource = NULL;
         g_autofree gchar *revoke_url = NULL;
         gboolean basic = FALSE;
-        const gchar *token_file;
+        ClawtIpcPending *pending;
         RefreshJob *job;
 
         binding = clawt_daemon_connector_binding(self, name, &connector,
@@ -1409,14 +1420,12 @@ clawt_daemon_handle_connector(
         if (binding == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        token_file = clawt_integration_binding_get_string(binding,
-                                                          "token_file");
-        token = (token_file != NULL) ? clawt_oauth_token_load(token_file, NULL)
-                                     : NULL;
+        token = clawt_daemon_connector_token(
+            self, clawt_config_get_integration(self->config, name), &error);
 
         if (token == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_AUTH,
-                                       "it is not connected yet");
+                                       error->message);
 
         if (token->refresh_token == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
@@ -1431,22 +1440,23 @@ clawt_daemon_handle_connector(
             return clawt_ipc_error_new(request, CLAWT_ERROR_CONFIG_INVALID,
                                        "there is nowhere to renew it");
 
-        job = g_new0(RefreshJob, 1);
-        job->daemon = self;
-        job->name = g_strdup(name);
-        job->pending = clawt_ipc_server_defer(self->ipc_server, request);
+        pending = clawt_ipc_server_defer(self->ipc_server, request);
 
-        if (job->pending == NULL) {
-            clawt_daemon_refresh_job_free(job);
-
+        if (pending == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
                                        "this request cannot be answered "
                                        "later");
-        }
 
-        clawt_oauth_refresh_async(
-            token_url, client_id, secret, token->refresh_token, resource,
-            basic, NULL, clawt_daemon_on_connector_refreshed, job);
+        /* Out already, from the timer or another client: its answer is ours. */
+        job = clawt_daemon_connector_renewal(self, name, token);
+
+        if (job == NULL)
+            job = clawt_daemon_connector_renew(
+                self, name, g_steal_pointer(&token),
+                clawt_connector_server_id(binding), token_url, client_id,
+                secret, resource, basic);
+
+        g_ptr_array_add(job->pending, pending);
 
         return NULL;
     }
@@ -1462,7 +1472,7 @@ clawt_daemon_handle_connector(
         g_autofree gchar *secret = NULL;
         g_autofree gchar *resource = NULL;
         gboolean basic = FALSE;
-        const gchar *token_file;
+        gboolean elsewhere = FALSE;
 
         binding = clawt_daemon_connector_binding(self, name, &connector,
                                                  &error);
@@ -1470,10 +1480,14 @@ clawt_daemon_handle_connector(
         if (binding == NULL)
             return clawt_ipc_error_new(request, error->code, error->message);
 
-        token_file = clawt_integration_binding_get_string(binding,
-                                                          "token_file");
-        token = (token_file != NULL) ? clawt_oauth_token_load(token_file, NULL)
-                                     : NULL;
+        /*
+         * One issued for the server this connector used to name is
+         * deleted like any other, and not sent to the new one's provider.
+         */
+        token = clawt_daemon_connector_token(
+            self, clawt_config_get_integration(self->config, name), &error);
+        elsewhere = g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_AUTH);
+        g_clear_error(&error);
 
         clawt_daemon_connector_endpoints(self, binding, connector,
                                          &token_url, &client_id, &secret,
@@ -1499,13 +1513,16 @@ clawt_daemon_handle_connector(
                 job->name = g_strdup(name);
 
                 /*
-                 * With the client secret: a confidential client is told
-                 * apart from anybody else holding its id only by it, and a
-                 * provider that wants one refused the revocation -- after
-                 * our copy was already gone (VENTURE #828).
+                 * With the client secret, the way this provider takes it:
+                 * a confidential client is told apart from anybody else
+                 * holding its id only by it, and a provider that wants one
+                 * refused the revocation -- after our copy was already
+                 * gone (VENTURE #828).  And the refresh token with the
+                 * access token, or the grant outlives the revocation.
                  */
-                clawt_oauth_revoke_async(
-                    revoke_url, client_id, secret, token->access_token, NULL,
+                clawt_oauth_revoke_grant_async(
+                    revoke_url, client_id, secret, basic,
+                    token->refresh_token, token->access_token, NULL,
                     clawt_daemon_on_connector_revoked, job);
 
                 return NULL;
@@ -1532,6 +1549,12 @@ clawt_daemon_handle_connector(
                 "this provider offers no revocation endpoint; "
                 "the credential is gone from here but remains valid until "
                 "you withdraw it in their settings");
+        else if (elsewhere)
+            clawt_daemon_add_string_member(
+                builder, "note",
+                "the credential kept here was issued for the server this "
+                "connector used to name; it is gone from here but remains "
+                "valid until you withdraw it there");
 
         json_builder_end_object(builder);
 
@@ -1884,6 +1907,40 @@ clawt_daemon_handle_connector(
 
 /* ── Moving credentials into a directory each ────────────────────── */
 
+/*
+ * Records which server a credential from before clawtilla kept that is
+ * for: the one its connector names now, which is where it has been sent
+ * all along.  Only the daemon's own file, and only one the configuration
+ * names -- a file left by a removed connector is nobody's to claim.
+ */
+static void
+stamp_token(const gchar *secrets_dir, ClawtIntegrationConfig *instance)
+{
+    const gchar *name = clawt_integration_config_get_name(instance);
+    const gchar *configured =
+        clawt_integration_config_get_string(instance, NULL, "token_file");
+    g_autofree gchar *current = clawt_connector_token_path(secrets_dir, name);
+    g_autofree gchar *legacy =
+        clawt_connector_legacy_token_path(secrets_dir, name);
+    g_autoptr(ClawtOauthToken) token = NULL;
+    g_autoptr(GError) error = NULL;
+
+    if (configured == NULL || (g_strcmp0(configured, current) != 0 &&
+                               g_strcmp0(configured, legacy) != 0))
+        return;
+
+    token = clawt_oauth_token_load(configured, NULL);
+
+    if (token == NULL || token->server != NULL)
+        return;
+
+    token->server = clawt_daemon_connector_server(instance);
+
+    if (!clawt_oauth_token_save(token, configured, &error))
+        g_warning("connector '%s': cannot record which server its credential "
+                  "is for: %s", name, error->message);
+}
+
 void
 clawt_daemon_connector_migrate_tokens(ClawtDaemon *self)
 {
@@ -1923,6 +1980,8 @@ clawt_daemon_connector_migrate_tokens(ClawtDaemon *self)
         configured = clawt_integration_config_get_string(instance, NULL,
                                                          "token_file");
         legacy = clawt_connector_legacy_token_path(secrets_dir, name);
+
+        stamp_token(secrets_dir, instance);
 
         /* A path somebody chose is theirs; only the daemon's own moves. */
         if (configured == NULL || g_strcmp0(configured, legacy) != 0)

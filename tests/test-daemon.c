@@ -6882,6 +6882,33 @@ test_venture_intake_is_not_refused_by_a_stalled_dm(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A ticket whose task cannot be handed over is still taken: the task is
+ * there, failed, saying why.  Answered with nothing, the mirror linked
+ * nothing, and the ticket was taken in again on every pass.
+ */
+static void
+test_venture_intake_that_cannot_be_delivered(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *id = NULL;
+    ClawtTask *task;
+
+    fixture_setup(&fixture,
+                  "orchestration:\n  max_message_bytes: 100\n"
+                  "agents:\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    id = clawt_daemon_venture_mirror_intake(fixture.daemon, "worker", 71,
+        "Too long", "d", "https://venture.test/ticket/71", NULL);
+    g_assert_nonnull(id);
+    task = clawt_task_manager_get(fixture.daemon->tasks, id);
+    g_assert_nonnull(task);
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+
+    fixture_teardown(&fixture);
+}
+
 static void
 test_venture_intake_waits_out_the_rate_limit(void)
 {
@@ -20987,6 +21014,8 @@ main(int argc, char *argv[])
                     test_venture_intake_handed_to_itself);
     g_test_add_func("/daemon/venture-intake-not-refused-by-a-stalled-dm",
                     test_venture_intake_is_not_refused_by_a_stalled_dm);
+    g_test_add_func("/daemon/venture-intake-that-cannot-be-delivered",
+                    test_venture_intake_that_cannot_be_delivered);
     g_test_add_func("/daemon/venture-intake-waits-out-the-rate-limit",
                     test_venture_intake_waits_out_the_rate_limit);
     g_test_add_func("/daemon/agent-messages-past-the-rate-limit-refused",

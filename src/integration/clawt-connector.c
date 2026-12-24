@@ -116,18 +116,23 @@ static const ClawtConnectorInfo builtin[] = {
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "FORGEJO_TOKEN", NULL,
       NULL, NULL, NULL },
 
+    /*
+     * Not Google's device flow, which grants neither of these scopes: it
+     * is open to sign-in, drive.file, drive.appdata and YouTube only
+     * (Google's limited-input-device page, read 2026-12-23), so every
+     * sign-in with these defaults was refused.
+     */
     { "google", "Google",
       "Gmail, Drive and Calendar.", "Productivity",
-      CLAWT_CONNECTOR_AUTH_DEVICE,
-      "https://oauth2.googleapis.com/device/code",
+      CLAWT_CONNECTOR_AUTH_PKCE,
+      "https://accounts.google.com/o/oauth2/v2/auth",
       "https://oauth2.googleapis.com/token",
       "https://oauth2.googleapis.com/revoke",
       "https://www.googleapis.com/auth/drive.readonly "
       "https://www.googleapis.com/auth/gmail.readonly",
       "Cloud console -> Credentials -> OAuth client ID, of type "
-      "'TVs and Limited Input devices'",
-      "https://developers.google.com/identity/protocols/oauth2/"
-      "limited-input-device",
+      "'Desktop app'; set its secret as client_secret too",
+      "https://developers.google.com/identity/protocols/oauth2/native-app",
       NULL, NULL, NULL, NULL,
       NULL,
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "GOOGLE_OAUTH_TOKEN", NULL,
@@ -147,28 +152,37 @@ static const ClawtConnectorInfo builtin[] = {
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "MICROSOFT_OAUTH_TOKEN", NULL,
       NULL, NULL, NULL },
 
+    /*
+     * A key, not a sign-in.  Slack redirects a sign-in for bot scopes to
+     * https only and gives a desktop redirect no bot token, and what
+     * clawtilla listens on is http on this machine.  Installing the app
+     * from its own page gives the same token.
+     */
     { "slack", "Slack",
       "Read and post in channels.", "Chat",
-      CLAWT_CONNECTOR_AUTH_PKCE,
-      "https://slack.com/oauth/v2/authorize",
-      "https://slack.com/api/oauth.v2.access",
-      NULL,
-      "channels:read channels:history chat:write",
-      "api.slack.com/apps -> your app -> OAuth & Permissions",
-      "https://api.slack.com/authentication/oauth-v2",
+      CLAWT_CONNECTOR_AUTH_API_KEY,
+      NULL, NULL, NULL, NULL,
+      "api.slack.com/apps -> your app -> OAuth & Permissions: add the bot "
+      "scopes it needs (channels:read, channels:history, chat:write), "
+      "install it, and paste the Bot User OAuth Token (xoxb-...)",
+      "https://docs.slack.dev/authentication/installing-with-oauth",
       NULL, NULL, NULL, NULL,
       NULL,
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "SLACK_BOT_TOKEN", NULL,
       NULL, NULL, NULL },
 
+    /*
+     * A key too: Notion's token endpoint takes the client by HTTP Basic
+     * and a JSON body, neither of which a catalogue entry can say, so the
+     * exchange was always refused.  Its hosted MCP server signs in by
+     * itself: `connector add notion --url https://mcp.notion.com/mcp`.
+     */
     { "notion", "Notion",
       "Pages and databases.", "Productivity",
-      CLAWT_CONNECTOR_AUTH_PKCE,
-      "https://api.notion.com/v1/oauth/authorize",
-      "https://api.notion.com/v1/oauth/token",
-      NULL,
-      NULL,
-      "notion.so/my-integrations, created as a public integration",
+      CLAWT_CONNECTOR_AUTH_API_KEY,
+      NULL, NULL, NULL, NULL,
+      "Paste a Notion access token: one of your own, or an internal "
+      "integration's from notion.so/my-integrations",
       "https://developers.notion.com/docs/authorization",
       NULL, NULL, NULL, NULL,
       NULL,
@@ -946,6 +960,125 @@ clawt_connector_find_token_file(const gchar *secrets_dir,
         return g_strdup(configured);
 
     return NULL;
+}
+
+/*
+ * scheme://host[:port] of @text, folded, or @text itself when it is not a
+ * URL -- compared, never dialled.  An address with no scheme gets https,
+ * as clawt_connector_resolve_url() gives it.
+ */
+static gchar *
+server_origin(const gchar *text)
+{
+    g_autofree gchar *full = NULL;
+    g_autofree gchar *scheme = NULL;
+    g_autofree gchar *host = NULL;
+    g_autoptr(GUri) uri = NULL;
+    gint port;
+
+    full = (strstr(text, "://") != NULL) ? g_strdup(text)
+                                         : g_strconcat("https://", text, NULL);
+    g_strstrip(full);
+    uri = g_uri_parse(full, G_URI_FLAGS_SCHEME_NORMALIZE, NULL);
+
+    if (uri == NULL || g_uri_get_host(uri) == NULL)
+        return g_strdup(text);
+
+    scheme = g_ascii_strdown(g_uri_get_scheme(uri), -1);
+    host = g_ascii_strdown(g_uri_get_host(uri), -1);
+    port = g_uri_get_port(uri);
+
+    /* An explicit default port names the same server as none. */
+    if (port <= 0)
+        port = (g_strcmp0(scheme, "http") == 0) ? 80 : 443;
+
+    return g_strdup_printf("%s://%s:%d", scheme, host, port);
+}
+
+gchar *
+clawt_connector_server_id(ClawtIntegrationBinding *binding)
+{
+    const gchar *provider;
+    const gchar *url;
+    const gchar *instance;
+    GString *out;
+
+    g_return_val_if_fail(binding != NULL, NULL);
+
+    provider = clawt_integration_binding_get_string(binding, "provider");
+    url = clawt_integration_binding_get_string(binding, "url");
+    instance = clawt_integration_binding_get_string(binding, "instance");
+
+    out = g_string_new(provider != NULL ? provider : "");
+
+    /*
+     * The two settings that move a connector to another server.  Not
+     * `command`: a tool server's new path is the same service.
+     */
+    if (url != NULL && *url != '\0') {
+        g_autofree gchar *origin = server_origin(url);
+
+        g_string_append_printf(out, " url=%s", origin);
+    }
+
+    if (instance != NULL && *instance != '\0') {
+        g_autofree gchar *origin = server_origin(instance);
+
+        g_string_append_printf(out, " instance=%s", origin);
+    }
+
+    return g_string_free(out, FALSE);
+}
+
+ClawtOauthToken *
+clawt_connector_load_token(ClawtIntegrationBinding  *binding,
+                           const gchar              *secrets_dir,
+                           GError                  **error)
+{
+    const gchar *configured;
+    const gchar *name;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *server = NULL;
+    g_autoptr(ClawtOauthToken) token = NULL;
+
+    g_return_val_if_fail(binding != NULL, NULL);
+
+    name = clawt_integration_binding_get_name(binding);
+    configured = clawt_integration_binding_get_string(binding, "token_file");
+
+    if (secrets_dir != NULL && name != NULL)
+        path = clawt_connector_find_token_file(secrets_dir, name, configured);
+    else if (configured != NULL && *configured != '\0')
+        path = g_strdup(configured);
+
+    if (path == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "'%s' is not connected yet", name != NULL ? name : "");
+        return NULL;
+    }
+
+    token = clawt_oauth_token_load(path, error);
+
+    if (token == NULL)
+        return NULL;
+
+    server = clawt_connector_server_id(binding);
+
+    /*
+     * A file that names no server is one somebody wrote by hand, or one
+     * from before clawtilla recorded it, and the configuration naming it
+     * is the word for whose it is.  One nobody names is what a removed
+     * connector left under this name.
+     */
+    if (token->server == NULL ? (configured == NULL || *configured == '\0')
+                              : g_strcmp0(token->server, server) != 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AUTH,
+                    "the credential kept for '%s' was issued for a different "
+                    "server; connect it again", name != NULL ? name : "");
+        return NULL;
+    }
+
+    return g_steal_pointer(&token);
 }
 
 gchar *
