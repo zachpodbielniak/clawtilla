@@ -96,7 +96,7 @@ Same protocol on the unix socket (`daemon.socket`, default `$XDG_RUNTIME_DIR/cla
 
 **Framing.** Newline-delimited JSON, UTF-8, one object per line, at most 8 MiB per frame (a larger one from a client closes the connection). The daemon never sends a larger one: that request gets an error naming the limit -- ask for less (`task list --limit N` or `--json --fields a,b`). A malformed frame gets an error reply and the connection stays open. A client that stops reading is disconnected once ~17 MiB is queued for it.
 
-**Envelope.** Request: `{"v":1,"kind":"agent.list","id":"r1","payload":{}}`. `v` must equal `CLAWT_IPC_VERSION` (1); `id` is echoed back. Reply adds `ok`; on failure `code` (a `ClawtErrorCode`: 0 FAILED, 1 INVALID_ARGUMENT, 2 NOT_FOUND, 3 ALREADY_EXISTS, 4 NOT_SUPPORTED, 5 PERMISSION_DENIED, ...) and `error` (readable, secrets redacted). A reply with nothing to say carries an empty object, never a missing one. An unknown kind is refused naming the kind.
+**Envelope.** Request: `{"v":1,"kind":"agent.list","id":"r1","payload":{}}`. `v` must equal `CLAWT_IPC_VERSION` (1); `id` is echoed back. Reply adds `ok`; on failure `code` (a `ClawtErrorCode`: 0 FAILED, 1 INVALID_ARGUMENT, 2 NOT_FOUND, 3 ALREADY_EXISTS, 4 NOT_SUPPORTED, 5 PERMISSION_DENIED, ...) and `error` (readable, secrets redacted). A reply with nothing to say carries an empty object, never a missing one. An unknown kind is refused naming the kind. A whole-number option may be a JSON number or a decimal string (`"limit":"5000"`); anything else in the string means the option's default.
 
 ```json
 {"v":1,"kind":"agent.list","id":"r1","ok":true,"payload":{"agents":[...]}}

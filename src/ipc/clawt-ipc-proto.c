@@ -417,11 +417,28 @@ clawt_ipc_payload_int(JsonObject *payload, const gchar *key, gint64 fallback)
         !json_object_has_member(payload, key))
         return fallback;
 
-    if (json_node_get_value_type(json_object_get_member(payload, key)) !=
-        G_TYPE_INT64)
-        return fallback;
+    /*
+     * A whole decimal number in a string is accepted too, for the reason
+     * clawt_ipc_payload_boolean() gives: the bundled clients' payload
+     * helpers emit only strings, so every "limit" they sent was read as
+     * the fallback -- a history asked for 5000 messages came back with
+     * the daemon's 50, and nothing said so (VENTURE #1002).
+     */
+    {
+        JsonNode *node = json_object_get_member(payload, key);
+        GType type = json_node_get_value_type(node);
+        gint64 value;
 
-    return json_object_get_int_member(payload, key);
+        if (type == G_TYPE_INT64)
+            return json_node_get_int(node);
+
+        if (type == G_TYPE_STRING &&
+            g_ascii_string_to_signed(json_node_get_string(node), 10,
+                                     G_MININT64, G_MAXINT64, &value, NULL))
+            return value;
+    }
+
+    return fallback;
 }
 
 GStrv
