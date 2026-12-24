@@ -318,8 +318,8 @@ ClawtTask *clawt_task_store_get(ClawtTaskStore *self, const gchar *task_id);
  *
  * What a starting daemon keeps in memory: every task that has not
  * finished, the ones that finished recently enough to still be on a
- * client's list, and every task an unfinished one waits for.  Oldest first, which is the order the manager lists
- * from.  A row that cannot be read is skipped with a warning naming it,
+ * client's list, and every task an unfinished one waits for.  Oldest
+ * first, which is the order the manager lists from.  A row that cannot be read is skipped with a warning naming it,
  * not allowed to cost every other task.
  *
  * Returns: (transfer full) (element-type ClawtTask) (nullable): the

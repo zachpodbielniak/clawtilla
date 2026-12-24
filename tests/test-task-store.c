@@ -7945,6 +7945,41 @@ test_an_old_failed_blocker_still_holds(void)
 }
 
 /*
+ * VENTURE #998.  Waiting for a task that failed long ago, read back from
+ * the store only because it was named, holds just the same once the
+ * hourly forgetting has emptied what was read back.
+ */
+static void
+test_a_blocker_read_back_still_holds(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *blocker = NULL;
+	g_autofree gchar *held = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	blocker = make_over_ipc(&fixture, "Build", NULL, NULL);
+	clawt_task_manager_fail(fixture.daemon->tasks, blocker, "broke");
+	task = clawt_task_manager_get(fixture.daemon->tasks, blocker);
+	clawt_task_set_finished_at(task, now - 25 * 60 * 60);
+	clawt_task_manager_save(fixture.daemon->tasks, task, NULL);
+	clawt_task_manager_forget_finished(fixture.daemon->tasks,
+	                                   now - 24 * 60 * 60);
+	g_assert_null(clawt_task_manager_get(fixture.daemon->tasks, blocker));
+
+	held = make_over_ipc(&fixture, "Deploy", NULL, blocker);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	clawt_task_manager_forget_finished(fixture.daemon->tasks,
+	                                   now - 24 * 60 * 60);
+	clawt_daemon_tasks_release_ready(fixture.daemon, held);
+	g_assert_cmpint(state_of(&fixture, held), ==, CLAWT_TASK_BLOCKED);
+	g_assert_cmpuint(queued_for(&fixture, "watcher", held), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/*
  * VENTURE #1001.  A task waiting on the operator is not released by a
  * blocker completing, so its project being out of money has nothing to
  * refuse: it goes on waiting instead of being failed.
@@ -9067,6 +9102,8 @@ main(
 	                test_a_restart_keeps_work_held_for_an_unread_budget);
 	g_test_add_func("/task-store/an-old-failed-blocker-still-holds",
 	                test_an_old_failed_blocker_still_holds);
+	g_test_add_func("/task-store/a-blocker-read-back-still-holds",
+	                test_a_blocker_read_back_still_holds);
 	g_test_add_func("/task-store/waiting-on-somebody-is-not-failed-by-its-project",
 	                test_a_task_waiting_on_somebody_is_not_failed_by_its_project);
 	g_test_add_func("/task-store/a-failed-spend-read-is-not-zero",

@@ -660,7 +660,7 @@ queue_handoff_for_tools(const gchar  *from_agent,
         ClawtHandoff *old = g_ptr_array_index(replaced, i);
         g_autofree gchar *verdict = g_strdup_printf(
             "Handing task %s to %s was dropped: %s named %s for it instead "
-            "in the same turn.", task_id, clawt_handoff_get_to_agent(old),
+            "before it had run.", task_id, clawt_handoff_get_to_agent(old),
             from_agent, to_agent);
 
         settle(self, old, CLAWT_HANDOFF_DROPPED, verdict);

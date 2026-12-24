@@ -206,6 +206,36 @@ static void index_child(ClawtTaskManager *self, ClawtTask *task);
 /* How far up a task's parents are followed, so a damaged chain ends. */
 #define CLAWT_TASK_ANCESTORS_MAX (64)
 
+/* Moves @task_id from the cold set to the live one, if it is in it. */
+static void
+thaw(ClawtTaskManager *self, const gchar *task_id)
+{
+    gpointer key = NULL;
+    gpointer owned = NULL;
+    guint at = self->order->len;
+
+    if (!g_hash_table_steal_extended(self->cold, task_id, &key, &owned))
+        return;
+
+    /* Oldest first, as the live set is listed. */
+    while (at > 0) {
+        ClawtTask *before = g_hash_table_lookup(
+            self->tasks, g_ptr_array_index(self->order, at - 1));
+
+        if (before == NULL || clawt_task_get_created_at(before) <=
+                                  clawt_task_get_created_at(owned))
+            break;
+        at--;
+    }
+
+    g_hash_table_insert(self->tasks, key, owned);
+    g_ptr_array_insert(self->order, (gint)at,
+                       (gpointer)clawt_task_get_id(owned));
+
+    if (!indexed_under(self, owned, clawt_task_get_parent_id(owned)))
+        index_child(self, owned);
+}
+
 /*
  * An open task belongs in the live set, whatever set it was read into.
  *
@@ -230,30 +260,8 @@ keep_live(ClawtTaskManager *self, ClawtTask *task)
          steps++) {
         const gchar *task_id = clawt_task_get_id(task);
         const gchar *parent_id = clawt_task_get_parent_id(task);
-        gpointer key = NULL;
-        gpointer owned = NULL;
 
-        if (g_hash_table_steal_extended(self->cold, task_id, &key, &owned)) {
-            guint at = self->order->len;
-
-            /* Oldest first, as the live set is listed. */
-            while (at > 0) {
-                ClawtTask *before = g_hash_table_lookup(
-                    self->tasks, g_ptr_array_index(self->order, at - 1));
-
-                if (before == NULL || clawt_task_get_created_at(before) <=
-                                          clawt_task_get_created_at(owned))
-                    break;
-                at--;
-            }
-
-            g_hash_table_insert(self->tasks, key, owned);
-            g_ptr_array_insert(self->order, (gint)at,
-                               (gpointer)clawt_task_get_id(owned));
-
-            if (!indexed_under(self, owned, parent_id))
-                index_child(self, owned);
-        }
+        thaw(self, task_id);
 
         task = parent_id != NULL
             ? g_hash_table_lookup(self->cold, parent_id) : NULL;
@@ -3176,6 +3184,13 @@ clawt_task_manager_link(ClawtTaskManager  *self,
 
     if (!clawt_task_store_add_link(self->store, blocker_id, task_id, error))
         return FALSE;
+
+    /*
+     * A blocker that finished long ago was read back for this call alone.
+     * The next forgetting empties the cold set, and a failed one would
+     * then hold nothing (VENTURE #998).
+     */
+    thaw(self, blocker_id);
 
     {
         g_autofree gchar *what = g_strdup_printf("waits for %s", blocker_id);
