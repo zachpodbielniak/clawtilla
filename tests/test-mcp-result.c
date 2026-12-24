@@ -834,6 +834,41 @@ test_reader_lines_and_sse(void)
 	collected_clear(&whole);
 }
 
+/* A last message cut in the middle is dropped, and said to have been. */
+static void
+test_reader_drops_a_cut_message(void)
+{
+	static const struct {
+		ClawtMcpFraming  framing;
+		const gchar     *text;
+		gboolean         whole;
+		guint            messages;
+	} cases[] = {
+		{ CLAWT_MCP_FRAMING_LINES, "{\"a\":1}\n{\"b\":\"x", FALSE, 1 },
+		{ CLAWT_MCP_FRAMING_LINES, "{\"a\":1}\n{\"b\":[2]}", TRUE, 2 },
+		{ CLAWT_MCP_FRAMING_SSE, "data: {\"a\":{\"b\":1}", FALSE, 0 },
+		{ CLAWT_MCP_FRAMING_WHOLE, "{\"a\":[1,2", FALSE, 0 },
+		{ CLAWT_MCP_FRAMING_WHOLE, "{\"a\":\"}\\\"\"}", TRUE, 1 },
+	};
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Collected got = { g_ptr_array_new_with_free_func(g_free), 0,
+		                  NULL, NULL, 0, 0 };
+		ClawtMcpReader *reader = clawt_mcp_reader_new(
+			cases[i].framing, 4096, NULL, collect, &got);
+
+		clawt_mcp_reader_feed(reader, cases[i].text,
+		                      strlen(cases[i].text));
+		if (clawt_mcp_reader_finish(reader) != cases[i].whole ||
+		    got.messages->len != cases[i].messages)
+			g_error("case %u: %u messages", (guint)i,
+			        got.messages->len);
+		clawt_mcp_reader_free(reader);
+		collected_clear(&got);
+	}
+}
+
 static void
 test_reader_bounds_what_it_holds(void)
 {
@@ -984,6 +1019,8 @@ main(int argc, char *argv[])
 	                test_query_paths_search_and_offsets);
 	g_test_add_func("/mcp-result/reader-lines-and-sse",
 	                test_reader_lines_and_sse);
+	g_test_add_func("/mcp-result/reader-drops-a-cut-message",
+	                test_reader_drops_a_cut_message);
 	g_test_add_func("/mcp-result/reader-bounds-what-it-holds",
 	                test_reader_bounds_what_it_holds);
 	g_test_add_func("/mcp-result/notice", test_notice);

@@ -484,9 +484,12 @@ void clawt_mcp_reader_feed(ClawtMcpReader *self,
  * clawt_mcp_reader_finish: (skip)
  * @self: a reader
  *
- * The input ended: a message still open is delivered as it stands.
+ * The input ended.  A last message with no newline after it is delivered;
+ * one that broke off part-way is dropped, with whatever was held of it.
+ *
+ * Returns: %FALSE when a message broke off
  */
-void clawt_mcp_reader_finish(ClawtMcpReader *self);
+gboolean clawt_mcp_reader_finish(ClawtMcpReader *self);
 
 /**
  * clawt_mcp_reader_free: (skip)

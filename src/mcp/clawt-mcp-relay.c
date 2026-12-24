@@ -1011,6 +1011,55 @@ message_id(const gchar *line, gboolean answer, JsonNode **out_id)
     return json_to_string(id, FALSE);
 }
 
+gchar *
+clawt_mcp_relay_request_id(const gchar *line)
+{
+    g_return_val_if_fail(line != NULL, NULL);
+
+    return message_id(line, FALSE, NULL);
+}
+
+gboolean
+clawt_mcp_relay_line_answers(const gchar *line, const gchar *id)
+{
+    g_autofree gchar *answered = NULL;
+    g_autoptr(JsonNode) batch = NULL;
+    JsonArray *members;
+    guint i;
+
+    g_return_val_if_fail(line != NULL && id != NULL, FALSE);
+
+    answered = message_id(line, TRUE, NULL);
+
+    if (answered != NULL)
+        return g_strcmp0(answered, id) == 0;
+
+    /* A server may still answer with a batch: any member can be the one. */
+    while (g_ascii_isspace(*line))
+        line++;
+
+    if (*line != '[')
+        return FALSE;
+
+    batch = json_from_string(line, NULL);
+
+    if (batch == NULL || !JSON_NODE_HOLDS_ARRAY(batch))
+        return FALSE;
+
+    members = json_node_get_array(batch);
+
+    for (i = 0; i < json_array_get_length(members); i++) {
+        g_autofree gchar *one = json_to_string(
+            json_array_get_element(members, i), FALSE);
+        g_autofree gchar *its = message_id(one, TRUE, NULL);
+
+        if (g_strcmp0(its, id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 /* Writes to the client, and strikes off the request it answers. */
 static gboolean
 write_client(Relay *relay, const gchar *line)
@@ -1191,7 +1240,10 @@ on_guest_bytes(GObject *source, GAsyncResult *result, gpointer user_data)
         if (error != NULL)
             g_printerr("clawtilla: relay: %s\n", error->message);
 
-        clawt_mcp_reader_finish(relay->guest_reader);
+        if (!clawt_mcp_reader_finish(relay->guest_reader))
+            g_printerr("clawtilla: relay: the tool server's last message "
+                       "broke off and was dropped\n");
+
         guest_gone(relay);
         return;
     }
