@@ -11,7 +11,9 @@
  * `updated_since` (RFC 3339) and `search`; a response is
  * `{"servers": [...], "metadata": {"nextCursor": ..., "count": ...}}`,
  * each element either the server itself or that server wrapped as
- * `{"server": {...}, "_meta": {...}}`, and both are read;
+ * `{"server": {...}, "_meta": {...}}` -- wrapped is what the live
+ * registry sent on 2026-12-23, one element for each version of a server
+ * -- and both are read;
  * a server names either a `packages` array (`registryType`,
  * `identifier`, `runtimeHint`, `packageArguments`, `environmentVariables`
  * with `name`/`isRequired`/`isSecret`) or a `remotes` array (`type`,
@@ -371,6 +373,28 @@ entry_from_server_object(JsonObject *server, GError **error)
     return out;
 }
 
+/*
+ * Whether a wrapped entry is a version its server has since replaced.
+ *
+ * The registry lists every version it ever published as an entry of its
+ * own, under one name.  They are one connector here, so without this the
+ * last one listed won -- by the spelling of its version, where 1.9.0
+ * comes after 1.10.0.
+ */
+static gboolean
+is_superseded(JsonObject *wrapped)
+{
+    JsonObject *meta = obj_object(wrapped, "_meta");
+    JsonObject *official = obj_object(
+        meta, "io.modelcontextprotocol.registry/official");
+    JsonNode *latest = (official != NULL)
+        ? json_object_get_member(official, "isLatest") : NULL;
+
+    return latest != NULL && JSON_NODE_HOLDS_VALUE(latest) &&
+           json_node_get_value_type(latest) == G_TYPE_BOOLEAN &&
+           !json_node_get_boolean(latest);
+}
+
 gboolean
 clawt_connector_registry_parse_page(JsonNode   *root,
                                     GPtrArray  *out_entries,
@@ -420,8 +444,12 @@ clawt_connector_registry_parse_page(JsonNode   *root,
 
         /* Wrapped, with the registry's own word on it beside it. */
         if (json_object_has_member(server, "server") &&
-            JSON_NODE_HOLDS_OBJECT(json_object_get_member(server, "server")))
+            JSON_NODE_HOLDS_OBJECT(json_object_get_member(server, "server"))) {
+            if (is_superseded(server))
+                continue;
+
             server = json_object_get_object_member(server, "server");
+        }
 
         entry = entry_from_server_object(server, &entry_error);
 

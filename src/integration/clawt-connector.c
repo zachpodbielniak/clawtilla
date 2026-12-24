@@ -116,18 +116,23 @@ static const ClawtConnectorInfo builtin[] = {
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "FORGEJO_TOKEN", NULL,
       NULL, NULL, NULL },
 
+    /*
+     * Not Google's device flow, which grants neither of these scopes: it
+     * is open to sign-in, drive.file, drive.appdata and YouTube only
+     * (Google's limited-input-device page, read 2026-12-23), so every
+     * sign-in with these defaults was refused.
+     */
     { "google", "Google",
       "Gmail, Drive and Calendar.", "Productivity",
-      CLAWT_CONNECTOR_AUTH_DEVICE,
-      "https://oauth2.googleapis.com/device/code",
+      CLAWT_CONNECTOR_AUTH_PKCE,
+      "https://accounts.google.com/o/oauth2/v2/auth",
       "https://oauth2.googleapis.com/token",
       "https://oauth2.googleapis.com/revoke",
       "https://www.googleapis.com/auth/drive.readonly "
       "https://www.googleapis.com/auth/gmail.readonly",
       "Cloud console -> Credentials -> OAuth client ID, of type "
-      "'TVs and Limited Input devices'",
-      "https://developers.google.com/identity/protocols/oauth2/"
-      "limited-input-device",
+      "'Desktop app'; set its secret as client_secret too",
+      "https://developers.google.com/identity/protocols/oauth2/native-app",
       NULL, NULL, NULL, NULL,
       NULL,
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "GOOGLE_OAUTH_TOKEN", NULL,
@@ -147,28 +152,37 @@ static const ClawtConnectorInfo builtin[] = {
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "MICROSOFT_OAUTH_TOKEN", NULL,
       NULL, NULL, NULL },
 
+    /*
+     * A key, not a sign-in.  Slack redirects a sign-in for bot scopes to
+     * https only and gives a desktop redirect no bot token, and what
+     * clawtilla listens on is http on this machine.  Installing the app
+     * from its own page gives the same token.
+     */
     { "slack", "Slack",
       "Read and post in channels.", "Chat",
-      CLAWT_CONNECTOR_AUTH_PKCE,
-      "https://slack.com/oauth/v2/authorize",
-      "https://slack.com/api/oauth.v2.access",
-      NULL,
-      "channels:read channels:history chat:write",
-      "api.slack.com/apps -> your app -> OAuth & Permissions",
-      "https://api.slack.com/authentication/oauth-v2",
+      CLAWT_CONNECTOR_AUTH_API_KEY,
+      NULL, NULL, NULL, NULL,
+      "api.slack.com/apps -> your app -> OAuth & Permissions: add the bot "
+      "scopes it needs (channels:read, channels:history, chat:write), "
+      "install it, and paste the Bot User OAuth Token (xoxb-...)",
+      "https://docs.slack.dev/authentication/installing-with-oauth",
       NULL, NULL, NULL, NULL,
       NULL,
       CLAWT_CREDENTIAL_PLACEMENT_ENV, "SLACK_BOT_TOKEN", NULL,
       NULL, NULL, NULL },
 
+    /*
+     * A key too: Notion's token endpoint takes the client by HTTP Basic
+     * and a JSON body, neither of which a catalogue entry can say, so the
+     * exchange was always refused.  Its hosted MCP server signs in by
+     * itself: `connector add notion --url https://mcp.notion.com/mcp`.
+     */
     { "notion", "Notion",
       "Pages and databases.", "Productivity",
-      CLAWT_CONNECTOR_AUTH_PKCE,
-      "https://api.notion.com/v1/oauth/authorize",
-      "https://api.notion.com/v1/oauth/token",
-      NULL,
-      NULL,
-      "notion.so/my-integrations, created as a public integration",
+      CLAWT_CONNECTOR_AUTH_API_KEY,
+      NULL, NULL, NULL, NULL,
+      "Paste a Notion access token: one of your own, or an internal "
+      "integration's from notion.so/my-integrations",
       "https://developers.notion.com/docs/authorization",
       NULL, NULL, NULL, NULL,
       NULL,

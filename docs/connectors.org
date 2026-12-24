@@ -164,6 +164,8 @@ advance, which is why it is second choice.  Register
 =http://127.0.0.1:8765/callback=, or whatever ~connectors.redirect_port~
 says.
 
+Google is here although it has a device flow, because that flow does not grant the Drive and Gmail scopes the entry asks for: register an OAuth client of type /Desktop app/ and set its secret as ~client_secret~.  A Google connector signed in earlier keeps renewing as before.  Slack and Notion take a key instead (~clawtilla connector key~): Slack redirects a bot's sign-in to https only, and Notion's token endpoint wants the client authenticated in a way a catalogue entry cannot say.  An overlay file (see [[*The catalogue][The catalogue]]) puts any of the three back the other way.
+
 The listener binds 127.0.0.1 only.  A redirect carries an authorization
 code in a URL, and a listener on every interface offers that code to
 whoever on the network reaches the port first.
@@ -678,7 +680,7 @@ than ~connectors.registry_refresh_hours~ would.
 clawtilla connector registry-refresh
 #+end_src
 
-The registry's entries are read whether each is the server itself or that server under ~server~ with the registry's ~_meta~ beside it.  An import that is told of servers, can read none of them and has nothing from before fails and says so, rather than saving an empty catalogue.  So does one whose registry answers anything but 200, or whose list goes back to a page already read; the previous catalogue stays.
+The registry's entries are read whether each is the server itself or that server under ~server~ with the registry's ~_meta~ beside it.  It lists every version of a server; one it marks as no longer the latest is passed over.  An import that is told of servers, can read none of them and has nothing from before fails and says so, rather than saving an empty catalogue.  So does one whose registry answers anything but 200, or whose list goes back to a page already read; the previous catalogue stays.
 
 *** Why this is safe to leave off, and safe to test
 

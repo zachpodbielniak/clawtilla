@@ -1055,7 +1055,7 @@ clawtilla connector revoke gh
 
 #+begin_example
 Chat
-  slack        pkce     Read and post in channels.
+  slack        api_key  Read and post in channels.
 
 Code forges
   forgejo      pkce     Repositories on Codeberg, or on a Forgejo you run yourself.

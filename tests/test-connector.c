@@ -1450,6 +1450,40 @@ test_a_page_parses_into_catalog_entries(void)
 }
 
 /*
+ * A sign-in the provider refuses is worse than none offered: Google's
+ * device flow does not grant these scopes, Slack redirects a bot's
+ * sign-in to https only, and Notion's token endpoint takes neither our
+ * body nor our client authentication.
+ */
+static void
+test_builtins_sign_in_a_way_their_provider_takes(void)
+{
+    const gchar *keyed[] = { "slack", "notion", NULL };
+    gsize n = 0;
+    const ClawtConnectorInfo *builtin = clawt_connector_catalog_builtin(&n);
+    guint seen = 0;
+    gsize i;
+
+    for (i = 0; i < n; i++) {
+        if (g_strcmp0(builtin[i].id, "google") == 0) {
+            g_assert_cmpint(builtin[i].auth, ==, CLAWT_CONNECTOR_AUTH_PKCE);
+            g_assert_cmpstr(builtin[i].auth_url, ==,
+                            "https://accounts.google.com/o/oauth2/v2/auth");
+            seen++;
+        } else if (g_strv_contains(keyed, builtin[i].id)) {
+            g_assert_cmpint(builtin[i].auth, ==,
+                            CLAWT_CONNECTOR_AUTH_API_KEY);
+            g_assert_null(builtin[i].auth_url);
+            g_assert_null(builtin[i].token_url);
+            g_assert_nonnull(builtin[i].client_id_help);
+            seen++;
+        }
+    }
+
+    g_assert_cmpuint(seen, ==, 3);
+}
+
+/*
  * The registry may wrap each server, with its own word on it beside it.
  * Read as the server itself, every entry had no name, each was skipped,
  * and an empty catalogue was saved as a success.
@@ -1471,8 +1505,10 @@ test_a_wrapped_page_parses_the_same(void)
     g_assert_cmpuint(entries->len, ==, 2);
     g_assert_nonnull(clawt_connector_catalog_find(
         entries, "registry:io.github.acme/widget-tools"));
-    g_assert_nonnull(clawt_connector_catalog_find(
-        entries, "registry:io.github.acme/widget-remote"));
+    /* The current version, not the one it replaced, listed after it. */
+    g_assert_cmpstr(clawt_connector_catalog_find(
+        entries, "registry:io.github.acme/widget-remote")->server_url, ==,
+        "https://widgets.example/mcp");
     g_assert_cmpstr(next_cursor, ==, "io.github.acme/widget-remote:1.0.0");
 }
 
@@ -2243,6 +2279,8 @@ main(int argc, char *argv[])
     g_test_add_func("/connector/is-a-tools-integration",
                     test_connector_is_a_tools_integration);
 
+    g_test_add_func("/connector/sign-in-the-provider-takes",
+                    test_builtins_sign_in_a_way_their_provider_takes);
     g_test_add_func("/connector/registry-page-wrapped",
                     test_a_wrapped_page_parses_the_same);
     g_test_add_func("/connector/registry-page-parses",
