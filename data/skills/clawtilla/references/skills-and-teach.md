@@ -54,7 +54,7 @@ First run `make clean all` and read the output, not the exit status.
 | antigravity | `<ws>/.agents/skills.json` entries | none |
 | codex-cli | nothing written | none |
 
-clawtilla only removes links pointing into its own library; a real directory at a link path is left and reported; dangling links are repaired. Not related to libreclaw's own `skills.dir` (flat `.md`/`.org` files read by libreclaw).
+clawtilla only removes links pointing into its own library; a real directory at a link path is left and reported; dangling links are repaired. Not related to libreclaw's own `skills:` block, which clawtilla leaves out of the rendered config; a file in `<workspace>/skills` is read by nothing.
 
 ## Assigning
 

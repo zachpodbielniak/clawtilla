@@ -735,7 +735,8 @@ configured, which is the collision, at the resolution it actually has.
 
 The five sections clawtilla owns outright --- =agent:=, =ai:=,
 =session:=, =database:= and =skills:= --- are still refused whole.  Those
-are single blocks with no half to merge.
+are single blocks with no half to merge (=skills:= it owns by leaving
+it out; see [[file:skills.org][skills.org]]).
 
 ** mcp -- anything with an MCP server
 

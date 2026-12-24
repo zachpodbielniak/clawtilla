@@ -2461,17 +2461,11 @@ written as a scalar denies nothing.
 
 ** An agent with its own workspace has no skills
 
-#+begin_src bash
-clawtilla config render <id> | grep -A2 skills
-#+end_src
-
-That ~skills:~ is libreclaw's own, and it comes from =<workspace>/skills=.
-A build before that fix took it from the state directory, which is the
-same place only for agents that never set ~workspace~ -- so an agent
-given one pointed at a directory nothing creates.
-
-It is a *different* mechanism from clawtilla's skill library; for that,
-see below.
+A file in =<workspace>/skills= is not read by anything.  Older builds
+wrote ~skills.dir~ into the agent's rendered ~config.yaml~ naming that
+directory, which looked like the place to put one; libreclaw never read
+the key.  An agent's skills come from clawtilla's library, whatever its
+~workspace~ is: see below.
 
 ** An agent does not have a skill it was assigned
 

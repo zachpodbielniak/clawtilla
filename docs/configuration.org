@@ -665,10 +665,11 @@ it wins.  A libreclaw setting clawtilla has never heard of is still
 reachable without waiting for a clawtilla release.
 
 It may not redeclare ~agent:~, ~ai:~, ~session:~, ~database:~ or
-~skills:~, which clawtilla renders itself.  YAML keeps the last of two
-identical top-level keys, so such a block would silently delete
-clawtilla's -- and two agents sharing a ~session.persist_dir~ means one
-resuming the other's conversation.
+~skills:~.  clawtilla renders the first four itself, and YAML keeps the
+last of two identical top-level keys, so such a block would silently
+delete clawtilla's -- and two agents sharing a ~session.persist_dir~ means one
+resuming the other's conversation.  ~skills:~ is libreclaw's own skills,
+which clawtilla does not use ([[file:skills.org][skills.org]]).
 
 ~channels:~ is deliberately *not* on that list.  It is merged key by key
 instead, because the hazard there is per channel rather than per

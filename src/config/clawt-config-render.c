@@ -1661,26 +1661,6 @@ render_agent(ClawtConfig       *config,
         g_autofree gchar *sessions = g_build_filename(state_dir, "sessions",
                                                       NULL);
         g_autofree gchar *database = clawt_usage_database_path(state_dir);
-        /*
-         * Skills come from the *workspace*, not the state directory.
-         *
-         * They are authored content -- somebody writes a skill and edits
-         * it, the same as SOUL.org -- so they belong beside the persona
-         * rather than beside the mailbox. Building this from state_dir
-         * was invisible for as long as the two were the same directory,
-         * which they are for every agent that does not set
-         * `agents.workspace`. The moment one does, skills.dir named a
-         * directory clawtilla has never created and nothing else in the
-         * tree ever writes to, and the agent silently had no skills.
-         *
-         * The `workspace` this reads is the function's own, resolved at
-         * the top. A second one here shadowed it -- same value, and a
-         * warning, which this project treats as a latent bug rather than
-         * noise.
-         */
-        g_autofree gchar *skills =
-            (workspace != NULL) ? g_build_filename(workspace, "skills", NULL)
-                                : g_build_filename(state_dir, "skills", NULL);
 
         g_string_append(out, "session:\n");
         append_key_value(out, 2, "persist_dir", sessions);
@@ -1909,9 +1889,6 @@ render_agent(ClawtConfig       *config,
         append_key_value(out, 2, "path", database);
         g_string_append(out, "\n");
 
-        g_string_append(out, "skills:\n");
-        append_key_value(out, 2, "dir", skills);
-        g_string_append(out, "\n");
     }
 
     /* ── channels ── */
@@ -2038,7 +2015,10 @@ render_agent(ClawtConfig       *config,
          * per channel above, key by key, because the collision hazard is
          * per key rather than per section -- and refusing the whole
          * section made libreclaw's webhook routing unexpressible.  The
-         * five that remain are single blocks clawtilla owns outright.
+         * five that remain are single blocks clawtilla owns outright:
+         * `skills:` by leaving it out.  libreclaw's own skills are
+         * switched on by one key of it, and an agent's skills are
+         * clawtilla's library, read by its CLI.
          */
         static const gchar *const rendered_sections[] = {
             "agent:", "ai:", "session:", "database:", "skills:", NULL

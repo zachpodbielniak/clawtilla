@@ -1648,6 +1648,29 @@ test_session_timeout_minutes_positive_value_renders(void)
 }
 
 /*
+ * libreclaw's skills are switched on by a key clawtilla does not set, so a
+ * rendered `skills: dir:` named a directory nothing reads (VENTURE #1002).
+ * test-workspace.c held it to naming the workspace's; which directory it
+ * named never mattered.
+ */
+static void
+test_no_libreclaw_skills_directory_is_rendered(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+        "agents:\n  - id: plain\n    workspace: /tmp/elsewhere\n", &error);
+    g_autofree gchar *rendered = NULL;
+
+    g_assert_no_error(error);
+    rendered = clawt_config_render_agent(
+        config, clawt_config_get_agent(config, "plain"),
+        "/tmp/s.sock", "/tmp/state", &error);
+    g_assert_no_error(error);
+    g_assert_null(strstr(rendered, "\nskills:"));
+    g_assert_null(strstr(rendered, "/skills"));
+}
+
+/*
  * 0 and anything below -1 are meaningless to libreclaw's own session
  * manager, which takes only a positive number of minutes or -1
  * (g_return_val_if_fail(timeout_minutes > 0 || timeout_minutes == -1) in
@@ -4195,6 +4218,8 @@ main(int argc, char *argv[])
     g_test_add_func(
         "/config/session-timeout-minutes/unset-renders-the-default",
         test_session_timeout_minutes_unset_renders_the_default);
+    g_test_add_func("/config/render/no-libreclaw-skills-dir",
+                    test_no_libreclaw_skills_directory_is_rendered);
     g_test_add_func(
         "/config/session-timeout-minutes/never-expire-renders",
         test_session_timeout_minutes_never_expire_renders);

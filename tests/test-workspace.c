@@ -828,45 +828,6 @@ test_rendered_config_loads_the_set(void)
 }
 
 /*
- * Skills come from the workspace, not the state directory.
- *
- * Those are the same directory for every agent that does not set
- * `agents.workspace`, which is why building skills.dir from the state
- * dir was invisible for as long as it was. An agent given a workspace of
- * its own had skills.dir naming a directory clawtilla never creates and
- * nothing in the tree ever writes to -- so it silently had no skills at
- * all, while the config looked perfectly reasonable.
- */
-static void
-test_skills_come_from_the_workspace(void)
-{
-    Fixture fixture = { 0 };
-    ClawtAgentConfig *agent;
-    g_autofree gchar *rendered = NULL;
-    g_autofree gchar *state_skills = NULL;
-
-    fixture_setup(&fixture,
-                  "agents:\n"
-                  "  - id: scribe\n"
-                  "    workspace: \"/tmp/clawt-elsewhere\"\n");
-    agent = first_agent(&fixture);
-
-    rendered = clawt_config_render_agent(fixture.config, agent,
-                                         "/tmp/agents.sock", fixture.dir,
-                                         NULL);
-    g_assert_nonnull(rendered);
-
-    /* The workspace it was given... */
-    g_assert_nonnull(strstr(rendered, "\"/tmp/clawt-elsewhere/skills\""));
-
-    /* ...and never the state directory, which holds no skills. */
-    state_skills = g_build_filename(fixture.dir, "skills", NULL);
-    g_assert_null(strstr(rendered, state_skills));
-
-    fixture_teardown(&fixture);
-}
-
-/*
  * A list set through the config API round-trips as a sequence.
  *
  * It used to be written as a scalar, which the reader refuses -- so the
@@ -3368,8 +3329,6 @@ main(int argc, char *argv[])
                     test_rendered_config_loads_the_set);
     g_test_add_func("/workspace/configured-files-win",
                     test_configured_identity_files_win);
-    g_test_add_func("/workspace/skills-come-from-the-workspace",
-                    test_skills_come_from_the_workspace);
     g_test_add_func("/workspace/string-list-round-trips",
                     test_string_list_round_trips);
     g_test_add_func("/workspace/scaffold-skips-unloaded-identity",
