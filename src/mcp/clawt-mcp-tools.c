@@ -143,8 +143,8 @@ static const ClawtParamInfo fed_set_tier_params[] = {
 
 static const ClawtParamInfo fed_tag_params[] = {
     { "alias", "string", "The linked fleet.", TRUE },
-    { "add", "string", "Tags to add, comma-separated.", FALSE },
-    { "remove", "string", "Tags to remove, comma-separated.", FALSE },
+    { "add", "list", "Tags to add, comma-separated.", FALSE },
+    { "remove", "list", "Tags to remove, comma-separated.", FALSE },
 };
 
 static const ClawtParamInfo fed_revoke_params[] = {
@@ -199,7 +199,7 @@ static const ClawtParamInfo ask_decision_params[] = {
       "The choice, in one sentence. File this only if the branches "
       "produce materially different work, or the choice is not cheaply "
       "reversible. Everything else you simply decide.", TRUE },
-    { "options", "string",
+    { "options", "lines",
       "The choices, one per line. Two or three; if there are more, the "
       "question is not ready to be asked.", FALSE },
     { "default", "string",
@@ -322,7 +322,7 @@ static const ClawtParamInfo delegate_params[] = {
       "[clawtilla] line on the message you are handling. Only "
       "needed when you are working in more than one at once; it is "
       "not where the tool acts.", FALSE },
-    { "tags",     "string",
+    { "tags",     "list",
       "What kind of work this is, for the spend report, separated by "
       "commas: fix,verification. Each from the fleet's cost.tags; an "
       "unknown one is refused with the list. Left out, it takes the "
@@ -334,7 +334,7 @@ static const ClawtParamInfo delegate_params[] = {
       "mirror keeps it up to date -- status, assignee, reference -- "
       "instead of filing a new ticket for it. Leave it out for new work.",
       FALSE },
-    { "after",    "string",
+    { "after",    "list",
       "Task ids this work must wait for, separated by commas. It is held "
       "and handed over by itself once every one of them has completed -- "
       "say so here rather than waiting and delegating later.", FALSE },
@@ -420,7 +420,7 @@ static const ClawtParamInfo task_backlog_params[] = {
 static const ClawtParamInfo task_link_params[] = {
     { "task_id", "string", "A task you delegated that is still waiting "
                            "(blocked).", TRUE },
-    { "after",   "string", "Task ids to add to what it waits for, or with "
+    { "after",   "list",   "Task ids to add to what it waits for, or with "
                            "remove, to take away. Separated by commas.",
       TRUE },
     { "remove",  "boolean", "Take these off what it waits for instead of "
@@ -505,7 +505,7 @@ static const ClawtParamInfo rehearse_params[] = {
       FALSE },
     { "task_id", "string", "Rehearse this past task again: its prompt, "
       "given to a copy of its assignee.", FALSE },
-    { "agents", "string", "Comma-separated agents whose copies delegation "
+    { "agents", "list", "Comma-separated agents whose copies delegation "
       "may reach. Leave it out for any agent, up to the rehearsal's "
       "agent limit.", FALSE },
     { "budget_usd", "number", "The most the rehearsal may spend. Defaults "
@@ -573,7 +573,7 @@ static const ClawtParamInfo mailbox_reply_params[] = {
 
 static const ClawtParamInfo create_room_params[] = {
     { "room_id", "string", "Identifier for the new room.", TRUE },
-    { "members", "string", "Comma-separated agent ids, including your "
+    { "members", "list",   "Comma-separated agent ids, including your "
                            "own.", TRUE },
     { "name",    "string", "Display name.", FALSE }
 };
@@ -728,7 +728,7 @@ static const ClawtParamInfo browser_type_params[] = {
 static const ClawtParamInfo browser_key_params[] = {
     { "key", "string", "Enter, Tab, Escape, Backspace, Delete, ArrowUp, "
       "ArrowDown, Home, End, PageUp, PageDown, space, or one character.", TRUE },
-    { "modifiers", "string", "Comma-separated: ctrl, shift, alt, super.", FALSE }
+    { "modifiers", "list", "Comma-separated: ctrl, shift, alt, super.", FALSE }
 };
 
 static const ClawtParamInfo browser_scroll_params[] = {
@@ -781,7 +781,7 @@ static const ClawtParamInfo memory_add_params[] = {
       "todo, relationship, technical, workflow, debug, research, config "
       "or personal.", FALSE },
     { "importance", "string", "low, normal, high or critical.", FALSE },
-    { "tags",       "string", "Comma-separated, for narrowing a search.",
+    { "tags",       "list",   "Comma-separated, for narrowing a search.",
       FALSE }
 };
 
@@ -1001,7 +1001,7 @@ static const ClawtParamInfo create_agent_params[] = {
       "For computer=vm: the path of an image from "
       "clawtilla_agent_options. Do not invent one -- an image that is "
       "not there produces an agent that refuses to provision.", FALSE },
-    { "settings",    "string",
+    { "settings",    "lines",
       "Anything else, as key=value lines using the configuration keys "
       "clawtilla_agent_options lists. One per line. A list key takes "
       "comma-separated values, or the same key on several lines; any "
@@ -1471,8 +1471,8 @@ static const ClawtParamInfo inbox_mark_params[] = {
 static const ClawtParamInfo inbox_send_params[] = {
     { "inbox", "string", "Which inbox to send from, by its label, when you "
       "have more than one.", FALSE },
-    { "to", "string", "Recipients, comma separated.", TRUE },
-    { "cc", "string", "Copied recipients, comma separated.", FALSE },
+    { "to", "list", "Recipients, comma separated.", TRUE },
+    { "cc", "list", "Copied recipients, comma separated.", FALSE },
     { "subject", "string", "The subject.", TRUE },
     { "text", "string", "The message, as plain text.", TRUE }
 };
@@ -1503,7 +1503,7 @@ static const ClawtParamInfo matrix_send_params[] = {
     { "body", "string", "What to say, at most 32 KiB.", TRUE },
     { "format", "string", "markdown (the default: rendered as safe HTML "
       "beside the text) or plain.", FALSE },
-    { "mentions", "string", "User ids to mention, comma separated. Only "
+    { "mentions", "list", "User ids to mention, comma separated. Only "
       "these are pinged, whatever the body says.", FALSE },
     { "reply_to", "string", "An event id this answers.", FALSE },
     { "thread_root", "string", "Post into this thread (its root event "
@@ -4082,6 +4082,108 @@ find_tool(const gchar *name)
     for (i = 0; i < G_N_ELEMENTS(tools); i++) {
         if (g_strcmp0(tools[i].name, name) == 0)
             return &tools[i];
+    }
+
+    return NULL;
+}
+
+/* @array as the text a list argument is read as; NULL if it cannot be. */
+static gchar *
+list_as_text(JsonArray *array, gboolean lines)
+{
+    g_autoptr(GString) text = g_string_new(NULL);
+    guint i;
+
+    for (i = 0; i < json_array_get_length(array); i++) {
+        JsonNode *element = json_array_get_element(array, i);
+        const gchar *item;
+
+        if (json_node_get_value_type(element) != G_TYPE_STRING)
+            return NULL;
+
+        /* What separates two of them cannot be inside one. */
+        item = json_node_get_string(element);
+        if (strchr(item, lines ? '\n' : ',') != NULL)
+            return NULL;
+
+        if (i > 0)
+            g_string_append_c(text, lines ? '\n' : ',');
+        g_string_append(text, item);
+    }
+
+    return g_string_free(g_steal_pointer(&text), FALSE);
+}
+
+/*
+ * Makes every list argument of @tool_name's call the shape its tool reads,
+ * in place, or returns why one cannot be.
+ *
+ * A list is text here, separated by commas or lines, and a model as often
+ * sends a JSON array.  Read as a string that is no string at all: `after`
+ * was dropped and the work started at once, its caller told only that it
+ * had been delegated (#1019).  Done once, at the door, by what the
+ * parameter is declared as, so no tool has to remember to.
+ */
+static gchar *
+settle_list_arguments(const gchar *tool_name, JsonObject *arguments)
+{
+    const ToolDefinition *tool = find_tool(tool_name);
+    gsize i;
+
+    if (tool == NULL || arguments == NULL)
+        return NULL;
+
+    for (i = 0; i < tool->n_params; i++) {
+        const ClawtParamInfo *param = &tool->params[i];
+        gboolean lines = g_strcmp0(param->type_name, "lines") == 0;
+        gboolean list = lines || g_strcmp0(param->type_name, "list") == 0;
+        gboolean array = g_strcmp0(param->type_name, "array") == 0;
+        gboolean is_text;
+        JsonNode *node;
+
+        if ((!list && !array) ||
+            !json_object_has_member(arguments, param->name))
+            continue;
+
+        node = json_object_get_member(arguments, param->name);
+        if (JSON_NODE_HOLDS_NULL(node))
+            continue;
+
+        is_text = json_node_get_value_type(node) == G_TYPE_STRING;
+
+        if (array) {
+            JsonArray *one;
+
+            if (JSON_NODE_HOLDS_ARRAY(node))
+                continue;
+            if (!is_text)
+                return g_strdup_printf("%s is a list: send an array. Nothing "
+                                       "was done.", param->name);
+
+            /* One on its own is a list of one. */
+            one = json_array_new();
+            json_array_add_string_element(one, json_node_get_string(node));
+            json_object_set_array_member(arguments, param->name, one);
+            continue;
+        }
+
+        if (is_text)
+            continue;
+
+        if (JSON_NODE_HOLDS_ARRAY(node)) {
+            g_autofree gchar *text = list_as_text(json_node_get_array(node),
+                                                  lines);
+
+            if (text != NULL) {
+                json_object_set_string_member(arguments, param->name, text);
+                continue;
+            }
+        }
+
+        return g_strdup_printf(
+            "%s could not be read. Send it as one string, %s, or as an array "
+            "of strings with one in each. Nothing was done.", param->name,
+            lines ? "one per line" : "separated by commas");
     }
 
     return NULL;
@@ -16293,6 +16395,14 @@ clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
     if (json_object_has_member(params, "arguments"))
         arguments = json_object_get_object_member(params, "arguments");
 
+    /* Refused, if it is to be, by whichever route takes the call. */
+    {
+        g_autofree gchar *unread = settle_list_arguments(tool_name,
+                                                         arguments);
+
+        (void)unread;
+    }
+
     /*
      * A repository means git.  Without one the tool answers from memory
      * and stays synchronous, unless a rule says somebody must look first.
@@ -17258,6 +17368,19 @@ clawt_mcp_tools_call_async(ClawtMcpTools       *self,
 
     if (json_object_has_member(params, "arguments"))
         arguments = json_object_get_object_member(params, "arguments");
+
+    {
+        g_autofree gchar *unread = settle_list_arguments(
+            argument_string(params, "name"), arguments);
+
+        if (unread != NULL) {
+            g_task_return_pointer(outer,
+                                  clawt_mcp_tools_refusal(request, unread),
+                                  (GDestroyNotify)json_node_unref);
+            g_object_unref(outer);
+            return;
+        }
+    }
 
     /*
      * A rehearsal's copy this call would make is cloned first, on a
@@ -19652,6 +19775,11 @@ tools_call_run(ClawtMcpTools *self,
 
     if (tool_name == NULL)
         return make_response(request_id, "No tool was named.", TRUE);
+
+    /* Before anything reads them, the rules and the record included. */
+    text = settle_list_arguments(tool_name, arguments);
+    if (text != NULL)
+        return make_response(request_id, text, TRUE);
 
     /*
      * Resolved once, here, rather than in each tool that needs it: they

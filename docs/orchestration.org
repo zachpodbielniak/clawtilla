@@ -1171,6 +1171,8 @@ Served over each agent's link as an MCP endpoint.
 | ~clawtilla_create_agent~, ~_agent_options~ | grow the fleet |
 | plugin tools | whatever a ~ClawtToolProvider~ registers |
 
+*A list may be text or an array* (VENTURE #1019).  A list argument -- ~after~, ~tags~, ~members~, a decision's ~options~, ~settings~, an email's ~to~ and ~cc~ -- is declared as a string, separated by commas or one item a line, and an array of strings is taken as the same list.  Anything else in one is refused with the argument's name and nothing is done: ~after: ["task-a"]~ used to be read as no ~after~, and the work started at once.  One string where an array is declared (~attachments~) is a list of one.
+
 That is the whole registered set.  Which of them an agent is actually
 offered depends on a gate per tool:
 

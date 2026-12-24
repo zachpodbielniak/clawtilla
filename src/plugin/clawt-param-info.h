@@ -37,7 +37,10 @@ GType clawt_param_info_get_type(void) G_GNUC_CONST;
 /**
  * ClawtParamInfo:
  * @name: the parameter's name
- * @type_name: "string", "integer", "boolean", "number" or "object"
+ * @type_name: "string", "integer", "boolean", "number", "object" or
+ *   "array"; or "list" or "lines", which are strings to a caller -- of
+ *   comma-separated items, or one item a line -- and which one of
+ *   clawtilla's own tools also takes as an array of strings (0.103.1)
  * @description: what it is for
  * @required: whether the tool cannot run without it
  */

@@ -30,6 +30,9 @@ diff it against these two files when a tool is added.
 - Plugins can add tools of their own (see [plugins.md](plugins.md)); they need
   no capability but still pass `tools.allow` / `tools.deny`, and are classed
   `external` for action rules.
+- A list argument (`after`, `tags`, `members`, `options`, `settings`, `to`)
+  is one string, comma-separated or one item a line, or an array of strings.
+  Anything else in it is refused by name and nothing is done.
 
 ## The gates
 
