@@ -44,6 +44,7 @@ typedef struct {
 
 	gboolean was_running;  /* start it again afterwards */
 	gboolean stopping;     /* its machine is going down first */
+	gboolean stay_down;    /* somebody was stopping it already */
 	gboolean abandoned;    /* the daemon stopped while it was under way */
 } RebuildJob;
 
@@ -435,7 +436,7 @@ on_rebuild_stopped(
 
 	job->stopping = FALSE;
 	/* asked of the stop: a start on its way is running too, to whoever asked */
-	job->was_running = was_running;
+	job->was_running = was_running && !job->stay_down;
 
 	/* Removed while its machine was going down. */
 	if (clawt_agent_manager_get(self->agents, job->agent_id) == NULL) {
@@ -483,6 +484,7 @@ run_rebuild(
 		self->rebuild_running = g_ptr_array_new();
 	g_ptr_array_add(self->rebuild_running, job);
 	job->stopping = TRUE;
+	job->stay_down = clawt_daemon_stop_underway(self, job->agent_id);
 
 	/*
 	 * Its turns end, unrerun, and it stops working on the machine, which

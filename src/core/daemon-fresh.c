@@ -259,13 +259,13 @@ session_job_push(ClawtDaemon *self, SessionJob *job)
  * watermark stays valid.
  *
  * The stop is here, on the loop, because the process and its link are
- * the loop's; the clear is on the session worker.  (clawt_agent_stop()
- * still waits for the process to exit on this loop, as every stop does:
- * see the hand-back of VENTURE #225.)
+ * the loop's; the clear is on the session worker, once the process has
+ * gone.  Neither waits here (VENTURE #1023).
  */
 typedef struct {
 	ClawtDaemon *daemon;
 	gchar       *agent_id;
+	SessionJob  *clear;     /* until the process has gone */
 } FreshSessionJob;
 
 static void
@@ -282,6 +282,27 @@ fresh_session_job_free(gpointer data)
 	g_object_unref(job->daemon);
 	g_free(job->agent_id);
 	g_free(job);
+}
+
+/* Its process has gone, and with it what held the session's files. */
+static void
+on_fresh_session_stopped(GObject *source, GAsyncResult *result,
+                         gpointer user_data)
+{
+	FreshSessionJob *fresh = user_data;
+	ClawtDaemon *self = fresh->daemon;
+	SessionJob *job = g_steal_pointer(&fresh->clear);
+
+	clawt_agent_stop_finish(CLAWT_AGENT(source), result);
+	self->stops_waiting--;
+
+	/* Stopped by somebody meanwhile: it is not this that starts it. */
+	if (self->stopping != NULL &&
+	    g_hash_table_contains(self->stopping, fresh->agent_id))
+		job->was_running = FALSE;
+
+	session_job_push(self, job);
+	fresh_session_job_free(fresh);
 }
 
 static gboolean
@@ -308,8 +329,21 @@ on_fresh_session_idle(gpointer user_data)
 
 	/* Stopped first: the process holds its session files and database. */
 	if (job->was_running) {
+		FreshSessionJob *waiting = g_new0(FreshSessionJob, 1);
+
+		waiting->daemon = g_object_ref(self);
+		waiting->agent_id = g_strdup(fresh->agent_id);
+		waiting->clear = job;
+		self->session_jobs++;
+		self->stops_waiting++;
+
 		clawt_daemon_agent_socket_close(self, fresh->agent_id);
-		clawt_agent_stop(agent);
+		if (self->main_context != NULL)
+			g_main_context_push_thread_default(self->main_context);
+		clawt_agent_stop_async(agent, on_fresh_session_stopped, waiting);
+		if (self->main_context != NULL)
+			g_main_context_pop_thread_default(self->main_context);
+		return G_SOURCE_REMOVE;
 	}
 
 	session_job_push(self, job);

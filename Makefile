@@ -456,6 +456,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-replay.c \
 	$(SRCDIR)/core/daemon-untaken.c \
 	$(SRCDIR)/core/daemon-rebuild.c \
+	$(SRCDIR)/core/daemon-relaunch.c \
 	$(SRCDIR)/core/daemon-matrix-verify.c \
 	$(SRCDIR)/core/daemon-matrix-tools.c \
 	$(SRCDIR)/core/daemon-tree.c \

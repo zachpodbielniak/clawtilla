@@ -81,7 +81,7 @@ runs the same daemon in the foreground.
 | `create --id <id> [--name X] [--model X] [--computer X] [--image X] [--vm-image PATH] [--face SHAPE] [--color HEX] [--no-start]` | add from flags and start it. Any other `--some-key value` is sent as field `some_key`. `--computer`: none, host, container, vm, distrobox, ssh, display; `--vm-image` is required for vm |
 | `rm <agent> [--purge]` | remove; `--purge` deletes its files |
 | `reap <agent> [--force]` | end an ephemeral agent; `--force` drops its open work |
-| `start` / `stop` / `restart <agent>` | lifecycle |
+| `start` / `stop` / `restart <agent>` | lifecycle. Requests that overlap are each answered: a second restart joins the first, a stop wins over a restart (which then errors "was stopped"), a start during either is refused with why -- wait, then try again |
 | `interrupt <agent>` | stop what it is doing now; leave it running |
 | `reset <agent>` | clear every stored libreclaw session (`clawtilla agent reset`). This is not `session reset`, which drops one named conversation |
 | `logs <agent>` | its log |
