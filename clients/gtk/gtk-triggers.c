@@ -1106,6 +1106,26 @@ open_trigger_editor(ClawtWindow *self, JsonObject *existing)
         }
     }
 
+    /*
+     * One that has left the fleet, or was never in it, is offered as
+     * itself.  A combo cannot show a value it does not have, so it
+     * showed the first agent, and saving any other field moved the
+     * trigger there.
+     */
+    if (existing != NULL) {
+        const gchar *agent = clawt_json_string(existing, "agent", "");
+
+        if (*agent != '\0' &&
+            !g_ptr_array_find_with_equal_func(ids, agent, g_str_equal,
+                                              NULL)) {
+            g_autofree gchar *label =
+                g_strdup_printf("%s (not in the fleet)", agent);
+
+            gtk_string_list_append(agent_labels, label);
+            g_ptr_array_add(ids, g_strdup(agent));
+        }
+    }
+
     g_ptr_array_add(ids, NULL);
     dialog->agent_ids = (GStrv)g_ptr_array_free(g_steal_pointer(&ids), FALSE);
 

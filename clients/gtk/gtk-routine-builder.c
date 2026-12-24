@@ -188,6 +188,42 @@ show_row_error(CondBuilder *builder)
 	gtk_widget_set_visible(builder->error_label, text != NULL);
 }
 
+/*
+ * Shows @agent as the one that runs it.
+ *
+ * One that has left the fleet is added as itself: a combo cannot show a
+ * value it does not have, so it showed the first agent, and saving any
+ * other field moved the routine there.
+ */
+static void
+select_agent(CondBuilder *builder, const gchar *agent)
+{
+	GListModel *labels;
+	g_autofree gchar *label = NULL;
+	guint n = (builder->agents != NULL) ? g_strv_length(builder->agents) : 0;
+	guint i;
+
+	if (*agent == '\0')
+		return;
+
+	for (i = 0; i < n; i++) {
+		if (g_strcmp0(builder->agents[i], agent) == 0) {
+			adw_combo_row_set_selected(
+				ADW_COMBO_ROW(builder->agent_row), i);
+			return;
+		}
+	}
+
+	builder->agents = g_renew(gchar *, builder->agents, n + 2);
+	builder->agents[n] = g_strdup(agent);
+	builder->agents[n + 1] = NULL;
+
+	label = g_strdup_printf("%s (not in the fleet)", agent);
+	labels = adw_combo_row_get_model(ADW_COMBO_ROW(builder->agent_row));
+	gtk_string_list_append(GTK_STRING_LIST(labels), label);
+	adw_combo_row_set_selected(ADW_COMBO_ROW(builder->agent_row), n);
+}
+
 static gboolean
 read_whole(CondBuilder *builder, gint64 *max_runs, gint64 *error_limit,
 	   ClawtLrgCondForm *form)
@@ -367,15 +403,7 @@ apply_document(CondBuilder *builder, JsonObject *document)
 		      clawt_json_string(document, "fire", "on_change"),
 		      "on_change");
 
-	if (builder->agents != NULL) {
-		for (i = 0; builder->agents[i] != NULL; i++) {
-			if (g_strcmp0(builder->agents[i],
-				      clawt_json_string(document, "agent",
-							"")) == 0)
-				adw_combo_row_set_selected(
-					ADW_COMBO_ROW(builder->agent_row), i);
-		}
-	}
+	select_agent(builder, clawt_json_string(document, "agent", ""));
 
 	adw_switch_row_set_active(ADW_SWITCH_ROW(builder->worktree_row),
 				  clawt_json_boolean(document, "worktree",
@@ -1169,15 +1197,9 @@ clawt_gtk_open_conditional_routine(ClawtWindow *self, JsonObject *existing)
 	adw_combo_row_set_model(ADW_COMBO_ROW(builder->agent_row),
 				G_LIST_MODEL(agent_labels));
 
-	if (existing != NULL && builder->agents != NULL) {
-		for (i = 0; builder->agents[i] != NULL; i++) {
-			if (g_strcmp0(builder->agents[i],
-				      clawt_json_string(existing, "agent",
-							"")) == 0)
-				adw_combo_row_set_selected(
-					ADW_COMBO_ROW(builder->agent_row), i);
-		}
-	}
+	if (existing != NULL)
+		select_agent(builder,
+			     clawt_json_string(existing, "agent", ""));
 
 	adw_preferences_group_add(ADW_PREFERENCES_GROUP(where),
 				  builder->agent_row);
