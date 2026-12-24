@@ -314,6 +314,7 @@ fixture_setup(Fixture *fixture)
 	clawt_web_register_memory(router, fixture->app);
 	clawt_web_register_creation(router, fixture->app);
 	clawt_web_register_extras(router, fixture->app);
+	clawt_web_register_decisions(router, fixture->app);
 	clawt_web_register_views(router, fixture->app);
 }
 
@@ -708,6 +709,10 @@ test_a_refused_save_says_so(void)
 		{ "connector.key", "/settings/connectors/mail/key",
 		  "key=not-a-real-key" },
 		{ "operator.set", "/memory/operator", "text=hello" },
+		{ "decision.answer", "/decisions/answer",
+		  "decision=d1&answer=blue" },
+		{ "decision.dismiss", "/decisions/dismiss?decision=d1", "" },
+		{ "decision.delete", "/decisions/delete?decision=d1", "" },
 	};
 	guint i;
 
@@ -1084,6 +1089,46 @@ test_a_picture_has_its_own_type(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * No form on the inbox carries two fields called `answer` in a way that
+ * lets an empty one replace the option pressed: a browser sends every
+ * field of the form, in order, and the last one is read.
+ */
+static void
+test_an_option_is_not_answered_with_nothing(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_auto(GStrv) forms = NULL;
+	gboolean options = FALSE;
+	gboolean box = FALSE;
+	guint i;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "decision.list",
+	     "{\"decisions\":[{\"id\":\"d1\",\"agent\":\"beta\","
+	     "\"question\":\"which?\",\"options\":[\"red\",\"blue\"],"
+	     "\"state\":0}]}");
+	page = get(&fixture, "/decisions");
+	forms = g_strsplit(page, "<form", -1);
+
+	for (i = 1; forms[i] != NULL; i++) {
+		g_autofree gchar *form = g_strndup(
+			forms[i], strstr(forms[i], "</form>") - forms[i]);
+		gboolean has_option = strstr(form, "value=\"red\"") != NULL;
+		gboolean has_box = strstr(form, "Or say something else") != NULL;
+
+		g_assert_false(has_option && has_box);
+		if (has_option || has_box)
+			g_assert_nonnull(strstr(form, "value=\"d1\""));
+		options = options || has_option;
+		box = box || has_box;
+	}
+	g_assert_true(options);
+	g_assert_true(box);
+	fixture_teardown(&fixture);
+}
+
 /* ── The connection ──────────────────────────────────────────────── */
 
 /* A second profile by a name in use is refused, and no port is ours. */
@@ -1359,6 +1404,8 @@ main(int argc, char *argv[])
 	                test_a_peers_steps_stay_a_peers);
 	g_test_add_func("/web-pages/attachment/type",
 	                test_a_picture_has_its_own_type);
+	g_test_add_func("/web-pages/decisions/option",
+	                test_an_option_is_not_answered_with_nothing);
 	g_test_add_func("/web-pages/connection/one-name",
 	                test_a_profile_name_is_used_once);
 	g_test_add_func("/web-pages/wait/daemon",

@@ -356,11 +356,20 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
          */
         if (state == 0) {
             g_autoptr(HtmxForm) form = clawt_web_form("/decisions/answer");
+            g_autoptr(HtmxForm) other = clawt_web_form("/decisions/answer");
             g_autoptr(HtmxDiv) buttons = htmx_div_new();
             JsonArray *options = clawt_web_member_array(decision, "options");
             guint i;
 
+            /*
+             * Two forms with one field each, not one with both.  A form
+             * sends everything in it, so without a script the empty text
+             * box came after the option pressed and was the answer read;
+             * and Enter in the box pressed the first option
+             * (VENTURE #1002).
+             */
             clawt_web_add(form, clawt_web_hidden("decision", id));
+            clawt_web_add(other, clawt_web_hidden("decision", id));
 
             /*
              * One option per line, not a row of buttons.
@@ -393,9 +402,10 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
             }
 
             htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(buttons));
+            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(form));
 
             if (!is_rebuild && !is_verify)
-                clawt_web_add(form, clawt_web_field(
+                clawt_web_add(other, clawt_web_field(
                     "Or say something else", "answer", NULL,
                     "\"neither, do X\" is a perfectly good answer"));
 
@@ -412,10 +422,10 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
                 if (!is_rebuild && !is_verify)
                     htmx_node_add_child(HTMX_NODE(actions), HTMX_NODE(send));
                 htmx_node_add_child(HTMX_NODE(actions), HTMX_NODE(drop));
-                htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(actions));
+                htmx_node_add_child(HTMX_NODE(other), HTMX_NODE(actions));
             }
 
-            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(form));
+            htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(other));
         }
 
     }
@@ -573,6 +583,29 @@ on_decisions(HtmxRequest *request, GHashTable *params, gpointer user_data)
     return clawt_web_html_response(html);
 }
 
+/*
+ * Asks the daemon to answer, withdraw or remove a decision, and goes back
+ * to the inbox.  A refusal is on the page: a decision the clock or another
+ * window settled first is still in front of whoever pressed the button,
+ * and a page that only reloaded told them it had worked.
+ */
+static HtmxResponse *
+settle(ClawtWebApp *app, HtmxRequest *request, const gchar *kind,
+       ClawtWebPayload *payload)
+{
+    g_autoptr(JsonNode) reply = clawt_web_app_call(
+        app, kind, clawt_web_payload_take(payload));
+
+    if (reply == NULL) {
+        g_autofree gchar *message = g_strdup(clawt_web_app_last_error(app));
+
+        return clawt_web_error_page(app, request, NULL, CLAWT_PAGE_DECISIONS,
+                                    message);
+    }
+
+    return clawt_web_redirect(request, "/decisions");
+}
+
 static HtmxResponse *
 on_answer(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
@@ -584,13 +617,12 @@ on_answer(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     if (id != NULL && answer != NULL && *answer != '\0') {
         ClawtWebPayload *payload = clawt_web_payload_new();
-        g_autoptr(JsonNode) reply = NULL;
 
         clawt_web_payload_set(payload, "decision", id);
         clawt_web_payload_set(payload, "answer", answer);
         clawt_web_payload_set(payload, "via", CLAWT_DECISION_VIA_INBOX);
-        reply = clawt_web_app_call(app, "decision.answer",
-                                   clawt_web_payload_take(payload));
+
+        return settle(app, request, "decision.answer", payload);
     }
 
     return clawt_web_redirect(request, "/decisions");
@@ -719,11 +751,10 @@ on_delete(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     if (id != NULL) {
         ClawtWebPayload *payload = clawt_web_payload_new();
-        g_autoptr(JsonNode) reply = NULL;
 
         clawt_web_payload_set(payload, "decision", id);
-        reply = clawt_web_app_call(app, "decision.delete",
-                                   clawt_web_payload_take(payload));
+
+        return settle(app, request, "decision.delete", payload);
     }
 
     return clawt_web_redirect(request, "/decisions");
@@ -739,11 +770,10 @@ on_dismiss(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
     if (id != NULL) {
         ClawtWebPayload *payload = clawt_web_payload_new();
-        g_autoptr(JsonNode) reply = NULL;
 
         clawt_web_payload_set(payload, "decision", id);
-        reply = clawt_web_app_call(app, "decision.dismiss",
-                                   clawt_web_payload_take(payload));
+
+        return settle(app, request, "decision.dismiss", payload);
     }
 
     return clawt_web_redirect(request, "/decisions");
