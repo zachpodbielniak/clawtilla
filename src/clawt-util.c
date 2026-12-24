@@ -1430,8 +1430,37 @@ clawt_check_prose(const gchar *what, const gchar *text, GError **error)
     return check_text(what, text, TRUE, error);
 }
 
-gchar *
-clawt_redact_secrets(const gchar *text)
+/* One shape of secret, and what is left where it was found. */
+typedef struct {
+    GRegex   *regex;
+    gboolean  keeps_prefix;     /* its first group stays */
+} RedactShape;
+
+static void
+add_shape(GArray *shapes, const gchar *pattern, gboolean keeps_prefix)
+{
+    g_autoptr(GError) error = NULL;
+    RedactShape shape;
+
+    shape.keeps_prefix = keeps_prefix;
+    shape.regex = g_regex_new(pattern, G_REGEX_OPTIMIZE, 0, &error);
+
+    /* The patterns are ours, so one that does not compile is a bug here. */
+    if (shape.regex == NULL)
+        g_error("redaction: %s", error->message);
+
+    g_array_append_val(shapes, shape);
+}
+
+/*
+ * Every shape clawt_redact_secrets() looks for, in the order it applies
+ * them.  Compiled once: it was done per call, which was nearly the whole
+ * of its cost -- 95 us for a one-letter value -- on a function that runs
+ * for every field of every event, on the daemon's loop.  A GRegex may be
+ * matched from any thread.
+ */
+static const GArray *
+redact_shapes(void)
 {
     /*
      * Three shapes are matched.  Assignments name the thing being assigned,
@@ -1528,15 +1557,68 @@ clawt_redact_secrets(const gchar *text)
         "mariadb-dump|mariadb-admin)\\b[^\\n;&|]{0,512}?\\s-p)([^\\s\"']+)",
         NULL
     };
+    static gsize built = 0;
+
+    if (g_once_init_enter(&built)) {
+        GArray *shapes = g_array_new(FALSE, FALSE, sizeof(RedactShape));
+        gsize i;
+
+        for (i = 0; assignment_keys[i] != NULL; i++) {
+            /*
+             * The scheme stays with the name.  `X-Auth-Token: Bearer <key>`
+             * is an assignment whose value is two words, and taking only
+             * the first replaced "Bearer", left the key beside it, and
+             * left the bearer pattern below nothing to find it by.
+             */
+            g_autofree gchar *pattern = g_strdup_printf(
+                "((?i:%s)[\"']?\\s{0,64}[:=]\\s{0,64}[\"']?"
+                "(?:(?i:" REDACT_SCHEMES ")[ \\t]{1,64}[\"']?)?)"
+                "([^\\s\"',;)}]{4,})",
+                assignment_keys[i]);
+
+            add_shape(shapes, pattern, TRUE);
+        }
+
+        for (i = 0; prefixed[i] != NULL; i++)
+            add_shape(shapes, prefixed[i], TRUE);
+
+        for (i = 0; standalone[i] != NULL; i++) {
+            /*
+             * Only where a token can start: not in the middle of a word.
+             * Without the look-behind "sk-" plus twenty characters is
+             * found inside every task id -- "ta" +
+             * "sk-01m7eccee891gjaattmk" -- so each "Task task-... failed"
+             * notice reached the agent as "Task ta[REDACTED] failed", and
+             * the id it needed for clawtilla_task_retry was the one thing
+             * it could not read.
+             */
+            g_autofree gchar *anchored =
+                g_strconcat("(?<![A-Za-z0-9])", standalone[i], NULL);
+
+            add_shape(shapes, anchored, FALSE);
+        }
+
+        g_once_init_leave(&built, (gsize)shapes);
+    }
+
+    return (const GArray *)built;
+}
+
+gchar *
+clawt_redact_secrets(const gchar *text)
+{
+    const GArray *shapes;
     gchar *work;
-    gsize i;
+    guint i;
 
     if (text == NULL)
         return NULL;
 
+    shapes = redact_shapes();
+
     /*
      * Valid UTF-8 first (VENTURE #742).  GRegex refuses a subject that is
-     * not, g_regex_replace() returns NULL, and the loops below kept the
+     * not, g_regex_replace() returns NULL, and the loop below kept the
      * text as it was -- so one stray byte in a libreclaw log line
      * carried the bearer key beside it, unredacted, to the log ring and
      * every client.  The byte becomes U+FFFD; the line was going to be
@@ -1544,75 +1626,14 @@ clawt_redact_secrets(const gchar *text)
      */
     work = g_utf8_make_valid(text, -1);
 
-    for (i = 0; assignment_keys[i] != NULL; i++) {
-        g_autofree gchar *pattern = NULL;
-        g_autoptr(GRegex) regex = NULL;
-        gchar *replaced;
+    for (i = 0; i < shapes->len; i++) {
+        const RedactShape *shape = &g_array_index(shapes, RedactShape, i);
+        gchar *replaced = shape->keeps_prefix
+            ? g_regex_replace(shape->regex, work, -1, 0, "\\1[REDACTED]", 0,
+                              NULL)
+            : g_regex_replace_literal(shape->regex, work, -1, 0,
+                                      "[REDACTED]", 0, NULL);
 
-        /*
-         * The scheme stays with the name.  `X-Auth-Token: Bearer <key>`
-         * is an assignment whose value is two words, and taking only the
-         * first replaced "Bearer", left the key beside it, and left the
-         * bearer pattern below nothing to find it by.
-         */
-        pattern = g_strdup_printf(
-            "((?i:%s)[\"']?\\s{0,64}[:=]\\s{0,64}[\"']?"
-            "(?:(?i:" REDACT_SCHEMES ")[ \\t]{1,64}[\"']?)?)"
-            "([^\\s\"',;)}]{4,})",
-            assignment_keys[i]);
-
-        regex = g_regex_new(pattern, 0, 0, NULL);
-        if (regex == NULL)
-            continue;
-
-        replaced = g_regex_replace(regex, work, -1, 0, "\\1[REDACTED]",
-                                   0, NULL);
-        if (replaced == NULL) {
-            g_free(work);
-            return g_strdup(REDACT_UNCHECKED);
-        }
-
-        g_free(work);
-        work = replaced;
-    }
-
-    for (i = 0; prefixed[i] != NULL; i++) {
-        g_autoptr(GRegex) regex = g_regex_new(prefixed[i], 0, 0, NULL);
-        gchar *replaced;
-
-        if (regex == NULL)
-            continue;
-
-        replaced = g_regex_replace(regex, work, -1, 0, "\\1[REDACTED]",
-                                   0, NULL);
-        if (replaced == NULL) {
-            g_free(work);
-            return g_strdup(REDACT_UNCHECKED);
-        }
-
-        g_free(work);
-        work = replaced;
-    }
-
-    for (i = 0; standalone[i] != NULL; i++) {
-        /*
-         * Only where a token can start: not in the middle of a word.
-         * Without the look-behind "sk-" plus twenty characters is found
-         * inside every task id -- "ta" + "sk-01m7eccee891gjaattmk" -- so
-         * each "Task task-... failed" notice reached the agent as "Task
-         * ta[REDACTED] failed", and the id it needed for
-         * clawtilla_task_retry was the one thing it could not read.
-         */
-        g_autofree gchar *anchored =
-            g_strconcat("(?<![A-Za-z0-9])", standalone[i], NULL);
-        g_autoptr(GRegex) regex = g_regex_new(anchored, 0, 0, NULL);
-        gchar *replaced;
-
-        if (regex == NULL)
-            continue;
-
-        replaced = g_regex_replace_literal(regex, work, -1, 0, "[REDACTED]",
-                                           0, NULL);
         if (replaced == NULL) {
             g_free(work);
             return g_strdup(REDACT_UNCHECKED);

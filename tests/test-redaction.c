@@ -325,11 +325,80 @@ test_null_survives(void)
     g_assert_null(clawt_redact_secrets(NULL));
 }
 
+/*
+ * The shapes are compiled by the first call and by no other.  Every field
+ * of every event goes through here on the daemon's loop, and compiling
+ * all of them each time made a one-letter value cost 95 us.  Registered
+ * first, so its first call is the process's.
+ */
+static void
+test_a_redaction_compiles_nothing(void)
+{
+    const guint rounds = 300;
+    gint64 started = g_get_monotonic_time();
+    gint64 first;
+    gint64 later;
+    guint i;
+
+    g_free(clawt_redact_secrets("running"));
+    first = g_get_monotonic_time() - started;
+
+    started = g_get_monotonic_time();
+    for (i = 0; i < rounds; i++)
+        g_free(clawt_redact_secrets("running"));
+    later = g_get_monotonic_time() - started;
+
+    g_test_message("first %" G_GINT64_FORMAT " us, then %.2f us each", first,
+                   (gdouble)later / rounds);
+    g_assert_cmpint(later / rounds, <, first / 4);
+}
+
+/*
+ * A copy carries what the event holds, which was redacted on the way in.
+ * The bus copies every event it keeps, so looking again doubled the cost.
+ */
+static void
+test_copying_an_event_looks_at_nothing_again(void)
+{
+    g_autoptr(ClawtEvent) event = clawt_event_new("message", "room");
+    g_autofree gchar *body = g_strnfill(200000, 'a');
+    gint64 started;
+    gint64 setting;
+    gint64 copying;
+    guint i;
+
+    started = g_get_monotonic_time();
+    for (i = 0; i < 5; i++)
+        clawt_event_set_detail(event, "body", body);
+    setting = g_get_monotonic_time() - started;
+
+    clawt_event_set_detail(event, "note", "token=abcdefgh1234");
+    clawt_event_set_detail_int(event, "count", -1234567890123LL);
+
+    started = g_get_monotonic_time();
+    for (i = 0; i < 5; i++) {
+        g_autoptr(ClawtEvent) copy = clawt_event_copy(event);
+
+        g_assert_cmpstr(clawt_event_get_detail(copy, "body"), ==, body);
+        g_assert_cmpstr(clawt_event_get_detail(copy, "note"), ==,
+                        "token=[REDACTED]");
+        g_assert_cmpstr(clawt_event_get_detail(copy, "count"), ==,
+                        "-1234567890123");
+    }
+    copying = g_get_monotonic_time() - started;
+
+    g_test_message("set %" G_GINT64_FORMAT " us, copy %" G_GINT64_FORMAT
+                   " us", setting, copying);
+    g_assert_cmpint(copying, <, setting / 2);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/redaction/compiles-nothing",
+                    test_a_redaction_compiles_nothing);
     g_test_add_func("/redaction/authorization-header",
                     test_an_authorization_header);
     g_test_add_func("/redaction/scheme-before-the-value",
@@ -356,6 +425,8 @@ main(int argc, char *argv[])
     g_test_add_func("/redaction/invalid-utf8",
                     test_invalid_utf8_is_still_redacted);
     g_test_add_func("/redaction/null", test_null_survives);
+    g_test_add_func("/redaction/event-copy-is-plain",
+                    test_copying_an_event_looks_at_nothing_again);
 
     return g_test_run();
 }

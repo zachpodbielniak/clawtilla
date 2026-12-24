@@ -46,6 +46,16 @@ clawt_event_new(const gchar *kind, const gchar *subject)
     return self;
 }
 
+/* Keeps @value, which is taken, as @key. */
+static void
+take_detail(ClawtEvent *self, const gchar *key, gchar *value)
+{
+    if (!g_hash_table_contains(self->details, key))
+        g_ptr_array_add(self->order, g_strdup(key));
+
+    g_hash_table_replace(self->details, g_strdup(key), value);
+}
+
 ClawtEvent *
 clawt_event_copy(ClawtEvent *self)
 {
@@ -61,8 +71,9 @@ clawt_event_copy(ClawtEvent *self)
     for (i = 0; i < self->order->len; i++) {
         const gchar *key = g_ptr_array_index(self->order, i);
 
-        clawt_event_set_detail(copy, key,
-                               g_hash_table_lookup(self->details, key));
+        /* As it is: it was redacted when it was set. */
+        take_detail(copy, key,
+                    g_strdup(g_hash_table_lookup(self->details, key)));
     }
 
     return copy;
@@ -149,9 +160,6 @@ clawt_event_set_detail(ClawtEvent *self, const gchar *key, const gchar *value)
     if (value == NULL)
         return;
 
-    if (!g_hash_table_contains(self->details, key))
-        g_ptr_array_add(self->order, g_strdup(key));
-
     /*
      * Redacted on the way in, not on the way out.
      *
@@ -159,16 +167,17 @@ clawt_event_set_detail(ClawtEvent *self, const gchar *key, const gchar *value)
      * a secret scrubbed only at display time is already on disk by then --
      * and stays there.
      */
-    g_hash_table_replace(self->details, g_strdup(key),
-                         clawt_redact_secrets(value));
+    take_detail(self, key, clawt_redact_secrets(value));
 }
 
 void
 clawt_event_set_detail_int(ClawtEvent *self, const gchar *key, gint64 value)
 {
-    g_autofree gchar *text = g_strdup_printf("%" G_GINT64_FORMAT, value);
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(key != NULL);
 
-    clawt_event_set_detail(self, key, text);
+    /* A number is nobody's password, so it is not looked at for one. */
+    take_detail(self, key, g_strdup_printf("%" G_GINT64_FORMAT, value));
 }
 
 gint64
