@@ -1025,6 +1025,22 @@ test_restyle_tiles_stay_in_the_pack(
 	g_assert_nonnull(strstr(json_object_get_string_member(json_node_get_object(asked),
 	                                                      "error"), "inside its pack"));
 
+	/* nor through a link in the pack that leads out of it */
+	{
+		g_autofree gchar *away = g_build_filename(fixture.daemon->state_dir, "away.png",
+		                                          NULL);
+		g_autofree gchar *tiles = g_build_filename(base, "tiles.png", NULL);
+		g_autoptr(JsonNode) linked = NULL;
+
+		g_assert_true(g_file_set_contents(to, map, -1, NULL));
+		g_assert_cmpint(g_rename(tiles, away), ==, 0);
+		g_assert_cmpint(symlink(away, tiles), ==, 0);
+		linked = restyle(&fixture, "mine", "neon", "neon signs", FALSE);
+		g_assert_true(clawt_ipc_frame_is_error(linked));
+		g_assert_nonnull(strstr(json_object_get_string_member(
+			json_node_get_object(linked), "error"), "inside its pack"));
+	}
+
 	teardown(&fixture);
 	g_clear_object(&the_mock);
 }

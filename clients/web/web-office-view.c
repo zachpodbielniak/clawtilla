@@ -219,7 +219,7 @@ office_resolve_tileset(ClawtWebApp *app, const gchar *world,
         if (!clawt_office_pack_path_is_safe(path))
             return;
         file = office_file(app, world, path, CLAWT_OFFICE_PACK_MAX_ASSET);
-        if (file == NULL ||
+        if (file == NULL || g_bytes_get_size(file) == 0 ||
             !json_parser_load_from_data(parser, g_bytes_get_data(file, NULL),
                                         (gssize)g_bytes_get_size(file), NULL) ||
             !JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
@@ -292,7 +292,7 @@ office_scene_world(ClawtWebApp *app, const gchar *world_id)
         g_autoptr(GBytes) file = office_file(app, id, map_2d, CLAWT_OFFICE_PACK_MAX_ASSET);
         g_autoptr(JsonParser) parser = json_parser_new();
 
-        if (file != NULL &&
+        if (file != NULL && g_bytes_get_size(file) > 0 &&
             json_parser_load_from_data(parser, g_bytes_get_data(file, NULL),
                                        (gssize)g_bytes_get_size(file), NULL) &&
             JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) {
