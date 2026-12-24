@@ -536,6 +536,22 @@ void clawt_ipc_server_set_write_timeout(ClawtIpcServer *self,
                                         guint timeout_ms);
 
 /**
+ * clawt_ipc_server_set_agent_connections:
+ * @self: a #ClawtIpcServer
+ * @max_connections: how many connections each agent's own socket holds at
+ *   once; 0 restores the default of 64
+ *
+ * At the number, the connection that has said nothing for longest is
+ * closed to admit the next, so an agent's processes can never take the
+ * descriptors everybody else needs.  The operator's socket has no such
+ * number: it is how anybody gets in to look.
+ *
+ * Since: 0.105.0
+ */
+void clawt_ipc_server_set_agent_connections(ClawtIpcServer *self,
+                                            guint           max_connections);
+
+/**
  * clawt_ipc_server_set_admission:
  * @self: a #ClawtIpcServer
  * @hello_timeout_ms: how long a network connection may go without

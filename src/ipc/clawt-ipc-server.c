@@ -11,6 +11,7 @@
 #include "ipc/clawt-ipc-server.h"
 #include "ipc/clawt-ipc-proto.h"
 #include "clawt-line-reader.h"
+#include "clawt-descriptors.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
@@ -72,6 +73,13 @@
  */
 #define HELLO_TIMEOUT_MS (10 * 1000)
 #define MAX_UNAUTHENTICATED_CLIENTS (64)
+
+/*
+ * How many connections one agent's own socket holds (VENTURE #1023).  Its
+ * MCP server, a relay per connector and the CLI commands it runs are a
+ * handful between them.
+ */
+#define AGENT_SOCKET_CLIENTS (64)
 
 /*
  * Reference counted, because a pending async read outlives the client it
@@ -199,6 +207,9 @@ typedef struct {
      */
     GMainContext     *context;
 
+    /* When it connected or last sent a frame (monotonic). */
+    gint64            heard_at;
+
     /*
      * What has arrived and is not yet a whole frame, bounded by
      * CLAWT_IPC_MAX_FRAME_BYTES.
@@ -234,6 +245,7 @@ typedef struct {
     gchar          *agent_id;
     gchar          *path;
     GSocketService *service;
+    gboolean        warned_crowd;  /* once per crowd, as the server's */
 } AgentSocket;
 
 struct _ClawtIpcServer {
@@ -281,6 +293,9 @@ struct _ClawtIpcServer {
     ClawtIpcAgentFilter  agent_filter;
     gpointer             agent_filter_data;
     GDestroyNotify       agent_filter_destroy;
+
+    /* AGENT_SOCKET_CLIENTS, unless set. */
+    guint                max_agent_clients;
 
     /* WRITE_TIMEOUT_MS unless a test asked for less. */
     guint                write_timeout_ms;
@@ -653,6 +668,16 @@ clawt_ipc_server_set_write_timeout(ClawtIpcServer *self, guint timeout_ms)
 }
 
 void
+clawt_ipc_server_set_agent_connections(ClawtIpcServer *self,
+                                       guint           max_connections)
+{
+    g_return_if_fail(CLAWT_IS_IPC_SERVER(self));
+
+    self->max_agent_clients = (max_connections > 0) ? max_connections
+                                                    : AGENT_SOCKET_CLIENTS;
+}
+
+void
 clawt_ipc_server_set_admission(ClawtIpcServer *self,
                                guint           hello_timeout_ms,
                                guint           max_unauthenticated)
@@ -1017,6 +1042,21 @@ client_send_wiping(Client *client, JsonNode *frame, gboolean wipe)
         return FALSE;
 
     line = clawt_ipc_frame_to_line(frame);
+
+    /*
+     * A file's or a program's bytes can reach a reply, and a client drops
+     * a whole frame that is not UTF-8: it then waited for the answer it
+     * had been sent.  Mended here, unlike what a client sends, because
+     * there is nobody to hand it back to.
+     */
+    if (!g_utf8_validate(line, -1, NULL)) {
+        gchar *valid = g_utf8_make_valid(line, -1);
+
+        if (wipe)
+            explicit_bzero(line, strlen(line));
+        g_free(line);
+        line = valid;
+    }
     length = strlen(line);
 
     /*
@@ -1181,13 +1221,53 @@ clawt_ipc_server_set_reply_gate(ClawtIpcServer     *self,
     self->reply_gate_data = user_data;
 }
 
+/*
+ * Whose request is being served, for as long as a handler runs.
+ *
+ * A handler can iterate the loop, and another connection's request is
+ * then served from inside it.  Clearing these afterwards, rather than
+ * putting the outer ones back, left the outer handler with no connection:
+ * a deferral it made next was refused, so its request was answered inline
+ * or never, and an agent's connection stopped being one (VENTURE #1023).
+ */
+typedef struct {
+    Client  *client;
+    guint64  stamp;
+    gboolean is_fed;
+} Serving;
+
+static Serving
+serving_enter(ClawtIpcServer *self, Client *client, guint64 stamp,
+              gboolean is_fed)
+{
+    Serving outer;
+
+    outer.client = self->current;
+    outer.stamp = self->current_stamp;
+    outer.is_fed = self->current_is_fed;
+
+    self->current = client;
+    self->current_stamp = stamp;
+    self->current_is_fed = is_fed;
+
+    return outer;
+}
+
+static void
+serving_leave(ClawtIpcServer *self, const Serving *outer)
+{
+    self->current = outer->client;
+    self->current_stamp = outer->stamp;
+    self->current_is_fed = outer->is_fed;
+}
+
 JsonNode *
 clawt_ipc_server_dispatch_pending(ClawtIpcServer          *self,
                                   ClawtIpcPending         *pending,
                                   ClawtIpcPendingDispatch  func,
                                   gpointer                 user_data)
 {
-    Client *saved;
+    Serving outer;
     JsonNode *reply;
 
     g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), NULL);
@@ -1198,10 +1278,9 @@ clawt_ipc_server_dispatch_pending(ClawtIpcServer          *self,
      * handler asks of it -- who the agent on it is, whether it may defer
      * once more -- is answered as at the first dispatch.
      */
-    saved = self->current;
-    self->current = pending->client;
+    outer = serving_enter(self, pending->client, pending->stamp, FALSE);
     reply = func(pending->request, user_data);
-    self->current = saved;
+    serving_leave(self, &outer);
 
     return reply;
 }
@@ -1456,6 +1535,8 @@ dispatch_line(Client *client, const gchar *line, gsize length)
     JsonNode *reply = NULL;
     gboolean handled = FALSE;
 
+    client->heard_at = g_get_monotonic_time();
+
     if (length == 0) {
         /* A blank line is a keepalive, not a malformed frame. */
         return TRUE;
@@ -1527,14 +1608,14 @@ dispatch_line(Client *client, const gchar *line, gsize length)
                                         "this daemon does not federate "
                                         "(federation.enabled is off)");
         } else {
+            Serving outer;
+
             if (g_strcmp0(clawt_ipc_frame_get_kind(request), "fed.hello") == 0)
                 client->proving_fleet = TRUE;
-            self->current = client;
-            self->current_is_fed = TRUE;
+            outer = serving_enter(self, client, 0, TRUE);
             reply = self->fed_handler(self, request, client->peer_fleet,
                                       &became, self->fed_handler_data);
-            self->current_is_fed = FALSE;
-            self->current = NULL;
+            serving_leave(self, &outer);
             /* Judged there and then; a deferred answer ends it instead. */
             if (reply != NULL)
                 client->proving_fleet = FALSE;
@@ -1582,11 +1663,12 @@ dispatch_line(Client *client, const gchar *line, gsize length)
 
     if (!handled) {
         if (self->handler != NULL) {
-            self->current = client;
-            self->current_stamp = (self->reply_stamp != NULL)
+            guint64 stamp = (self->reply_stamp != NULL)
                 ? self->reply_stamp(self->reply_gate_data) : 0;
+            Serving outer = serving_enter(self, client, stamp, FALSE);
+
             reply = self->handler(request, self->handler_data);
-            self->current = NULL;
+            serving_leave(self, &outer);
 
             /*
              * Through the gate like a deferred reply: a reply that
@@ -1600,7 +1682,7 @@ dispatch_line(Client *client, const gchar *line, gsize length)
 
                 pending->client = client_ref(client);
                 pending->request = json_node_ref(request);
-                pending->stamp = self->current_stamp;
+                pending->stamp = stamp;
                 clawt_ipc_pending_respond(pending, reply);
                 reply = NULL;
             }
@@ -1763,6 +1845,7 @@ accept_client(ClawtIpcServer *self, GSocketConnection *connection,
     client->ref_count = 1;
     client->server = self;
     client->id = ++self->next_client_id;
+    client->heard_at = g_get_monotonic_time();
     client->connection = g_object_ref(connection);
     client->pending = g_string_new(NULL);
     client->inbound = clawt_line_reader_new(CLAWT_IPC_MAX_FRAME_BYTES);
@@ -1883,12 +1966,57 @@ static gboolean
 on_incoming(GSocketService *service, GSocketConnection *connection,
             GObject *source, gpointer user_data)
 {
+    ClawtIpcServer *self = user_data;
+    g_autoptr(GSocketAddress) local =
+        g_socket_connection_get_local_address(connection, NULL);
+
     (void)service;
     (void)source;
 
-    accept_client(user_data, connection, NULL);
+    /*
+     * The last few descriptors are for the operator's own socket, which
+     * is how anybody finds out what took the rest.
+     */
+    if (!G_IS_UNIX_SOCKET_ADDRESS(local) &&
+        clawt_descriptors_scarce(g_socket_get_fd(
+            g_socket_connection_get_socket(connection)))) {
+        g_warning("ipc: nearly out of file descriptors; a network "
+                  "connection was turned away");
+        g_io_stream_close(G_IO_STREAM(connection), NULL, NULL);
+        return TRUE;
+    }
+
+    accept_client(self, connection, NULL);
 
     return TRUE;
+}
+
+/*
+ * How many connections are on @agent_id's own socket, and which of them
+ * has been quiet for longest.
+ */
+static guint
+count_agent_clients(ClawtIpcServer *self, const gchar *agent_id,
+                    Client **quietest)
+{
+    guint count = 0;
+    guint i;
+
+    *quietest = NULL;
+
+    for (i = 0; i < self->clients->len; i++) {
+        Client *client = g_ptr_array_index(self->clients, i);
+
+        if (client->closing || client->draining ||
+            g_strcmp0(client->agent_id, agent_id) != 0)
+            continue;
+
+        count++;
+        if (*quietest == NULL || client->heard_at < (*quietest)->heard_at)
+            *quietest = client;
+    }
+
+    return count;
 }
 
 /*
@@ -1900,9 +2028,32 @@ on_agent_incoming(GSocketService *service, GSocketConnection *connection,
                   GObject *source, gpointer user_data)
 {
     AgentSocket *agent_socket = user_data;
+    ClawtIpcServer *self = agent_socket->server;
+    Client *quietest = NULL;
+    guint count;
 
     (void)service;
     (void)source;
+
+    /*
+     * A small number each.  An agent's processes hold a handful of these
+     * at a time; one that opened them without end used every descriptor
+     * the daemon had, and the operator could not connect either (VENTURE
+     * #1023).  The one quiet for longest goes, not the new one: what is
+     * left behind by a process that forgot it is what fills the table.
+     */
+    count = count_agent_clients(self, agent_socket->agent_id, &quietest);
+
+    if (count >= self->max_agent_clients && quietest != NULL) {
+        if (!agent_socket->warned_crowd)
+            g_warning("ipc: agent %s has %u connections open; closing the "
+                      "one quiet for longest for each new one",
+                      agent_socket->agent_id, count);
+        agent_socket->warned_crowd = TRUE;
+        client_close(quietest);
+    } else if (count + 1 < self->max_agent_clients / 2) {
+        agent_socket->warned_crowd = FALSE;
+    }
 
     accept_client(agent_socket->server, connection, agent_socket->agent_id);
 
@@ -2272,7 +2423,7 @@ clawt_ipc_server_start(ClawtIpcServer *self, GError **error)
     if (self->context == NULL)
         self->context = g_main_context_ref_thread_default();
 
-    self->service = g_socket_service_new();
+    self->service = clawt_accept_service_new();
     address = g_unix_socket_address_new(self->socket_path);
 
     if (!g_socket_listener_add_address(G_SOCKET_LISTENER(self->service),
@@ -2401,7 +2552,7 @@ clawt_ipc_server_start(ClawtIpcServer *self, GError **error)
 
     g_signal_connect(self->service, "incoming", G_CALLBACK(on_incoming),
                      self);
-    g_socket_service_start(self->service);
+    clawt_accept_start(self->service, FALSE);
 
     g_info("ipc: listening on %s", self->socket_path);
 
@@ -2423,7 +2574,7 @@ agent_socket_free(gpointer data)
     AgentSocket *agent_socket = data;
 
     if (agent_socket->service != NULL) {
-        g_socket_service_stop(agent_socket->service);
+        clawt_accept_stop(agent_socket->service);
         g_socket_listener_close(G_SOCKET_LISTENER(agent_socket->service));
         g_clear_object(&agent_socket->service);
     }
@@ -2575,7 +2726,7 @@ clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
     agent_socket = g_new0(AgentSocket, 1);
     agent_socket->server = self;
     agent_socket->agent_id = g_strdup(agent_id);
-    agent_socket->service = g_socket_service_new();
+    agent_socket->service = clawt_accept_service_new();
 
     /* The path is ours to unlink from here on, whatever happens next. */
     agent_socket->path = g_strdup(expanded);
@@ -2589,7 +2740,7 @@ clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
 
     g_signal_connect(agent_socket->service, "incoming",
                      G_CALLBACK(on_agent_incoming), agent_socket);
-    g_socket_service_start(agent_socket->service);
+    clawt_accept_start(agent_socket->service, TRUE);
 
     g_hash_table_insert(self->agent_sockets, g_strdup(agent_id),
                         agent_socket);
@@ -2687,7 +2838,7 @@ clawt_ipc_server_stop(ClawtIpcServer *self)
     g_return_if_fail(CLAWT_IS_IPC_SERVER(self));
 
     if (self->service != NULL) {
-        g_socket_service_stop(self->service);
+        clawt_accept_stop(self->service);
         g_socket_listener_close(G_SOCKET_LISTENER(self->service));
         g_clear_object(&self->service);
     }
@@ -2792,6 +2943,7 @@ clawt_ipc_server_init(ClawtIpcServer *self)
     self->write_timeout_ms = WRITE_TIMEOUT_MS;
     self->hello_timeout_ms = HELLO_TIMEOUT_MS;
     self->max_unauthenticated = MAX_UNAUTHENTICATED_CLIENTS;
+    self->max_agent_clients = AGENT_SOCKET_CLIENTS;
     self->agent_sockets = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, agent_socket_free);
 }
