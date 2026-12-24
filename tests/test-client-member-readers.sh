@@ -30,7 +30,7 @@ CDPATH='' cd "$(dirname "$0")/.."
 # member|type|producer file|the producer's add call
 rows=(
 	'jitter_seconds|int|src/task/clawt-routine-calendar.c|json_builder_add_int_value'
-	'restarted|boolean|src/core/daemon-agent.c|json_builder_add_boolean_value'
+	'restarted|boolean|src/core/daemon-relaunch.c|json_builder_add_boolean_value'
 	'holds|array|src/core/daemon-agent.c|json_builder_begin_array'
 )
 

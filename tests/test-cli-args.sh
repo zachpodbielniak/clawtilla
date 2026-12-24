@@ -278,7 +278,9 @@ do
 done < <(sed -n '/plain_commands\[\] = {/,/^};/s/^    { "\([^"]*\)".*/\1/p' \
              clients/cli/main.c)
 
-if [[ ${documented} -lt 3 ]]
+# Two rows are enough to know the search works: `decision list`, the third,
+# reads its own options since it has a page to ask for (0.105.0).
+if [[ ${documented} -lt 2 ]]
 then
     echo "test-cli-args: only ${documented} documented options were found"
     failures=$((failures + 1))

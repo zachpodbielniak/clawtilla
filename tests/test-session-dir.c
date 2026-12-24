@@ -1371,6 +1371,11 @@ test_a_failed_make_never_holds(void)
 	g_assert_nonnull(second);
 	g_assert_false(json_object_has_member(second, "session_dir"));
 	g_assert_cmpint(took, <, 1500 * 1000);
+
+	/* Its worker may only be starting: nothing made the delivery wait. */
+	while (g_atomic_int_get(&slow.makes) == 0 &&
+	       g_get_monotonic_time() - asked < 3 * G_USEC_PER_SEC)
+		g_usleep(1000);
 	g_assert_cmpint(g_atomic_int_get(&slow.makes), ==, 1);
 
 	/* A delivery while the retry is still on its worker: not held either. */

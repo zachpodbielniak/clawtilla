@@ -1243,7 +1243,7 @@ test_an_answer_into_the_task_room(void)
 int
 main(int argc, char *argv[])
 {
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/task-room/goes-with-the-task",
 		test_the_room_goes_with_the_task);
