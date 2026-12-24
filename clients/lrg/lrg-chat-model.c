@@ -1840,6 +1840,43 @@ clawt_lrg_room_roster(JsonNode *rooms, const gchar *room_id)
     return roster;
 }
 
+gchar *
+clawt_lrg_attachment_owner(JsonNode *rooms, const gchar *room_id,
+                           const gchar *agent_id, const gchar *path)
+{
+    JsonArray *array = reply_array(rooms, "rooms");
+    g_autofree gchar *dir = g_path_get_dirname(path);
+    g_autofree gchar *holder = g_path_get_basename(dir);
+    guint i;
+
+    if (room_id == NULL)
+        return g_strdup(agent_id);
+
+    for (i = 0; array != NULL && i < json_array_get_length(array); i++) {
+        JsonObject *room = array_object(array, i);
+        JsonArray *members;
+        guint m;
+
+        if (g_strcmp0(clawt_ipc_payload_string(room, "id"), room_id) != 0)
+            continue;
+
+        members = object_array(room, "members");
+
+        for (m = 0; members != NULL && m < json_array_get_length(members);
+             m++) {
+            const gchar *member = json_array_get_string_element(members, m);
+
+            if (g_strcmp0(member, holder) == 0 &&
+                g_strcmp0(member, "user") != 0)
+                return g_strdup(member);
+        }
+
+        return members != NULL ? clawt_attachment_room_agent(members) : NULL;
+    }
+
+    return NULL;
+}
+
 GPtrArray *
 clawt_lrg_mention_rows(const gchar *prefix, GPtrArray *roster,
                        gboolean *offer_all)

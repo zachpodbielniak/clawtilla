@@ -1631,6 +1631,93 @@ test_the_routine_builder_hears_every_control(void)
     release("routine.update", "!not now");
 }
 
+static gboolean
+is_vault_switch(LrgWidget *widget, gconstpointer name)
+{
+    return LRG_IS_CHECKBOX(widget) &&
+           g_strcmp0(g_object_get_data(G_OBJECT(widget), "clawt-vault-name"),
+                     name) == 0;
+}
+
+/*
+ * Two secrets ticked before the first is answered are both granted: each
+ * switch sends the whole list, so the second builds on the first (#1002).
+ */
+static void
+test_two_secrets_ticked_at_once(void)
+{
+    set_up();
+    answers("agent.list",
+            "{\"agents\":["
+            "{\"id\":\"ann\",\"name\":\"Ann\",\"state\":\"running\","
+            " \"dm_room\":\"dm:user:ann\",\"browser\":\"gsurf\"},"
+            "{\"id\":\"bob\",\"name\":\"Bob\",\"state\":\"running\","
+            " \"dm_room\":\"dm:user:bob\"}]}");
+    answers("vault.list",
+            "{\"agent\":\"ann\",\"entries\":["
+            "{\"name\":\"mail\",\"granted\":false},"
+            "{\"name\":\"shop\",\"granted\":false}]}");
+    clawt_lrg_refresh_fleet(app);
+    settle();
+    clawt_lrg_show_page(app, CLAWT_PAGE_COMPUTER);
+    settle();
+    answers("browser.frame", "{\"agent\":\"ann\",\"running\":false}");
+    press(front(), clawt_computer_view_nth_label(CLAWT_COMPUTER_VIEW_BROWSER));
+    settle();
+
+    /* the line under the switches is a paragraph, and is drawn as one */
+    lrg_text_input_set_text(
+        LRG_TEXT_INPUT(find_in(front(), is_input, "https://example.org")),
+        "https://a.example");
+    hold("browser.open");
+    press(front(), "Open");
+    g_assert_true(shows("Opening"));
+    release("browser.open", "{}");
+
+    hold("agent.set");
+    lrg_checkbox_set_checked(
+        LRG_CHECKBOX(find_in(front(), is_vault_switch, "mail")), TRUE);
+    until_held("agent.set");
+    lrg_checkbox_set_checked(
+        LRG_CHECKBOX(find_in(front(), is_vault_switch, "shop")), TRUE);
+    settle();
+    g_assert_cmpuint(times_asked("agent.set"), ==, 2);
+    g_assert_cmpstr(clawt_ipc_payload_string(last_asked("agent.set"),
+                                             "value"), ==, "mail,shop");
+
+    /* and the list is read again once both are answered, not before */
+    g_ptr_array_set_size(daemon_.asked, 0);
+    release("agent.set", "{}");
+    g_assert_cmpuint(times_asked("vault.list"), ==, 1);
+
+    press(front(), clawt_computer_view_nth_label(CLAWT_COMPUTER_VIEW_SHELL));
+    settle();
+}
+
+/* What the daemon says about a screen nobody can watch is on the page. */
+static void
+test_the_screen_page_says_why(void)
+{
+    set_up();
+    answers("agent.list",
+            "{\"agents\":[{\"id\":\"ann\",\"name\":\"Ann\","
+            "\"state\":\"running\",\"dm_room\":\"dm:user:ann\","
+            "\"computer_screen\":true}]}");
+    answers("computer.screen",
+            "{\"agent\":\"ann\",\"observable\":false,"
+            "\"error\":\"the display is shut\"}");
+    clawt_lrg_refresh_fleet(app);
+    settle();
+    clawt_lrg_show_page(app, CLAWT_PAGE_COMPUTER);
+    settle();
+    press(front(), clawt_computer_view_nth_label(CLAWT_COMPUTER_VIEW_SCREEN));
+    settle();
+    g_assert_true(shows("the display is shut"));
+
+    press(front(), clawt_computer_view_nth_label(CLAWT_COMPUTER_VIEW_SHELL));
+    settle();
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1746,6 +1833,10 @@ main(int argc, char *argv[])
 #endif
     g_test_add_func("/lrgui/replies/the-earlier-log-stays-open",
                     test_the_earlier_log_stays_open);
+    g_test_add_func("/lrgui/replies/the-screen-page-says-why",
+                    test_the_screen_page_says_why);
+    g_test_add_func("/lrgui/replies/two-secrets-ticked-at-once",
+                    test_two_secrets_ticked_at_once);
     g_test_add_func("/lrgui/replies/the-routine-builder-hears-every-control",
                     test_the_routine_builder_hears_every_control);
 

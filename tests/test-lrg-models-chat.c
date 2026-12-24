@@ -1153,6 +1153,36 @@ test_gallery_rows(void)
 
 /* ── Mentions and conversations ───────────────────────────────────── */
 
+/* In a room no agent is on screen, and a delete sent none (#1002). */
+static void
+test_attachment_owner(void)
+{
+    g_autoptr(JsonNode) rooms = parse(
+        "{\"rooms\":[{\"id\":\"war\",\"members\":[\"user\",\"ann\",\"bob\"]},"
+        "{\"id\":\"solo\",\"members\":[\"user\",\"cy\"]}]}");
+    static const struct {
+        const gchar *room;
+        const gchar *agent;
+        const gchar *path;
+        const gchar *owner;
+    } CASES[] = {
+        { NULL,      "ann", "/x/bob/f.txt",  "ann" },
+        { "war",     NULL,  "/x/bob/f.txt",  "bob" },
+        { "war",     NULL,  "/x/user/f.txt", NULL },
+        { "war",     NULL,  "/cache/f.txt",  NULL },
+        { "solo",    NULL,  "/cache/f.txt",  "cy" },
+        { "nowhere", NULL,  "/x/bob/f.txt",  NULL }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(CASES); i++) {
+        g_autofree gchar *owner = clawt_lrg_attachment_owner(
+            rooms, CASES[i].room, CASES[i].agent, CASES[i].path);
+
+        g_assert_cmpstr(owner, ==, CASES[i].owner);
+    }
+}
+
 static void
 test_mentions(void)
 {
@@ -1580,6 +1610,8 @@ main(gint argc, gchar **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/lrg-models/chat/attachment-owner",
+                    test_attachment_owner);
     g_test_add_func("/lrg/chat/unread/rows", test_row_rooms);
     g_test_add_func("/lrg/chat/unread/two-rooms", test_unread_two_rooms);
     g_test_add_func("/lrg/chat/unread/prune", test_unread_prune);

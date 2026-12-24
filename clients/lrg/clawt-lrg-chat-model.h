@@ -815,6 +815,23 @@ gchar *clawt_lrg_body_with_attachments(const gchar *body, GPtrArray *files);
 GPtrArray *clawt_lrg_room_roster(JsonNode *rooms, const gchar *room_id);
 
 /**
+ * clawt_lrg_attachment_owner:
+ * @rooms: (nullable): `room.list`
+ * @room_id: (nullable): the room on screen, or %NULL when an agent is
+ * @agent_id: (nullable): the agent on screen
+ * @path: the file
+ *
+ * Whose exchange directory the file is in, which `attachment.remove` has
+ * to name.  The agent on screen; in a group, the member whose directory
+ * the path is in, and otherwise the one agent files sent there go to.
+ *
+ * Returns: (transfer full) (nullable): the agent, or %NULL in a room of
+ *   several when nothing says which
+ */
+gchar *clawt_lrg_attachment_owner(JsonNode *rooms, const gchar *room_id,
+                                  const gchar *agent_id, const gchar *path);
+
+/**
  * clawt_lrg_mention_rows:
  * @prefix: what follows the `@` being typed ("" right after it)
  * @roster: (element-type utf8): the room's members

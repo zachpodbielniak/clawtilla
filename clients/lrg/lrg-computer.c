@@ -86,6 +86,7 @@ typedef struct {
     GSource            *browser_poll;
     LrgWidget          *browser_secrets;   /* one switch per vault entry */
     JsonObject         *browser_vault;     /* the last vault.list reply */
+    guint               browser_grants;    /* agent.set still unanswered */
 
     /* mounts and exchange */
     LrgWidget          *mount_list;
@@ -679,7 +680,7 @@ on_screen(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                                                     FALSE);
     gboolean can_input;
 
-    lrg_label_set_text(LRG_LABEL(cp.screen_status), said);
+    clawt_lrg_paragraph_set_text(cp.screen_status, said);
 
     if (root == NULL) {
         clawt_lrg_app_wake(app);
@@ -716,7 +717,7 @@ static void
 screen_refresh(ClawtLrgApp *app)
 {
     if (cp.screen_agent == NULL) {
-        lrg_label_set_text(LRG_LABEL(cp.screen_status), "No agent selected.");
+        clawt_lrg_paragraph_set_text(cp.screen_status, "No agent selected.");
         screen_clear_picture();
         return;
     }
@@ -1026,7 +1027,7 @@ on_browser_frame(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
     line = error != NULL && root == NULL ? g_strdup(error->message)
                                          : clawt_browser_session_line(root);
-    lrg_label_set_text(LRG_LABEL(cp.browser_line), line);
+    clawt_lrg_paragraph_set_text(cp.browser_line, line);
 
     base64 = clawt_ipc_payload_string(root, "png_base64");
     if (base64 == NULL) {
@@ -1103,7 +1104,22 @@ on_browser_granted(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     (void)user_data;
     if (error != NULL)
         clawt_lrg_toast(app, error->message);
-    browser_vault_refresh(app);
+
+    /*
+     * Once nothing sent is unanswered, the daemon's list is the truth.
+     * This one is still counted: grant_answered() runs after it.
+     */
+    if (cp.browser_grants == 1)
+        browser_vault_refresh(app);
+}
+
+/* One switch is no longer waiting, answered or dropped. */
+static void
+grant_answered(gpointer data)
+{
+    guint *waiting = data;
+
+    (*waiting)--;
 }
 
 static void
@@ -1113,13 +1129,29 @@ on_browser_grant(LrgCheckbox *toggle, gboolean checked, gpointer user_data)
     const gchar *name = g_object_get_data(G_OBJECT(toggle), "clawt-vault-name");
     g_autofree gchar *value = NULL;
 
-    if (app->agent_id == NULL || name == NULL)
+    if (app->agent_id == NULL || name == NULL || cp.browser_vault == NULL)
         return;
+
+    /* the last agent's switches, still drawn: not this one's list */
+    if (g_strcmp0(clawt_ipc_payload_string(cp.browser_vault, "agent"),
+                  app->agent_id) != 0)
+        return;
+
     value = clawt_vault_grants_with(cp.browser_vault, name, checked);
+
+    /*
+     * The whole list is sent, so the next switch builds on this one,
+     * answered or not: built from the last reply, the second of two undid
+     * the first (#1002).  Not guarded: the count is of every one sent,
+     * whichever agent is on screen when it is answered.
+     */
+    clawt_vault_set_granted(cp.browser_vault, name, checked);
+    cp.browser_grants++;
     clawt_lrg_request(app, "agent.set",
                       clawt_ipc_payload_new("agent", app->agent_id, "key", "browser.secrets",
                                             "value", value, NULL),
-                      CLAWT_LRG_GUARDED, on_browser_granted, NULL, NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_browser_granted,
+                      &cp.browser_grants, grant_answered);
 }
 
 static void
@@ -1132,7 +1164,9 @@ on_browser_vault(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     (void)error;
     (void)user_data;
+    /* read before a switch still on its way: asked again after it */
     if (cp.browser_secrets == NULL || root == NULL ||
+        cp.browser_grants > 0 ||
         g_strcmp0(clawt_ipc_payload_string(root, "agent"), app->agent_id) != 0)
         return;
 
@@ -1194,7 +1228,7 @@ on_browser_open(LrgWidget *widget, gpointer user_data)
     (void)widget;
     if (app->agent_id == NULL || url == NULL || *url == '\0')
         return;
-    lrg_label_set_text(LRG_LABEL(cp.browser_line), "Opening\xe2\x80\xa6");
+    clawt_lrg_paragraph_set_text(cp.browser_line, "Opening\xe2\x80\xa6");
     clawt_lrg_request(app, "browser.open",
                       clawt_ipc_payload_new("agent", app->agent_id, "url", url, NULL),
                       CLAWT_LRG_GUARDED, on_browser_done, NULL, NULL);

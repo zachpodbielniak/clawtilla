@@ -1093,11 +1093,27 @@ on_attachment_removed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     load_history(app);
 }
 
+/* A file to delete, and the agent whose exchange directory it is in. */
+typedef struct {
+    gchar *path;
+    gchar *agent;
+} DoomedFile;
+
+static void
+doomed_file_free(gpointer data)
+{
+    DoomedFile *doomed = data;
+
+    g_free(doomed->path);
+    g_free(doomed->agent);
+    g_free(doomed);
+}
+
 static void
 on_attachment_delete_confirmed(ClawtLrgApp *app, gpointer user_data)
 {
-    const gchar *path = user_data;
-    g_autofree gchar *name = g_path_get_basename(path);
+    const DoomedFile *doomed = user_data;
+    g_autofree gchar *name = g_path_get_basename(doomed->path);
 
     /*
      * Through the daemon, which owns the exchange directory and checks
@@ -1105,7 +1121,7 @@ on_attachment_delete_confirmed(ClawtLrgApp *app, gpointer user_data)
      * asked to delete any path.
      */
     clawt_lrg_request(app, "attachment.remove",
-                      clawt_ipc_payload_new("agent", app->agent_id,
+                      clawt_ipc_payload_new("agent", doomed->agent,
                                             "name", name, NULL),
                       CLAWT_LRG_REQUEST_NONE, on_attachment_removed, NULL,
                       NULL);
@@ -1141,16 +1157,30 @@ on_attachment_menu(GSimpleAction *action, GVariant *parameter,
         lrg_file_dialog_save(dialog, LRG_WIDGET(app->canvas), NULL,
                              on_attachment_saved, g_strdup(path));
     } else if (g_strcmp0(name, "delete") == 0) {
+        /* settled now: in a room no agent is on screen to ask it of (#1002) */
+        g_autofree gchar *owner = clawt_lrg_attachment_owner(
+            app->rooms, room_entry(app), app->agent_id, path);
         g_autofree gchar *base = g_path_get_basename(path);
-        g_autofree gchar *body = g_strdup_printf(
+        g_autofree gchar *body = NULL;
+        DoomedFile *doomed;
+
+        if (owner == NULL) {
+            clawt_lrg_toast(app, "Nothing says which agent in this room has "
+                                 "that file, so it cannot be deleted here.");
+            return;
+        }
+
+        body = g_strdup_printf(
             "\342\200\234%s\342\200\235 will be deleted from %s's exchange "
             "directory. This cannot be undone, and the message will still "
-            "name the file.", base,
-            app->agent_id != NULL ? app->agent_id : "the agent");
+            "name the file.", base, owner);
+        doomed = g_new0(DoomedFile, 1);
+        doomed->path = g_strdup(path);
+        doomed->agent = g_steal_pointer(&owner);
 
         clawt_lrg_confirm(app, "Delete this file?", body, "Delete", TRUE,
-                          on_attachment_delete_confirmed, g_strdup(path),
-                          g_free);
+                          on_attachment_delete_confirmed, doomed,
+                          doomed_file_free);
     }
 }
 
