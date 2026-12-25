@@ -496,6 +496,29 @@ test_a_linked_ignore_is_written_through(void)
 	}
 }
 
+/* No .bak of it lies untracked in the repository (#1031). */
+static void
+test_a_changed_ignore_leaves_no_backup(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-state-git-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, ".gitignore", NULL);
+	g_autofree gchar *backup = g_strconcat(path, ".bak", NULL);
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(g_file_set_contents(path, "# mine\n", -1, NULL));
+	g_assert_true(clawt_daemon_prepare_state_git(dir, FALSE, NULL, NULL,
+	                                             &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_true(g_str_has_prefix(text, "# mine\n"));
+	g_assert_false(g_file_test(backup, G_FILE_TEST_EXISTS));
+
+	/* One an older release left is ignored. */
+	g_assert_nonnull(strstr(text, "\n/.gitignore.bak\n"));
+	clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -510,6 +533,9 @@ main(int argc, char **argv)
 	                test_no_credential_is_staged);
 	g_test_add_func("/state-git-init/a-linked-ignore-is-written-through",
 	                test_a_linked_ignore_is_written_through);
+
+	g_test_add_func("/state-git-init/a-changed-ignore-leaves-no-backup",
+	                test_a_changed_ignore_leaves_no_backup);
 
 	return g_test_run();
 }

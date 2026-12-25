@@ -408,7 +408,7 @@ on_refused_helper_stopped(ClawtDaemon *self, const gchar *agent_id,
 }
 
 void
-clawt_daemon_ephemeral_judge(ClawtDaemon *self)
+clawt_daemon_ephemeral_judge(ClawtDaemon *self, JsonBuilder *stopped)
 {
     g_autoptr(GPtrArray) helpers = NULL;
     guint i;
@@ -433,6 +433,14 @@ clawt_daemon_ephemeral_judge(ClawtDaemon *self)
             continue;
 
         g_warning("ephemeral agent %s is stopped: %s", id, refusal->message);
+        if (stopped != NULL) {
+            json_builder_begin_object(stopped);
+            json_builder_set_member_name(stopped, "agent");
+            json_builder_add_string_value(stopped, id);
+            json_builder_set_member_name(stopped, "message");
+            json_builder_add_string_value(stopped, refusal->message);
+            json_builder_end_object(stopped);
+        }
         failed = fail_open_tasks(self, id, refusal->message);
         body = g_strdup_printf(
             "Your ephemeral agent %s was stopped: %s. %s%s%sReap it with "

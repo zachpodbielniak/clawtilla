@@ -771,6 +771,7 @@ static const gchar GIT_BLOCK_TAIL[] =
     "\n"
     "*.sock\n"
     "daemon.lock\n"
+    "/.gitignore.bak\n"
     "events/\n"
     "task-sources.tsv\n"
     "exchange/\n"
@@ -1178,11 +1179,15 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
         gboolean linked = g_strcmp0(file, path) != 0;
         GStatBuf st;
 
-        /* Somebody else's file keeps its mode, and gets no .bak beside it. */
+        /*
+         * Somebody else's file keeps its mode.  No .bak: only the block
+         * between the markers changes, and one lay in the repository as a
+         * file git does not know.
+         */
         if (!clawt_write_file_atomic(file, merged, -1,
                                      linked && g_stat(file, &st) == 0
                                          ? (gint)(st.st_mode & 07777) : 0600,
-                                     existing != NULL && !linked, error))
+                                     FALSE, error))
             return FALSE;
     }
 
@@ -15728,7 +15733,7 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
     clawt_daemon_render_fleet_queue(self);
 
     /* A parent's rules or network may be tighter than its helpers' now. */
-    clawt_daemon_ephemeral_judge(self);
+    clawt_daemon_ephemeral_judge(self, NULL);
 
     /* egress.allow is read per connection, so it applies at once. */
     clawt_daemon_egress_refresh_allowlist(self);

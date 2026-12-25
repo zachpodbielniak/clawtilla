@@ -840,7 +840,7 @@ test_no_more_than_its_parent_later(void)
         g_assert_true(clawt_daemon_start_agent(fixture.daemon, "old-free",
                                                &error));
         g_assert_no_error(error);
-        clawt_daemon_ephemeral_judge(fixture.daemon);
+        clawt_daemon_ephemeral_judge(fixture.daemon, NULL);
         g_assert_true(is_up(helper));
 
         /* It says so as a warning, which here is wanted; no worse is. */
@@ -852,6 +852,22 @@ test_no_more_than_its_parent_later(void)
                                   "value", "Bash=deny", NULL));
         reply = clawt_daemon_handle_request(fixture.daemon, request);
         g_assert_false(clawt_ipc_frame_is_error(reply));
+
+        /* and the reply says which, as every client shows it */
+        {
+            guint refused = 1;
+            g_autofree gchar *text = clawt_ipc_reply_refusal_text(
+                json_object_get_member(json_node_get_object(reply), "payload"),
+                &refused);
+
+            g_test_message("%s", text);
+            g_assert_nonnull(text);
+            g_assert_true(g_str_has_prefix(text,
+                "The helper old-free was stopped: "));
+            g_assert_nonnull(strstr(text, "Bash=deny"));
+            g_assert_null(strstr(text, "old-coder"));
+            g_assert_cmpuint(refused, ==, 0);
+        }
         for (i = 0; i < 1000 && is_up(helper); i++) {
             g_main_context_iteration(fixture.context, FALSE);
             g_usleep(10 * 1000);

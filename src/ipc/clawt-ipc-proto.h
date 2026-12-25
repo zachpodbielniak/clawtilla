@@ -309,11 +309,16 @@ gboolean     clawt_ipc_payload_boolean(JsonObject  *payload,
  * redeclares a section clawtilla renders itself), and the agent it names
  * is still running against the config.yaml it already had.
  *
+ * An `agent.set` also has `helpers_stopped`, in the same form: the ephemeral
+ * agents it stopped, because their parent may no longer do what they could.
+ * They come first in the text, and @n_refused does not count them.
+ *
  * One reader for every client, because the sentence a person is shown
  * about it should not depend on which client they opened.
  *
  * Returns: (transfer full) (nullable): the refusals as text, one agent a
- *   line and a closing sentence, or %NULL when nothing was refused
+ *   line and a closing sentence, or %NULL when nothing was refused and
+ *   no helper stopped
  */
 gchar *clawt_ipc_reply_refusal_text(JsonNode *payload, guint *n_refused);
 

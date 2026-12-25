@@ -3490,8 +3490,11 @@ gboolean clawt_daemon_ephemeral_refusal(ClawtDaemon  *self,
                                         const gchar  *agent_id,
                                         GError      **error);
 
-/* Stops each running helper that is refused, and tells its parent. */
-void     clawt_daemon_ephemeral_judge(ClawtDaemon *self);
+/*
+ * Stops each running helper that is refused, and tells its parent.  With
+ * @stopped, which is inside an array, an {agent, message} for each.
+ */
+void     clawt_daemon_ephemeral_judge(ClawtDaemon *self, JsonBuilder *stopped);
 /* a reload's: the ephemeral agents @previous held, into self->config */
 void     clawt_daemon_ephemeral_carry(ClawtDaemon *self,
                                       ClawtConfig *previous);
