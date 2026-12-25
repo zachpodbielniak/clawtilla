@@ -101,12 +101,13 @@ A box binds ~agents/<id>~ writable, because libreclaw keeps its sessions there. 
 
 - the files are copied into ~stores/<id>.incoming~, with the ~-wal~ of a database that was not closed, and that directory is renamed to ~stores/<id>~ when all of it is on disk; only then are the old ones removed.  A daemon that dies on the way starts the copy again, or finishes the removal, at its next start;
 - the daemon says how many files it moved, in its log;
-- from then on the old place is not read.  One of those files turning up there again is a warning that names it: the agent wrote it, or an older clawtilla ran since;
+- from then on the old place is not read.  One of those files turning up there again is a warning that names it: the agent wrote it, or an older clawtilla ran since.  When the store has no mailbox or memory of its own and one is there, the agent is a shadow whose reason names it: see /Going back/ below;
+- ~stores/<id>/.store~ says how far the move got.  When it cannot be read, or says something clawtilla does not write, the agent is a shadow and nothing is changed: make it readable, or restore ~stores/<id>~ from a backup;
 - databases put aside as damaged (~mailbox.db.corrupt-<time>~) stay where they are.
 
 *When it refuses.*  A file there that is a link, that has a second hard link, or that is not a plain file is not taken, and none of that agent's files is: the agent is a shadow, and its reason names the file.  Put a plain copy in its place (~cp --remove-destination "$(realpath FILE)" FILE~ for a link you made yourself), or move it away if you did not, and restart ~clawtillad~.
 
-*Going back* to a release before 0.105.0 is not a move back: it would start every agent with an empty mailbox and memory in the old place.  Stop the daemon and move ~stores/<id>/mailbox.db~ and ~memory.db~ into ~agents/<id>/~ by hand first, or restore the backup made before the upgrade.
+*Going back* to a release before 0.105.0 is not a move back: it would start every agent with an empty mailbox and memory in the old place.  Stop the daemon and move ~stores/<id>/mailbox.db~ and ~memory.db~ into ~agents/<id>/~ by hand first, or restore the backup made before the upgrade.  To come forward again, stop the daemon and move ~stores/<id>~ away whole, its hidden ~.store~ with it, for every agent you moved: the newer daemon then takes the files in ~agents/<id>~ again.  With ~.store~ left behind it would believe there was nothing to take; since 0.106.0 it says so instead of starting the agent with an empty mailbox.
 
 *By hand.*  Deleting ~agents/<id>~ alone no longer makes an agent forget: ~agent rm --purge~ removes both directories, and ~agent forget~ puts both aside.
 
