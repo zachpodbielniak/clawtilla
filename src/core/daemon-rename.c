@@ -349,6 +349,7 @@ record_write(RenameJob *job, GError **error)
 
 /* A record to remove, and what it said. */
 typedef struct {
+    ClawtDaemon *daemon;    /* counts it in rename_records, or NULL */
     gchar *path;
     gchar *text;
 } RecordEnd;
@@ -386,8 +387,14 @@ record_unlink(gpointer data)
 static void
 on_record_settled(GObject *source, GAsyncResult *result, gpointer data)
 {
+    RecordEnd *end = data;
+
     (void)source;
     (void)result;
+
+    /* let go of here, on the loop: the writer must not drop the last one */
+    end->daemon->rename_records--;
+    g_clear_object(&end->daemon);
 
     clawt_store_writer_push(record_unlink, data, record_end_free);
 }
@@ -414,6 +421,13 @@ record_forget(RenameJob *job)
         clawt_store_writer_push(record_unlink, end, record_end_free);
         return;
     }
+
+    /*
+     * The answer comes on this loop, so a stop goes on turning it until
+     * then: one that did not left the record of a finished rename behind.
+     */
+    end->daemon = g_object_ref(self);
+    self->rename_records++;
 
     g_main_context_push_thread_default(job->context);
     clawt_task_store_settle_async(self->task_store, NULL, on_record_settled,

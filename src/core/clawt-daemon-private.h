@@ -193,6 +193,9 @@ struct _ClawtDaemon {
     /* Renames an earlier daemon did not finish, between their files and
      * their stores (daemon-rename.c); NULL when there are none. */
     GPtrArray          *renames_unfinished;
+    /* Renames that are done but for the removal of their record: a stop
+     * waits for these too. */
+    guint            rename_records;
     /* agent ids being stopped now: no start of one until it is (#442) */
     GHashTable         *stopping;
     /* agent id -> StopRun: the stops that answer later (VENTURE #1023) */

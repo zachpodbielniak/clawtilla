@@ -14984,13 +14984,15 @@ clawt_daemon_stop(ClawtDaemon *self)
      * render, and it ends in a reload.  One that outlasts this is taken up
      * by the next daemon from its record.
      */
-    if (self->renaming != NULL && g_hash_table_size(self->renaming) > 0) {
+    if (self->renaming != NULL &&
+        (g_hash_table_size(self->renaming) > 0 || self->rename_records > 0)) {
         GMainContext *context = (self->main_context != NULL)
             ? self->main_context : g_main_context_default();
         gint64 deadline = g_get_monotonic_time() +
                           STOP_RENAME_WAIT_SECONDS * G_USEC_PER_SEC;
 
-        while (g_hash_table_size(self->renaming) > 0 &&
+        while ((g_hash_table_size(self->renaming) > 0 ||
+                self->rename_records > 0) &&
                g_get_monotonic_time() < deadline) {
             if (!g_main_context_iteration(context, FALSE))
                 g_usleep(10 * 1000);

@@ -1502,7 +1502,11 @@ test_a_cut_rename_is_taken_up(void)
     }
 }
 
-/* A stop lets a rename that has begun go through. */
+/*
+ * A stop lets a rename that has begun go through, and the removal of its
+ * record with it.  Looked at as soon as the stop is over: a daemon exits
+ * then, and what a later turn of the loop would do is never done.
+ */
 static void
 test_a_stop_waits_for_a_rename(void)
 {
@@ -1518,9 +1522,10 @@ test_a_stop_waits_for_a_rename(void)
     ask_begin(&fixture, &ask, "agent.rename", RENAME);
     while (fixture.daemon->renaming == NULL)
         g_main_context_iteration(fixture.context, TRUE);
+    clawt_daemon_stop(fixture.daemon);
+    g_assert_false(state_names(&fixture, "renames", "kudu"));
     fixture_down(&fixture);
     ask_clear(&ask);
-    g_assert_false(state_names(&fixture, "renames", "kudu"));
 
     fixture_up(&fixture);
     file = g_build_filename(fixture.dir, "agents", "zebra", "NOTES.org",
