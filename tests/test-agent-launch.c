@@ -325,6 +325,7 @@ static const gchar CONNECTORS[] =
 static void
 test_a_relay_reads_its_agents_own(Fixture *f, gconstpointer data)
 {
+	g_autofree gchar *bwrap = g_find_program_in_path("bwrap");
 	const gchar *const argv[] = { "libreclaw", NULL };
 	g_autoptr(ClawtConfig) config = fleet(
 		f, CONNECTORS, "    runtime:\n      confine: bwrap\n");
@@ -350,7 +351,7 @@ test_a_relay_reads_its_agents_own(Fixture *f, gconstpointer data)
 	g_assert_nonnull(strstr(servers, relay));
 	g_assert_null(strstr(servers, f->file));
 
-	if (g_find_program_in_path("bwrap") != NULL) {
+	if (bwrap != NULL) {
 		sandbox = clawt_agent_confine_build(agent, f->state, NULL, NULL,
 		                                    NULL, &error);
 		g_assert_no_error(error);
