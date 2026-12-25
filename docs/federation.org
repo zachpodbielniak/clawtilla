@@ -388,7 +388,7 @@ The same message may be sent twice, when the answer to the first copy was lost. 
 - what was not acknowledged is pushed again when the fleet opens a new connection, or with a hello of its a minute or more later.  A second copy is known by its token, acknowledged again and otherwise ignored;
 - unacknowledged for =federation.outbox_hours=, it is given up aloud like anything else in the outbox.
 
-A fleet of 0.105.0 or older acknowledges nothing.  For a message its =delivery= is its word, and for a task the =task.state= it answers with; both are pushed again until that comes, which it takes for the retry it has always known.  Anything else is sent to it once and let go, as before, but only while it has been heard within three =federation.ping_seconds=.
+A fleet of 0.105.0 or older acknowledges nothing.  For a message its =delivery= is its word, and for a task the ~task.state~ it answers with; both are pushed again until that comes, which it takes for the retry it has always known.  Anything else is sent to it once and let go, as before, but only while it has been heard within three =federation.ping_seconds=.
 
 *** What the receiving fleet does
 In this order, every step against the grant it gave *you*:
