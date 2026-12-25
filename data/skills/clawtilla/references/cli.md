@@ -178,5 +178,6 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla task retry <task\|inc-id> [reason]` | send a failed run round again |
 | `clawtilla task incidents` | broken runs, and who was told |
 | `clawtilla decision [list [--all]]` | what agents asked you, with each one's `options:` when it has a fixed set |
+| `clawtilla decision reveal <id>` | operator only: the call an open approval is about, with nothing masked (kept in memory until it is settled; refused in an agent's shell) |
 | `clawtilla decision answer <id> "<free text>"` / `dismiss <id>` / `delete <id>` | answer; dismiss = agent uses its default; delete = remove for good. In an agent's shell the answer is recorded as yours; you cannot answer what you asked yourself (dismiss/delete it to withdraw), nor touch a `review-*` or `best-of-*` card, which is the operator's (use `task review` if you are the reviewer) |
 | `clawtilla wait list [agent]` / `wait cancel <id>` | what agents are waiting for |

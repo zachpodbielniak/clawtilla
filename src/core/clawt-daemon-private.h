@@ -6227,6 +6227,29 @@ void clawt_daemon_policy_request(ClawtDaemon          *self,
                                  const gchar          *summary,
                                  ClawtPolicyReplyFunc  reply,
                                  gpointer              reply_data);
+/*
+ * As clawt_daemon_policy_request() for a @summary in which something is
+ * masked: @plain is the same text unmasked, kept in memory while a person
+ * is asked and read by clawt_daemon_policy_reveal().  A masked call is
+ * never settled by the reviewer.
+ */
+void clawt_daemon_policy_request_masked(ClawtDaemon          *self,
+                                        const gchar          *agent_id,
+                                        const gchar          *tool,
+                                        ClawtActionClass      action,
+                                        ClawtPolicyMode       mode,
+                                        const gchar          *rule,
+                                        const gchar          *summary,
+                                        const gchar          *plain,
+                                        ClawtPolicyReplyFunc  reply,
+                                        gpointer              reply_data);
+/*
+ * What the open ask @id masks, for the operator's own connection alone:
+ * the caller checks whose it is.  Never logged, stored or published.
+ */
+gchar   *clawt_daemon_policy_reveal(ClawtDaemon  *self,
+                                    const gchar  *id,
+                                    GError      **error);
 gboolean clawt_daemon_policy_settle(ClawtDaemon   *self,
                                     ClawtDecision *decision,
                                     const gchar   *how);

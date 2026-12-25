@@ -747,14 +747,15 @@ handle_rpc(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         g_autofree gchar *what = g_strdup_printf(
             "Remote view: %s wants to run %s.%s on your machine",
             agent_id, call->endpoint, call->tool);
-        g_autofree gchar *summary = clawt_policy_describe_call(
-            what, call->arguments);
+        g_autofree gchar *plain = NULL;
+        g_autofree gchar *summary = clawt_policy_describe_call_full(
+            what, call->arguments, &plain);
 
-        clawt_daemon_policy_request(self, agent_id, policy_tool,
-                                    klass == CLAWT_VIEW_CLASS_DRIVE
-                                        ? CLAWT_ACTION_DESKTOP_INPUT
-                                        : CLAWT_ACTION_READ,
-                                    mode, rule, summary, on_policy_reply, call);
+        clawt_daemon_policy_request_masked(
+            self, agent_id, policy_tool,
+            klass == CLAWT_VIEW_CLASS_DRIVE ? CLAWT_ACTION_DESKTOP_INPUT
+                                            : CLAWT_ACTION_READ,
+            mode, rule, summary, plain, on_policy_reply, call);
     }
     return NULL;
 }

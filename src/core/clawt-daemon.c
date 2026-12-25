@@ -16173,6 +16173,11 @@ clawt_daemon_add_decision_object(JsonBuilder   *builder,
     json_builder_add_string_value(builder,
                                   clawt_decision_get_question(decision));
 
+    /* Said, so a client can: the unmasked text is decision.reveal's. */
+    json_builder_set_member_name(builder, "masked");
+    json_builder_add_boolean_value(builder,
+                                   clawt_decision_is_masked(decision));
+
     json_builder_set_member_name(builder, "options");
     json_builder_begin_array(builder);
 

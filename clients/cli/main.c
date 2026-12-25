@@ -4650,6 +4650,7 @@ cmd_policy_hook(int argc, char *argv[])
     g_autofree gchar *token = NULL;
     g_autofree gchar *input = NULL;
     g_autofree gchar *summary = NULL;
+    g_autofree gchar *plain = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     g_autoptr(ClawtClient) client = NULL;
@@ -4731,7 +4732,7 @@ cmd_policy_hook(int argc, char *argv[])
                                    json_node_copy(given));
         }
 
-        summary = clawt_policy_describe_call(tool, input_object);
+        summary = clawt_policy_describe_call_full(tool, input_object, &plain);
 
         /* The CLI has already read it its own way, so it is only said. */
         if (!clawt_policy_call_is_exact(input, &unsure)) {
@@ -4741,6 +4742,14 @@ cmd_policy_hook(int argc, char *argv[])
 
             g_free(summary);
             summary = said;
+
+            if (plain != NULL) {
+                said = g_strdup_printf(
+                    "%s\n\nWhat runs may differ from what is shown: %s.",
+                    plain, unsure->message);
+                g_free(plain);
+                plain = said;
+            }
         }
     }
 
@@ -4772,6 +4781,11 @@ cmd_policy_hook(int argc, char *argv[])
     json_builder_add_string_value(builder, tool);
     json_builder_set_member_name(builder, "summary");
     json_builder_add_string_value(builder, summary);
+    /* For the operator's eyes, in the daemon's memory (decision.reveal). */
+    if (plain != NULL) {
+        json_builder_set_member_name(builder, "plain");
+        json_builder_add_string_value(builder, plain);
+    }
     if (g_getenv("CLAWTILLA_ROOM_ID") != NULL && *g_getenv("CLAWTILLA_ROOM_ID") != '\0') {
         json_builder_set_member_name(builder, "room");
         json_builder_add_string_value(builder, g_getenv("CLAWTILLA_ROOM_ID"));
@@ -9800,6 +9814,10 @@ cmd_decision(int argc, char *argv[])
                     g_print("  %s\n", numbers);
             }
 
+            if (clawt_decision_object_can_reveal(decision))
+                g_print("  masked: see it with clawtilla decision reveal %s\n",
+                        member_or(decision, "id", "ID"));
+
             /*
              * The answers it takes.  A federation hold is settled only by
              * the word "deliver"; without this line nothing in the CLI said
@@ -9902,6 +9920,29 @@ cmd_decision(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    /*
+     * What an approval masks, on this terminal and nowhere else: the
+     * daemon keeps it only while the call waits, and answers only the
+     * operator.
+     */
+    if (g_strcmp0(verb, "reveal") == 0) {
+        if (argc < 4) {
+            g_printerr("Usage: clawtilla decision reveal <id>\n"
+                       "\n"
+                       "Prints a waiting call with the values its approval "
+                       "masks.\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "decision.reveal",
+                     build_payload("decision", argv[3], NULL));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        g_print("%s\n", member_or(json_node_get_object(reply), "text", ""));
+        return EXIT_SUCCESS;
+    }
+
     if (g_strcmp0(verb, "dismiss") == 0) {
         if (argc < 4) {
             g_printerr("Usage: clawtilla decision dismiss <id>\n");
@@ -9937,7 +9978,7 @@ cmd_decision(int argc, char *argv[])
     }
 
     g_printerr("Usage: clawtilla decision [list [--all [--limit N] [--before NEXT]] | answer <id> "
-               "<answer> | dismiss <id> | delete <id>]\n");
+               "<answer> | reveal <id> | dismiss <id> | delete <id>]\n");
     return EXIT_FAILURE;
 }
 
@@ -12961,13 +13002,15 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
          * With what it is called with: an approval of a tool's name alone
          * is an approval of whatever it was going to do (VENTURE #1023).
          */
-        g_autofree gchar *summary = clawt_policy_describe_call(label,
-                                                               arguments);
+        g_autofree gchar *plain = NULL;
+        g_autofree gchar *summary = clawt_policy_describe_call_full(
+            label, arguments, &plain);
 
         reply = clawt_client_request_full(
             client, "policy.check",
             build_payload("agent", agent_id, "tool", tool, "class", klass,
-                          "summary", summary, "origin", origin,
+                          "summary", summary, "plain", plain,
+                          "origin", origin,
                           "room", (origin != NULL) ? NULL
                                   : g_getenv("CLAWTILLA_ROOM_ID"),
                           NULL),

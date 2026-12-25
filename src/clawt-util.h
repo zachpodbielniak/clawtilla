@@ -646,19 +646,38 @@ gchar *clawt_redact_secrets(const gchar *text);
  * @prose: whether it is a message or a file's contents, rather than what
  *   may be a command line
  *
+ * clawt_redact_for_approval_kinds() for a caller that does not say what
+ * was masked.
+ *
+ * Returns: (transfer full) (nullable): the text to show
+ */
+gchar *clawt_redact_for_approval(const gchar *text, gboolean prose);
+
+/**
+ * clawt_redact_for_approval_kinds:
+ * @text: (nullable): text somebody is asked to approve
+ * @prose: whether it is a message or a file's contents, rather than what
+ *   may be a command line
+ * @kinds: (nullable) (element-type utf8): where to add what was masked
+ *   ("password", "API key or token"), each once; the strings are static
+ *
  * clawt_redact_secrets() for the card of an approval, where a mask must
  * not hide anything that could run.  Only the characters of a value that
  * mean nothing to a shell are masked: the mask stops at the first that
  * does, and everything from there is shown.  What stands where a secret
  * would but may be the command itself (`TOKEN= x`, `A=bearer x`), a path,
- * an address, and a value the text goes on to use by its name are shown
+ * an address, a value the text goes on to use by its name, and a name
+ * shaped like a key where a name goes (`npm i sk-proj-...`) are shown
  * whole.
  *
- * It therefore hides less than clawt_redact_secrets().
+ * It therefore hides less than clawt_redact_secrets(), and whoever shows
+ * the result says that something is hidden, and what: @kinds is empty when
+ * nothing was.
  *
  * Returns: (transfer full) (nullable): the text to show
  */
-gchar *clawt_redact_for_approval(const gchar *text, gboolean prose);
+gchar *clawt_redact_for_approval_kinds(const gchar *text, gboolean prose,
+                                       GPtrArray *kinds);
 
 /**
  * ClawtRedactLines:

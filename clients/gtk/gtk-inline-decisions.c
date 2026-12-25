@@ -278,6 +278,11 @@ card_fill(
 	gtk_box_append(GTK_BOX(card),
 	               text_label(clawt_decision_get_question(decision), NULL));
 
+	if (clawt_decision_can_reveal(decision))
+		gtk_box_append(GTK_BOX(card),
+		               clawt_gtk_reveal_button(
+		                       self, clawt_decision_get_id(decision)));
+
 	if (open) {
 		GtkWidget *choices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
 		g_autofree gchar *fallback =

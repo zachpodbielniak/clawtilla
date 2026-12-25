@@ -28,6 +28,12 @@
 
 typedef struct {
     gchar                *agent_id;
+    /*
+     * The call with nothing masked, or NULL.  It holds a credential, so it
+     * is here and nowhere else: not in the decision, which is stored,
+     * backed up and listed.  It goes with the wait (#1031).
+     */
+    gchar                *plain;
     ClawtPolicyReplyFunc  reply;
     gpointer              reply_data;
 } PolicyWait;
@@ -38,6 +44,7 @@ policy_wait_free(gpointer data)
     PolicyWait *wait = data;
 
     g_free(wait->agent_id);
+    g_free(wait->plain);
     g_free(wait);
 }
 
@@ -57,7 +64,7 @@ ask_timeout_seconds(ClawtDaemon *self, const gchar *agent_id)
 
 static void
 post_ask(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
-         const gchar *summary, const gchar *doubt,
+         const gchar *summary, const gchar *plain, const gchar *doubt,
          ClawtPolicyReplyFunc reply, gpointer reply_data)
 {
     static const gchar * const options[] = { "approve", "deny", NULL };
@@ -98,6 +105,7 @@ post_ask(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
 
     wait = g_new0(PolicyWait, 1);
     wait->agent_id = g_strdup(agent_id);
+    wait->plain = g_strdup(plain);
     wait->reply = reply;
     wait->reply_data = reply_data;
     g_hash_table_insert(self->policy_waits, g_strdup(stored), wait);
@@ -227,7 +235,7 @@ on_reviewed(GObject *source, GAsyncResult *result, gpointer user_data)
             : g_strdup_printf("The reviewer could not answer: %s", error->message);
 
         post_ask(review->daemon, review->agent_id, review->rule, review->summary,
-                 doubt, review->reply, review->reply_data);
+                 NULL, doubt, review->reply, review->reply_data);
     }
 
     review_free(review);
@@ -235,7 +243,7 @@ on_reviewed(GObject *source, GAsyncResult *result, gpointer user_data)
 
 static void
 start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
-             const gchar *tool, const gchar *summary,
+             const gchar *tool, const gchar *summary, const gchar *plain,
              ClawtPolicyReplyFunc reply, gpointer reply_data)
 {
     const gchar *reviewer = clawt_config_get_string(self->config, "defaults.policy.reviewer");
@@ -250,7 +258,18 @@ start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
 
     /* No reviewer configured is `ask`, as the schema says. */
     if (reviewer == NULL || *reviewer == '\0') {
-        post_ask(self, agent_id, rule, summary, NULL, reply, reply_data);
+        post_ask(self, agent_id, rule, summary, plain, NULL, reply, reply_data);
+        return;
+    }
+
+    /*
+     * A model cannot judge what it is not shown, and what is masked is not
+     * for it to see: the operator can look, so the operator is asked.
+     */
+    if (plain != NULL || clawt_policy_text_is_masked(summary)) {
+        post_ask(self, agent_id, rule, summary, plain,
+                 "The reviewer was not asked: it is never shown what is "
+                 "masked, so it cannot judge this call.", reply, reply_data);
         return;
     }
 
@@ -262,7 +281,7 @@ start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
             "The reviewer '%s' could not be built: %s", reviewer,
             error != NULL ? error->message : "not a decision model");
 
-        post_ask(self, agent_id, rule, summary, doubt, reply, reply_data);
+        post_ask(self, agent_id, rule, summary, NULL, doubt, reply, reply_data);
         return;
     }
 
@@ -287,12 +306,12 @@ start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
             "and is safe to do without asking a person first.",
             "the call does what the role describes and risks nothing irreversible",
             "the call is outside the role, irreversible, or costly to undo, or "
-            "what is hidden in it as [REDACTED] or cut could make it so",
+            "what is cut from it could make it so",
             &error)) {
         g_autofree gchar *doubt = g_strdup_printf("The review could not be framed: %s",
                                                   error->message);
 
-        post_ask(self, agent_id, rule, summary, doubt, reply, reply_data);
+        post_ask(self, agent_id, rule, summary, NULL, doubt, reply, reply_data);
         return;
     }
 
@@ -326,6 +345,45 @@ clawt_daemon_policy_request(ClawtDaemon          *self,
                             ClawtPolicyReplyFunc  reply,
                             gpointer              reply_data)
 {
+    clawt_daemon_policy_request_masked(self, agent_id, tool, action, mode, rule,
+                                       summary, NULL, reply, reply_data);
+}
+
+gchar *
+clawt_daemon_policy_reveal(ClawtDaemon *self, const gchar *id, GError **error)
+{
+    PolicyWait *wait = (self->policy_waits != NULL && id != NULL)
+        ? g_hash_table_lookup(self->policy_waits, id) : NULL;
+
+    if (wait == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "'%s' is not a call waiting for an approval. What was "
+                    "masked is kept only while one waits.",
+                    id != NULL ? id : "");
+        return NULL;
+    }
+
+    if (wait->plain == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "Nothing in '%s' was masked by clawtilla.", id);
+        return NULL;
+    }
+
+    return g_strdup(wait->plain);
+}
+
+void
+clawt_daemon_policy_request_masked(ClawtDaemon          *self,
+                                   const gchar          *agent_id,
+                                   const gchar          *tool,
+                                   ClawtActionClass      action,
+                                   ClawtPolicyMode       mode,
+                                   const gchar          *rule,
+                                   const gchar          *summary,
+                                   const gchar          *plain,
+                                   ClawtPolicyReplyFunc  reply,
+                                   gpointer              reply_data)
+{
     (void)action;
 
     switch (mode) {
@@ -354,10 +412,11 @@ clawt_daemon_policy_request(ClawtDaemon          *self,
         post_hand_back(self, agent_id, rule, summary, reply, reply_data);
         return;
     case CLAWT_POLICY_ASK:
-        post_ask(self, agent_id, rule, summary, NULL, reply, reply_data);
+        post_ask(self, agent_id, rule, summary, plain, NULL, reply, reply_data);
         return;
     case CLAWT_POLICY_REVIEW:
-        start_review(self, agent_id, rule, tool, summary, reply, reply_data);
+        start_review(self, agent_id, rule, tool, summary, plain, reply,
+                     reply_data);
         return;
     }
 }
@@ -373,8 +432,11 @@ policy_for_tools(const gchar          *agent_id,
                  gpointer              reply_data,
                  gpointer              user_data)
 {
-    clawt_daemon_policy_request(CLAWT_DAEMON(user_data), agent_id, tool, action,
-                                mode, rule, summary, reply, reply_data);
+    ClawtDaemon *self = CLAWT_DAEMON(user_data);
+
+    clawt_daemon_policy_request_masked(
+        self, agent_id, tool, action, mode, rule, summary,
+        clawt_mcp_tools_get_policy_plain(self->mcp_tools), reply, reply_data);
 }
 
 /* ── Settling ─────────────────────────────────────────────────────── */

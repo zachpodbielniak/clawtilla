@@ -733,6 +733,34 @@ holds_text(LrgWidget *widget, gconstpointer text)
 
 static const gchar ANSWER_BOX[] = "\"neither, do X\" is a perfectly good answer";
 
+/* What a card masks is one press away, on that card alone (#1034). */
+static void
+test_a_masked_card_can_be_seen(void)
+{
+    set_up();
+    answers("decision.list",
+            "{\"decisions\":[{\"id\":\"d1\",\"agent\":\"ann\","
+            "\"question\":\"Ship it?\",\"options\":[\"yes\",\"no\"],"
+            "\"state\":\"open\",\"asked_at\":1}]}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_DECISIONS);
+    settle();
+    g_assert_false(shows(CLAWT_DECISION_REVEAL_LABEL));
+
+    answers("decision.list",
+            "{\"decisions\":[{\"id\":\"policy-1\",\"agent\":\"ann\","
+            "\"question\":\"Bash curl -u bob:[REDACTED] h\",\"masked\":true,"
+            "\"options\":[\"approve\",\"deny\"],"
+            "\"state\":\"open\",\"asked_at\":1}]}");
+    publish(clawt_event_new("decision.asked", "policy-1"));
+    g_assert_true(shows(CLAWT_DECISION_REVEAL_LABEL));
+    g_assert_false(shows("hunter2x"));
+
+    answers("decision.reveal", "{\"text\":\"Bash curl -u bob:hunter2x h\"}");
+    press(front(), CLAWT_DECISION_REVEAL_LABEL);
+    settle();
+    g_assert_true(shows("hunter2x"));
+}
+
 static void
 test_a_typed_answer_survives_an_event(void)
 {
@@ -1780,6 +1808,8 @@ main(int argc, char *argv[])
                     test_an_editor_message_goes_where_it_began);
     g_test_add_func("/lrgui/replies/a-draft-survives-a-switch",
                     test_a_draft_survives_a_switch);
+    g_test_add_func("/lrgui/replies/a-masked-card-can-be-seen",
+                    test_a_masked_card_can_be_seen);
     g_test_add_func("/lrgui/replies/a-typed-answer-survives-an-event",
                     test_a_typed_answer_survives_an_event);
     g_test_add_func("/lrgui/replies/an-unsaved-switch-survives-an-event",

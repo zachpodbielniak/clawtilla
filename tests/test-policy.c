@@ -1082,6 +1082,123 @@ slow_decider_answer(SlowDecider *self, guint i, const gchar *fits)
     g_task_return_pointer(task, response, g_object_unref);
 }
 
+/* Whether any file under @dir holds @needle; sockets are passed over. */
+static gboolean
+tree_holds(const gchar *dir, const gchar *needle)
+{
+    g_autoptr(GDir) listing = g_dir_open(dir, 0, NULL);
+    const gchar *name;
+
+    while (listing != NULL && (name = g_dir_read_name(listing)) != NULL) {
+        g_autofree gchar *path = g_build_filename(dir, name, NULL);
+        g_autofree gchar *text = NULL;
+        gsize length = 0;
+
+        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+            if (tree_holds(path, needle))
+                return TRUE;
+        } else if (g_file_test(path, G_FILE_TEST_IS_REGULAR) &&
+                   g_file_get_contents(path, &text, &length, NULL) &&
+                   memmem(text, length, needle, strlen(needle)) != NULL) {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/* decision.reveal of @id: the text, or %NULL when it is refused. */
+static gchar *
+reveal(DaemonFixture *fixture, const gchar *id)
+{
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new("decision.reveal", "r");
+    g_autoptr(JsonNode) reply = NULL;
+
+    clawt_ipc_frame_set_payload(frame,
+                                clawt_ipc_payload_new("decision", id, NULL));
+    reply = clawt_daemon_handle_request(fixture->daemon, frame);
+    if (clawt_ipc_frame_is_error(reply))
+        return NULL;
+    return g_strdup(json_object_get_string_member(
+        clawt_ipc_frame_get_payload(reply), "text"));
+}
+
+/*
+ * A call with a value masked in it (#1034): the reviewer is not asked, a
+ * person is, and is told so.  What was masked is the operator's to see
+ * while the call waits, and is nowhere on disk and nowhere afterwards.
+ */
+static void
+test_a_masked_call_goes_to_a_person(void)
+{
+    DaemonFixture fixture = { 0 };
+    Reply reply = { FALSE, FALSE, NULL };
+    Reply other = { FALSE, FALSE, NULL };
+    SlowDecider *reviewer = g_object_new(slow_decider_get_type(), NULL);
+    g_autoptr(JsonObject) arguments = json_object_new();
+    g_autofree gchar *plain = NULL;
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *shown = NULL;
+    g_autofree gchar *after = NULL;
+    g_autoptr(ClawtDecision) asked = NULL;
+
+    json_object_set_string_member(arguments, "command",
+                                  "curl -u bob:hunter2x https://example.org");
+    summary = clawt_policy_describe_call_full("Bash", arguments, &plain);
+    g_assert_nonnull(plain);
+    g_assert_null(strstr(summary, "hunter2x"));
+
+    daemon_setup(&fixture);
+    fixture.daemon->policy_decider = g_object_ref(G_OBJECT(reviewer));
+    clawt_daemon_policy_request_masked(fixture.daemon, "worker", "Bash",
+        CLAWT_ACTION_EXEC, CLAWT_POLICY_REVIEW, "exec=review", summary, plain,
+        on_reply, &reply);
+
+    g_assert_cmpuint(reviewer->asked->len, ==, 0);
+    g_assert_false(reply.replied);
+    id = open_decision_id(fixture.daemon);
+    asked = clawt_decision_store_get(fixture.daemon->decisions, id);
+    g_test_message("%s", clawt_decision_get_question(asked));
+    g_assert_nonnull(strstr(clawt_decision_get_question(asked),
+                            CLAWT_POLICY_MASKED_NOTICE));
+    g_assert_true(clawt_decision_is_masked(asked));
+    g_assert_true(clawt_decision_can_reveal(asked));
+
+    shown = reveal(&fixture, id);
+    g_assert_cmpstr(shown, ==, plain);
+    g_assert_null(reveal(&fixture, "policy-none"));
+    g_assert_false(tree_holds(fixture.dir, "hunter2x"));
+
+    /* One whose caller said nothing of a mask is known by the text. */
+    clawt_daemon_policy_request(fixture.daemon, "other", "Bash",
+        CLAWT_ACTION_EXEC, CLAWT_POLICY_REVIEW, "exec=review", summary,
+        on_reply, &other);
+    g_assert_cmpuint(reviewer->asked->len, ==, 0);
+    clawt_daemon_policy_abandon(fixture.daemon, "other");
+
+    /* Settled: gone, with the wait that held it. */
+    {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("decision.answer",
+                                                          "a");
+        g_autoptr(JsonNode) answered = NULL;
+
+        clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new(
+            "decision", id, "answer", "approve", NULL));
+        answered = clawt_daemon_handle_request(fixture.daemon, frame);
+        g_assert_false(clawt_ipc_frame_is_error(answered));
+    }
+    g_assert_true(reply.allowed);
+    after = reveal(&fixture, id);
+    g_assert_null(after);
+    g_assert_false(tree_holds(fixture.dir, "hunter2x"));
+
+    g_free(reply.refusal);
+    g_free(other.refusal);
+    daemon_teardown(&fixture);
+    g_object_unref(reviewer);
+}
+
 /*
  * A review is withdrawn with the turn too, and what the reviewer says
  * afterwards neither runs the call nor asks a person about it.  Another
@@ -1623,6 +1740,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/policy/daemon/ask-defaults", test_daemon_ask_defaults);
     g_test_add_func("/policy/daemon/ask-withdrawn-when-turn-ends",
                     test_ask_withdrawn_when_turn_ends);
+    g_test_add_func("/policy/daemon/masked-goes-to-a-person",
+                    test_a_masked_call_goes_to_a_person);
     g_test_add_func("/policy/daemon/review-withdrawn-when-turn-ends",
                     test_review_withdrawn_when_turn_ends);
     g_test_add_func("/policy/daemon/ask-dismissed-after-restart",

@@ -966,6 +966,12 @@ LrgDialog *clawt_lrg_dialog(ClawtLrgApp        *app,
 void clawt_lrg_show_text(ClawtLrgApp *app, const gchar *title,
                          const gchar *body, const gchar *text);
 
+/*
+ * "Show what is masked" for the open approval @id: the call unmasked, in a
+ * dialog (lrg-decisions.c).
+ */
+LrgWidget *clawt_lrg_reveal_button(ClawtLrgApp *app, const gchar *id);
+
 /* A context menu at the pointer, from a GMenuModel whose actions are
  * looked up on @owner's action groups. */
 void clawt_lrg_popup_menu(ClawtLrgApp *app, LrgWidget *owner,

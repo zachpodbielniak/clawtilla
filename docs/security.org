@@ -486,7 +486,7 @@ The read rows report state and change nothing. They answer with what the operato
 | ~team.list~ | teams, leads and members |
 | ~task.list~, ~task.show~ | tasks, their states, results and notes |
 | ~incident.list~ | incidents raised on tasks and routines |
-| ~decision.list~ | decisions waiting on the operator (answering one is refused) |
+| ~decision.list~ | the decisions it asked for itself, and no other agent's (answering one, and ~decision.reveal~, are refused) |
 | ~wait.list~ | pending waits |
 | ~routine.list~ | the roster and the schedules; another agent's ~when~ is omitted |
 | ~routine.upcoming~, ~routine.occurrences~ | the next runs, and runs in a window |
@@ -668,7 +668,15 @@ credentials:
   like one (VENTURE #1034).  Current keys are known by their prefixes too:
   OpenAI's =sk-proj-= and =sk-svcacct-=, OpenRouter, xAI, Groq, Hugging
   Face, Replicate, Perplexity, Cursor, npm, PyPI, Docker, Tailscale, Stripe
-  webhook secrets, temporary AWS keys and JSON Web Tokens
+  webhook secrets, temporary AWS keys, JSON Web Tokens (encrypted ones too),
+  Google, SendGrid, Telegram, Discord, DigitalOcean, Shopify, Linear, Notion,
+  Figma, Atlassian, HashiCorp Vault, Databricks, New Relic, Grafana, GitLab
+  deploy tokens, NVIDIA, Cerebras, Fireworks, Tavily, ElevenLabs, age and
+  PuTTY; so are Slack, Discord and Teams webhook addresses, a token written
+  where a URL's user goes, and the signature in a signed link.  A key with no
+  shape of its own (AWS's secret half, Mistral, Twilio) is found only beside
+  a name that says what it is.  The words of a sentence that mentions a
+  =BEGIN= line, and a branch called =sk-fix-the-parser=, are left alone
 - a credential the integration's own type table declares --- a Matrix
   ~access_token~, an email ~password~ --- is *required* at the point the
   credential file would be written, whether the integration is an inline
@@ -1685,7 +1693,10 @@ A rule that does not parse makes the agent a shadow, with the rule in the reason
 Whichever way a call arrives -- a clawtilla tool, a connector, a desktop, remote view, an MCP app or the CLI's own tool -- the card an ~ask~ posts, what a ~hand_back~ files and what a ~review~ judges name the tool *and what it is called with* (VENTURE #1023; a connector's card used to name the tool alone, so approving it approved whatever it was about to do).  One function words it, =clawt_policy_describe_call()=:
 
 - The arguments are shown as JSON.  The value of an argument named like a credential, and anything shaped like one inside another value, is =[REDACTED]= -- in the text only; the call itself is not changed.
-- *Only the credential is hidden, never what runs* (VENTURE #1031).  Inside a command nothing is masked but characters that a shell gives no meaning to, so an operator, a substitution, a path, or a second command after the value is always on the card.  Where a value might be what runs -- it holds a space, it is a path or an address, or the command expands the variable again -- it is shown as it is: a card would rather show a password than hide a command.  An argument whose *name* is a credential's stays masked whole; when what it holds has shell syntax in it the card says =[what is hidden holds shell syntax]=, and that is a call to look at where it is made.
+- *What is masked is said, every time* (VENTURE #1034).  The last line of such a card is =A value is masked here:= with the kinds of value -- a password, an API key or token, a private key.  Nothing is shown shortened without it.
+- *You can look.*  While the call waits, *Show what is masked* on the card (GTK, web and lrg, in the inbox and in the chat) and ~clawtilla decision reveal <id>~ show the call as it was made.  That text is kept only in the daemon's memory and only until the call is settled: it is not in the decision store, in a backup, in an event or in a log.  Only your own client is given it.  An agent's socket, another fleet and a ~clawtilla~ run in an agent's shell are refused.
+- *A masked call is never the reviewer's.*  ~review~ sends the call to a model, which is not shown what is masked and so cannot judge it.  You are asked instead, and the card says why.
+- *Only a value is masked, never what runs* (VENTURE #1031).  Inside a command nothing is masked but characters that a shell gives no meaning to, and only where they are part of a word whose beginning is shown or an argument of a program that has been named.  An operator, a substitution, a path, a host, the name of what is installed or fetched, or a second command after the value is always on the card, whatever it is shaped like.  A private key's block is masked in a command only when it is closed, holds nothing but the key, and stands inside one quoted word or here document that no shell is given.  When it is not certain, the text is shown: a card would rather show a password than hide a command.  An argument whose *name* is a credential's stays masked whole; when what it holds has shell syntax in it the card says =[what is hidden holds shell syntax]=, and that is a call to look at with *Show what is masked*.
 - A call that fits is shown whole.  In one that does not, a long value is cut where it stands and says how much is not shown, so the arguments after it are still there.  The whole is at most 2400 bytes of arguments, and a call that fits nowhere starts with =[cut: ...]=.  *Not shown means not approved knowingly*: refuse a call whose cut part matters and have the agent do it in smaller steps, or read it where it is.
 - Direction overrides, zero-width and control characters are written as =\uXXXX=.
 - What runs is what was shown.  A relay passes on the line the agent sent, so it refuses one with more than one reading before anybody is asked (=clawt_policy_call_is_exact()=): a member given twice, a NUL inside a string, a number too large to hold; and a ~tools/call~ that does not name its tool as text or whose arguments are not an object.  The CLI has already read its own call by the time the hook sees it, so there the card says that what runs may differ.

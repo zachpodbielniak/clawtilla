@@ -3452,6 +3452,9 @@ inline_card_fill(ClawtLrgApp *app, LrgWidget *card, ClawtDecision *decision)
     clawt_lrg_take(body, clawt_lrg_paragraph(
                              clawt_decision_get_question(decision), "heading"));
 
+    if (clawt_decision_can_reveal(decision))
+        clawt_lrg_take(body, clawt_lrg_reveal_button(app, id));
+
     if (clawt_lrg_inline_decision_pressable(decision) && !pressing) {
         const gchar * const *options = clawt_decision_get_options(decision);
         guint i;

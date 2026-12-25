@@ -123,6 +123,7 @@ typed, dashes and all.
 | ~activity~ | every turn running across the fleet, with its age and last step |
 | ~decision list [--all [--limit N] [--before NEXT]]~ | choices agents are waiting on you for; ~--all~ adds the settled ones, newest first, 200 a page |
 | ~decision answer <id> <answer>~ | free text, quoted or not; it routes back to the agent |
+| ~decision reveal <id>~ | the call an approval is about with nothing masked, while it waits; the list says which cards have a value masked |
 | ~decision dismiss <id>~ | it carries on with its default |
 | ~decision delete <id>~ | gone from the inbox for good, answered or not; an open one is withdrawn first |
 | ~skill proposals~ | skills agents have proposed, each printed in full (the draft, or a change's diff) |

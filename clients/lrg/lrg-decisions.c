@@ -236,6 +236,46 @@ on_delete_clicked(LrgButton *button, gpointer user_data)
                       CLAWT_LRG_REQUEST_NONE, on_settled, "Deleted", NULL);
 }
 
+/* ── What an approval masks ───────────────────────────────────────── */
+
+static void
+on_revealed(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+            gpointer user_data)
+{
+    if (reply == NULL || !JSON_NODE_HOLDS_OBJECT(reply))
+        return;
+
+    /* In the dialog and in no widget that is kept. */
+    clawt_lrg_show_text(app, "The call, with nothing masked",
+                        "It is kept only while the call waits for your "
+                        "answer.",
+                        clawt_ipc_payload_string(json_node_get_object(reply),
+                                                 "text"));
+}
+
+static void
+on_reveal_clicked(LrgButton *button, gpointer user_data)
+{
+    const gchar *id = g_object_get_data(G_OBJECT(button), "decision-id");
+
+    clawt_lrg_request(user_data, "decision.reveal",
+                      clawt_ipc_payload_new("decision", id, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_revealed, NULL, NULL);
+}
+
+LrgWidget *
+clawt_lrg_reveal_button(ClawtLrgApp *app, const gchar *id)
+{
+    LrgWidget *button = clawt_lrg_button(CLAWT_DECISION_REVEAL_LABEL, NULL,
+                                         G_CALLBACK(on_reveal_clicked), app);
+
+    g_object_set_data_full(G_OBJECT(button), "decision-id", g_strdup(id),
+                           g_free);
+    lrg_widget_set_halign(button, LRG_ALIGN_START);
+
+    return button;
+}
+
 /* ── Skill proposals ──────────────────────────────────────────────── */
 
 /*
@@ -553,6 +593,9 @@ decision_card(JsonObject *decision, gint64 now_us)
 
         clawt_lrg_take(body, clawt_lrg_paragraph(asked, "heading"));
     }
+
+    if (clawt_decision_object_can_reveal(decision))
+        clawt_lrg_take(body, clawt_lrg_reveal_button(decisions.app, id));
 
     if (is_rebuild && loses != NULL) {
         g_autofree gchar *said = g_strdup_printf("What a rebuild destroys: %s",

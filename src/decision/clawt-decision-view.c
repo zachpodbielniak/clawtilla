@@ -167,6 +167,44 @@ clawt_decision_new_from_object(
 	return (ClawtDecision *)g_steal_pointer(&decision);
 }
 
+/* An approval's id, and the words clawt_policy_describe_call() ends with. */
+#define POLICY_ID_PREFIX "policy-"
+
+gboolean
+clawt_decision_is_masked(
+	ClawtDecision *self
+){
+	const gchar *question;
+
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	question = clawt_decision_get_question(self);
+
+	/* Both: an agent may write either word in a question of its own. */
+	return clawt_policy_text_is_masked(question) &&
+	       (g_str_has_prefix(clawt_decision_get_id(self), POLICY_ID_PREFIX) ||
+	        strstr(question, CLAWT_POLICY_MASKED_NOTICE) != NULL);
+}
+
+gboolean
+clawt_decision_can_reveal(
+	ClawtDecision *self
+){
+	return clawt_decision_is_masked(self) &&
+	       clawt_decision_get_state(self) == CLAWT_DECISION_OPEN &&
+	       g_str_has_prefix(clawt_decision_get_id(self), POLICY_ID_PREFIX);
+}
+
+gboolean
+clawt_decision_object_can_reveal(
+	JsonObject *object
+){
+	g_autoptr(ClawtDecision) decision =
+		clawt_decision_new_from_object(object);
+
+	return decision != NULL && clawt_decision_can_reveal(decision);
+}
+
 gboolean
 clawt_decision_apply_settled(
 	ClawtDecision *self,

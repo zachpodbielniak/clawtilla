@@ -2253,6 +2253,10 @@ clawt_gtk_decision_row_set_text(GtkWidget   *row,
                                 const gchar *question,
                                 const gchar *going);
 
+/* "Show what is masked", for decision @id (gtk-decisions.c). */
+GtkWidget *
+clawt_gtk_reveal_button(ClawtWindow *self, const gchar *id);
+
 /* A toast whose title is text, never markup (clawt-window.c). */
 AdwToast *
 clawt_gtk_toast_new(const gchar *text);

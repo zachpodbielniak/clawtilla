@@ -276,6 +276,15 @@ asked(FakeDaemon *daemon, const gchar *kind)
 	return node;
 }
 
+static JsonObject *
+asked_object(FakeDaemon *daemon, const gchar *kind, JsonNode **holder)
+{
+	*holder = asked(daemon, kind);
+	g_assert_nonnull(*holder);
+
+	return json_node_get_object(*holder);
+}
+
 /* ── The web client in front of it ───────────────────────────────── */
 
 typedef struct {
@@ -1477,6 +1486,53 @@ test_an_option_is_not_answered_with_nothing(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A card with a value masked says so and has a way to see it, which is a
+ * press and a page of its own that nothing keeps; no other card has one
+ * (#1034).
+ */
+static void
+test_what_is_masked_is_shown_on_a_press(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *shown = NULL;
+	g_autofree gchar *cached = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autoptr(JsonNode) holder = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "decision.list",
+	     "{\"decisions\":[{\"id\":\"policy-1\",\"agent\":\"beta\","
+	     "\"question\":\"Bash curl -u bob:[REDACTED] h\","
+	     "\"options\":[\"approve\",\"deny\"],\"state\":0,\"masked\":true},"
+	     "{\"id\":\"policy-2\",\"agent\":\"beta\",\"question\":\"Bash ls\","
+	     "\"options\":[\"approve\",\"deny\"],\"state\":0}]}");
+	says(fixture.daemon, "decision.reveal",
+	     "{\"text\":\"Bash curl -u bob:hunter2x <h>\"}");
+
+	page = get(&fixture, "/decisions");
+	g_assert_cmpuint(clawt_test_count_substrings(page,
+		CLAWT_DECISION_REVEAL_LABEL), ==, 1);
+	g_assert_null(strstr(page, "hunter2x"));
+	g_assert_null(asked(fixture.daemon, "decision.reveal"));
+
+	shown = post(&fixture, "/decisions/reveal", "decision=policy-1");
+	g_assert_true(status_is(shown, 200));
+	g_assert_nonnull(strstr(shown, "bob:hunter2x &lt;h&gt;"));
+	cached = header(shown, "Cache-Control");
+	g_assert_cmpstr(cached, ==, "no-store");
+	g_assert_nonnull(strstr(shown, "hx-history=\"false\""));
+	g_assert_cmpstr(json_object_get_string_member(
+		asked_object(fixture.daemon, "decision.reveal", &holder),
+		"decision"), ==, "policy-1");
+
+	refuses(fixture.daemon, "decision.reveal", "no longer waiting");
+	refused = post(&fixture, "/decisions/reveal", "decision=policy-1");
+	g_assert_nonnull(strstr(refused, "no longer waiting"));
+	fixture_teardown(&fixture);
+}
+
 /* The settled ones come a page at a time, and the page says there is more. */
 static void
 test_settled_decisions_have_an_older_page(void)
@@ -2364,15 +2420,6 @@ form_at(Fixture *fixture, const gchar *path, const gchar *action,
 	return form_on(page, action, control);
 }
 
-static JsonObject *
-asked_object(FakeDaemon *daemon, const gchar *kind, JsonNode **holder)
-{
-	*holder = asked(daemon, kind);
-	g_assert_nonnull(*holder);
-
-	return json_node_get_object(*holder);
-}
-
 /* One edit sends that and nothing else, spelled as it was typed. */
 static void
 test_an_edit_sends_only_itself(void)
@@ -2917,6 +2964,8 @@ main(int argc, char *argv[])
 	                test_a_saved_file_keeps_its_line_ends);
 	g_test_add_func("/web-pages/decisions/option",
 	                test_an_option_is_not_answered_with_nothing);
+	g_test_add_func("/web-pages/decisions/masked",
+	                test_what_is_masked_is_shown_on_a_press);
 	g_test_add_func("/web-pages/settled-decisions-have-an-older-page",
 	                test_settled_decisions_have_an_older_page);
 	g_test_add_func("/web-pages/connection/one-name",

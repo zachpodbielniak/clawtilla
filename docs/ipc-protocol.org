@@ -469,6 +469,10 @@ the task id. That is what makes the inbox a loop rather than a
 suggestion box, and it is why answering twice is refused --- the first
 answer has already reached the agent.
 
+**** What a card masks
+
+~decision.reveal~ takes ~decision~ and answers ~text~: the call an open policy ask is about, with nothing masked.  It is for the operator's own client.  An agent's socket, a linked fleet and a request with an ~acting_agent~ get ~PERMISSION_DENIED~; a decision that is settled, is not a policy ask, or has nothing masked is ~NOT_FOUND~, since the text is kept in memory only while the call waits.  A client asks on an explicit press and does not keep the answer.  On an agent's own socket ~decision.list~ holds that agent's decisions alone.
+
 **** The room, and the inline view
 
 A decision remembers the room it was asked from, so a chat can draw it
@@ -477,6 +481,7 @@ added for that:
 
 | Where | Member | What it is |
 |-------+--------+------------|
+| each item | ~masked~ | true when clawtilla masked a value in the question; =clawt_decision_object_can_reveal()= says whether to offer ~decision.reveal~ |
 | each item (~decision.list~, ~decision.answer~'s ~decision~) | ~room~ | the room it was asked from, or null when nobody could say |
 | each item | ~settled_via~ | where a person settled it: ~chat~, ~inbox~, ~cli~, or null (an older client, the venture bridge, the clock) |
 | each item | ~answered_at~ | when it was settled, Unix seconds; 0 while open |
@@ -2528,6 +2533,7 @@ arrives from a file somebody edits by hand.
 | ~tool~    | the tool as the agent called it |
 | ~class~   | optional action class, when the caller knows better than the native table (the relays send ~external~ and ~desktop_input~) |
 | ~summary~ | the call, for a person asked to approve it: the tool and its arguments as =clawt_policy_describe_call()= words them, credentials already taken out.  Cut, and said to be, past 4800 bytes |
+| ~plain~   | optional; the same text with nothing masked, sent only when ~summary~ has a mask in it.  Held in memory while the call waits, for ~decision.reveal~, and never stored |
 | ~origin~  | optional; ~app~ for a call an MCP app's view made (the app-call relay sends it): judged by the same rules, never marked as the agent's turn reaching outward |
 
 Reply: ~allowed~ (boolean) and, when refused, ~reason~. ~allow~ and ~deny~ answer at once; ~ask~, ~review~ and ~hand_back~ are deferred (see [[*Some replies arrive later][Some replies arrive later]]) until a person, a model or the inbox has answered -- up to ~policy.ask_timeout_seconds~. See [[file:security.org][security.org]], "Action policy".

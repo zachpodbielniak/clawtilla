@@ -546,8 +546,16 @@ argument_is_prose(const gchar *name)
     return g_strv_contains(names, name);
 }
 
+/* One way of writing a call out. */
+typedef struct {
+    gboolean   plain;   /* nothing is masked */
+    gsize      cap;     /* the most of one value */
+    GPtrArray *kinds;   /* what was masked, each once */
+} Describe;
+
 static void
-append_text_value(GString *out, const gchar *text, gboolean prose, gsize cap)
+append_text_value(GString *out, const gchar *text, gboolean prose,
+                  const Describe *how)
 {
     g_autofree gchar *head = NULL;
     g_autofree gchar *clean = NULL;
@@ -561,8 +569,10 @@ append_text_value(GString *out, const gchar *text, gboolean prose, gsize cap)
      * redacted for an approval: what could run is never hidden (#1031).
      */
     head = clawt_utf8_cap(text, 8192);
-    clean = clawt_redact_for_approval(head, prose);
-    shown = clawt_utf8_cap(clean, cap);
+    clean = how->plain
+        ? g_strdup(head)
+        : clawt_redact_for_approval_kinds(head, prose, how->kinds);
+    shown = clawt_utf8_cap(clean, how->cap);
     append_quoted(out, shown);
 
     if (strlen(shown) < strlen(clean) || strlen(head) < whole)
@@ -580,7 +590,7 @@ holds_shell_syntax(const gchar *text)
 
 static void
 append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
-            gsize cap, guint depth)
+            const Describe *how, guint depth)
 {
     if (node == NULL || JSON_NODE_HOLDS_NULL(node)) {
         g_string_append(out, "null");
@@ -624,7 +634,7 @@ append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
                         secret || argument_is_credential(l->data, text) ||
                         (named != NULL && g_strcmp0(l->data, "value") == 0 &&
                          argument_is_credential(named, text)),
-                        prose || argument_is_prose(l->data), cap, depth + 1);
+                        prose || argument_is_prose(l->data), how, depth + 1);
 
             /* No more is shown however many there are. */
             if (out->len > CLAWT_POLICY_CALL_MAX_BYTES * 8) {
@@ -651,7 +661,7 @@ append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
 
             if (i > 0)
                 g_string_append_c(out, ',');
-            append_node(out, item, secret || next_is_secret, prose, cap,
+            append_node(out, item, secret || next_is_secret, prose, how,
                         depth + 1);
 
             /* A command line: `--password` and then its value. */
@@ -671,8 +681,12 @@ append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
     }
 
     /* A switch says nothing secret by itself, whatever it is called. */
-    if (secret && json_node_get_value_type(node) != G_TYPE_BOOLEAN) {
+    if (secret && !how->plain &&
+        json_node_get_value_type(node) != G_TYPE_BOOLEAN) {
         g_string_append(out, REDACTED);
+        if (!g_ptr_array_find_with_equal_func(how->kinds, "credential",
+                                              g_str_equal, NULL))
+            g_ptr_array_add(how->kinds, (gpointer)"credential");
         /*
          * Hidden for its name, not its shape, so nothing has looked at
          * it: somebody who approves it is told it could be more than a
@@ -685,7 +699,7 @@ append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
     }
 
     if (json_node_get_value_type(node) == G_TYPE_STRING) {
-        append_text_value(out, json_node_get_string(node), prose, cap);
+        append_text_value(out, json_node_get_string(node), prose, how);
     } else {
         g_autofree gchar *scalar = json_to_string(node, FALSE);
 
@@ -693,23 +707,26 @@ append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
     }
 }
 
-gchar *
-clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
+static gchar *
+describe_call(const gchar *label, JsonObject *arguments, gboolean plain,
+              GPtrArray *kinds)
 {
     g_autoptr(GString) shown = g_string_new(NULL);
     g_autoptr(JsonNode) node = NULL;
+    Describe how = { 0 };
     guint i;
-
-    g_return_val_if_fail(label != NULL, NULL);
 
     if (arguments == NULL || json_object_get_size(arguments) == 0)
         return g_utf8_make_valid(label, -1);
 
     node = json_node_init_object(json_node_alloc(), arguments);
+    how.plain = plain;
+    how.kinds = kinds;
 
     for (i = 0; i < G_N_ELEMENTS(value_caps); i++) {
         g_string_truncate(shown, 0);
-        append_node(shown, node, FALSE, FALSE, value_caps[i], 0);
+        how.cap = value_caps[i];
+        append_node(shown, node, FALSE, FALSE, &how, 0);
         if (shown->len <= CLAWT_POLICY_CALL_MAX_BYTES)
             break;
     }
@@ -725,6 +742,48 @@ clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
     }
 
     return g_strdup_printf("%s %s", label, shown->str);
+}
+
+gchar *
+clawt_policy_describe_call_full(const gchar *label, JsonObject *arguments,
+                                gchar **out_plain)
+{
+    g_autoptr(GPtrArray) kinds = g_ptr_array_new();
+    g_autoptr(GString) named = NULL;
+    g_autofree gchar *shown = NULL;
+    guint i;
+
+    g_return_val_if_fail(label != NULL, NULL);
+
+    if (out_plain != NULL)
+        *out_plain = NULL;
+
+    shown = describe_call(label, arguments, FALSE, kinds);
+    if (kinds->len == 0)
+        return g_steal_pointer(&shown);
+
+    named = g_string_new(NULL);
+    for (i = 0; i < kinds->len; i++)
+        g_string_append_printf(named, "%s%s", i > 0 ? ", " : "",
+                               (const gchar *)g_ptr_array_index(kinds, i));
+
+    if (out_plain != NULL)
+        *out_plain = describe_call(label, arguments, TRUE, kinds);
+
+    return g_strdup_printf("%s\n\n" CLAWT_POLICY_MASKED_NOTICE " %s.", shown,
+                           named->str);
+}
+
+gchar *
+clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
+{
+    return clawt_policy_describe_call_full(label, arguments, NULL);
+}
+
+gboolean
+clawt_policy_text_is_masked(const gchar *text)
+{
+    return text != NULL && strstr(text, REDACTED) != NULL;
 }
 
 typedef struct {

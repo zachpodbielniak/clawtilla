@@ -150,6 +150,46 @@ gchar *clawt_decision_outcome_text(ClawtDecision *self);
 gchar *clawt_decision_default_text(ClawtDecision *self, GTimeZone *tz);
 
 /**
+ * CLAWT_DECISION_REVEAL_LABEL:
+ *
+ * What every client calls the action that asks the daemon for what a
+ * decision masks (`decision.reveal`).
+ */
+#define CLAWT_DECISION_REVEAL_LABEL "Show what is masked"
+
+/**
+ * clawt_decision_is_masked:
+ * @self: a #ClawtDecision
+ *
+ * Whether @self is an approval of a call with a masked value in it, or
+ * one handed back.
+ *
+ * Returns: %TRUE when something in its question is masked
+ */
+gboolean clawt_decision_is_masked(ClawtDecision *self);
+
+/**
+ * clawt_decision_can_reveal:
+ * @self: a #ClawtDecision
+ *
+ * Whether to offer %CLAWT_DECISION_REVEAL_LABEL: something is masked, and
+ * the call still waits, which is as long as the daemon keeps it.
+ *
+ * Returns: %TRUE to offer it
+ */
+gboolean clawt_decision_can_reveal(ClawtDecision *self);
+
+/**
+ * clawt_decision_object_can_reveal:
+ * @object: (nullable): one decision as `decision.list` puts it on the wire
+ *
+ * clawt_decision_can_reveal() for a client that draws the reply itself.
+ *
+ * Returns: %TRUE to offer it
+ */
+gboolean clawt_decision_object_can_reveal(JsonObject *object);
+
+/**
  * clawt_decision_refusal_text:
  * @self: a #ClawtDecision that is no longer open
  *

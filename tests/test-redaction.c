@@ -167,9 +167,67 @@ test_current_provider_keys(void)
         "npm_0123456789abcdefABCDEF0123456789abcd",
         "crsr_0123456789abcdefABCDEF0123456789",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",
+        /* The rest of the services a fleet is given keys to (#1034). */
+        "AIza" "Ab3dEf6hIjkLmnOp9rStUvWxYz01234567a",
+        "ya29." "a0Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789",
+        "GOCSPX-" "Ab3dEf6hIjkLmnOp9rStUvWxYz01",
+        "SG." "Ab3dEf6hIjkLmnOp9rStUv" "."
+            "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789Ab3dEf6",
+        "123456789:" "AAb3dEf6hIjkLmnOp9rStUvWxYz01234567",
+        "MTIzNDU2Nzg5MDEyMzQ1Njc4" ".Gb3dEf."
+            "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789Ab",
+        "dop_v1_" "0123456789abcdef0123456789abcdef"
+            "0123456789abcdef0123456789abcdef",
+        "shpat_" "0123456789abcdef0123456789abcdef",
+        "lin_api_" "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789Ab3d",
+        "ntn_" "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789Ab3dEf6hIj",
+        "figd_" "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789Ab3d",
+        "ATATT3xFfGF0" "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789",
+        "hvs." "CAESIAb3dEf6hIjkLmnOp9rStUvWxYz0123456789",
+        "dapi" "0123456789abcdef0123456789abcdef",
+        "NRAK-" "AB3DEF6HIJKLMNOP9RSTUVWXYZ0",
+        "glsa_" "Ab3dEf6hIjkLmnOp9rStUvWxYz012345" "_0a1b2c3d",
+        "gldt-" "Ab3dEf6hIjkLmnOp9rSt",
+        "nvapi-" "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789",
+        "csk-" "ab3def6hijklmnop9rstuvwxyz0123456789ab3def6hijkl",
+        "fw_" "Ab3dEf6hIjkLmnOp9rStUvWx",
+        "tvly-" "dev-Ab3dEf6hIjkLmnOp9rStUvWxYz012345",
+        "sk_" "0123456789abcdef0123456789abcdef0123456789abcdef",
+        "AGE-SECRET-KEY-1" "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LQPZRY9X8GF2TVDW0S"
+            "3JN54KHCE",
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0" "..Ab3dEf6hIjkLmnOp"
+            ".Ab3dEf6hIjkLmnOp9rStUvWxYz.Ab3dEf6hIjkLmnOp9rStUv",
         NULL
     };
+    /* Where the address is the credential, or holds it. */
+    static const gchar *const addresses[][2] = {
+        { "https://hooks.slack.com/services/" "TAB3DEF6H/BAB3DEF6H/Ab3dEf6hIjkL",
+          "https://hooks.slack.com/services/[REDACTED]" },
+        { "https://discord.com/api/webhooks/123456789012345678/"
+          "Ab3dEf6hIjkLmnOp9rStUvWxYz0123456789",
+          "https://discord.com/api/webhooks/123456789012345678/[REDACTED]" },
+        { "https://Ab3dEf6hIjkLmnOp9rStUvWxYz@git.example/x",
+          "https://[REDACTED]@git.example/x" },
+        { "https://b.example/f?X-Amz-Date=1&X-Amz-Signature="
+          "0123456789abcdef0123456789abcdef",
+          "https://b.example/f?X-Amz-Date=1&X-Amz-Signature=[REDACTED]" },
+        { "postgres://u:hunter2x/y@h/db", "postgres://u:[REDACTED]@h/db" },
+        { "PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 1\n"
+          "AAAAIAb3dEf6hIjkLmnOp9rStUvWxYz0123456789\nPrivate-MAC: 1",
+          "PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 1\n"
+          "[REDACTED]\nPrivate-MAC: 1" },
+        /* and what only looks like one */
+        { "branch sk-fix-the-parser-for-long-names pushed",
+          "branch sk-fix-the-parser-for-long-names pushed" },
+        { "http://localhost:8080/a@b", "http://localhost:8080/a@b" }
+    };
     guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(addresses); i++) {
+        g_autofree gchar *out = clawt_redact_secrets(addresses[i][0]);
+
+        g_assert_cmpstr(out, ==, addresses[i][1]);
+    }
 
     for (i = 0; keys[i] != NULL; i++) {
         g_autofree gchar *said = g_strdup_printf("use %s for it", keys[i]);
@@ -241,15 +299,29 @@ test_a_private_key_line_by_line(void)
         { KEY_BEGIN, "[REDACTED]" },
         { KEY_LINE_1, "[REDACTED]" },
         { "task-01m7eccee891gjaattmk is running",
-          "task-[REDACTED] is running" },
+          "task-01m7eccee891gjaattmk is running" },
         { "  " KEY_LINE_2, "  [REDACTED]" },
         { KEY_LINE_3, "[REDACTED]" },
         { KEY_END, KEY_END },
         { KEY_LINE_1, KEY_LINE_1 },
         { "done", "done" }
     };
+    static const gchar *const mention[] = {
+        "a file with " KEY_BEGIN " in it is a key",
+        KEY_LINE_1,
+        "3f786850e387550fdab836ed7e6dc881de23001b fix: a commit",
+        NULL
+    };
     ClawtRedactLines state = { 0, 0 };
     gsize i;
+
+    /* The marker with words after it is a mention: what follows stays. */
+    for (i = 0; mention[i] != NULL; i++) {
+        g_autofree gchar *out = clawt_redact_log_line(&state, mention[i]);
+
+        if (i > 0)
+            g_assert_cmpstr(out, ==, mention[i]);
+    }
 
     for (i = 0; i < G_N_ELEMENTS(lines); i++) {
         g_autofree gchar *out = clawt_redact_log_line(&state, lines[i][0]);
@@ -265,6 +337,45 @@ test_a_private_key_line_by_line(void)
         g_autofree gchar *out = clawt_redact_log_line(&state, KEY_LINE_1);
 
         g_assert_cmpstr(out, ==, KEY_LINE_1);
+    }
+}
+
+/*
+ * Eight megabytes made to be slow.  A log line, a tool's output and a
+ * task's result are as long as whoever wrote them likes, and the loop
+ * waits for this; each of these took seconds, or minutes (#1034).
+ *
+ * clawt-test: serial /redaction/hostile-text-is-bounded
+ */
+static void
+test_hostile_text_is_bounded(void)
+{
+    static const gchar *const units[] = {
+        "-----BEGIN PRIVATE KEY-----\n",
+        "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n",
+        "-----BEGIN ", "docker ", "docker -u a:", " -u a", "mysql -p",
+        "http://a:", "sk-", "Private-Lines: 1\n", "password: ", "eyJ."
+    };
+#if defined(__SANITIZE_ADDRESS__)
+    const gdouble bound = 40.0;
+#else
+    const gdouble bound = 5.0;
+#endif
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(units); i++) {
+        const gsize length = 8 * 1024 * 1024;
+        g_autoptr(GString) text = g_string_sized_new(length + 64);
+        g_autoptr(GTimer) timer = NULL;
+        g_autofree gchar *out = NULL;
+
+        while (text->len < length)
+            g_string_append(text, units[i]);
+        timer = g_timer_new();
+        out = clawt_redact_secrets(text->str);
+        g_assert_nonnull(out);
+        g_test_message("%s: %.2f s", units[i], g_timer_elapsed(timer, NULL));
+        g_assert_cmpfloat(g_timer_elapsed(timer, NULL), <, bound);
     }
 }
 
@@ -567,6 +678,8 @@ main(int argc, char *argv[])
                     test_other_well_known_shapes);
     g_test_add_func("/redaction/current-provider-keys",
                     test_current_provider_keys);
+    g_test_add_func("/redaction/hostile-text-is-bounded",
+                    test_hostile_text_is_bounded);
     g_test_add_func("/redaction/private-key-whole",
                     test_a_private_key_goes_whole);
     g_test_add_func("/redaction/private-key-line-by-line",

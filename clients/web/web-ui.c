@@ -4516,6 +4516,10 @@ clawt_web_decision_inline(JsonObject *object, const gchar *notice)
     if (notice != NULL && *notice != '\0')
         clawt_web_add(card, clawt_web_text(notice, "error"));
 
+    if (clawt_decision_can_reveal(decision))
+        clawt_web_add(card, clawt_web_decision_reveal(
+                                clawt_decision_get_id(decision)));
+
     if (clawt_decision_get_state(decision) != CLAWT_DECISION_OPEN) {
         g_autofree gchar *outcome = clawt_decision_outcome_text(decision);
 
