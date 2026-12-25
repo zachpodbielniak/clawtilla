@@ -1426,7 +1426,8 @@ const ClawtSchemaEntry *
 clawt_daemon_agent_setting_entry(const gchar *key);
 
 gboolean
-clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
+clawt_daemon_apply_integration_fields(ClawtConfig             *config,
+                                      ClawtIntegrationConfig  *instance,
                                       JsonObject              *payload,
                                       GError                 **error);
 

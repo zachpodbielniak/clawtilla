@@ -829,8 +829,21 @@ test_an_integration_choice_is_one_of_its_own(void)
 	               "\"url\":\"not a url\"}", "https://");
 	g_assert_null(clawt_config_get_integration(
 		clawt_daemon_get_config(fixture.daemon), "p3"));
+	/* a path has to be on something, and `remote` has no instance */
+	assert_refused(&fixture, "integration.update",
+	               "{\"name\":\"tools\",\"url\":\"/api/mcp\"}", "https://");
 	assert_done(&fixture, "integration.update",
 	            "{\"name\":\"tools\",\"url\":\"http://[::1]:8080/mcp\"}");
+	/* where the catalogue knows an instance, it is a path on that */
+	assert_done(&fixture, "integration.add",
+	            "{\"name\":\"forge\",\"type\":\"connector\","
+	            "\"provider\":\"gitlab\",\"enabled\":false,"
+	            "\"instance\":\"https://git.example.com\","
+	            "\"url\":\"/api/v4/mcp\"}");
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"forge\",\"url\":\"api/v5/mcp\"}");
+	assert_refused(&fixture, "integration.update",
+	               "{\"name\":\"forge\",\"url\":\"ftp://x/mcp\"}", "https://");
 
 	assert_done(&fixture, "integration.update",
 	            "{\"name\":\"pager\",\"events\":[\"question\",\"done\"],"

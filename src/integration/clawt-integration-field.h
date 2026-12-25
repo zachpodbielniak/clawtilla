@@ -130,7 +130,9 @@ const ClawtIntegrationField *clawt_integration_fields(const gchar *type,
  * Whether @value is one the integration would read as what it says.  A
  * key with a fixed set of values takes one of them, the ones this type
  * has; `quiet_hours` takes a range, and the `url` of a `connector` or an
- * `mcp` server a whole http or https address.  Every other key takes anything, and
+ * `mcp` server a whole http or https address, or for a `connector` a path
+ * from the root of its `instance` (clawt_connector_check_url() is the one
+ * that knows whether it has any).  Every other key takes anything, and
  * blank is always taken: it means not set.
  *
  * Returns: %TRUE when it is one

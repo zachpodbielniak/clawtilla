@@ -17527,16 +17527,29 @@ apply_integration_secret(ClawtIntegrationConfig *instance,
  * What is already there may stay, since a form sends every field back.
  */
 static gboolean
-integration_value_ok(ClawtIntegrationConfig *instance, const gchar *agent_id,
+integration_value_ok(ClawtConfig *config, ClawtIntegrationConfig *instance,
+                     const gchar *agent_id, JsonObject *payload,
                      const gchar *leaf, const gchar *value, GError **error)
 {
+    const gchar *type = clawt_integration_config_get_type_id(instance);
+    g_autoptr(GError) why = NULL;
     g_auto(GStrv) words = NULL;
     g_autofree gchar *now = NULL;
 
-    if (clawt_integration_check_value(
-            clawt_integration_config_get_type_id(instance), leaf, value,
-            NULL))
+    if (g_strcmp0(type, "connector") == 0 && g_str_equal(leaf, "url")) {
+        /* The provider in the same request is not written yet. */
+        const gchar *provider = clawt_ipc_payload_string(payload,
+                                                         "provider");
+
+        if (provider == NULL || *provider == '\0')
+            provider = clawt_integration_config_get_string(
+                instance, agent_id, "provider");
+
+        if (clawt_connector_check_url(config, provider, value, &why))
+            return TRUE;
+    } else if (clawt_integration_check_value(type, leaf, value, &why)) {
         return TRUE;
+    }
 
     words = clawt_integration_config_get_string_list(instance, agent_id,
                                                      leaf);
@@ -17548,8 +17561,9 @@ integration_value_ok(ClawtIntegrationConfig *instance, const gchar *agent_id,
                               instance, agent_id, leaf)) == 0))
         return TRUE;
 
-    return clawt_integration_check_value(
-        clawt_integration_config_get_type_id(instance), leaf, value, error);
+    g_propagate_error(error, g_steal_pointer(&why));
+
+    return FALSE;
 }
 
 /*
@@ -17561,7 +17575,8 @@ integration_value_ok(ClawtIntegrationConfig *instance, const gchar *agent_id,
  * silently erase them.
  */
 gboolean
-clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
+clawt_daemon_apply_integration_fields(ClawtConfig             *config,
+                                      ClawtIntegrationConfig  *instance,
                                       JsonObject              *payload,
                                       GError                 **error)
 {
@@ -17647,7 +17662,8 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
             g_autofree gchar *text = (values != NULL)
                 ? g_strjoinv(",", values) : NULL;
 
-            if (!integration_value_ok(instance, agent_id, leaf, text, error))
+            if (!integration_value_ok(config, instance, agent_id, payload,
+                                      leaf, text, error))
                 return FALSE;
 
             clawt_integration_config_set_string_list(
@@ -17661,7 +17677,8 @@ clawt_daemon_apply_integration_fields(ClawtIntegrationConfig  *instance,
         default: {
             const gchar *text = clawt_ipc_payload_string(payload, leaf);
 
-            if (!integration_value_ok(instance, agent_id, leaf, text, error))
+            if (!integration_value_ok(config, instance, agent_id, payload,
+                                      leaf, text, error))
                 return FALSE;
 
             /*

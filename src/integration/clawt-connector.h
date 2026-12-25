@@ -317,6 +317,24 @@ gchar *clawt_connector_resolve_url(const ClawtConnectorInfo *info,
                                    const gchar              *instance);
 
 /**
+ * clawt_connector_check_url:
+ * @config: the configuration, for the connectors it adds to the catalogue
+ * @provider: (nullable): the connector's `provider`
+ * @url: (nullable): the connector's `url`
+ * @error: (out) (optional): why it was refused
+ *
+ * Whether clawt_connector_resolve_url() makes something that can be dialled
+ * of @url: a whole http or https address always does, and anything shorter
+ * only on a service that has instances, whose address it is joined onto.
+ *
+ * Returns: %TRUE when it does
+ */
+gboolean clawt_connector_check_url(ClawtConfig  *config,
+                                   const gchar  *provider,
+                                   const gchar  *url,
+                                   GError      **error);
+
+/**
  * clawt_connector_format_credential:
  * @info: a connector
  * @value: the secret

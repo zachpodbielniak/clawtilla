@@ -393,7 +393,8 @@ clawt_daemon_handle_integration(
                                        "that");
         }
 
-        if (!clawt_daemon_apply_integration_fields(instance, payload,
+        if (!clawt_daemon_apply_integration_fields(self->config, instance,
+                                                   payload,
                                                    &error)) {
             clawt_config_remove_integration(self->config, name);
             return clawt_ipc_error_new(request, error->code, error->message);
@@ -481,7 +482,8 @@ clawt_daemon_handle_integration(
 
         server_before = clawt_daemon_connector_server(instance);
 
-        if (!clawt_daemon_apply_integration_fields(instance, payload,
+        if (!clawt_daemon_apply_integration_fields(self->config, instance,
+                                                   payload,
                                                    &error)) {
             undo_refused_update(self);
             return clawt_ipc_error_new(request, error->code, error->message);

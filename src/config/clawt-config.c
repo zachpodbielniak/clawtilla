@@ -5336,9 +5336,15 @@ warn_about_integration_values(ClawtConfig *self)
                     instance, NULL, leaf));
             }
 
-            if (!clawt_integration_check_value(
-                    clawt_integration_config_get_type_id(instance), leaf,
-                    text, &why))
+            if (!(g_str_equal(leaf, "url") &&
+                  g_strcmp0(clawt_integration_config_get_type_id(instance),
+                            "connector") == 0
+                  ? clawt_connector_check_url(
+                        self, clawt_integration_config_get_string(
+                                  instance, NULL, "provider"), text, &why)
+                  : clawt_integration_check_value(
+                        clawt_integration_config_get_type_id(instance), leaf,
+                        text, &why)))
                 g_ptr_array_add(self->warnings, g_strdup_printf(
                     "integration '%s': %s",
                     clawt_integration_config_get_name(instance),

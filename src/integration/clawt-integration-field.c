@@ -942,6 +942,15 @@ clawt_integration_check_value(const gchar  *type,
              g_strcmp0(scheme, "http") == 0) && host != NULL && *host != '\0')
             return TRUE;
 
+        /*
+         * A path on the connector's own `instance`.  Whether its service
+         * has one is the provider's to say, which is not known here: see
+         * clawt_connector_check_url().
+         */
+        if (g_strcmp0(type, "connector") == 0 && value[0] == '/' &&
+            value[1] != '/')
+            return TRUE;
+
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "url: '%s' is not a server's address: it is a whole one, "
                     "such as https://mcp.example.com/mcp", value);
