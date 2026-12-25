@@ -16624,6 +16624,22 @@ test_an_idle_agent_sleeps_and_a_message_wakes_it(void)
     g_assert_false(clawt_daemon_idle_is_asleep(fixture.daemon, "sleeper"));
     g_assert_cmpint(clawt_agent_get_state(agent), !=, CLAWT_AGENT_STATE_STOPPED);
 
+    /*
+     * Started before the daemon goes: a start's worker binds the agent's socket,
+     * and one still at it made the directory again after its removal.
+     */
+    for (spun = 0; spun < 10000 &&
+                   (clawt_daemon_start_must_wait(fixture.daemon, "sleeper") ||
+                    clawt_daemon_start_pending(fixture.daemon, "sleeper") ||
+                    clawt_agent_get_state(agent) ==
+                        CLAWT_AGENT_STATE_STOPPED); spun++) {
+        g_main_context_iteration(fixture.context, FALSE);
+        g_usleep(1000);
+    }
+    g_assert_false(clawt_daemon_start_pending(fixture.daemon, "sleeper"));
+    g_assert_cmpint(clawt_agent_get_state(agent), ==,
+                    CLAWT_AGENT_STATE_STARTING);
+
     g_signal_handlers_disconnect_by_data(
         clawt_daemon_get_event_bus(fixture.daemon), &slept);
     g_io_stream_close(G_IO_STREAM(link), NULL, NULL);
