@@ -2243,6 +2243,14 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
                                gboolean *created, gchar **ignore_path,
                                GError **error);
 
+/*
+ * What to say when git already tracks files under @state_dir that hold
+ * credentials, naming some; NULL when it tracks none, or it is in no
+ * repository.  Runs git, so never on the daemon's context.
+ */
+gchar *clawt_daemon_state_git_tracked(const gchar *state_dir);
+
+
 void
 clawt_daemon_refresh_job_free(RefreshJob *job);
 

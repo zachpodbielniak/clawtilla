@@ -26,7 +26,9 @@ clawt_cli_backup(gint argc, gchar **argv)
 			"Includes the fleet config.yaml. Excludes, at any depth: secrets, credentials,\n"
 			"  token, tcp-token, sessions, daemon.lock, .git, .env, .ssh, .mcp.json;\n"
 			"  and by path: agents/<id>/config.yaml (generated), mailserver/,\n"
-			"  broker/keys/, agents/<id>/login/.\n"
+			"  broker/, browsers/, displays/, logins/, agents/<id>/login/,\n"
+			"  grok/*.routine-key, grok/*.mcp-key.  What was there is named; the\n"
+			"  broker needs a backup of its own (docs/connectors.org).\n"
 			"256 MiB archive / 64 MiB file limits; symlinks are never\n"
 			"  followed: under agents/ (assigned skills, an agent imported with --link,\n"
 			"  an agent's own) they are left out and named, anywhere else refused.\n"
@@ -39,10 +41,22 @@ clawt_cli_backup(gint argc, gchar **argv)
 	}
 	if (argc == 5 && g_str_equal(argv[2], "create")) {
 		g_auto(GStrv) links = NULL;
+		g_auto(GStrv) credentials = NULL;
 		guint inside = 0;
 		guint i;
 
-		ok = clawt_backup_create_full(argv[3], argv[4], &links, &error);
+		ok = clawt_backup_create_report(argv[3], argv[4], &links, &credentials, &error);
+		if (credentials != NULL && credentials[0] != NULL) {
+			g_autofree gchar *named = g_strjoinv(", ", credentials);
+
+			g_printerr("backup: not in the archive, because they hold "
+				"credentials: %s\n", named);
+		}
+		if (credentials != NULL &&
+			g_strv_contains((const gchar *const *)credentials, "broker"))
+			g_printerr("backup: the integration broker's keys and database need "
+				"a backup of their own: podman unshare tar -C %s -czf "
+				"broker.tgz broker (docs/connectors.org)\n", argv[3]);
 		for (i = 0; links != NULL && links[i] != NULL; i++) {
 			/* agents/<id> is the agent; anything deeper is a link it has. */
 			if (strchr(links[i] + strlen("agents/"), '/') == NULL)

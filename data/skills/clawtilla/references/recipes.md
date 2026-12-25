@@ -137,7 +137,7 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 1. `clawtilla pause`, wait for zero, then stop the daemon (`systemctl --user stop clawtilla`).
 2. `clawtilla backup create ~/.clawtilla ~/fleet.clawt`, then `clawtilla backup verify ~/fleet.clawt`.
 3. Restore into a new directory: `clawtilla backup preview ~/fleet.clawt`, `clawtilla backup restore ~/fleet.clawt ~/restored-fleet`.
-4. Credentials, tokens and sessions are not in it: sign connectors in again. See [operating.md](operating.md).
+4. Credentials, tokens and sessions are not in it: sign connectors in again. Nor is the integration broker (`broker/`): `podman unshare tar -C ~/.clawtilla -czf broker.tgz broker`. See [operating.md](operating.md).
 
 ## Reach a remote daemon
 

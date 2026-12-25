@@ -2526,6 +2526,18 @@ actually want to version -- and the moment to keep those out of a
 history is before there is anything in it. A state directory in git
 without that file is an accident waiting to be pushed.
 
+The block between clawtilla's markers is rewritten on every start and
+everything outside it is yours: lines you add before or after it stay, and
+one after it can say otherwise. Since VENTURE #1031 the block also lists
+the places whose names do not say what they hold -- =logins/= (every
+confined agent's live CLI login), =broker/=, =mailserver/=, =browsers/=,
+=displays/= and the Grok bots' keys -- from the same table a backup leaves
+out by. *An ignore file does nothing for a file git already tracks*, so
+when one of those is already in the repository the daemon warns at start
+and names it. Take it out with =git rm --cached=, and change that
+credential if the repository was ever shared: it is still in the history,
+which clawtilla does not touch.
+
 *clawtilla never commits.* It creates the repository and the rules; what
 goes into a commit stays your decision.
 

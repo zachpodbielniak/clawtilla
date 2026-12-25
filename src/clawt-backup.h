@@ -38,6 +38,37 @@ gboolean clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 	gchar ***out_links, GError **error);
 
 /**
+ * clawt_backup_create_report:
+ * @state_dir: fleet state directory
+ * @archive: archive filename to create
+ * @out_links: (out) (optional) (array zero-terminated=1) (transfer full):
+ *   as clawt_backup_create_full() returns them
+ * @out_credentials: (out) (optional) (array zero-terminated=1) (transfer full):
+ *   what was left out for holding credentials, as paths under @state_dir;
+ *   a directory stands for everything in it
+ * @error: (out) (optional): return location for an error
+ *
+ * clawt_backup_create_full(), also saying which of
+ * clawt_backup_credential_paths() the state directory had.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean clawt_backup_create_report(const gchar *state_dir, const gchar *archive,
+	gchar ***out_links, gchar ***out_credentials, GError **error);
+
+/**
+ * clawt_backup_credential_paths:
+ *
+ * Where, under a state directory, a credential is kept in a place whose
+ * name does not say so.  A backup leaves these out and the state
+ * directory's .gitignore lists them.  In a component `*` is any run of
+ * characters.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the paths
+ */
+gchar **clawt_backup_credential_paths(void);
+
+/**
  * clawt_backup_restore:
  * @archive: archive filename
  * @destination: (nullable): new directory, or NULL for verification only

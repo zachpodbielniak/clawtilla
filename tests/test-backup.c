@@ -67,6 +67,15 @@ test_roundtrip(void)
 			"broker/keys/team-ops.json",
 			"agents/bot-copy/login/.claude/.credentials.json",
 			"logins/bot/0-.claude/.credentials.json",
+			/* and those #877 left (#1034) */
+			"broker/encryption-key",
+			"broker/jwt-secret",
+			"broker/database-password",
+			"broker/data/store.db",
+			"browsers/agent.bot/data/cookies.sqlite",
+			"displays/bot/vnc-password",
+			"grok/chief.routine-key",
+			"grok/chief.mcp-key",
 			NULL
 		};
 
@@ -79,19 +88,51 @@ test_roundtrip(void)
 		}
 	}
 	{
-		/* What sits beside them is still kept. */
-		g_autofree gchar *kept = g_build_filename(state, "broker", "state.yaml", NULL);
+		/* What sits beside them, or shares a name deeper, is still kept. */
+		const gchar *kept[] = {
+			"grok/notes.org", "agents/bot/workspace/browsers/list.org", NULL
+		};
 
-		g_assert_true(g_file_set_contents(kept, "broker: kept\n", -1, &error));
+		for (i = 0; kept[i]; i++) {
+			g_autofree gchar *file = g_build_filename(state, kept[i], NULL);
+			g_autofree gchar *parent = g_path_get_dirname(file);
+
+			g_assert_cmpint(g_mkdir_with_parents(parent, 0700), ==, 0);
+			g_assert_true(g_file_set_contents(file, "kept\n", -1, &error));
+		}
 	}
-	g_assert_true(clawt_backup_create(state, archive, &error));
-	g_assert_no_error(error);
+	/*
+	 * PostgreSQL's directory is another uid's and 0700: opening it, only
+	 * to leave it out, refused the backup of the whole fleet (#1034).
+	 */
+	{
+		g_autofree gchar *pgdata = g_build_filename(state, "broker", "db", "pgdata", NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(pgdata, 0700), ==, 0);
+		g_assert_cmpint(g_chmod(pgdata, 0000), ==, 0);
+	}
+	{
+		g_auto(GStrv) credentials = NULL;
+		const gchar *const *said;
+
+		clawt_backup_create_report(state, archive, NULL, &credentials, &error);
+		g_assert_no_error(error);
+		said = (const gchar *const *)credentials;
+		g_assert_true(g_strv_contains(said, "broker"));
+		g_assert_true(g_strv_contains(said, "browsers"));
+		g_assert_true(g_strv_contains(said, "grok/chief.routine-key"));
+		g_assert_false(g_strv_contains(said, "grok/notes.org"));
+	}
 	result = clawt_backup_restore(archive, NULL, &error);
 	g_assert_null(strstr(result, "mailserver"));
-	g_assert_null(strstr(result, "broker/keys"));
+	g_assert_null(strstr(result, "broker"));
+	g_assert_null(strstr(result, "cookies"));
+	g_assert_null(strstr(result, "displays"));
+	g_assert_null(strstr(result, "-key"));
 	g_assert_null(strstr(result, "/login/"));
 	g_assert_null(strstr(result, "logins"));
-	g_assert_nonnull(strstr(result, "broker/state.yaml\n"));
+	g_assert_nonnull(strstr(result, "grok/notes.org\n"));
+	g_assert_nonnull(strstr(result, "agents/bot/workspace/browsers/list.org\n"));
 	g_assert_nonnull(strstr(result, "events/today.ndjson\n"));
 	g_assert_nonnull(strstr(result, "config.yaml\n"));
 	g_assert_nonnull(strstr(result, ".identity\n"));
@@ -124,6 +165,11 @@ test_roundtrip(void)
 	g_assert_true(g_file_set_contents(archive, contents, (gssize)archive_size, &error));
 	g_assert_null(clawt_backup_restore(archive, NULL, &error));
 	g_assert_nonnull(error);
+	{
+		g_autofree gchar *pgdata = g_build_filename(state, "broker", "db", "pgdata", NULL);
+
+		g_chmod(pgdata, 0700);
+	}
 	clawt_test_remove_tree(dir);
 }
 

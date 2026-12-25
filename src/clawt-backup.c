@@ -54,37 +54,74 @@ excluded(const gchar *name)
  * with the writer that puts a credential there.  The names above are
  * matched at any depth; these are places whose names say nothing, and
  * every one was archived in plain text while the help said credentials
- * were excluded (VENTURE #877).  A `*` is one whole component.  A new
- * writer of a credential under the state directory adds its row here.
+ * were excluded (VENTURE #877).  In a component `*` is any run of
+ * characters.  A new writer of a credential under the state directory
+ * adds its row here, and the state directory's .gitignore has it too
+ * (clawt_backup_credential_paths()): the two were separate lists, and each
+ * lacked rows the other had (#1031, #1034).
+ *
+ * @restorable marks the rows added since: archives made before hold such
+ * files, and one of them is still a whole backup.  A new row says TRUE.
  */
-static const gchar *const credential_paths[] = {
+static const struct {
+	const gchar *path;
+	gboolean     restorable;
+} credential_paths[] = {
 	/* clawt-mailserver.c: the Stalwart admin password and its data dir */
-	"mailserver",
-	/* clawt-broker.c: each agent's and team's integration-broker key */
-	"broker/keys",
+	{ "mailserver", FALSE },
+	/*
+	 * clawt-broker.c: its encryption key, JWT secret, database password
+	 * and each agent's and team's key.  Whole, because the key without
+	 * the database is nothing -- and the database is a sub-uid's, 0700,
+	 * so asking to read it refused the fleet's whole backup.
+	 */
+	{ "broker/keys", FALSE },
+	{ "broker", TRUE },
 	/* clawt-agent-login.c: every confined agent's copy of its CLI login */
-	"logins",
+	{ "logins", FALSE },
 	/* where a rehearsal copy's was before 0.100.0 */
-	"agents/*/login",
-	NULL
+	{ "agents/*/login", FALSE },
+	/* daemon-browser.c: profiles, with the cookies of every sign-in */
+	{ "browsers", TRUE },
+	/* clawt-display-server.c: this start's VNC password */
+	{ "displays", TRUE },
+	/* daemon-grok.c: what starts a bot, and its MCP key's digest */
+	{ "grok/*.routine-key", TRUE },
+	{ "grok/*.mcp-key", TRUE },
 };
 
-/* Whether @path is, or is inside, one of credential_paths. */
+GStrv
+clawt_backup_credential_paths(void)
+{
+	g_autoptr(GStrvBuilder) paths = g_strv_builder_new();
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(credential_paths); i++)
+		g_strv_builder_add(paths, credential_paths[i].path);
+
+	return g_strv_builder_end(paths);
+}
+
+/*
+ * Whether @path is, or is inside, one of credential_paths; with @restoring,
+ * one that no archive ever held.
+ */
 static gboolean
-credential_path(const gchar *path)
+credential_path(const gchar *path, gboolean restoring)
 {
 	g_auto(GStrv) parts = g_strsplit(path, "/", -1);
 	guint i;
 
-	for (i = 0; credential_paths[i] != NULL; i++) {
-		g_auto(GStrv) pattern = g_strsplit(credential_paths[i], "/", -1);
+	for (i = 0; i < G_N_ELEMENTS(credential_paths); i++) {
+		g_auto(GStrv) pattern = NULL;
 		guint j;
 
+		if (restoring && credential_paths[i].restorable)
+			continue;
+		pattern = g_strsplit(credential_paths[i].path, "/", -1);
 		for (j = 0; pattern[j] != NULL; j++) {
-			if (parts[j] == NULL)
-				break;
-			if (!g_str_equal(pattern[j], "*") &&
-				!g_str_equal(pattern[j], parts[j]))
+			if (parts[j] == NULL ||
+				!g_pattern_match_simple(pattern[j], parts[j]))
 				break;
 		}
 		if (pattern[j] == NULL)
@@ -169,7 +206,8 @@ agents_link(const gchar *path)
 /* Descriptor-relative traversal prevents symlinks from escaping the state tree. */
 static gboolean
 collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
-	gsize *total, guint *entries, guint depth, GPtrArray *links, GError **error)
+	gsize *total, guint *entries, guint depth, GPtrArray *links,
+	GPtrArray *credentials, GError **error)
 {
 	g_autofree gchar *proc = g_strdup_printf("/proc/self/fd/%d", fd);
 	g_autoptr(GDir) dir = NULL;
@@ -193,8 +231,13 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 		if (++*entries > ENTRY_LIMIT)
 			return fail(error, "Backup exceeds entry limit");
 		path = *prefix ? g_strconcat(prefix, "/", name, NULL) : g_strdup(name);
-		if (generated_config(path) || credential_path(path))
+		if (generated_config(path))
 			continue;
+		/* Before it is opened: some of these cannot be. */
+		if (credential_path(path, FALSE)) {
+			g_ptr_array_add(credentials, g_strdup(path));
+			continue;
+		}
 		if (!safe_path(path))
 			return fail_at(error, path, "Backup filenames must be safe UTF-8 relative paths without control characters");
 		if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
@@ -214,7 +257,7 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 			child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			if (child < 0)
 				return fail_at(error, path, g_strerror(errno));
-			if (!collect(child, path, builder, total, entries, depth + 1, links, error)) {
+			if (!collect(child, path, builder, total, entries, depth + 1, links, credentials, error)) {
 				close(child);
 				return FALSE;
 			}
@@ -241,14 +284,30 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 gboolean
 clawt_backup_create(const gchar *state_dir, const gchar *archive, GError **error)
 {
-	return clawt_backup_create_full(state_dir, archive, NULL, error);
+	return clawt_backup_create_report(state_dir, archive, NULL, NULL, error);
 }
 
 gboolean
 clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 	gchar ***out_links, GError **error)
 {
+	return clawt_backup_create_report(state_dir, archive, out_links, NULL, error);
+}
+
+/* The strings of @array, which is taken, as a NULL-terminated vector. */
+static gchar **
+take_strings(GPtrArray *array)
+{
+	g_ptr_array_add(array, NULL);
+	return (gchar **)g_ptr_array_free(array, FALSE);
+}
+
+gboolean
+clawt_backup_create_report(const gchar *state_dir, const gchar *archive,
+	gchar ***out_links, gchar ***out_credentials, GError **error)
+{
 	g_autoptr(GPtrArray) links = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) credentials = g_ptr_array_new_with_free_func(g_free);
 	gint fd, lock_fd;
 	struct stat lock_stat;
 	GVariantBuilder builder;
@@ -275,7 +334,7 @@ clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 		return fail(error, "Cannot lock state directory; stop the daemon before backup");
 	}
 	g_variant_builder_init(&builder, G_VARIANT_TYPE("a(ssay)"));
-	ok = collect(fd, "", &builder, &total, &entries, 0, links, error);
+	ok = collect(fd, "", &builder, &total, &entries, 0, links, credentials, error);
 	if (ok)
 		payload = g_variant_ref_sink(g_variant_builder_end(&builder));
 	else
@@ -303,10 +362,10 @@ clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 	close(lock_fd);
 	if (!ok)
 		return fail(error, io_error->message);
-	if (out_links != NULL) {
-		g_ptr_array_add(links, NULL);
-		*out_links = (gchar **)g_ptr_array_free(g_steal_pointer(&links), FALSE);
-	}
+	if (out_links != NULL)
+		*out_links = take_strings(g_steal_pointer(&links));
+	if (out_credentials != NULL)
+		*out_credentials = take_strings(g_steal_pointer(&credentials));
 	return ok;
 }
 
@@ -322,7 +381,7 @@ safe_path(const gchar *path)
 	/* Bound attacker-controlled input before allocating one entry per
 	 * separator. The enclosing archive cap is far too large for a path. */
 	parts = g_strsplit(path, "/", -1);
-	if (generated_config(path) || credential_path(path))
+	if (generated_config(path) || credential_path(path, TRUE))
 		return FALSE;
 	for (p = (const guchar *)path; *p; p++) {
 		if (*p < 32 || *p == 127)

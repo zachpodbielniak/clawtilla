@@ -143,7 +143,7 @@ See [skills-and-teach.md](skills-and-teach.md), [plugins.md](plugins.md), [offic
 
 | Command | What it does |
 |---|---|
-| `clawtilla backup create STATE_DIR ARCHIVE` | verified archive of the fleet: includes config.yaml; excludes by name at any depth secrets, credentials, token, tcp-token, sessions, daemon.lock, .git, .env, .ssh, .mcp.json, and by path agents/<id>/config.yaml (generated), mailserver/ (admin password, mail data), broker/keys/, logins/ (confined agents' CLI logins), agents/<id>/login/ |
+| `clawtilla backup create STATE_DIR ARCHIVE` | verified archive of the fleet: includes config.yaml; excludes by name at any depth secrets, credentials, token, tcp-token, sessions, daemon.lock, .git, .env, .ssh, .mcp.json, and by path agents/<id>/config.yaml (generated), mailserver/ (admin password, mail data), broker/ (keys and database; named on stderr, back it up with `podman unshare tar`), browsers/, displays/, grok/*.routine-key, grok/*.mcp-key, logins/ (confined agents' CLI logins), agents/<id>/login/ |
 | `clawtilla backup verify ARCHIVE` / `preview ARCHIVE` | check it; list what is in it |
 | `clawtilla backup restore ARCHIVE NEW_DIRECTORY` | restore into a new directory (never over the old) |
 
