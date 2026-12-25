@@ -7228,7 +7228,13 @@ cmd_federation(int argc, char *argv[])
             return EXIT_SUCCESS;
         }
         for (i = 0; i < json_array_get_length(list); i++)
-            fed_print_peer_line(json_array_get_object_element(list, i));
+        {
+            JsonObject *peer = json_array_get_object_element(list, i);
+
+            fed_print_peer_line(peer);
+            if (json_object_has_member(peer, "endpoint_note"))
+                g_print("  ! %s\n", member_or(peer, "endpoint_note", ""));
+        }
         return EXIT_SUCCESS;
     }
 

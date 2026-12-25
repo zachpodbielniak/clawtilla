@@ -353,7 +353,7 @@ clawt_fed_endpoint_move_check(
     if (!clawt_fed_endpoint_parse(to, NULL, &host, NULL, &socket, &tls) || socket != NULL
         || !host_is_elsewhere(host)) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-                    "only the operator may set an endpoint on this machine or link");
+                    "it leads to this machine or this network segment, which only you may choose");
         return FALSE;
     }
     if (from == NULL)
@@ -361,7 +361,8 @@ clawt_fed_endpoint_move_check(
     clawt_fed_endpoint_parse(from, NULL, &old_host, NULL, NULL, &old_tls);
     if (old_tls && !tls) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-                    "only the operator may move a link from TLS to plain text");
+                    "it would take the link from TLS to plain text, which only you may choose "
+                    "(a tailnet address is encrypted by the tailnet)");
         return FALSE;
     }
     if (out_same_host != NULL)

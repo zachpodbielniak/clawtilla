@@ -83,6 +83,9 @@ clawt_fed_peer_summary(
         g_string_append_printf(out, " \302\267 %s", clawt_fed_health_label(health));
     if (num(peer, "latency_ms") > 0)
         g_string_append_printf(out, " \302\267 %" G_GINT64_FORMAT " ms", num(peer, "latency_ms"));
+    /* The whole of it is among the link's problems, one step further in. */
+    if (str(peer, "endpoint_note") != NULL && g_strcmp0(str(peer, "health"), "live") != 0)
+        g_string_append(out, " \302\267 its address needs you");
     return g_string_free(out, FALSE);
 }
 

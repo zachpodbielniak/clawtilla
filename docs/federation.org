@@ -599,14 +599,14 @@ A peer with no endpoint (it dials you) is live while its own requests keep arriv
 :CUSTOM_ID: peer-moves
 :END:
 
-A peer says in each hello where it is reached, and a new address is taken from there: a tunnel that got another name needs nothing from you.  Since 0.106.0 (VENTURE #1034) it is taken only when all of this holds; otherwise the address you have stays (the daemon's debug log says why).
+A peer says in each hello where it is reached, and a new address is taken from there: a tunnel that got another name needs nothing from you.  Since 0.106.0 (VENTURE #1034) it is taken only when all of this holds; otherwise the address you have stays, and you are told: a warning in the daemon's log, a line in the audit, and a =!= line with the address, the reason and what to do in ~federation show~, ~federation list~ and the peer's details on every client's Federation page (its =endpoint_note=, first among its =problems=).  While the link is not live the peer's own line says "its address needs you" too.  For an address you set yourself this shows only while the link is not live.  The same goes for the address a fleet gives when it accepts an invite of yours: one you alone may choose is left out, the link is made without it, and the fleet has to dial you until you set one.
 
 - *You did not set it.*  An endpoint you gave with ~federation set~ stays until you change it.
 - It is no unix socket, no loopback or unspecified address and no link-local one, however it is spelled.  Those lead to this machine or to its network segment, and only you can say that this is what you want.
-- It does not go from TLS (=https://=) to plain text.
+- It does not go from TLS (=https://=) to plain text, a tailnet address (=clawtilla://100.x.y.z:PORT=, =http://100.x.y.z:PORT=) included: the tailnet encrypts it, but that it is your tailnet is for you to say.
 - It is an endpoint: at most 512 bytes, with no control or invisible characters.  One stored by an older version that is not is dropped when the daemon starts, and the peer's next hello sets it again.
 
-The Cloudflare Access credentials you gave for a peer go only to the host you gave them for.  When a peer's hello moves it to another host they are dropped, and if the new host needs some, link again with a new invite that carries them.
+The Cloudflare Access credentials you gave for a peer go only to the host you gave them for.  When a peer's hello moves it to another host they are dropped, and if the new host needs some, link again with a new invite that carries them.  The log and the peer's details say that they were, until the new address has answered or you set one.
 
 When a peer has really moved and the link stays =offline=, ask its operator -- not over the link -- for the address, and set it:
 

@@ -105,6 +105,11 @@ typedef struct {
     ClawtFedStamp   *push_stamp;
     PushWord         push_word;       /* whether it says when a push arrived */
     GPtrArray       *acks_due;        /* tokens of its pushes to acknowledge, or NULL */
+    gchar           *not_taken;       /* the endpoint its hello names that is not dialled */
+    gchar           *not_taken_note;  /* ... and what the operator is told of it */
+    gboolean         not_taken_ours;  /* ... because the operator set another */
+    gint64           not_taken_hour;  /* the hour not_taken_said counts in */
+    guint            not_taken_said;  /* how often it was logged in it */
 } PeerState;
 
 /* One envelope waiting to go to another fleet (0.68.0). */
@@ -128,6 +133,9 @@ typedef struct {
  */
 #define PUSH_AGAIN (60 * G_USEC_PER_SEC)
 
+/* How many addresses of one peer that are not taken are logged in an hour. */
+#define ADDRESSES_SAID_AN_HOUR (10)
+
 /* How many archived keys are looked for; fleet.meta's index is only a file's word. */
 #define OLD_KEYS_MAX (4096)
 /*
@@ -139,6 +147,9 @@ typedef struct {
 #define ROTATION_SETTLES (10 * G_USEC_PER_SEC)
 
 static const gchar *obj_str(JsonObject *o, const gchar *name);
+static void access_was_dropped(ClawtDaemon *self, const gchar *alias, gboolean dropped);
+static void endpoint_not_taken(ClawtDaemon *self, ClawtFedPeer *peer, const gchar *endpoint,
+                               const gchar *why);
 static PeerState *state_of(ClawtDaemon *self, const gchar *alias);
 static gboolean tell_rotation(ClawtDaemon *self, ClawtFedPeer *peer);
 static void relink_peer(ClawtDaemon *self, ClawtFedPeer *peer);
@@ -245,6 +256,8 @@ peer_state_free(
     g_free(ps->roster_out_key);
     clawt_fed_stamp_free(ps->push_stamp);
     g_clear_pointer(&ps->acks_due, g_ptr_array_unref);
+    g_free(ps->not_taken);
+    g_free(ps->not_taken_note);
     g_free(ps->alias);
     g_free(ps->error);
     g_free(ps);
@@ -1460,6 +1473,7 @@ set_access_secret(
     if (secret == NULL)
         return;
     g_hash_table_replace(self->fed_access, g_strdup(alias), g_strdup(secret));
+    access_was_dropped(self, alias, FALSE);
     if (path == NULL)
         return;
     job = g_new0(FedFileJob, 1);
@@ -1478,6 +1492,7 @@ forget_access_secret(
     FedFileJob *job;
 
     g_hash_table_remove(self->fed_access, alias);
+    access_was_dropped(self, alias, FALSE);
     if (path == NULL)
         return;
     job = g_new0(FedFileJob, 1);
@@ -3241,6 +3256,7 @@ receive_invite(
     const gchar *key;
     const gchar *invite_id;
     guint8 raw[CLAWT_FLEET_KEY_SIZE];
+    g_autoptr(GError) refused = NULL;
     gint64 now = now_s();
     gboolean confirm;
     guint n;
@@ -3300,7 +3316,7 @@ receive_invite(
     if (obj_str(o, "seal_key") != NULL && clawt_fed_decode_key(obj_str(o, "seal_key"), raw))
         peer->seal_key = g_strdup(obj_str(o, "seal_key"));
     if (obj_str(o, "endpoint") != NULL
-        && clawt_fed_endpoint_move_check(NULL, obj_str(o, "endpoint"), NULL, NULL))
+        && clawt_fed_endpoint_move_check(NULL, obj_str(o, "endpoint"), NULL, &refused))
         peer->endpoint = g_strdup(obj_str(o, "endpoint"));
     /* Read before the invite is spent: removing it frees it. */
     confirm = invite->confirm;
@@ -3325,6 +3341,11 @@ receive_invite(
     answer_set(answer, 200, object_text(me));
     clawt_daemon_federation_refresh_links(self);
     publish_peer(self, alias, "added");
+    if (refused != NULL)
+        endpoint_not_taken(self, clawt_fed_registry_get(self->fed_registry, alias),
+                           obj_str(o, "endpoint"),
+                           clawt_fed_endpoint_check(obj_str(o, "endpoint"), NULL)
+                           ? refused->message : "it is not a federation endpoint");
 }
 
 /*
@@ -3496,6 +3517,127 @@ hears_our_key(
 }
 
 /*
+ * Whether @alias's Access credentials went with a move, kept over a restart
+ * until there are new ones: nothing else says why its link stopped.
+ */
+static void
+access_was_dropped(
+    ClawtDaemon *self,
+    const gchar *alias,
+    gboolean     dropped
+){
+    g_autoptr(JsonObject) row = NULL;
+
+    if (self->fed_store == NULL)
+        return;
+    if (dropped) {
+        row = json_object_new();
+        json_object_set_int_member(row, "at", now_s());
+    } else {
+        g_autoptr(JsonObject) all = clawt_fed_store_kv_all(self->fed_store, "access_dropped");
+
+        if (!json_object_has_member(all, alias))
+            return;
+    }
+    clawt_fed_store_kv_set(self->fed_store, "access_dropped", alias, row);
+}
+
+/* @peer's endpoint is what it says, or the operator's: nothing is refused. */
+static void
+endpoint_settled(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer
+){
+    PeerState *ps = state_of(self, peer->alias);
+
+    if (ps == NULL)
+        return;
+    g_clear_pointer(&ps->not_taken, g_free);
+    g_clear_pointer(&ps->not_taken_note, g_free);
+}
+
+/*
+ * @peer's word for where it is, @endpoint, is not taken: said to the
+ * operator, who alone can do something about it, in the log and beside the
+ * peer (VENTURE #1034).  A hello comes every few seconds, so it is said
+ * once for each address, and a peer that names another one every time is
+ * logged a few times an hour.  The address is the peer's text: it is shown,
+ * quoted and cut, and never put into the command to run.
+ */
+static void
+endpoint_not_taken(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    const gchar  *endpoint,
+    const gchar  *why
+){
+    PeerState *ps = state_of(self, peer->alias);
+    g_autofree gchar *shown = NULL;
+    g_autofree gchar *note = NULL;
+
+    if (ps == NULL || g_strcmp0(ps->not_taken, endpoint) == 0)
+        return;
+    /* What is no endpoint at all may hold anything. */
+    if (clawt_fed_endpoint_check(endpoint, NULL)) {
+        g_autofree gchar *cut = bounded(endpoint, 120);
+
+        shown = g_strdup_printf("\"%s\"", cut);
+    }
+    note = g_strdup_printf(
+        "This fleet says it is reached at %s, and that address is not used: %s. If it really "
+        "moved, ask its operator for the address, not over this link, and set it: "
+        "clawtilla federation set %s --endpoint ADDRESS",
+        shown != NULL ? shown : "an address that is none", why, peer->alias);
+    g_free(ps->not_taken);
+    ps->not_taken = g_strdup(endpoint);
+    g_free(ps->not_taken_note);
+    ps->not_taken_note = g_steal_pointer(&note);
+    ps->not_taken_ours = peer->endpoint_confirmed;
+    if (ps->not_taken_hour != now_s() / 3600) {
+        ps->not_taken_hour = now_s() / 3600;
+        ps->not_taken_said = 0;
+    }
+    if (ps->not_taken_said++ >= ADDRESSES_SAID_AN_HOUR)
+        return;
+    /* The operator's own choice, which works or shows as a link that does not. */
+    if (peer->endpoint_confirmed)
+        g_message("federation: %s: %s", peer->alias, ps->not_taken_note);
+    else
+        g_warning("federation: %s: %s", peer->alias, ps->not_taken_note);
+    audit(self, "in", peer->alias, "endpoint", "refused", why);
+    publish_peer(self, peer->alias, "changed");
+}
+
+/* What the operator should know of @peer's address, or NULL. */
+static gchar *
+endpoint_note(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer
+){
+    PeerState *ps = state_of(self, peer->alias);
+    g_autoptr(JsonObject) dropped = NULL;
+    gint64 at = 0;
+
+    if (g_strcmp0(peer->status, "revoked") == 0)
+        return NULL;
+    if (ps != NULL && ps->not_taken_note != NULL
+        && (!ps->not_taken_ours || health_of(self, peer) != CLAWT_FED_HEALTH_LIVE))
+        return g_strdup(ps->not_taken_note);
+    if (self->fed_store == NULL)
+        return NULL;
+    dropped = clawt_fed_store_kv_all(self->fed_store, "access_dropped");
+    if (json_object_has_member(dropped, peer->alias))
+        at = json_object_get_int_member_with_default(
+            json_object_get_object_member(dropped, peer->alias), "at", 0);
+    /* Its new address has answered since: it needs none. */
+    if (at == 0 || (ps != NULL && ps->last_ok > at))
+        return NULL;
+    return g_strdup("This fleet moved to another host, and the Cloudflare Access credentials you "
+                    "had for the one before were dropped, not sent there. If the new one needs "
+                    "some, link again with a new invite that carries them");
+}
+
+/*
  * @peer says it is at @endpoint now.  Never over what our operator set,
  * and never somewhere only this machine reaches (VENTURE #1034): whatever
  * a hello said was dialled from then on.  The Access secret is for the
@@ -3510,10 +3652,16 @@ take_endpoint(
     g_autoptr(GError) error = NULL;
     gboolean same_host = FALSE;
 
-    if (peer->endpoint_confirmed)
+    if (peer->endpoint_confirmed) {
+        endpoint_not_taken(self, peer, endpoint, "you set another one yourself");
         return FALSE;
+    }
+    if (!clawt_fed_endpoint_check(endpoint, NULL)) {
+        endpoint_not_taken(self, peer, endpoint, "it is not a federation endpoint");
+        return FALSE;
+    }
     if (!clawt_fed_endpoint_move_check(peer->endpoint, endpoint, &same_host, &error)) {
-        g_debug("federation: %s's endpoint is not taken: %s", peer->alias, error->message);
+        endpoint_not_taken(self, peer, endpoint, error->message);
         return FALSE;
     }
     g_free(peer->endpoint);
@@ -3521,6 +3669,12 @@ take_endpoint(
     if (!same_host && peer->access_id != NULL) {
         g_clear_pointer(&peer->access_id, g_free);
         forget_access_secret(self, peer->alias);
+        access_was_dropped(self, peer->alias, TRUE);
+        g_warning("federation: %s moved to another host; the Cloudflare Access credentials for "
+                  "the one before were dropped, not sent there. If the new one needs some, link "
+                  "again with a new invite that carries them", peer->alias);
+        audit(self, "in", peer->alias, "endpoint", "ok",
+              "moved to another host; the Access credentials were dropped");
     }
     return TRUE;
 }
@@ -3559,9 +3713,12 @@ receive_hello(
             peer->version = g_steal_pointer(&version);
             changed = TRUE;
         }
-        if (endpoint != NULL && g_strcmp0(endpoint, peer->endpoint) != 0
-            && take_endpoint(self, peer, endpoint))
+        if (endpoint == NULL || g_strcmp0(endpoint, peer->endpoint) == 0) {
+            endpoint_settled(self, peer);
+        } else if (take_endpoint(self, peer, endpoint)) {
+            endpoint_settled(self, peer);
             changed = TRUE;
+        }
     }
     if (changed) {
         save_registry(self);
@@ -10716,6 +10873,12 @@ peer_listing(
             json_object_set_string_member(o, "error", ps->error);
     }
     json_object_set_int_member(o, "created_at", peer->created_at);
+    {
+        g_autofree gchar *note = endpoint_note(self, peer);
+
+        if (note != NULL)
+            json_object_set_string_member(o, "endpoint_note", note);
+    }
     return o;
 }
 
@@ -11461,6 +11624,9 @@ handle_peer_show(
     json_object_set_array_member(o, "grant", fields);
     agents_unconfirmed(self, peer, problems);
     notes = json_array_new();
+    /* First, and in every client that shows what is wrong with a link. */
+    if (json_object_has_member(o, "endpoint_note"))
+        json_array_add_string_element(notes, obj_str(o, "endpoint_note"));
     for (i = 0; i < problems->len; i++)
         json_array_add_string_element(notes, g_ptr_array_index(problems, i));
     json_object_set_array_member(o, "problems", notes);
@@ -11530,6 +11696,8 @@ handle_peer_set(
         peer->endpoint = *endpoint != '\0' ? g_strdup(endpoint) : NULL;
         /* Theirs to change no longer; empty takes that back. */
         peer->endpoint_confirmed = *endpoint != '\0';
+        endpoint_settled(self, peer);
+        access_was_dropped(self, peer->alias, FALSE);
         relink = TRUE;
     }
     /*

@@ -1975,6 +1975,8 @@ and ~room.list~ carries ~mention_names~ for a room that crosses fleets.  Since 0
 ~room.history~ gives each message sent to another fleet its ~delivery~
 tick, and the events ~federation.presence~ (~ref~, ~state~) and
 ~federation.typing~ (~ref~, ~typing~) say which remote agent changed.
+Since 0.106.0 a peer listing carries ~endpoint_note~ when the operator should
+look at its address, and ~federation.peer.show~ has it first in ~problems~.
 Since 0.73.7 ~federation.task~ (subject the task; ~alias~, ~side~
 ~delegated~ or ~doing~, ~state~, ~title~) fires once per change of state
 of a task that crossed fleets.  Every payload and

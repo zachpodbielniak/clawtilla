@@ -6905,6 +6905,74 @@ out:
     pair_down(&p);
 }
 
+/* The one thing B says is wrong with its link to alpha, or NULL. */
+static gchar *
+address_note(
+    Pair *p
+){
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) shown = ask(p->cb, "federation.peer.show",
+                                      payload_of("{\"alias\":\"alpha\"}"), &error);
+    const gchar *note = json_object_get_string_member_with_default(shown, "endpoint_note", NULL);
+    JsonArray *problems = json_object_get_array_member(shown, "problems");
+
+    g_assert_no_error(error);
+    if (note == NULL)
+        return NULL;
+    g_assert_cmpuint(json_array_get_length(problems), >=, 1);
+    g_assert_cmpstr(json_array_get_string_element(problems, 0), ==, note);
+    return g_strdup(note);
+}
+
+/* Counts the warnings that tell the operator of an address. */
+static void
+count_addresses(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *text,
+    gpointer        user_data
+){
+    (void)domain;
+    (void)level;
+    if (strstr(text, "--endpoint ADDRESS") != NULL
+        || strstr(text, "Access credentials for the one before were dropped") != NULL)
+        (*(guint *)user_data)++;
+}
+
+/*
+ * VENTURE #1034.  A fleet that joins with an address only this machine
+ * could mean is linked without one: that was said nowhere.
+ */
+static void
+test_a_joiner_without_an_address(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *note = NULL;
+    guint told = 0;
+    guint handler;
+    GLogLevelFlags fatal;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    clawt_config_set_string(p.a->config, "federation.public_url", "http://127.0.0.1:9/$(id)");
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING, count_addresses, &told);
+    alias = link_them(&p, &transports[1]);
+    run_for(&p, 300);
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(fatal);
+
+    g_assert_cmpuint(told, ==, 1);
+    g_assert_null(clawt_fed_registry_get(p.b->fed_registry, "alpha")->endpoint);
+    note = address_note(&p);
+    g_assert_nonnull(note);
+    g_assert_nonnull(strstr(note, "\"http://127.0.0.1:9/$(id)\", and that address is not used"));
+    /* What there is to run holds nothing of theirs. */
+    g_assert_true(g_str_has_suffix(note, "clawtilla federation set alpha --endpoint ADDRESS"));
+    pair_down(&p);
+}
+
 /*
  * VENTURE #1034.  A hello says where its fleet is reached, and whatever it
  * said was dialled from then on: over what the operator had set, a socket
@@ -6931,11 +6999,17 @@ test_a_hello_moves_only_so_far(void)
     };
     Pair p;
     g_autofree gchar *alias = NULL;
+    g_autofree gchar *dropped = NULL;
+    guint told = 0;
+    guint handler;
+    GLogLevelFlags fatal;
     guint i;
 
     memset(&p, 0, sizeof(p));
     pair_up(&p);
     alias = link_them(&p, &transports[1]);
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING, count_addresses, &told);
     if (!wait_for(&p, p.cb, "health", "live"))
         goto out;
     {
@@ -6948,24 +7022,55 @@ test_a_hello_moves_only_so_far(void)
     for (i = 0; i < G_N_ELEMENTS(hellos); i++) {
         g_autofree gchar *hello = g_strdup_printf("{\"endpoint\":\"%s\"}", hellos[i].said);
         gboolean moved = g_strcmp0(hellos[i].kept, "https://two.example.com") == 0;
-        LinkAnswer answer = { 0 };
+        gboolean refused = g_strcmp0(hellos[i].kept, hellos[i].said) != 0;
+        g_autofree gchar *note = NULL;
+        guint before = told;
+        guint again;
         ClawtFedPeer *peer;
 
         g_test_message("%s", hellos[i].said);
-        if (!raw_request(&p, &transports[1], alias, p.a->fed_key, p.a->fed_key_index, "hello",
-                         hello, &answer))
-            goto out;
-        g_assert_no_error(answer.error);
-        link_answer_clear(&answer);
+        /* Said once, however often the peer says hello. */
+        for (again = 0; again < 2; again++) {
+            LinkAnswer answer = { 0 };
+
+            if (!raw_request(&p, &transports[1], alias, p.a->fed_key, p.a->fed_key_index, "hello",
+                             hello, &answer))
+                goto out;
+            g_assert_no_error(answer.error);
+            link_answer_clear(&answer);
+        }
+        g_assert_cmpuint(told - before, ==, refused || moved ? 1 : 0);
+        note = address_note(&p);
+        g_assert_true((note != NULL) == (refused || moved));
+        if (refused) {
+            g_assert_nonnull(strstr(note, "that address is not used: "));
+            g_assert_nonnull(strstr(note, "federation set alpha --endpoint ADDRESS"));
+            if (strstr(hellos[i].said, "\\u0001") == NULL)
+                g_assert_nonnull(strstr(note, hellos[i].said));
+        } else if (moved) {
+            g_assert_nonnull(strstr(note, "Cloudflare Access credentials you had for the one "
+                                          "before were dropped"));
+        } else {
+            g_assert_null(note);
+        }
         peer = clawt_fed_registry_get(p.b->fed_registry, "alpha");
         g_assert_cmpstr(peer->endpoint, ==, hellos[i].kept);
         /* The secret is for the host it was given for. */
         g_assert_cmpstr(peer->access_id, ==, moved ? NULL : "ident");
         g_assert_true(g_hash_table_contains(p.b->fed_access, "alpha") == !moved);
     }
+    /* Remembered over a restart, until the operator has been there. */
+    one_down(&p, FALSE);
+    one_up(&p, FALSE);
+    dropped = address_note(&p);
+    g_assert_nonnull(dropped);
+    g_assert_nonnull(strstr(dropped, "were dropped"));
     /* What the operator sets stays, also across a restart, until taken back. */
     must(p.cb, "federation.peer.set",
          "{\"alias\":\"alpha\",\"endpoint\":\"https://good.example.com\"}");
+    g_free(dropped);
+    dropped = address_note(&p);
+    g_assert_null(dropped);
     one_down(&p, FALSE);
     one_up(&p, FALSE);
     for (i = 0; i < 2; i++) {
@@ -6981,6 +7086,8 @@ test_a_hello_moves_only_so_far(void)
         must(p.cb, "federation.peer.set", "{\"alias\":\"alpha\",\"endpoint\":\"\"}");
     }
 out:
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(fatal);
     pair_down(&p);
 }
 
@@ -7347,6 +7454,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/a-shell-reads-fenced-words", test_a_shell_reads_fenced_words);
     g_test_add_func("/fed-link/unwritten-is-not-sent", test_unwritten_is_not_sent);
     g_test_add_func("/fed-link/a-hello-moves-only-so-far", test_a_hello_moves_only_so_far);
+    g_test_add_func("/fed-link/a-joiner-without-an-address", test_a_joiner_without_an_address);
     g_test_add_func("/fed-link/a-claimed-owner-earns-nothing", test_a_claimed_owner_earns_nothing);
     g_test_add_func("/fed-link/an-unsaved-revoke-is-an-error", test_an_unsaved_revoke_is_an_error);
     g_test_add_func("/fed-link/a-reported-grant-does-not-stop-a-revoke",
