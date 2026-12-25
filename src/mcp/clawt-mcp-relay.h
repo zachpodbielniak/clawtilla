@@ -411,12 +411,32 @@ gboolean clawt_mcp_relay_line_answers(const gchar *line, const gchar *id);
  * @oversized: what a #ClawtMcpReader saw of a message too big to hold
  *
  * The line to hand the client instead of a message too big to hold: the
- * budget's reply when there is one, the bare reply otherwise.
+ * budget's reply when there is one, the bare reply otherwise.  It is
+ * clawtilla's own and within the budget, so it goes on through
+ * clawt_mcp_relay_policy_inbound_own().
  *
  * Returns: (transfer full) (nullable): one JSON-RPC line, or %NULL when
  *   the message had no id to answer
  */
 gchar *clawt_mcp_relay_oversized_line(const ClawtMcpRelayPolicy *policy,
                                       const ClawtMcpOversized   *oversized);
+
+/**
+ * clawt_mcp_relay_policy_inbound_own: (skip)
+ * @policy: what to enforce
+ * @line: from clawt_mcp_relay_oversized_line()
+ * @to_client: (out) (transfer full) (nullable): what to send the client
+ * @to_server: (out) (transfer full) (nullable): a request of the relay's
+ *   own for the server
+ *
+ * As clawt_mcp_relay_policy_inbound(), without the result budget.  The
+ * line is already the budget's answer: budgeted again, its two notes
+ * count against it, the head is held as though it were the whole result,
+ * and the real size and id are escaped as something the server wrote.
+ */
+void clawt_mcp_relay_policy_inbound_own(const ClawtMcpRelayPolicy  *policy,
+                                        const gchar                *line,
+                                        gchar                     **to_client,
+                                        gchar                     **to_server);
 
 G_END_DECLS

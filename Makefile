@@ -706,6 +706,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/mcp/clawt-mcp-directory.c \
 	$(SRCDIR)/mcp/clawt-mcp-relay.c \
 	$(SRCDIR)/mcp/clawt-mcp-result.c \
+	$(SRCDIR)/mcp/clawt-mcp-relay-child.c \
 	$(SRCDIR)/mcp/clawt-mcp-app.c \
 	$(SRCDIR)/mcp/clawt-mcp-app-call.c \
 	$(SRCDIR)/mcp/clawt-mcp-socket.c \

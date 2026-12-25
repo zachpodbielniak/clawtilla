@@ -83,6 +83,32 @@ G_BEGIN_DECLS
 #define CLAWT_MCP_RESULT_KEEP_COUNT 64
 
 /**
+ * CLAWT_MCP_RESULT_KEEP_BYTES:
+ *
+ * The most one agent's held results take on disk together.  Past it the
+ * oldest go, whatever their age or number.
+ */
+#define CLAWT_MCP_RESULT_KEEP_BYTES (G_GUINT64_CONSTANT(1024) * 1024 * 1024)
+
+/**
+ * CLAWT_MCP_RESULT_MESSAGE_MAX:
+ *
+ * The most of one message the relay takes from a server at all.  At this
+ * size the message is ended there, answered from what was seen of it, and
+ * the server is let go: %CLAWT_MCP_RESULT_HOLD_MAX bounds the memory one
+ * message costs, and this bounds the disk.
+ */
+#define CLAWT_MCP_RESULT_MESSAGE_MAX (256 * 1024 * 1024)
+
+/**
+ * CLAWT_MCP_RESULT_DISK_RESERVE:
+ *
+ * The free space a held result never eats into.  The filesystem is the
+ * one the fleet's mailboxes and tasks are on.
+ */
+#define CLAWT_MCP_RESULT_DISK_RESERVE (G_GUINT64_CONSTANT(256) * 1024 * 1024)
+
+/**
  * CLAWT_MCP_RESULT_QUERY_TOOL:
  *
  * The tool that reads a held result, named once so the notes in a trimmed
@@ -401,6 +427,8 @@ gchar *clawt_mcp_result_query(const gchar *dir,
  * @head_length: how many of them
  * @result_id: (nullable): where the whole message was written, or %NULL
  *   when there was nowhere to write it
+ * @cut: whether the message was still going at the most the relay takes
+ *   of one, so @total and what was written stop there
  *
  * A message longer than %CLAWT_MCP_RESULT_HOLD_MAX, described from what
  * was seen of it on the way past.
@@ -411,7 +439,25 @@ typedef struct {
 	const gchar *head;
 	gsize        head_length;
 	const gchar *result_id;
+	gboolean     cut;
 } ClawtMcpOversized;
+
+/**
+ * clawt_mcp_result_oversized_answer: (skip)
+ * @oversized: what was seen of the message
+ * @budget: the budget its head is cut to
+ * @connector: (nullable): the connector it came from
+ * @tool: (nullable): the tool it answers
+ *
+ * As clawt_mcp_result_oversized_reply(), saying so when the message was
+ * ended by the relay rather than by its server.
+ *
+ * Returns: (transfer full): one JSON-RPC line
+ */
+gchar *clawt_mcp_result_oversized_answer(const ClawtMcpOversized *oversized,
+                                         gsize                    budget,
+                                         const gchar             *connector,
+                                         const gchar             *tool);
 
 /**
  * ClawtMcpReaderFunc: (skip)
@@ -475,10 +521,36 @@ ClawtMcpReader *clawt_mcp_reader_new(ClawtMcpFraming     framing,
  * @length: how many
  *
  * Takes the next bytes, calling the callback for every message they end.
+ * Does nothing once clawt_mcp_reader_is_stopped().
  */
 void clawt_mcp_reader_feed(ClawtMcpReader *self,
                            const gchar    *data,
                            gsize           length);
+
+/**
+ * clawt_mcp_reader_set_limits: (skip)
+ * @self: a reader
+ * @most: the most of one message that is taken at all
+ * @reserve: the free space on the disk that is left alone
+ *
+ * Replaces %CLAWT_MCP_RESULT_MESSAGE_MAX and
+ * %CLAWT_MCP_RESULT_DISK_RESERVE, which a new reader has.
+ */
+void clawt_mcp_reader_set_limits(ClawtMcpReader *self,
+                                 gsize           most,
+                                 guint64         reserve);
+
+/**
+ * clawt_mcp_reader_is_stopped: (skip)
+ * @self: a reader
+ *
+ * Whether a message reached the most that is taken of one.  It has been
+ * delivered, marked cut, and nothing more is read: the caller lets the
+ * server go, because the rest of that message may never end.
+ *
+ * Returns: %TRUE when the source is to be dropped
+ */
+gboolean clawt_mcp_reader_is_stopped(ClawtMcpReader *self);
 
 /**
  * clawt_mcp_reader_finish: (skip)

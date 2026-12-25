@@ -14,6 +14,8 @@
 
 #include <clawtilla.h>
 
+#include <errno.h>
+#include <signal.h>
 #include <string.h>
 
 #include <json-glib/json-glib.h>
@@ -624,6 +626,193 @@ test_a_closing_client_still_gets_its_answer(void)
     g_assert_true(json_object_has_member(answer, "result"));
 }
 
+static void
+on_relay_exit(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    gboolean *over = user_data;
+
+    g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
+    *over = TRUE;
+}
+
+/*
+ * Waits for @relay to go by itself, on the loop, so that the watchdog can
+ * stop one that does not.
+ */
+static void
+wait_for_relay(GSubprocess *relay)
+{
+    guint watchdog = g_timeout_add_seconds(30, kill_relay, relay);
+    gboolean over = FALSE;
+
+    g_subprocess_wait_async(relay, NULL, on_relay_exit, &over);
+
+    while (!over)
+        g_main_context_iteration(NULL, TRUE);
+
+    /* A fired one has been removed, and has failed the test already. */
+    g_assert_false(g_subprocess_get_if_signaled(relay) &&
+                   g_subprocess_get_term_sig(relay) == SIGKILL);
+    g_source_remove(watchdog);
+}
+
+/* A directory for a server to leave its word in. */
+static gchar *
+make_dir(void)
+{
+    gchar *dir = g_dir_make_tmp("clawt-relay-XXXXXX", NULL);
+
+    g_assert_nonnull(dir);
+    return dir;
+}
+
+/* The pid a server wrote to @name in @dir, once it is there. */
+static gint
+read_pid(const gchar *dir, const gchar *name)
+{
+    g_autofree gchar *path = g_build_filename(dir, name, NULL);
+    gint i;
+
+    for (i = 0; i < 2000; i++) {
+        g_autofree gchar *text = NULL;
+
+        if (g_file_get_contents(path, &text, NULL, NULL) &&
+            strchr(text, '\n') != NULL)
+            return (gint)g_ascii_strtoll(text, NULL, 10);
+
+        g_usleep(5000);
+    }
+
+    g_error("%s was never written", path);
+    return 0;
+}
+
+/* Whether @pid has gone, or is only waiting to be reaped. */
+static gboolean
+has_gone(gint pid)
+{
+    g_autofree gchar *path = g_strdup_printf("/proc/%d/stat", pid);
+    g_autofree gchar *text = NULL;
+    const gchar *state;
+
+    if (!g_file_get_contents(path, &text, NULL, NULL))
+        return TRUE;
+
+    state = strrchr(text, ')');
+    return state != NULL && state[1] == ' ' && state[2] == 'Z';
+}
+
+/*
+ * Fails when @pid is still running a moment after the relay went; stopped
+ * here first, or a failing run would leave it behind.
+ */
+static void
+assert_gone(gint pid, const gchar *what)
+{
+    gint i;
+
+    for (i = 0; i < 400 && !has_gone(pid); i++)
+        g_usleep(5000);
+
+    if (!has_gone(pid)) {
+        (void)kill(pid, SIGKILL);
+        g_error("%s was left running", what);
+    }
+}
+
+/*
+ * What a server that takes no notice looks like: it ignores its stdin
+ * closing, being asked to stop, or both, and so does a program it started.
+ */
+#define DEAF_SERVER(dir) \
+    "trap '' TERM HUP; sleep 60 & echo $! > " dir "/child; " \
+    "echo $$ > " dir "/server; exec sleep 60"
+
+/*
+ * The client goes, and the server does not care: it, and what it started,
+ * are ended all the same.  Each held the connector's credential, and an
+ * agent's CLI starts its servers again on every turn.
+ */
+static void
+test_a_deaf_server_goes_with_its_client(void)
+{
+    g_autofree gchar *dir = make_dir();
+    g_autofree gchar *script = g_strdup_printf(DEAF_SERVER("%s"), dir, dir);
+    g_autoptr(GSubprocess) relay = start_relay(script);
+    gint server = read_pid(dir, "server");
+    gint child = read_pid(dir, "child");
+
+    g_assert_false(has_gone(server));
+    g_assert_true(g_output_stream_close(g_subprocess_get_stdin_pipe(relay),
+                                        NULL, NULL));
+    wait_for_relay(relay);
+
+    assert_gone(server, "the server");
+    assert_gone(child, "the server's child");
+    g_assert_true(g_subprocess_get_if_exited(relay));
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * The CLI stopping its relay with a signal, which is how it ends one that
+ * is slow to go: the server and what it started go too, and the relay
+ * still ends as the signal says.
+ */
+static void
+test_a_stopped_relay_takes_its_server(void)
+{
+    g_autofree gchar *dir = make_dir();
+    g_autofree gchar *script = g_strdup_printf(DEAF_SERVER("%s"), dir, dir);
+    g_autoptr(GSubprocess) relay = start_relay(script);
+    gint server = read_pid(dir, "server");
+    gint child = read_pid(dir, "child");
+
+    g_subprocess_send_signal(relay, SIGTERM);
+    wait_for_relay(relay);
+
+    assert_gone(server, "the server");
+    assert_gone(child, "the server's child");
+    g_assert_true(g_subprocess_get_if_signaled(relay));
+    g_assert_cmpint(g_subprocess_get_term_sig(relay), ==, SIGTERM);
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * A server that behaves is not hurried: it sees its stdin close, and what
+ * it does on the way out is done.  Asked by a signal, the same.
+ */
+static void
+test_a_good_server_finishes(void)
+{
+    static const gchar *const scripts[] = {
+        "echo $$ > %s/server; while read a; do :; done; sleep 0.3; "
+        "echo bye > %s/said",
+        "trap 'sleep 0.3; echo bye > %s/said; exit 0' TERM; "
+        "echo $$ > %s/server; while :; do sleep 0.05; done"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(scripts); i++) {
+        g_autofree gchar *dir = make_dir();
+        g_autofree gchar *said = g_build_filename(dir, "said", NULL);
+        g_auto(GStrv) parts = g_strsplit(scripts[i], "%s", -1);
+        g_autofree gchar *script = g_strjoinv(dir, parts);
+        g_autoptr(GSubprocess) relay = start_relay(script);
+
+        (void)read_pid(dir, "server");
+
+        if (i == 0)
+            g_assert_true(g_output_stream_close(
+                g_subprocess_get_stdin_pipe(relay), NULL, NULL));
+        else
+            g_subprocess_send_signal(relay, SIGTERM);
+
+        wait_for_relay(relay);
+        g_assert_true(g_file_test(said, G_FILE_TEST_EXISTS));
+        clawt_test_remove_tree(dir);
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -641,6 +830,12 @@ main(int argc, char *argv[])
                     test_half_an_answer_is_not_passed_on);
     g_test_add_func("/desktop-relay/a-closing-client-still-gets-its-answer",
                     test_a_closing_client_still_gets_its_answer);
+    g_test_add_func("/desktop-relay/a-deaf-server-goes-with-its-client",
+                    test_a_deaf_server_goes_with_its_client);
+    g_test_add_func("/desktop-relay/a-stopped-relay-takes-its-server",
+                    test_a_stopped_relay_takes_its_server);
+    g_test_add_func("/desktop-relay/a-good-server-finishes",
+                    test_a_good_server_finishes);
 
     g_test_add_func("/desktop-relay/outbound/permitted",
                     test_a_permitted_call_goes_through);

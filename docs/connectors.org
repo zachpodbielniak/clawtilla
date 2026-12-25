@@ -1116,7 +1116,7 @@ The notes come on top of the budget: the budget is what the server's own content
 
 *** The whole result is held, and only its agent can read it
 
-Before the trimmed result goes out, the whole message is written to =<state_dir>/agents/<id>/mcp-results/<result_id>.json= -- the directory 0700, the file 0600 -- with a =.meta= beside it naming the connector, the tool, the size and the budget.  A result id is ~r~ and sixteen hex digits from the kernel.  Results are kept for a day and at most 64 per agent, oldest first; every spill sweeps, and the sweep touches only files whose names are held-result ids.
+Before the trimmed result goes out, the whole message is written to =<state_dir>/agents/<id>/mcp-results/<result_id>.json= -- the directory 0700, the file 0600 -- with a =.meta= beside it naming the connector, the tool, the size and the budget.  A result id is ~r~ and sixteen hex digits from the kernel.  Results are kept for a day, at most 64 per agent and at most 1 GiB per agent together, the oldest going first; every spill sweeps, and the sweep touches only files whose names are held-result ids.
 
 ~clawtilla_mcp_result_query~ reads it:
 
@@ -1136,7 +1136,9 @@ The permission is where the lookup happens.  The daemon resolves the id inside t
 
 *** A limit applied while reading
 
-The relay used to read a whole line before looking at it -- ~g_data_input_stream_read_line_async()~ grows its buffer until it finds a newline -- so the size of one message was the server's to choose, and the HTTP bridge read a whole response body the same way.  Both now read a chunk at a time through ~ClawtMcpReader~, which holds at most =CLAWT_MCP_RESULT_HOLD_MAX= (64 MiB) of one message in memory.  Past that, the rest is written straight to the held result as it arrives and never held; the message is never parsed, and the agent is shown the start of its raw JSON, cut safely, between the same two notes, with ~search~ and ~offset~ to read the rest (a path cannot be followed into something too big to parse).  The reader finds the message's top-level ~id~ as the bytes go past -- it may come after the result -- so the reply still answers the right call.
+The relay used to read a whole line before looking at it -- ~g_data_input_stream_read_line_async()~ grows its buffer until it finds a newline -- so the size of one message was the server's to choose, and the HTTP bridge read a whole response body the same way.  Both now read a chunk at a time through ~ClawtMcpReader~, which holds at most =CLAWT_MCP_RESULT_HOLD_MAX= (64 MiB) of one message in memory.  Past that, the rest is written straight to the held result as it arrives and never held; the message is never parsed, and the agent is shown the start of its raw JSON, cut safely, between the same two notes, with ~search~ and ~offset~ to read the rest (a path cannot be followed into something too big to parse).  Those notes are clawtilla's own words and do not go through the budget again, so the size and the result id reach the agent as written.  The reader finds the message's top-level ~id~ as the bytes go past -- it may come after the result -- so the reply still answers the right call.
+
+The disk is bounded as it is written, too.  At =CLAWT_MCP_RESULT_MESSAGE_MAX= (256 MiB) the message is ended there: what arrived is held, the agent is told the result was stopped by clawtilla before its end, and the server is let go -- a stdio server is stopped, an HTTP response is dropped.  A held result never takes the last 256 MiB of free space either, which is asked again as it grows: with less than that free, the agent is told the result could not be kept.  The filesystem is the one the fleet's mailboxes and tasks are on.
 
 That ceiling applies to every relay, whatever the budget says, including a guest desktop's and a connector with ~max_result_bytes: 0~.
 

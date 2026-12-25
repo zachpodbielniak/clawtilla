@@ -9,8 +9,10 @@
 
 #include "clawtilla.h"
 #include "mcp/clawt-mcp-relay.h"
+#include "mcp/clawt-mcp-relay-child-private.h"
 #include "integration/clawt-connector-accounts.h"
 
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -26,6 +28,14 @@
  * read one of those a fragment at a time.
  */
 #define RELAY_BUFFER_BYTES (64 * 1024)
+
+/*
+ * How long a server has to finish once the client has closed its end: a
+ * moment to notice and exit, or longer while it owes an answer, which a
+ * script that writes its requests and closes is still reading for.
+ */
+#define CLIENT_GONE_SECONDS      3
+#define CLIENT_GONE_BUSY_SECONDS 60
 
 /*
  * JSON-RPC's code for a method the peer refused.  Chosen over a custom
@@ -63,22 +73,20 @@ typedef struct {
     GOutputStream     *to_client;
     GOutputStream     *to_guest;
 
-    GSubprocess    *child;
-
     /*
-     * The client going away does not stop the loop by itself: what the
+     * The client going away does not stop the loop at once: what the
      * server was still writing is delivered first, and its own EOF ends
-     * it.  The server going away does, since nothing can be answered
-     * after that (guest_gone()).
+     * it, or @deadline does.  The server going away does, since nothing
+     * can be answered after that (guest_gone()).
      */
-    gint            open_directions;
+    gboolean        client_gone;
+    GSource        *deadline;
 
     /*
      * The client's requests with no answer yet: the id as JSON text to
      * the id itself.
      */
     GHashTable     *waiting;
-    gint            status;
 } Relay;
 
 static gboolean
@@ -347,10 +355,8 @@ clawt_mcp_relay_oversized_line(const ClawtMcpRelayPolicy *policy,
     if (oversized->id_json == NULL)
         return NULL;
 
-    return clawt_mcp_result_oversized_reply(
-        oversized->id_json, oversized->total, oversized->head,
-        oversized->head_length, CLAWT_MCP_RESULT_MIN_BUDGET, NULL, NULL,
-        oversized->result_id);
+    return clawt_mcp_result_oversized_answer(
+        oversized, CLAWT_MCP_RESULT_MIN_BUDGET, NULL, NULL);
 }
 
 gchar *
@@ -916,11 +922,16 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
         clawt_mcp_results_note_outbound(policy->results, *to_server);
 }
 
-void
-clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
-                               const gchar                *line,
-                               gchar                     **to_client,
-                               gchar                     **to_server)
+/*
+ * @own is a line clawtilla built in place of the server's, which has been
+ * through the budget already.
+ */
+static void
+policy_inbound(const ClawtMcpRelayPolicy  *policy,
+               const gchar                *line,
+               gboolean                    own,
+               gchar                     **to_client,
+               gchar                     **to_server)
 {
     g_autofree gchar *filtered = NULL;
     g_autofree gchar *observed = NULL;
@@ -964,7 +975,7 @@ clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
     }
 
     /* The budget, on what the agent would otherwise read whole. */
-    if (policy->results != NULL) {
+    if (policy->results != NULL && !own) {
         budgeted = clawt_mcp_results_inbound(policy->results, effective);
 
         if (budgeted != NULL)
@@ -1011,6 +1022,24 @@ clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
     }
 }
 
+void
+clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
+                               const gchar                *line,
+                               gchar                     **to_client,
+                               gchar                     **to_server)
+{
+    policy_inbound(policy, line, FALSE, to_client, to_server);
+}
+
+void
+clawt_mcp_relay_policy_inbound_own(const ClawtMcpRelayPolicy  *policy,
+                                   const gchar                *line,
+                                   gchar                     **to_client,
+                                   gchar                     **to_server)
+{
+    policy_inbound(policy, line, TRUE, to_client, to_server);
+}
+
 /*
  * Writes one framed message.
  *
@@ -1030,13 +1059,52 @@ static void relay_read_next(Relay             *relay,
                             GDataInputStream  *source);
 static void relay_read_guest(Relay *relay);
 
-static void
-direction_closed(Relay *relay)
+static gboolean
+on_deadline(gpointer user_data)
 {
-    relay->open_directions--;
+    Relay *relay = user_data;
 
-    if (relay->open_directions <= 0)
-        g_main_loop_quit(relay->loop);
+    g_printerr("clawtilla: relay: the tool server did not stop when its "
+               "client went; ending it\n");
+    g_main_loop_quit(relay->loop);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+arm_deadline(Relay *relay)
+{
+    if (relay->deadline != NULL) {
+        g_source_destroy(relay->deadline);
+        g_source_unref(relay->deadline);
+    }
+
+    relay->deadline = g_timeout_source_new_seconds(
+        g_hash_table_size(relay->waiting) > 0 ? CLIENT_GONE_BUSY_SECONDS
+                                              : CLIENT_GONE_SECONDS);
+    g_source_set_callback(relay->deadline, on_deadline, relay, NULL);
+    g_source_attach(relay->deadline, g_main_loop_get_context(relay->loop));
+}
+
+/*
+ * The client has gone, or can no longer be written to; or the server has
+ * stopped reading, so nothing more can be asked of it.
+ *
+ * The server's stdin is closed, which is how a stdio MCP server is told
+ * to exit, and it is given a moment to.  One that ignores it -- it holds
+ * a timer, a socket, an ssh session -- is ended when that is up: waiting
+ * for a stdout that would never close left the pair running after the
+ * agent that started them had gone, holding a live credential.
+ */
+static void
+wind_down(Relay *relay)
+{
+    if (relay->client_gone)
+        return;
+
+    relay->client_gone = TRUE;
+    g_output_stream_close(relay->to_guest, NULL, NULL);
+    arm_deadline(relay);
 }
 
 /*
@@ -1127,8 +1195,10 @@ write_client(Relay *relay, const gchar *line)
     if (g_hash_table_size(relay->waiting) > 0) {
         g_autofree gchar *id = message_id(line, TRUE, NULL);
 
-        if (id != NULL)
-            g_hash_table_remove(relay->waiting, id);
+        /* The last thing owed: from here it has only to exit. */
+        if (id != NULL && g_hash_table_remove(relay->waiting, id) &&
+            relay->client_gone && g_hash_table_size(relay->waiting) == 0)
+            arm_deadline(relay);
     }
 
     return write_line(relay->to_client, line);
@@ -1143,7 +1213,7 @@ write_client(Relay *relay, const gchar *line)
  * silent hang for the CLI's own timeout.
  */
 static void
-guest_gone(Relay *relay)
+answer_waiting(Relay *relay)
 {
     GHashTableIter iter;
     gpointer id;
@@ -1170,7 +1240,6 @@ guest_gone(Relay *relay)
     }
 
     g_hash_table_remove_all(relay->waiting);
-    g_main_loop_quit(relay->loop);
 }
 
 static void
@@ -1189,21 +1258,7 @@ on_line(GObject *source, GAsyncResult *result, gpointer user_data)
         if (error != NULL)
             g_printerr("clawtilla: relay: %s\n", error->message);
 
-        /*
-         * The client going away has to take the server with it.
-         *
-         * A stdio MCP server exits when its stdin closes, and nothing
-         * else tells it to -- so without this the relay sat waiting for
-         * a stdout that would never close, and the pair stayed alive for
-         * ever after the agent that started them had gone.  For a
-         * connector that means an abandoned process holding a live
-         * credential; measured before the fix as a relay still running
-         * two minutes after its client exited.
-         */
-        if (stream == relay->from_client && relay->to_guest != NULL)
-            g_output_stream_close(relay->to_guest, NULL, NULL);
-
-        direction_closed(relay);
+        wind_down(relay);
         return;
     }
 
@@ -1219,7 +1274,7 @@ on_line(GObject *source, GAsyncResult *result, gpointer user_data)
          * guest would run it, and the point is that it must not.
          */
         if (to_client != NULL && !write_line(relay->to_client, to_client)) {
-            direction_closed(relay);
+            wind_down(relay);
             return;
         }
 
@@ -1233,7 +1288,7 @@ on_line(GObject *source, GAsyncResult *result, gpointer user_data)
         }
 
         if (to_server != NULL && !write_line(relay->to_guest, to_server)) {
-            direction_closed(relay);
+            wind_down(relay);
             return;
         }
     }
@@ -1274,11 +1329,16 @@ on_guest_message(const gchar             *message,
     if (line == NULL)
         return;
 
-    clawt_mcp_relay_policy_inbound(relay->policy, line, &to_client,
-                                   &to_server);
+    if (message != NULL)
+        clawt_mcp_relay_policy_inbound(relay->policy, line, &to_client,
+                                       &to_server);
+    else
+        clawt_mcp_relay_policy_inbound_own(relay->policy, line, &to_client,
+                                           &to_server);
 
-    if (to_client != NULL)
-        (void)write_client(relay, to_client);
+    /* A client that is not there to be answered is one that has gone. */
+    if (to_client != NULL && !write_client(relay, to_client))
+        wind_down(relay);
 
     if (to_server != NULL)
         (void)write_line(relay->to_guest, to_server);
@@ -1304,12 +1364,24 @@ on_guest_bytes(GObject *source, GAsyncResult *result, gpointer user_data)
             g_printerr("clawtilla: relay: the tool server's last message "
                        "broke off and was dropped\n");
 
-        guest_gone(relay);
+        g_main_loop_quit(relay->loop);
         return;
     }
 
     data = g_bytes_get_data(bytes, &length);
     clawt_mcp_reader_feed(relay->guest_reader, data, length);
+
+    /*
+     * A message past the most that is taken of one: answered already, and
+     * there is nothing after it to wait for but more of it.
+     */
+    if (clawt_mcp_reader_is_stopped(relay->guest_reader)) {
+        g_printerr("clawtilla: relay: the tool server sent more than %d MiB "
+                   "as one message and was stopped\n",
+                   CLAWT_MCP_RESULT_MESSAGE_MAX / (1024 * 1024));
+        g_main_loop_quit(relay->loop);
+        return;
+    }
 
     relay_read_guest(relay);
 }
@@ -1328,8 +1400,9 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
                            const ClawtMcpRelayPolicy *policy)
 {
     Relay relay = { 0 };
-    g_autoptr(GSubprocessLauncher) launcher = NULL;
-    g_autoptr(GSubprocess) child = NULL;
+    ClawtMcpRelayChild *child;
+    g_autoptr(GOutputStream) to_guest = NULL;
+    g_autoptr(GInputStream) from_guest = NULL;
     g_autoptr(GInputStream) stdin_stream = NULL;
     g_autoptr(GOutputStream) stdout_stream = NULL;
     g_autoptr(GDataInputStream) from_client = NULL;
@@ -1342,39 +1415,13 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
     g_return_val_if_fail(policy != NULL, EXIT_FAILURE);
 
     /*
-     * The child's stderr is inherited rather than piped.  It carries ssh's
-     * own diagnostics -- a refused connection, an unreachable host, a
-     * changed host key -- and those are the messages somebody debugging
-     * this needs to see, in the place they are already looking.
+     * A client that has gone is an error from a write, and the server is
+     * ended for it.  As a signal it ended the relay alone.
      */
-    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
-                                         G_SUBPROCESS_FLAGS_STDOUT_PIPE);
+    (void)signal(SIGPIPE, SIG_IGN);
 
-    /*
-     * Added to the inherited environment rather than replacing it.  The
-     * server still needs PATH, HOME and the rest to run at all, and the
-     * one variable being added here is the whole point of the relay.
-     *
-     * It is set on the child alone.  Putting it in the agent's .mcp.json
-     * would leave it in a file the agent reads; putting it on this
-     * process's own environment would leave it in /proc for anything
-     * that thought to look.
-     */
-    if (envp != NULL) {
-        gsize i;
-
-        for (i = 0; envp[i] != NULL; i++) {
-            g_auto(GStrv) pair = g_strsplit(envp[i], "=", 2);
-
-            if (pair[0] != NULL && pair[1] != NULL)
-                g_subprocess_launcher_setenv(launcher, pair[0], pair[1],
-                                             TRUE);
-        }
-    }
-
-    child = g_subprocess_launcher_spawnv(launcher,
-                                         (const gchar * const *)argv,
-                                         &error);
+    child = clawt_mcp_relay_child_spawn(argv, envp, &to_guest, &from_guest,
+                                        &error);
 
     if (child == NULL) {
         g_printerr("clawtilla: could not start the tool server: %s\n",
@@ -1405,26 +1452,23 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
     relay.loop = loop;
     relay.policy = policy;
     relay.from_client = from_client;
-    relay.from_guest = g_subprocess_get_stdout_pipe(child);
+    relay.from_guest = from_guest;
     relay.guest_reader = guest_reader;
     relay.to_client = stdout_stream;
-    relay.to_guest = g_subprocess_get_stdin_pipe(child);
-    relay.child = child;
-    relay.open_directions = 2;
+    relay.to_guest = to_guest;
 
     relay_read_next(&relay, from_client);
     relay_read_guest(&relay);
 
     g_main_loop_run(loop);
 
-    /*
-     * The child is asked to go before it is waited for.  When the MCP
-     * client closes our stdin the server on the other side has no reason
-     * to notice -- an ssh into a VM certainly does not -- and waiting on
-     * it would hang the relay for as long as that server stays up.
-     */
-    g_subprocess_force_exit(child);
-    g_subprocess_wait(child, NULL, NULL);
+    if (relay.deadline != NULL) {
+        g_source_destroy(relay.deadline);
+        g_source_unref(relay.deadline);
+    }
+
+    answer_waiting(&relay);
+    clawt_mcp_relay_child_end(child);
 
     return EXIT_SUCCESS;
 }
