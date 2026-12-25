@@ -2062,14 +2062,21 @@ on_agent_removed_announce(ClawtAgentManager *manager,
         g_hash_table_remove(self->turn_replies, agent_id);
 
     /*
-     * Its work, for one taken out of the file by hand.  A removal through
-     * the daemon has ended it already, and only the review cards about
-     * what it did are asked again.
+     * Its work.  A removal through the daemon has ended it already, and
+     * only the review cards about what it did are asked again.  One that a
+     * reload did not find in the file may be back at the next: somebody is
+     * editing it (#1034).
      */
-    if (self->running)
-        clawt_daemon_tasks_agent_gone(self, agent_id,
-                                      "the agent handling this was removed "
-                                      "from the configuration");
+    if (self->gone_for_good != NULL &&
+        g_hash_table_remove(self->gone_for_good, agent_id)) {
+        if (self->running)
+            clawt_daemon_tasks_agent_gone(self, agent_id,
+                                          "the agent handling this was "
+                                          "removed");
+    } else if (self->running) {
+        clawt_daemon_missing_check(self, g_get_real_time() / G_USEC_PER_SEC,
+                                   FALSE);
+    }
 
     clawt_event_bus_emit(self->bus, "agent.removed", agent_id);
 }
@@ -2080,9 +2087,13 @@ on_agent_added_keeps_its_machine(ClawtAgentManager *manager,
                                  const gchar       *agent_id,
                                  gpointer           user_data)
 {
+    ClawtDaemon *self = CLAWT_DAEMON(user_data);
+
     (void)manager;
 
-    clawt_daemon_teardown_adopted(CLAWT_DAEMON(user_data), agent_id);
+    clawt_daemon_teardown_adopted(self, agent_id);
+    if (self->running)
+        clawt_daemon_missing_check_soon(self);
 }
 
 /*
@@ -10359,8 +10370,8 @@ requeue_sender(ClawtDaemon *self, ClawtTask *task)
 }
 
 /* Whether @agent_id's mailbox still holds an undelivered item for @task_id. */
-static gboolean
-task_still_queued(ClawtDaemon *self, const gchar *agent_id,
+gboolean
+clawt_daemon_task_still_queued(ClawtDaemon *self, const gchar *agent_id,
                   const gchar *task_id)
 {
     ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
@@ -10564,8 +10575,8 @@ stop_requeued(ClawtDaemon *self)
 }
 
 /* Every active task of @agent_id's, back to pending and handed back. */
-static guint
-requeue_for_stop(ClawtDaemon *self, const gchar *agent_id)
+guint
+clawt_daemon_tasks_requeue_for_stop(ClawtDaemon *self, const gchar *agent_id)
 {
     g_autoptr(GPtrArray) tasks = NULL;
     g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
@@ -10613,7 +10624,7 @@ requeue_for_stop(ClawtDaemon *self, const gchar *agent_id)
          * Handed back only when nothing already will be: an assignment
          * still in the mailbox reaches the agent when it starts anyway.
          */
-        if (!task_still_queued(self, agent_id, id) &&
+        if (!clawt_daemon_task_still_queued(self, agent_id, id) &&
             !rehand_task(self, task, &error)) {
             g_autofree gchar *why = g_strdup_printf(
                 "%s was stopped and the task could not be handed back to it: "
@@ -11184,7 +11195,7 @@ stop_run_exited(StopRun *run)
      * daemon that is stopping itself: the next one sorts those out.
      */
     if (run->requeue && self->running)
-        requeue_for_stop(self, run->agent_id);
+        clawt_daemon_tasks_requeue_for_stop(self, run->agent_id);
 
     return stop_machine;
 }
@@ -11599,6 +11610,11 @@ stopped_for_good(ClawtDaemon *self, const gchar *agent_id, const gchar *why)
             g_hash_table_remove(self->stop_requeued,
                 clawt_task_get_id(g_ptr_array_index(tasks, i)));
     }
+
+    if (self->gone_for_good == NULL)
+        self->gone_for_good = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, NULL);
+    g_hash_table_add(self->gone_for_good, g_strdup(agent_id));
 
     clawt_daemon_tasks_agent_gone(self, agent_id, why);
 }
@@ -12062,6 +12078,7 @@ clawt_daemon_sweep(ClawtDaemon *self)
 
     /* Tasks whose agent stayed stopped too long fail (VENTURE #219). */
     clawt_daemon_stopped_tasks_expire(self, g_get_real_time() / G_USEC_PER_SEC);
+    clawt_daemon_missing_check(self, g_get_real_time() / G_USEC_PER_SEC, FALSE);
 
     /*
      * Ahead of the router check: a paired device's idle window has
@@ -17171,7 +17188,7 @@ clawt_daemon_task_object_fields(void)
         "model", "progress_note", "question", "result_inferred", "parent",
         "thread_room", "consult", "stuck_since", "stuck_nudges", "depth",
         "retries", "retried_by", "retried_after_restart",
-        "retryable", NULL
+        "retryable", "missing_agent", "missing_since", "missing_note", NULL
     };
 
     return fields;
@@ -17411,6 +17428,22 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
         json_builder_set_member_name(builder, "stuck_since");
         json_builder_add_int_value(builder, clawt_task_get_stuck_since(task));
     }
+    /* An agent it needs that is not in the file any more (#1034). */
+    {
+        g_autofree gchar *missing = clawt_task_dup_missing_note(task);
+
+        if (missing != NULL) {
+            json_builder_set_member_name(builder, "missing_agent");
+            json_builder_add_string_value(builder,
+                                          clawt_task_get_missing_agent(task));
+            json_builder_set_member_name(builder, "missing_since");
+            json_builder_add_int_value(builder,
+                                       clawt_task_get_missing_since(task));
+            json_builder_set_member_name(builder, "missing_note");
+            json_builder_add_string_value(builder, missing);
+        }
+    }
+
     if (clawt_task_get_stuck_nudges(task) > 0) {
         json_builder_set_member_name(builder, "stuck_nudges");
         json_builder_add_int_value(builder, clawt_task_get_stuck_nudges(task));
@@ -20446,6 +20479,8 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->avatar_known, g_hash_table_unref);
     g_clear_pointer(&self->stop_requeued, g_hash_table_unref);
     g_clear_pointer(&self->degraded_said, g_hash_table_unref);
+    g_clear_pointer(&self->gone_for_good, g_hash_table_unref);
+    clawt_daemon_missing_stop(self);
     g_clear_pointer(&self->importing, g_hash_table_unref);
     g_clear_pointer(&self->renaming, g_hash_table_unref);
     g_clear_pointer(&self->renames_unfinished, g_ptr_array_unref);

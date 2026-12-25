@@ -155,13 +155,21 @@ A task whose agent is still stopped after =orchestration.stopped_assignee_hours=
 
 Removing an agent fails its tasks at once ("the agent handling this was removed"), as does reaping a helper agent, and tearing down a skill test's scratch agent or a rehearsal's copies: =clawt_daemon_stop_agent_for_good()=.  A fresh session (=agents.session.fresh_on_task=) still does not stop the agent at all.
 
-The rest of what it was part of is settled at the same time, whether it was removed through the daemon, taken out of ~clawtilla.yaml~ by hand before a reload, or taken out while the daemon was down (VENTURE #1034; =clawt_daemon_tasks_agent_gone()=):
+The rest of what it was part of is settled at the same time (VENTURE #1034; =clawt_daemon_tasks_agent_gone()=):
 
 - *What it had blocked fails too*, not only what was running: a task held for its blockers or waiting on an answer had nobody to go on with it, and stayed open.  Its delegator is told.
-- *A task waiting on it goes on.*  The assignee is told that the agent was removed and will not answer.
+- *A task waiting on it goes on.*  The assignee is told that the agent is no longer in the fleet and will not answer.
 - *What it finished stays in ~review~*, since the result is still good.  It can be accepted; asking for changes is refused, because nobody would make them.  An answer in the inbox that asks for changes puts the card up again, and the card says why.
 - *What it was to review* is the operator's to review, best-of groups included.
 - ~task.unblock~ on a task whose assignee has gone is refused: it reported the task running, under nobody.
+
+*An agent that is only missing keeps its work for a while.*  A reload, or a start, that does not find an agent in ~clawtilla.yaml~ is not a removal: somebody may be halfway through editing the file, and a save the daemon refuses because the file changed is followed by a reload nobody asked for.  Nothing is settled then (=src/core/daemon-missing.c=):
+
+- Each open task that needs the agent -- as its assignee, as whom it waits on or as its reviewer -- says so in every client, in =clawtilla_task_status= and in its history: "worker is not in the fleet, so nobody is working on this".  On the wire that is ~missing_agent~, ~missing_since~ and ~missing_note~.
+- When the agent is back, by another reload or a restart, the marks go and it has its work again: what it was working on is handed back as after a stop, a held task whose blockers completed meanwhile is released to it, and a result that came in for it to review is put to it.
+- After =orchestration.stopped_assignee_hours= (24 by default; 0 waits for ever) it is settled as above.  The time is stored with the task and counts from when the agent was first missed, whatever restarts come between.  The sweep looks once a minute.
+
+An agent made for one run, a skill test's or a rehearsal's copy, is in no file to be put back in, and is settled at once.  An agent being renamed is not missing under either name.
 
 Tested by =tests/test-agent-gone.c=.
 

@@ -10658,6 +10658,10 @@ cmd_task(int argc, char *argv[])
             g_print("reason:   %s\n",
                     json_object_get_string_member(task, "reason"));
 
+        if (json_object_has_member(task, "missing_note"))
+            g_print("missing:  %s\n",
+                    json_object_get_string_member(task, "missing_note"));
+
         if (json_object_has_member(task, "progress_note"))
             g_print("latest:   %s\n",
                     json_object_get_string_member(task, "progress_note"));

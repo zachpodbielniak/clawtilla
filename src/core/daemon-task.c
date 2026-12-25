@@ -601,7 +601,6 @@ static JsonNode *handle_checkout_request(ClawtDaemon *self,
 
 /* ── Waiting on somebody (clawtilla_task_progress waiting_on) ─────── */
 
-static gboolean is_gone(ClawtDaemon *self, const gchar *who);
 static gboolean assignee_is_gone(ClawtDaemon *self, ClawtTask *task);
 static void notice_about_task(ClawtDaemon *self, ClawtTask *task,
                               const gchar *to, const gchar *other,
@@ -3119,9 +3118,9 @@ clawt_daemon_handle_task(
             if (stranded != NULL && !clawt_task_is_finished(stranded) &&
                 assignee_is_gone(self, stranded)) {
                 g_autofree gchar *why = g_strdup_printf(
-                    "%s, who has task %s, was removed from the fleet, so "
-                    "nobody would carry it on: cancel it and delegate the "
-                    "work again", clawt_task_get_assignee(stranded), task_id);
+                    "%s, who has task %s, is not in the fleet, so nobody would "
+                    "carry it on: put the agent back, or cancel the task and "
+                    "delegate the work again", clawt_task_get_assignee(stranded), task_id);
 
                 return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
                                            why);
@@ -4166,39 +4165,11 @@ clawt_daemon_tasks_reconcile(
 	arm_rate_held(self, clawt_daemon_tasks_send_rate_held(self));
 
 	/*
-	 * What an agent removed while nobody was listening left behind: taken
-	 * out of the file with the daemon down, or by a daemon that
-	 * left these for good (#1034).
+	 * Taken out of the file with the daemon down, or left behind by a
+	 * daemon that did not see to these (#1034); or back again.
 	 */
-	{
-		g_autoptr(GHashTable) gone = g_hash_table_new_full(
-			g_str_hash, g_str_equal, g_free, NULL);
-		GHashTableIter iter;
-		gpointer agent_id;
-
-		for (i = 0; i < live->len; i++) {
-			ClawtTask *task = g_ptr_array_index(live, i);
-
-			if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED) {
-				if (assignee_is_gone(self, task))
-					g_hash_table_add(gone, g_strdup(
-						clawt_task_get_assignee(task)));
-				if (is_gone(self, clawt_task_get_waiting_on(task)))
-					g_hash_table_add(gone, g_strdup(
-						clawt_task_get_waiting_on(task)));
-			}
-
-			if (is_gone(self, clawt_task_get_reviewer(task)))
-				g_hash_table_add(gone, g_strdup(
-					clawt_task_get_reviewer(task)));
-		}
-
-		g_hash_table_iter_init(&iter, gone);
-		while (g_hash_table_iter_next(&iter, &agent_id, NULL))
-			clawt_daemon_tasks_agent_gone(self, agent_id,
-			                              "the agent handling this was "
-			                              "removed");
-	}
+	clawt_daemon_missing_check(self, g_get_real_time() / G_USEC_PER_SEC,
+	                           TRUE);
 
 	/*
 	 * Decided first and failed after, because failing a task emits and
@@ -4216,6 +4187,10 @@ clawt_daemon_tasks_reconcile(
 		 * about that.
 		 */
 		if (!clawt_task_state_is_active(clawt_task_get_state(task)))
+			continue;
+
+		/* Not in the file just now: it is given time to come back. */
+		if (assignee_is_gone(self, task))
 			continue;
 
 		if (!task_is_carried(self, task))
@@ -6075,6 +6050,10 @@ clawt_daemon_tasks_release_ready(
 	if (open->len > 0)
 		return FALSE;
 
+	/* Nobody to hand it to for now; asked again when its agent is back. */
+	if (assignee_is_gone(self, task))
+		return FALSE;
+
 	/*
 	 * The project's spend has not been read -- at every start, since the
 	 * read is on a worker and the reconcile asks before it can land.  Not
@@ -6432,29 +6411,13 @@ spend_assignee_invite(
 		clawt_agent_close_turn_exchange(assignee, clawt_room_get_id(room));
 }
 
-/*
- * Whether @who is an agent this fleet no longer has.  Not for nobody, the
- * operator, something outside (`external:NAME`) or another fleet's agent.
- */
-static gboolean
-is_gone(
-	ClawtDaemon *self,
-	const gchar *who
-){
-	return who != NULL && *who != '\0' && self->agents != NULL &&
-	       clawt_sender_kind_of(who) == CLAWT_SENDER_AGENT &&
-	       g_strcmp0(who, "operator") != 0 &&
-	       strpbrk(who, "@:") == NULL &&
-	       clawt_agent_manager_get(self->agents, who) == NULL;
-}
-
 /* Whether @task's assignee has left, so nobody will take it up again. */
 static gboolean
 assignee_is_gone(
 	ClawtDaemon *self,
 	ClawtTask   *task
 ){
-	return is_gone(self, clawt_task_get_assignee(task));
+	return clawt_daemon_agent_is_gone(self, clawt_task_get_assignee(task));
 }
 
 void
@@ -6489,7 +6452,7 @@ clawt_daemon_tasks_agent_gone(
 
 	/* Whoever waits on its answer would wait for ever. */
 	clawt_task_manager_resume(self->tasks, NULL, agent_id,
-	                          "clawtilla: it was removed from the fleet and "
+	                          "clawtilla: it is no longer in the fleet and "
 	                          "will not answer, so ask somebody else or go on "
 	                          "without it");
 
@@ -6507,8 +6470,8 @@ clawt_daemon_tasks_agent_gone(
 
 		if (ours) {
 			g_autofree gchar *what = g_strdup_printf(
-				"%s was to review it and was removed; the operator "
-				"reviews it", agent_id);
+				"%s was to review it and is no longer in the fleet; the "
+				"operator reviews it", agent_id);
 
 			clawt_task_set_reviewer(task, "user");
 			clawt_task_manager_save(self->tasks, task, what);
@@ -6604,8 +6567,8 @@ clawt_daemon_tasks_review_requested(
 
 		if (assignee_is_gone(self, task))
 			question = g_strdup_printf(
-				"Review task %s (%s), finished by %s, who has since been "
-				"removed from the fleet, so changes cannot be asked for. "
+				"Review task %s (%s), finished by %s, who is no longer in "
+				"the fleet, so changes cannot be asked for. "
 				"Answer accept if the result will do; if not, cancel the "
 				"task and delegate the work again.\n\nThe result:\n%s",
 				clawt_task_get_id(task), clawt_task_get_title(task), whose,
@@ -6812,8 +6775,8 @@ clawt_daemon_tasks_review(
 	    clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
 	    assignee_is_gone(self, task)) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
-		            "%s, who did task %s, has been removed from the fleet, so "
-		            "nobody would make the changes. Accept the result, or "
+		            "%s, who did task %s, is not in the fleet, so nobody "
+		            "would make the changes. Accept the result, or "
 		            "cancel the task and delegate the work again",
 		            clawt_task_get_assignee(task), task_id);
 		return NULL;

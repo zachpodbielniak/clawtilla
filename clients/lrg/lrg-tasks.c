@@ -1676,6 +1676,11 @@ task_card(JsonObject *task, guint depth)
         clawt_lrg_take(body, clawt_lrg_paragraph(chip, "muted"));
     }
 
+    /* Nobody can go on with it until that agent is back. */
+    if (clawt_ipc_payload_string(task, "missing_note") != NULL)
+        clawt_lrg_take(body, clawt_lrg_paragraph(
+            clawt_ipc_payload_string(task, "missing_note"), "caption"));
+
     /* A held task says what it is waiting for. */
     if (json_object_has_member(task, "waiting_on") &&
         json_array_get_length(json_object_get_array_member(task,

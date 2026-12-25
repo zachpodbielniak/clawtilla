@@ -1766,8 +1766,13 @@ refresh_tasks_once(ClawtWindow *self)
                 adw_action_row_add_suffix(ADW_ACTION_ROW(row), chip);
             }
 
+            /* Nobody can go on with it until that agent is back. */
+            if (clawt_json_string(task, "missing_note", NULL) != NULL)
+                adw_action_row_set_subtitle(
+                    ADW_ACTION_ROW(row),
+                    clawt_json_string(task, "missing_note", ""));
             /* A held task says what it is waiting for. */
-            if (json_object_has_member(task, "waiting_on") &&
+            else if (json_object_has_member(task, "waiting_on") &&
                 json_array_get_length(json_object_get_array_member(
                     task, "waiting_on")) > 0) {
                 g_autofree gchar *waits = clawt_task_waiting_caption(

@@ -1669,6 +1669,58 @@ gint64 clawt_task_get_stuck_since(ClawtTask *self);
 void clawt_task_set_stuck_since(ClawtTask *self, gint64 since);
 
 /**
+ * clawt_task_get_missing_agent:
+ * @self: a #ClawtTask
+ *
+ * The agent the task cannot go on without -- its assignee, whom it waits
+ * on or its reviewer -- when that agent is not in the fleet, though nobody
+ * removed it: it is no longer in clawtilla.yaml, perhaps for a moment.
+ * Stored, with when that was first seen, so the time it is given to come
+ * back runs on over a restart.
+ *
+ * Returns: (transfer none) (nullable): the agent, or %NULL
+ *
+ * Since: 0.106.0
+ */
+const gchar *clawt_task_get_missing_agent(ClawtTask *self);
+
+/**
+ * clawt_task_get_missing_since:
+ * @self: a #ClawtTask
+ *
+ * Returns: when clawt_task_get_missing_agent() was first seen to be
+ *   missing, a Unix time, or 0
+ *
+ * Since: 0.106.0
+ */
+gint64 clawt_task_get_missing_since(ClawtTask *self);
+
+/**
+ * clawt_task_set_missing:
+ * @self: a #ClawtTask
+ * @agent_id: (nullable): the agent that is missing, or %NULL for none
+ * @since: since when, a Unix time
+ *
+ * Since: 0.106.0
+ */
+void clawt_task_set_missing(ClawtTask *self, const gchar *agent_id,
+                            gint64 since);
+
+/**
+ * clawt_task_dup_missing_note:
+ * @self: a #ClawtTask
+ *
+ * What a missing agent means for the task, in a sentence, the same in
+ * every client: "worker is not in the fleet, so nobody is working on this".
+ *
+ * Returns: (transfer full) (nullable): the sentence, or %NULL when nobody
+ *   it needs is missing or it has finished
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_task_dup_missing_note(ClawtTask *self);
+
+/**
  * clawt_task_get_stuck_nudges:
  * @self: a #ClawtTask
  *

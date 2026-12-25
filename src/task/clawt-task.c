@@ -103,6 +103,7 @@ struct _ClawtTask {
     gchar *asked_by;      /* who asked, once it was handed on; else NULL */
     gchar *cancelled_by;
     gchar *retried_by;
+    gchar *missing_agent; /* whom it needs and the fleet does not have */
     gchar *stopped_by;    /* whose limit stalled it, never its delegator */
     gchar *stalled_room;  /* the exchange whose ending stalled it */
     gchar *unasked;       /* "PARTY: question" that could not be sent */
@@ -142,6 +143,7 @@ struct _ClawtTask {
 
     /* When the reported stall began, 0 for not stuck.  Memory only. */
     gint64 stuck_since;
+    gint64 missing_since;
 
     /*
      * How many times the daemon has nudged the assignee about a stall
@@ -336,6 +338,8 @@ clawt_task_copy(ClawtTask *self)
     copy->cancelled_by = g_strdup(self->cancelled_by);
     copy->retried_by = g_strdup(self->retried_by);
     copy->stopped_by = g_strdup(self->stopped_by);
+    copy->missing_agent = g_strdup(self->missing_agent);
+    copy->missing_since = self->missing_since;
     copy->stalled_room = g_strdup(self->stalled_room);
     copy->unasked = g_strdup(self->unasked);
     copy->retries = self->retries;
@@ -434,6 +438,7 @@ clawt_task_free(ClawtTask *self)
     g_free(self->cancelled_by);
     g_free(self->retried_by);
     g_free(self->stopped_by);
+    g_free(self->missing_agent);
     g_free(self->stalled_room);
     g_free(self->unasked);
     g_free(self->group_id);
@@ -1047,6 +1052,58 @@ clawt_task_note_activity(ClawtTask *self, gint64 at)
         self->activity_at = at;
 }
 
+const gchar *
+clawt_task_get_missing_agent(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, NULL);
+    return self->missing_agent;
+}
+
+gint64
+clawt_task_get_missing_since(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 0);
+    return self->missing_since;
+}
+
+void
+clawt_task_set_missing(ClawtTask *self, const gchar *agent_id, gint64 since)
+{
+    gchar *copy;
+
+    g_return_if_fail(self != NULL);
+
+    copy = g_strdup(agent_id);
+    g_free(self->missing_agent);
+    self->missing_agent = copy;
+    self->missing_since = (agent_id != NULL) ? since : 0;
+}
+
+gchar *
+clawt_task_dup_missing_note(ClawtTask *self)
+{
+    const gchar *who;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    who = self->missing_agent;
+    if (who == NULL || clawt_task_is_finished(self))
+        return NULL;
+
+    /* Read against who it needs now: it may have moved on since. */
+    if (g_strcmp0(who, self->assignee) == 0)
+        return g_strdup_printf("%s is not in the fleet, so nobody is working "
+                               "on this", who);
+    if (g_strcmp0(who, self->waiting_on) == 0)
+        return g_strdup_printf("it waits on %s, who is not in the fleet",
+                               who);
+    if (g_strcmp0(who, self->reviewer) == 0)
+        return g_strdup_printf("%s, who is to review it, is not in the fleet",
+                               who);
+
+    return NULL;
+}
+
 gint64
 clawt_task_get_stuck_since(ClawtTask *self)
 {
@@ -1267,6 +1324,7 @@ clawt_task_rename_agent(ClawtTask *self, const gchar *from, const gchar *to)
     changed |= rename_field(&self->cancelled_by, from, to);
     changed |= rename_field(&self->retried_by, from, to);
     changed |= rename_field(&self->stopped_by, from, to);
+    changed |= rename_field(&self->missing_agent, from, to);
     changed |= rename_room(&self->room, from, to);
     changed |= rename_room(&self->thread_room, from, to);
     changed |= rename_room(&self->stalled_room, from, to);
@@ -1693,6 +1751,9 @@ clawt_task_to_json(ClawtTask *self)
     add_string(builder, "cancelled_by", self->cancelled_by);
     add_string(builder, "retried_by", self->retried_by);
     add_string(builder, "stopped_by", self->stopped_by);
+    add_string(builder, "missing_agent", self->missing_agent);
+    if (self->missing_since != 0)
+        add_int(builder, "missing_since", self->missing_since);
     add_string(builder, "stalled_room", self->stalled_room);
     add_string(builder, "unasked", self->unasked);
 
@@ -1920,6 +1981,8 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     self->cancelled_by = dup_member(object, "cancelled_by");
     self->retried_by = dup_member(object, "retried_by");
     self->stopped_by = dup_member(object, "stopped_by");
+    self->missing_agent = dup_member(object, "missing_agent");
+    self->missing_since = int_member(object, "missing_since");
     self->stalled_room = dup_member(object, "stalled_room");
     self->unasked = dup_member(object, "unasked");
 

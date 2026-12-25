@@ -185,6 +185,11 @@ struct _ClawtDaemon {
     GHashTable         *stop_requeued;
     /* agent id -> gint64 (monotonic us) of its last "is degraded" notice */
     GHashTable         *degraded_said;
+    /* agent ids the daemon removed that the manager still has (#1034) */
+    GHashTable         *gone_for_good;
+    /* agent id -> the tasks that missed it, now it is back (daemon-missing.c) */
+    GHashTable         *missing_back;
+    GSource            *missing_soon;
     /* agent ids whose agent.import is copying on a worker (VENTURE #441) */
     GHashTable         *importing;
     /* agent ids an agent.rename is moving on the store writer (0.92.0) */
@@ -4886,6 +4891,42 @@ void clawt_daemon_tasks_set_checkout_cap_bytes(ClawtDaemon *self,
  * Run from the periodic sweep.  Returns: how many failed.
  */
 guint clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now);
+
+/* Whether @agent_id's mailbox still holds an undelivered item for @task_id. */
+gboolean clawt_daemon_task_still_queued(ClawtDaemon *self,
+                                        const gchar *agent_id,
+                                        const gchar *task_id);
+
+/* Every active task of @agent_id's, back to pending and handed back. */
+guint clawt_daemon_tasks_requeue_for_stop(ClawtDaemon *self,
+                                          const gchar *agent_id);
+
+/* ── Agents that are missing (daemon-missing.c) ──────────────────── */
+
+/*
+ * clawt_daemon_agent_is_gone:
+ * Whether @who is an agent this fleet does not have.  Not for nobody, the
+ * operator, something outside (`external:NAME`), another fleet's agent, or
+ * either name of an agent being renamed.
+ */
+gboolean clawt_daemon_agent_is_gone(ClawtDaemon *self, const gchar *who);
+
+/*
+ * clawt_daemon_missing_check:
+ * Marks each open task that needs an agent the fleet does not have, with
+ * since when; settles those whose agent has been missing for
+ * orchestration.stopped_assignee_hours, as a removal would; and gives an
+ * agent that is back its work again.  @starting: at daemon start, where
+ * the restart's own reconcile hands work on.
+ */
+void clawt_daemon_missing_check(ClawtDaemon *self, gint64 now,
+                                gboolean starting);
+
+/* The same from an idle: a reload is adding agents one at a time. */
+void clawt_daemon_missing_check_soon(ClawtDaemon *self);
+
+/* What it holds, dropped. */
+void clawt_daemon_missing_stop(ClawtDaemon *self);
 
 /*
  * clawt_daemon_agent_resolve_cli:

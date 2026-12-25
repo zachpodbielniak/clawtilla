@@ -743,6 +743,11 @@ clawt_web_tasks_body(ClawtWebApp *app, const gchar *agent_id)
                 clawt_web_add(row, clawt_web_text(chip, "small muted"));
             }
 
+            /* Nobody can go on with it until that agent is back. */
+            if (clawt_web_member(task, "missing_note", NULL) != NULL)
+                clawt_web_add(row, clawt_web_notice(
+                    clawt_web_member(task, "missing_note", ""), "warn"));
+
             /* A held task says what it is waiting for. */
             {
                 JsonArray *waiting = clawt_web_member_array(task,

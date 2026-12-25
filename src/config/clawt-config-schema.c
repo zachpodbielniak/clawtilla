@@ -1468,7 +1468,7 @@ static const ClawtSchemaEntry schema[] = {
 
 { "orchestration.stopped_assignee_hours", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "24", NULL,
-  "How long a task waits for an agent that was stopped, in hours.\n"
+  "How long a task waits for a stopped or missing agent, in hours.\n"
   "\n"
   "Stopping an agent -- `clawtilla agent stop`, an idle stop, a computer\n"
   "rebuild -- does not fail the tasks it was working on. They stay\n"
@@ -1476,8 +1476,14 @@ static const ClawtSchemaEntry schema[] = {
   "starts again, told that a stop interrupted them; whoever delegated\n"
   "each is told it was re-queued. A task whose agent is still stopped\n"
   "after this many hours fails then, so nothing waits for ever on an\n"
-  "agent that is not coming back. Removing an agent fails its tasks at\n"
-  "once. 0 waits for ever.", "0.83.2" },
+  "agent that is not coming back.\n"
+  "\n"
+  "The same for an agent that is no longer in this file though nobody\n"
+  "removed it, which may be somebody halfway through editing it: each\n"
+  "task that needs it says so, and it has its work again when it is\n"
+  "back. After this many hours what it was to do fails, whoever waited\n"
+  "on it goes on, and what it was to review is the operator's. Removing\n"
+  "an agent does that at once. 0 waits for ever.", "0.83.2" },
 
 { "orchestration.task_retention_days", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "180", NULL,
