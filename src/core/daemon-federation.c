@@ -45,6 +45,16 @@
 /* Tasks from one fleet held for the operator at once, whatever the grant. */
 #define FED_TASK_HOLDS_MAX (64)
 
+/*
+ * Whether a fleet that dials us acknowledges what is pushed to it, as its
+ * last hello said (VENTURE #1032).  One older than 0.106.0 does not.
+ */
+typedef enum {
+    PUSH_WORD_UNKNOWN,   /* no hello since our start: kept until there is one */
+    PUSH_WORD_ACKS,
+    PUSH_WORD_NONE
+} PushWord;
+
 typedef struct {
     ClawtDaemon     *daemon;        /* not owned */
     gchar           *alias;
@@ -92,6 +102,8 @@ typedef struct {
      * signed it, which a pushed rotation is judged by (VENTURE #754).
      */
     ClawtFedStamp   *push_stamp;
+    PushWord         push_word;       /* whether it says when a push arrived */
+    GPtrArray       *acks_due;        /* tokens of its pushes to acknowledge, or NULL */
 } PeerState;
 
 /* One envelope waiting to go to another fleet (0.68.0). */
@@ -104,7 +116,16 @@ typedef struct {
     gint64    queued;     /* unix seconds */
     gboolean  in_flight;
     gboolean  tried;      /* sent once at least: it may have arrived, unanswered */
+    gchar    *token;      /* its body's `push`: what an acknowledgement names */
+    gint64    pushed_at;  /* monotonic us; 0 when not pushed down the pipe now open */
+    gboolean  ticked;     /* its conversation has been told "sent" */
 } FedOut;
+
+/*
+ * How long a push may go unacknowledged before it is pushed again.  The
+ * receiver takes each token once, so a second copy costs only the bytes.
+ */
+#define PUSH_AGAIN (60 * G_USEC_PER_SEC)
 
 /* How many archived keys are looked for; fleet.meta's index is only a file's word. */
 #define OLD_KEYS_MAX (4096)
@@ -154,6 +175,15 @@ static void apply_delivery(ClawtDaemon *self, const gchar *alias, const gchar *i
 static void forward_from_room(ClawtDaemon *self, ClawtEvent *event);
 static void flush_outbox(ClawtDaemon *self, const gchar *alias);
 static void expire_outbox(ClawtDaemon *self);
+static void push_arrived(ClawtDaemon *self, const gchar *alias, const gchar *kind,
+                         const gchar *id, const gchar *token);
+static void pushes_start_over(ClawtDaemon *self, const gchar *alias);
+static void learn_push_word(ClawtDaemon *self, PeerState *ps, JsonObject *hello);
+static void receive_acks(ClawtDaemon *self, ClawtFedPeer *peer, JsonObject *o);
+static const gchar *heard_before(ClawtDaemon *self, const gchar *alias, const gchar *id);
+static void note_heard(ClawtDaemon *self, const gchar *alias, const gchar *id,
+                       const gchar *state);
+static void load_heard(ClawtDaemon *self);
 static void end_link(ClawtDaemon *self, ClawtFedPeer *peer, const gchar *who);
 static void room_refused(ClawtDaemon *self, FedOut *out, const gchar *state,
                          const gchar *why);
@@ -210,6 +240,7 @@ peer_state_free(
         json_object_unref(ps->roster_out);
     g_free(ps->roster_out_key);
     clawt_fed_stamp_free(ps->push_stamp);
+    g_clear_pointer(&ps->acks_due, g_ptr_array_unref);
     g_free(ps->alias);
     g_free(ps->error);
     g_free(ps);
@@ -3497,6 +3528,7 @@ receive_hello(
     }
 
     hears_our_key(self, peer, o);
+    learn_push_word(self, state_of(self, peer->alias), o);
 
     /* Rosters cross in both directions on every hello. */
     if (o != NULL && json_object_has_member(o, "roster")
@@ -3688,6 +3720,19 @@ peer_unusable(
                     peer->status != NULL ? peer->status : "unknown");
 }
 
+/* Whether @o says @name: true.  Only a JSON boolean does. */
+static gboolean
+says_true(
+    JsonObject  *o,
+    const gchar *name
+){
+    JsonNode *member = o != NULL ? json_object_get_member(o, name) : NULL;
+
+    return member != NULL && JSON_NODE_HOLDS_VALUE(member)
+        && json_node_get_value_type(member) == G_TYPE_BOOLEAN
+        && json_node_get_boolean(member);
+}
+
 /*
  * Whether a hello from @peer, a fleet we revoked, says it can be told so
  * in a signed answer (VENTURE #363): its body carries
@@ -3706,7 +3751,6 @@ hello_hears_revoked(
 ){
     g_autofree gchar *opened = NULL;
     g_autoptr(JsonObject) o = NULL;
-    JsonNode *member;
 
     if (clawt_fed_body_is_sealed(body)) {
         opened = open_sealed(self, peer, body);
@@ -3716,10 +3760,7 @@ hello_hears_revoked(
         opened = g_strdup(body);
     }
     o = parse_object(opened);
-    member = o != NULL ? json_object_get_member(o, "hears_revoked") : NULL;
-    return member != NULL && JSON_NODE_HOLDS_VALUE(member)
-        && json_node_get_value_type(member) == G_TYPE_BOOLEAN
-        && json_node_get_boolean(member);
+    return says_true(o, "hears_revoked");
 }
 
 /*
@@ -3951,6 +3992,9 @@ act_on_envelope(
         if (o != NULL)
             store_roster(self, ps, o);
         answer_set(answer, 200, g_strdup("{\"ok\":true}"));
+    } else if (g_strcmp0(kind, "ack") == 0) {
+        receive_acks(self, peer, o);
+        answer_set(answer, 200, g_strdup("{\"ok\":true}"));
     } else if (g_strcmp0(kind, "ping") == 0) {
         g_autoptr(JsonObject) pong = json_object_new();
         json_object_set_boolean_member(pong, "pong", TRUE);
@@ -4011,6 +4055,7 @@ act_on_events(
     soup_websocket_connection_set_keepalive_interval(a->socket, 30);
     ps->last_seen = now_s();
     ps->heard_at = g_get_monotonic_time();
+    pushes_start_over(self, peer->alias);
     /* What it may see, at once, rather than at the next change; and what waited for it. */
     push_roster(self, peer, ps);
     flush_soon(self, peer->alias);
@@ -4051,6 +4096,7 @@ act_on_arrival(
                     ps->last_seen = now_s();
                     ps->heard_at = g_get_monotonic_time();
                 }
+                pushes_start_over(self, peer->alias);
                 answer_set(&answer, 200, NULL);
             }
             break;
@@ -4087,6 +4133,14 @@ refuse_arrival(
         g_autoptr(JsonObject) o = parse_object(a->body);
         const gchar *id = o != NULL ? obj_str(o, "id") : NULL;
 
+        /*
+         * We are stopping, and it keeps what we do not acknowledge: it
+         * comes again after our next start, so nothing is refused.
+         */
+        if (self->fed_closing && o != NULL && plain_token(obj_str(o, "push"), 64)) {
+            finish_arrival(self, a, &answer);
+            return;
+        }
         /* A stop is nobody's fault; a disk that takes nothing wants looking at. */
         g_log(G_LOG_DOMAIN, self->fed_closing ? G_LOG_LEVEL_MESSAGE : G_LOG_LEVEL_WARNING,
               "federation: a pushed %s from %s was refused: %s", a->stamp->kind,
@@ -4300,7 +4354,9 @@ finish_arrival(
     case FED_DOOR_HTTP: {
         ClawtFedAnswer out = { 0 };
 
-        audit(self, "in", who, kind, ok ? "ok" : "refused", ok ? "http" : answer->body);
+        /* An acknowledgement is not news: what it is about was. */
+        if (!ok || g_strcmp0(kind, "ack") != 0)
+            audit(self, "in", who, kind, ok ? "ok" : "refused", ok ? "http" : answer->body);
         out.stamp = sign_answer(self, a->stamp, answer);
         out.status = answer->status;
         out.body = g_steal_pointer(&answer->body);
@@ -4311,7 +4367,8 @@ finish_arrival(
         JsonNode *request = clawt_ipc_pending_get_request(a->ipc);
         JsonNode *reply;
 
-        audit(self, "in", who, kind, ok ? "ok" : "refused", ok ? "ipc" : answer->body);
+        if (!ok || g_strcmp0(kind, "ack") != 0)
+            audit(self, "in", who, kind, ok ? "ok" : "refused", ok ? "ipc" : answer->body);
         if (ok) {
             g_autoptr(ClawtFedStamp) signed_answer = sign_answer(self, a->stamp, answer);
             JsonNode *node = json_node_new(JSON_NODE_OBJECT);
@@ -4455,6 +4512,78 @@ on_ipc_federation(
 
 static void ping_peer(ClawtDaemon *self, PeerState *ps, ClawtIpcPending *pending);
 
+static void
+on_acks_sent(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    /* Not said: it is pushed again, and acknowledged again. */
+    g_autofree gchar *body = clawt_fed_link_request_finish(CLAWT_FED_LINK(source), result, NULL);
+
+    (void)body;
+    g_object_unref(user_data);
+}
+
+static gboolean
+on_acks_soon(
+    gpointer user_data
+){
+    FlushSoon *f = user_data;
+    PeerState *ps = fed_on(f->daemon) ? state_of(f->daemon, f->alias) : NULL;
+    g_autoptr(GPtrArray) tokens = ps != NULL ? g_steal_pointer(&ps->acks_due) : NULL;
+
+    if (tokens != NULL && ps->link != NULL) {
+        g_autoptr(JsonObject) o = json_object_new();
+        JsonArray *ids = json_array_new();
+        g_autofree gchar *body = NULL;
+        guint i;
+
+        for (i = 0; i < tokens->len; i++)
+            json_array_add_string_element(ids, g_ptr_array_index(tokens, i));
+        json_object_set_array_member(o, "ids", ids);
+        body = object_text(o);
+        clawt_fed_link_request_async(ps->link, "ack", body, NULL, on_acks_sent,
+                                     g_object_ref(f->daemon));
+    }
+    g_object_unref(f->daemon);
+    g_free(f->alias);
+    g_free(f);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Says that @alias's push @token was taken, on our own link to it: a push
+ * has no answer of its own (VENTURE #1032).  From an idle, so a queue that
+ * comes at once is one request.
+ */
+static void
+ack_push(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *token
+){
+    PeerState *ps = state_of(self, alias);
+    FlushSoon *f;
+    GSource *source;
+
+    if (ps == NULL)
+        return;
+    if (ps->acks_due != NULL) {
+        g_ptr_array_add(ps->acks_due, g_strdup(token));
+        return;
+    }
+    ps->acks_due = g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(ps->acks_due, g_strdup(token));
+    f = g_new0(FlushSoon, 1);
+    f->daemon = g_object_ref(self);
+    f->alias = g_strdup(alias);
+    source = g_idle_source_new();
+    g_source_set_callback(source, on_acks_soon, f, NULL);
+    g_source_attach(source, self->main_context);
+    g_source_unref(source);
+}
+
 /*
  * What a fleet that cannot dial us sends down the link we keep to it,
  * once it is recorded.  It hears what became of a message or a task by a
@@ -4472,6 +4601,9 @@ act_on_push(
     g_autoptr(JsonObject) o = parse_object(a->body);
     g_autofree gchar *alias = g_strdup(peer->alias);
     PeerState *ps = state_of(self, alias);
+    const gchar *token = o != NULL && plain_token(obj_str(o, "push"), 64)
+        ? obj_str(o, "push") : NULL;
+    g_autofree gchar *heard = token != NULL ? g_strconcat("push:", token, NULL) : NULL;
 
     answer_set(answer, 200, NULL);
     if (ps != NULL)
@@ -4479,6 +4611,12 @@ act_on_push(
     if (g_strcmp0(kind, "roster") == 0) {
         if (g_strcmp0(peer->status, "revoked") != 0)
             store_roster(self, ps, o);
+        return;
+    }
+    /* A second copy: our acknowledgement of the first was lost, or late. */
+    if (heard != NULL && g_strcmp0(peer->status, "active") == 0
+        && heard_before(self, alias, heard) != NULL) {
+        ack_push(self, alias, token);
         return;
     }
     audit(self, "in", alias, kind, "ok", "push");
@@ -4499,6 +4637,11 @@ act_on_push(
             receive_room(self, peer, kind, o, NULL);
         else
             receive_message(self, peer, ps, o, NULL);
+        /* On disk before it is said: the fleet drops its copy on our word. */
+        if (heard != NULL) {
+            note_heard(self, alias, heard, "taken");
+            ack_push(self, alias, token);
+        }
         return;
     }
     /*
@@ -5030,6 +5173,8 @@ ping_peer(
     }
     /* If it has revoked us, it may say so in its answer (VENTURE #363). */
     json_object_set_boolean_member(me, "hears_revoked", TRUE);
+    /* What it pushes to us is acknowledged: it may keep it until then. */
+    json_object_set_boolean_member(me, "acks_pushes", TRUE);
     body = object_text(me);
     clawt_fed_link_request_async(ps->link, "hello", body, NULL, on_ping, call);
 }
@@ -5325,7 +5470,7 @@ clawt_daemon_federation_setup(
                                             (GDestroyNotify)json_object_unref);
     self->fed_invites = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     self->fed_sent = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    self->fed_heard = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    load_heard(self);
     self->fed_room_depth = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     load_outbox(self);
     load_holds(self);
@@ -5497,8 +5642,22 @@ clawt_daemon_federation_teardown(
 
 #define FED_HOLD_PREFIX "fed-hold-"
 #define FED_MESSAGE_MAX (64 * 1024)
-/* How many handled messages and posts are remembered, for a second copy. */
-#define FED_HEARD_MAX (4000)
+/* How many handled messages, posts and pushes are remembered, for a second copy. */
+#define FED_HEARD_MAX (8000)
+
+/* What became of one, and when. */
+typedef struct {
+    gchar  *state;
+    gint64  at;      /* unix us */
+} Heard;
+
+static void
+heard_free(
+    Heard *heard
+){
+    g_free(heard->state);
+    g_free(heard);
+}
 
 static void
 fed_out_free(
@@ -5511,7 +5670,31 @@ fed_out_free(
     g_free(out->kind);
     g_free(out->body);
     g_free(out->room);
+    g_free(out->token);
     g_free(out);
+}
+
+/*
+ * Gives @out the token an acknowledgement names, in its body as `push`,
+ * or takes the one its body has already.  A member an older fleet does
+ * not know, and does not look at.
+ */
+static void
+give_token(
+    FedOut *out
+){
+    g_autoptr(JsonObject) o = parse_object(out->body);
+
+    if (o == NULL)
+        return;
+    if (obj_str(o, "push") != NULL) {
+        out->token = g_strdup(obj_str(o, "push"));
+        return;
+    }
+    out->token = g_uuid_string_random();
+    json_object_set_string_member(o, "push", out->token);
+    g_free(out->body);
+    out->body = object_text(o);
 }
 
 /* The outbox, written through: a restart sends what it had not sent. */
@@ -5588,6 +5771,7 @@ load_outbox(
         out->queued = json_object_get_int_member_with_default(o, "queued", now_s());
         /* Not on record, so not ruled out. */
         out->tried = TRUE;
+        give_token(out);
         g_ptr_array_add(self->fed_outbox, out);
         if (out->room != NULL && g_strcmp0(out->kind, "message") == 0)
             g_hash_table_replace(self->fed_sent, sent_key(out->alias, out->id),
@@ -5686,6 +5870,128 @@ apply_delivery(
         g_hash_table_remove(self->fed_sent, key);
 }
 
+static FedOut *
+outbox_find(
+    ClawtDaemon *self,
+    const gchar *id,
+    guint       *index
+){
+    guint i;
+
+    for (i = 0; self->fed_outbox != NULL && i < self->fed_outbox->len; i++) {
+        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
+        if (g_strcmp0(out->id, id) == 0) {
+            if (index != NULL)
+                *index = i;
+            return out;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * @alias has what was pushed to it: the item @token names, or -- from what
+ * it says became of it, which is all a fleet older than 0.106.0 says --
+ * the @kind called @id.  One on the wire of our own link is settled by its
+ * answer.
+ */
+static void
+push_arrived(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *kind,
+    const gchar *id,
+    const gchar *token
+){
+    guint i;
+
+    for (i = 0; i < self->fed_outbox->len; i++) {
+        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
+
+        if (g_strcmp0(out->alias, alias) != 0 || out->in_flight || !out->tried)
+            continue;
+        if (token != NULL ? g_strcmp0(out->token, token) != 0
+                          : g_strcmp0(out->kind, kind) != 0 || g_strcmp0(out->id, id) != 0)
+            continue;
+        fed_out_free(g_ptr_array_steal_index(self->fed_outbox, i));
+        save_outbox(self);
+        return;
+    }
+}
+
+/* @alias opened a new connection: what went down the last one may be lost with it. */
+static void
+pushes_start_over(
+    ClawtDaemon *self,
+    const gchar *alias
+){
+    guint i;
+
+    for (i = 0; i < self->fed_outbox->len; i++) {
+        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
+
+        if (g_strcmp0(out->alias, alias) == 0)
+            out->pushed_at = 0;
+    }
+}
+
+/* Whether a push of @out is all we shall ever know of it: @ps's fleet says nothing back. */
+static gboolean
+push_settles(
+    PeerState *ps,
+    FedOut    *out
+){
+    return ps != NULL && ps->push_word == PUSH_WORD_NONE
+        && g_strcmp0(out->kind, "message") != 0 && g_strcmp0(out->kind, "task") != 0;
+}
+
+static void
+learn_push_word(
+    ClawtDaemon *self,
+    PeerState   *ps,
+    JsonObject  *hello
+){
+    gboolean changed = FALSE;
+    guint i = 0;
+
+    if (ps == NULL)
+        return;
+    ps->push_word = says_true(hello, "acks_pushes") ? PUSH_WORD_ACKS : PUSH_WORD_NONE;
+    /* Pushed before we knew it says nothing: gone, as far as can be told. */
+    while (i < self->fed_outbox->len) {
+        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
+
+        if (g_strcmp0(out->alias, ps->alias) != 0 || out->in_flight || out->pushed_at == 0
+            || !push_settles(ps, out)) {
+            i++;
+            continue;
+        }
+        fed_out_free(g_ptr_array_steal_index(self->fed_outbox, i));
+        changed = TRUE;
+    }
+    if (changed)
+        save_outbox(self);
+}
+
+/* The pushes @peer says it has taken. */
+static void
+receive_acks(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    JsonObject   *o
+){
+    JsonNode *node = o != NULL ? json_object_get_member(o, "ids") : NULL;
+    JsonArray *ids = node != NULL && JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : NULL;
+    guint i;
+
+    for (i = 0; ids != NULL && i < json_array_get_length(ids); i++) {
+        JsonNode *one = json_array_get_element(ids, i);
+
+        if (JSON_NODE_HOLDS_VALUE(one) && json_node_get_value_type(one) == G_TYPE_STRING)
+            push_arrived(self, peer->alias, NULL, NULL, json_node_get_string(one));
+    }
+}
+
 static void
 enqueue(
     ClawtDaemon *self,
@@ -5695,14 +6001,29 @@ enqueue(
     const gchar *body,
     const gchar *room
 ){
-    FedOut *out = g_new0(FedOut, 1);
+    FedOut *waiting = outbox_find(self, id, NULL);
+    FedOut *out;
 
-    out->id = g_strdup(id);
+    /* The same news of the same message, not acknowledged yet: said again. */
+    if (waiting != NULL && g_strcmp0(kind, "delivery") == 0) {
+        waiting->pushed_at = 0;
+        flush_outbox(self, alias);
+        return;
+    }
+    out = g_new0(FedOut, 1);
     out->alias = g_strdup(alias);
     out->kind = g_strdup(kind);
     out->body = g_strdup(body);
     out->room = g_strdup(room);
     out->queued = now_s();
+    give_token(out);
+    /*
+     * federation.db has one row to an id.  A task can be running twice, and
+     * the first time it was may be waiting for its acknowledgement still.
+     */
+    out->id = waiting != NULL && out->token != NULL && g_strcmp0(kind, "message") != 0
+              && g_strcmp0(kind, "task") != 0
+        ? g_strdup_printf("%s-%s", id, out->token) : g_strdup(id);
     g_ptr_array_add(self->fed_outbox, out);
     /*
      * Only a message hears back as a delivery, which is what takes the
@@ -5723,25 +6044,6 @@ typedef struct {
     gchar       *id;
     gchar       *alias;
 } OutCall;
-
-static FedOut *
-outbox_find(
-    ClawtDaemon *self,
-    const gchar *id,
-    guint       *index
-){
-    guint i;
-
-    for (i = 0; self->fed_outbox != NULL && i < self->fed_outbox->len; i++) {
-        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
-        if (g_strcmp0(out->id, id) == 0) {
-            if (index != NULL)
-                *index = i;
-            return out;
-        }
-    }
-    return NULL;
-}
 
 /*
  * A room's word or share that @out's fleet did not take: said in that
@@ -5913,10 +6215,32 @@ expire_outbox(
 }
 
 /*
+ * Whether @out may be pushed down what @ps's fleet keeps open.  One that
+ * is acknowledged may be at any time: it is kept until it is.  One that
+ * is not is gone once written, so the fleet must have spoken lately -- a
+ * machine that went to sleep leaves its connection open behind it.
+ */
+static gboolean
+may_push(
+    ClawtDaemon *self,
+    PeerState   *ps,
+    FedOut      *out
+){
+    gint64 window = 3 * MAX(clawt_config_get_int(self->config, "federation.ping_seconds"), 5);
+
+    return !push_settles(ps, out)
+        || (ps->heard_at != 0
+            && g_get_monotonic_time() - ps->heard_at <= window * G_USEC_PER_SEC);
+}
+
+/*
  * Sends what waits for @alias: on our link to it as requests, or -- when
  * it dials us, or our link does not answer -- pushed down what it keeps
- * open, which settles a message only as "sent": its delivery comes back
- * as a request of its own.
+ * open.  Written is not arrived: a pushed item stays here until the fleet
+ * says it has it (push_arrived()), and is pushed again when it opens a new
+ * connection, or says hello PUSH_AGAIN later (VENTURE #1032).  It settles
+ * a message only as "sent": its delivery comes back as a request of its
+ * own.
  */
 static void
 flush_outbox(
@@ -5947,16 +6271,32 @@ flush_outbox(
             i++;
             continue;
         }
-        if (goes_by_push(self, ps) && push_envelope(self, peer, ps, out->kind, out->body) > 0) {
-            if (g_strcmp0(out->kind, "message") == 0 && out->room != NULL && self->fed_store != NULL)
+        if (goes_by_push(self, ps) && out->pushed_at != 0
+            && g_get_monotonic_time() - out->pushed_at < PUSH_AGAIN) {
+            i++;
+            continue;
+        }
+        if (goes_by_push(self, ps) && may_push(self, ps, out)
+            && push_envelope(self, peer, ps, out->kind, out->body) > 0) {
+            gboolean first = !out->ticked;
+
+            out->tried = TRUE;
+            out->ticked = TRUE;
+            out->pushed_at = g_get_monotonic_time();
+            if (first && g_strcmp0(out->kind, "message") == 0 && out->room != NULL
+                && self->fed_store != NULL)
                 clawt_fed_store_delivery_set(self->fed_store, out->id, out->room, "sent", NULL);
-            if (g_strcmp0(out->kind, "message") == 0 && self->bus != NULL) {
+            if (first && g_strcmp0(out->kind, "message") == 0 && self->bus != NULL) {
                 g_autoptr(ClawtEvent) event = clawt_event_new(
                     "federation.delivery", out->room != NULL ? out->room : alias);
                 clawt_event_set_detail(event, "id", out->id);
                 clawt_event_set_detail(event, "state", "sent");
                 clawt_event_set_detail(event, "alias", alias);
                 clawt_event_bus_publish(self->bus, event);
+            }
+            if (!push_settles(ps, out)) {
+                i++;
+                continue;
             }
             fed_out_free(g_ptr_array_steal_index(self->fed_outbox, i));
             changed = TRUE;
@@ -6012,6 +6352,7 @@ receive_delivery(
 
     if (state == NULL || !g_strv_contains(known, state) || obj_str(o, "id") == NULL)
         return;
+    push_arrived(self, peer->alias, "message", obj_str(o, "id"), NULL);
     apply_delivery(self, peer->alias, obj_str(o, "id"), state, obj_str(o, "detail"));
 }
 
@@ -6098,8 +6439,9 @@ settle_inbound(
  * What became of @alias's item @id when it came the first time, or NULL.
  * A fleet whose answer was lost sends the same thing again, and the loop
  * guard called the second copy a repeat: "refused", so the sender was
- * told that what had arrived had not (VENTURE #1002).  In memory, the
- * latest few thousand: what matters is the retry minutes later.
+ * told that what had arrived had not (VENTURE #1002).  The latest few
+ * thousand, and in federation.db: a restart between the two copies said
+ * everything twice (VENTURE #1032).
  */
 static const gchar *
 heard_before(
@@ -6108,8 +6450,64 @@ heard_before(
     const gchar *id
 ){
     g_autofree gchar *key = sent_key(alias, id);
+    Heard *heard = g_hash_table_lookup(self->fed_heard, key);
 
-    return g_hash_table_lookup(self->fed_heard, key);
+    return heard != NULL ? heard->state : NULL;
+}
+
+static gint
+heard_older(
+    gconstpointer a,
+    gconstpointer b,
+    gpointer      user_data
+){
+    Heard *one = g_hash_table_lookup(user_data, *(const gchar *const *)a);
+    Heard *two = g_hash_table_lookup(user_data, *(const gchar *const *)b);
+
+    return one->at < two->at ? -1 : one->at > two->at ? 1 : 0;
+}
+
+/* The oldest quarter goes, from memory and disk. */
+static void
+trim_heard(
+    ClawtDaemon *self
+){
+    g_autoptr(GPtrArray) keys = g_hash_table_get_keys_as_ptr_array(self->fed_heard);
+    guint i;
+
+    g_ptr_array_sort_with_data(keys, heard_older, self->fed_heard);
+    for (i = 0; i < FED_HEARD_MAX / 4 && i < keys->len; i++) {
+        const gchar *key = g_ptr_array_index(keys, i);
+
+        if (self->fed_store != NULL)
+            clawt_fed_store_kv_set(self->fed_store, "heard", key, NULL);
+        g_hash_table_remove(self->fed_heard, key);
+    }
+}
+
+static void
+load_heard(
+    ClawtDaemon *self
+){
+    g_autoptr(JsonObject) all = NULL;
+    GList *members;
+    GList *l;
+
+    self->fed_heard = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                            (GDestroyNotify)heard_free);
+    if (self->fed_store == NULL)
+        return;
+    all = clawt_fed_store_kv_all(self->fed_store, "heard");
+    members = json_object_get_members(all);
+    for (l = members; l != NULL; l = l->next) {
+        JsonObject *o = json_object_get_object_member(all, l->data);
+        Heard *heard = g_new0(Heard, 1);
+
+        heard->state = g_strdup(obj_str(o, "state") != NULL ? obj_str(o, "state") : "delivered");
+        heard->at = json_object_get_int_member_with_default(o, "at", 0);
+        g_hash_table_replace(self->fed_heard, g_strdup(l->data), heard);
+    }
+    g_list_free(members);
 }
 
 static void
@@ -6119,9 +6517,21 @@ note_heard(
     const gchar *id,
     const gchar *state
 ){
+    Heard *heard = g_new0(Heard, 1);
+    g_autofree gchar *key = sent_key(alias, id);
+
     if (g_hash_table_size(self->fed_heard) >= FED_HEARD_MAX)
-        g_hash_table_remove_all(self->fed_heard);
-    g_hash_table_replace(self->fed_heard, sent_key(alias, id), g_strdup(state));
+        trim_heard(self);
+    heard->state = g_strdup(state);
+    heard->at = g_get_real_time();
+    if (self->fed_store != NULL) {
+        g_autoptr(JsonObject) o = json_object_new();
+
+        json_object_set_string_member(o, "state", state);
+        json_object_set_int_member(o, "at", heard->at);
+        clawt_fed_store_kv_set(self->fed_store, "heard", key, o);
+    }
+    g_hash_table_replace(self->fed_heard, g_steal_pointer(&key), heard);
 }
 
 /* Whether @alias's message @id is waiting for our operator. */
@@ -7306,9 +7716,15 @@ send_cancel(
     g_autoptr(JsonObject) o = json_object_new();
     g_autofree gchar *body = NULL;
     g_autofree gchar *out_id = g_strdup_printf("cancel-%s", task_id);
+    FedOut *waiting;
 
-    if (outbox_find(self, out_id, NULL) != NULL)
+    waiting = outbox_find(self, out_id, NULL);
+    if (waiting != NULL) {
+        /* It may have overtaken the work and found nothing: said again now. */
+        waiting->pushed_at = 0;
+        flush_outbox(self, alias);
         return;
+    }
     json_object_set_string_member(o, "task", task_id);
     if (clawt_task_get_reason(task) != NULL)
         json_object_set_string_member(o, "reason", clawt_task_get_reason(task));
@@ -7454,6 +7870,7 @@ receive_task_state(
 
     if (proxy == NULL || state == NULL)
         return;
+    push_arrived(self, peer->alias, "task", proxy_id, NULL);
     if (g_strcmp0(state, "accepted") == 0 || g_strcmp0(state, "held") == 0
         || g_strcmp0(state, "refused") == 0 || g_strcmp0(state, "declined") == 0) {
         apply_task_answer(self, peer->alias, proxy_id, o, NULL);

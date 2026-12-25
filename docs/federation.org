@@ -380,7 +380,15 @@ A message goes to an *outbox* (~federation.db~, see [[#storage][Storage]]), sent
 
 What crosses is what was said, word for word.  Until 0.102.0 the text was taken from the ~message~ event, whose details are redacted for whoever watches the event stream, so anything that looked like a key -- a task's id among them -- reached the other fleet struck out.
 
-The same message may be sent twice, when the answer to the first copy was lost.  The receiving fleet knows it by its id: it is answered with what became of the first, and is not delivered or held again.
+The same message may be sent twice, when the answer to the first copy was lost.  The receiving fleet knows it by its id: it is answered with what became of the first, and is not delivered or held again.  What it knows is in ~federation.db~, so that holds over its restart too.
+
+*Pushed is not arrived* (VENTURE #1032).  A request on our link has an answer; what is pushed down a connection the other fleet opened has none, and a machine that hung or went away with that connection open never read it.  So everything pushed from the outbox -- a message, a task, a task's state, a cancel, a delivery, a room's word -- stays there until the fleet says it has it:
+
+- each carries a one-use token (=push=) in its body, and the fleet names the tokens it has taken in an =ack= envelope on its own link, once they are recorded.  Its hello says it will: =acks_pushes: true=;
+- what was not acknowledged is pushed again when the fleet opens a new connection, or with a hello of its a minute or more later.  A second copy is known by its token, acknowledged again and otherwise ignored;
+- unacknowledged for =federation.outbox_hours=, it is given up aloud like anything else in the outbox.
+
+A fleet of 0.105.0 or older acknowledges nothing.  For a message its =delivery= is its word, and for a task the =task.state= it answers with; both are pushed again until that comes, which it takes for the retry it has always known.  Anything else is sent to it once and let go, as before, but only while it has been heard within three =federation.ping_seconds=.
 
 *** What the receiving fleet does
 In this order, every step against the grant it gave *you*:
@@ -643,9 +651,9 @@ Everything federation keeps between restarts is in two SQLite files under =<stat
 
 | File | Table | What |
 |------+-------+------|
-| ~federation.db~ | =msg_outbox= | envelopes waiting for a fleet that is not answering |
+| ~federation.db~ | =msg_outbox= | envelopes waiting for a fleet that is not answering, or pushed to one and not acknowledged |
 | ~federation.db~ | =deliveries= | what became of each message sent: the ticks a conversation draws; pruned hourly to =federation.audit_retention_days=, except of a message still waiting to go (since 0.105.0, VENTURE #1024) |
-| ~federation.db~ | =kv= | held messages and tasks (=holds=), what work at each fleet has cost (=costs=), the rooms shared (=shares=), which peers have a rotation still to hear (=rotations=), whose each alias is (=aliases=) |
+| ~federation.db~ | =kv= | held messages and tasks (=holds=), what work at each fleet has cost (=costs=), the rooms shared (=shares=), the last few thousand messages, posts and pushes taken (=heard=), which peers have a rotation still to hear (=rotations=), whose each alias is (=aliases=) |
 | ~log.db~ | =audit= | every request between fleets ([[#audit][The audit]]), pruned to =federation.audit_retention_days= |
 | ~log.db~ | =nonces= | the nonces the replay guard has seen, so a restart does not reopen the window to a replay; pruned hourly to twice =federation.clock_skew_seconds= |
 
@@ -887,5 +895,6 @@ Every key is in [[file:configuration-options.org][configuration-options.org]]; t
 - ~room share~ is refused "your grant to that fleet does not let it join rooms" :: ~clawtilla federation set ALIAS join_rooms=true~.  The other fleet must allow it too, or its mirror is never made.
 - ~federation transcript~ is refused :: their grant's =transcripts= is =none=, or =own_tasks= and you asked by agent; ask by the task's id.
 - a message sits unsent :: the fleet is not reachable (=federation list= shows its health); it goes when it answers, or is given up after =federation.outbox_hours=.
+- a message says /sent/ and stays so :: it was pushed down a connection the other fleet opened, and that fleet has not said it arrived.  It is pushed again when it reconnects.
 - a shared room says "Not posted to X: ..." or "This room is not shared with X: ..." :: their fleet refused it: the room is no longer shared there, or their grant to you lacks =join_rooms=.  Share it again once they allow it.  (To a fleet that dials you, a refusal has no way back: check ~clawtilla federation log~ there.)
 - "unknown fleet or key" from a peer :: it revoked or forgot you; link again.  (Before 0.102.0 also: you rotated while it was away.)

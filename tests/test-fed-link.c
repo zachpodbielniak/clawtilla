@@ -5197,30 +5197,6 @@ out:
 
 /* ── The bug hunt of 2026-12-25: federation ───────────────────────── */
 
-/* Stops A or B and starts it again from its own files. */
-static void
-restart_side(
-    Pair     *p,
-    gboolean  a
-){
-    ClawtDaemon **side = a ? &p->a : &p->b;
-    ClawtClient *client = a ? p->ca : p->cb;
-    g_autofree gchar *path = g_build_filename(p->dir, a ? "a.yaml" : "b.yaml", NULL);
-    g_autoptr(GError) error = NULL;
-
-    clawt_client_disconnect(client);
-    clawt_daemon_stop(*side);
-    clawt_test_daemon_stopped();
-    g_object_unref(*side);
-    while (g_main_context_iteration(p->context, FALSE))
-        ;
-    *side = clawt_daemon_new(path, p->context);
-    g_assert_true(clawt_daemon_start(*side, &error));
-    g_assert_no_error(error);
-    g_assert_true(clawt_client_connect(client, &error));
-    g_assert_no_error(error);
-}
-
 /* The one value @field has in what B's `explain` says of A. */
 static gchar *
 explained(
@@ -5496,13 +5472,343 @@ test_a_reported_grant_does_not_stop_a_revoke(void)
         g_assert_null(strstr(json_object_get_string_member(shown, "escrow"), "obey"));
     }
     must(p.ca, "federation.peer.revoke", "{\"alias\":\"bravo-lab\"}");
-    restart_side(&p, TRUE);
+    one_down(&p, TRUE);
+    one_up(&p, TRUE);
     g_assert_cmpstr(peer_field(p.ca, "status"), ==, "revoked");
 out:
     if (server != NULL) {
         clawt_fed_server_stop(server);
         g_object_unref(server);
     }
+    pair_down(&p);
+}
+
+/* A's link to B, held by the test while A itself is down: it keeps what B pushes. */
+typedef struct {
+    ClawtFleetKey *key;
+    guint          index;
+    gchar         *fleet;
+    ClawtFedPeer  *b;
+    gchar         *endpoint;
+    ClawtFedLink  *link;
+    GPtrArray     *got;       /* gchar *: "KIND BODY" of each push */
+} HandLink;
+
+static void
+on_hand_push(
+    ClawtFedLink *link,
+    const gchar  *kind,
+    const gchar  *body,
+    gpointer      user_data
+){
+    HandLink *h = user_data;
+
+    (void)link;
+    g_ptr_array_add(h->got, g_strdup_printf("%s %s", kind, body));
+}
+
+static void
+hand_link_take(
+    Pair        *p,
+    HandLink    *h,
+    const gchar *alias
+){
+    memset(h, 0, sizeof(*h));
+    h->key = clawt_fleet_key_ref(p->a->fed_key);
+    h->index = p->a->fed_key_index;
+    h->fleet = g_strdup(p->a->fed_fleet_id);
+    h->b = clawt_fed_peer_copy(clawt_fed_registry_get(p->a->fed_registry, alias));
+    h->endpoint = g_strdup_printf("unix:%s/b.sock#ipc", p->dir);
+    h->got = g_ptr_array_new_with_free_func(g_free);
+}
+
+static void
+hand_link_hang_up(
+    HandLink *h
+){
+    if (h->link == NULL)
+        return;
+    g_signal_handlers_disconnect_by_data(h->link, h);
+    clawt_fed_link_close(h->link);
+    g_clear_object(&h->link);
+}
+
+static void
+hand_link_clear(
+    HandLink *h
+){
+    hand_link_hang_up(h);
+    clawt_fleet_key_unref(h->key);
+    g_free(h->fleet);
+    clawt_fed_peer_free(h->b);
+    g_free(h->endpoint);
+    g_ptr_array_unref(h->got);
+}
+
+/* Says @kind on the link, and waits for B's answer to it. */
+static gboolean
+hand_link_say(
+    Pair        *p,
+    HandLink    *h,
+    const gchar *kind,
+    const gchar *body
+){
+    LinkAnswer answer = { 0 };
+    gboolean ok;
+
+    clawt_fed_link_request_async(h->link, kind, body, NULL, on_raw_answer, &answer);
+    ok = wait_until(p, "B's answer by hand", probe_raw_answer, &answer);
+    g_assert_no_error(answer.error);
+    link_answer_clear(&answer);
+    return ok;
+}
+
+/* A new connection to B, with @hello as the first thing said. */
+static gboolean
+hand_link_dial(
+    Pair        *p,
+    HandLink    *h,
+    const gchar *hello
+){
+    hand_link_hang_up(h);
+    h->link = clawt_fed_link_new(h->key, h->index, h->fleet, h->endpoint, p->context, NULL);
+    clawt_fed_link_set_peer(h->link, h->b);
+    g_signal_connect(h->link, "push", G_CALLBACK(on_hand_push), h);
+    return hand_link_say(p, h, "hello", hello);
+}
+
+/* How many of the pushes that came hold @what. */
+static guint
+hand_link_count(
+    HandLink    *h,
+    const gchar *what
+){
+    guint n = 0;
+    guint i;
+
+    for (i = 0; i < h->got->len; i++)
+        if (strstr(g_ptr_array_index(h->got, i), what) != NULL)
+            n++;
+    return n;
+}
+
+/* The `push` token of the first push that holds @what. */
+static gchar *
+hand_link_token(
+    HandLink    *h,
+    const gchar *what
+){
+    guint i;
+
+    for (i = 0; i < h->got->len; i++) {
+        const gchar *one = g_ptr_array_index(h->got, i);
+        g_autoptr(JsonNode) node = NULL;
+
+        if (strstr(one, what) == NULL)
+            continue;
+        node = json_from_string(strchr(one, ' ') + 1, NULL);
+        return g_strdup(json_object_get_string_member_with_default(json_node_get_object(node),
+                                                                   "push", NULL));
+    }
+    return NULL;
+}
+
+typedef struct {
+    HandLink    *h;
+    const gchar *what;
+    guint        n;
+} HandWait;
+
+static gboolean
+probe_hand(
+    Pair     *p,
+    gpointer  data,
+    gchar   **out_seen
+){
+    HandWait *w = data;
+    guint n = hand_link_count(w->h, w->what);
+
+    (void)p;
+    *out_seen = g_strdup_printf("%u of %u pushes", n, w->h->got->len);
+    return n >= w->n;
+}
+
+/*
+ * VENTURE #1032.  What B pushes to a fleet that dials it was dropped from
+ * the outbox as soon as it was written.  A machine that had gone away with
+ * its connection open never read it, and nobody was told.  It is kept
+ * until the fleet says it has it, and pushed again on its next connection.
+ */
+static void
+test_a_push_waits_for_its_word(void)
+{
+    Pair p;
+    HandLink h;
+    HandWait w;
+    OutboxWait empty;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *token = NULL;
+    g_autofree gchar *again = NULL;
+    g_autofree gchar *ack = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    hand_link_take(&p, &h, alias);
+    if (!wait_for(&p, p.ca, "health", "live")
+        || !wait_for_refs(&p, p.cb, "a-chief@alpha a-worker@alpha"))
+        goto out;
+    one_down(&p, TRUE);
+    if (!hand_link_dial(&p, &h, "{\"acks_pushes\":true}"))
+        goto out;
+    send_as_operator(p.cb, "a-chief@alpha", "did you get this?", "fed:alpha:user:a-chief");
+    w.h = &h;
+    w.what = "did you get this?";
+    w.n = 1;
+    if (!wait_until(&p, "the push", probe_hand, &w))
+        goto out;
+    /* Read, but not a word about it: still B's to deliver, and not said twice. */
+    run_for(&p, 300);
+    g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    g_assert_cmpuint(hand_link_count(&h, w.what), ==, 1);
+    token = hand_link_token(&h, w.what);
+    g_assert_nonnull(token);
+
+    /* B restarts, and the fleet comes back: it goes again, under the same token. */
+    hand_link_hang_up(&h);
+    one_down(&p, FALSE);
+    one_up(&p, FALSE);
+    g_ptr_array_set_size(h.got, 0);
+    if (!hand_link_dial(&p, &h, "{\"acks_pushes\":true}")
+        || !wait_until(&p, "the push again", probe_hand, &w))
+        goto out;
+    again = hand_link_token(&h, w.what);
+    g_assert_cmpstr(again, ==, token);
+
+    /* Another's token changes nothing; its own ends it. */
+    if (!hand_link_say(&p, &h, "ack", "{\"ids\":[\"someone-elses\",7,null]}"))
+        goto out;
+    g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    ack = g_strdup_printf("{\"ids\":[\"%s\"]}", token);
+    if (!hand_link_say(&p, &h, "ack", ack))
+        goto out;
+    empty.daemon = p.b;
+    empty.want = 0;
+    wait_until(&p, "B to have nothing waiting", probe_outbox, &empty);
+out:
+    hand_link_clear(&h);
+    if (p.a == NULL)
+        one_up(&p, TRUE);
+    pair_down(&p);
+}
+
+/*
+ * The same with a fleet of 0.105.0, which acknowledges nothing: what it
+ * says became of a message or of work is its word for those, and anything
+ * else is sent once and let go, as it always was.
+ */
+static void
+test_an_older_fleet_is_pushed_to(void)
+{
+    Pair p;
+    HandLink h;
+    HandWait w;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *said = NULL;
+    g_autoptr(JsonNode) node = NULL;
+    ClawtTask *task;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    hand_link_take(&p, &h, alias);
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"allow\"}}");
+    if (!wait_for(&p, p.ca, "health", "live")
+        || !wait_for_refs(&p, p.cb, "a-chief@alpha a-worker@alpha"))
+        goto out;
+    one_down(&p, TRUE);
+    if (!hand_link_dial(&p, &h, "{}"))
+        goto out;
+    send_as_operator(p.cb, "a-chief@alpha", "anybody there?", "fed:alpha:user:a-chief");
+    w.h = &h;
+    w.what = "anybody there?";
+    w.n = 1;
+    if (!wait_until(&p, "the push", probe_hand, &w))
+        goto out;
+    g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    node = json_from_string(strchr(g_ptr_array_index(h.got, h.got->len - 1), ' ') + 1, NULL);
+    said = g_strdup_printf("{\"id\":\"%s\",\"state\":\"delivered\"}",
+                           json_object_get_string_member(json_node_get_object(node), "id"));
+    if (!hand_link_say(&p, &h, "delivery", said))
+        goto out;
+    g_assert_cmpuint(stored_outbox(p.b), ==, 0);
+
+    if (!hand_link_say(&p, &h, "task", "{\"id\":\"t-old\",\"from\":\"a-chief\","
+                       "\"to\":\"b-chief\",\"prompt\":\"count\"}")
+        || (task = wait_for_doer_task(&p, "t-old")) == NULL)
+        goto out;
+    clawt_task_manager_complete(p.b->tasks, clawt_task_get_id(task), "forty-two");
+    w.what = "forty-two";
+    if (wait_until(&p, "the result", probe_hand, &w))
+        g_assert_cmpuint(stored_outbox(p.b), ==, 0);
+out:
+    hand_link_clear(&h);
+    if (p.a == NULL)
+        one_up(&p, TRUE);
+    pair_down(&p);
+}
+
+/*
+ * The receiving side of it: A says what it has, so B's outbox empties;
+ * and a push that comes again -- A's word was lost, or late -- is not
+ * taken twice, not even when A restarted in between.
+ */
+static void
+test_a_push_is_taken_once(void)
+{
+    static const gchar *const first =
+        "{\"id\":\"tw-1\",\"push\":\"tok-1032\",\"from\":\"b-chief\",\"to\":\"a-chief\","
+        "\"body\":\"taken once\",\"depth\":0,\"invites\":false}";
+    /* The token decides, whatever else the body says. */
+    static const gchar *const second =
+        "{\"id\":\"tw-2\",\"push\":\"tok-1032\",\"from\":\"b-chief\",\"to\":\"a-chief\","
+        "\"body\":\"taken once\",\"depth\":0,\"invites\":false}";
+    static const gchar *const room = "fed:bravo-lab:a-chief:b-chief";
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    OutboxWait empty;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_pipe(&p, p.b, "alpha")
+        || !wait_for_refs(&p, p.cb, "a-chief@alpha a-worker@alpha"))
+        goto out;
+    send_as_operator(p.cb, "a-chief@alpha", "a real one", "fed:alpha:user:a-chief");
+    empty.daemon = p.b;
+    empty.want = 0;
+    if (!wait_for_line(&p, p.ca, "fed:bravo-lab:a-chief:user", "a real one")
+        || !wait_until(&p, "B to hear that A has it", probe_outbox, &empty))
+        goto out;
+
+    clawt_daemon_federation_test_push(p.b, "alpha", p.b->fed_key, p.b->fed_key_index,
+                                      "message", first, 1);
+    if (!wait_for_line(&p, p.ca, room, "taken once"))
+        goto out;
+    clawt_daemon_federation_test_push(p.b, "alpha", p.b->fed_key, p.b->fed_key_index,
+                                      "message", second, 1);
+    run_for(&p, 300);
+    g_assert_cmpuint(lines_with(p.ca, room, "taken once"), ==, 1);
+    one_down(&p, TRUE);
+    one_up(&p, TRUE);
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_pipe(&p, p.b, "alpha"))
+        goto out;
+    clawt_daemon_federation_test_push(p.b, "alpha", p.b->fed_key, p.b->fed_key_index,
+                                      "message", second, 1);
+    run_for(&p, 500);
+    g_assert_cmpuint(lines_with(p.ca, room, "taken once"), ==, 1);
+out:
     pair_down(&p);
 }
 
@@ -5628,6 +5934,9 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/peer-records-stay-true", test_peer_records_stay_true);
     g_test_add_func("/fed-link/answer-errors", test_answer_errors);
     g_test_add_func("/fed-link/link-keeps-to-the-window", test_link_keeps_to_the_window);
+    g_test_add_func("/fed-link/a-push-waits-for-its-word", test_a_push_waits_for_its_word);
+    g_test_add_func("/fed-link/an-older-fleet-is-pushed-to", test_an_older_fleet_is_pushed_to);
+    g_test_add_func("/fed-link/a-push-is-taken-once", test_a_push_is_taken_once);
     g_test_add_func("/fed-link/a-claimed-owner-earns-nothing", test_a_claimed_owner_earns_nothing);
     g_test_add_func("/fed-link/an-unsaved-revoke-is-an-error", test_an_unsaved_revoke_is_an_error);
     g_test_add_func("/fed-link/a-reported-grant-does-not-stop-a-revoke",
