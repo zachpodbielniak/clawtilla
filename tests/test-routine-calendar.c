@@ -1481,6 +1481,38 @@ test_frames_occurrences(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * The name printed over the times is the zone they are in.  A daemon run
+ * with TZ=UTC on a machine in another zone named the machine's, because
+ * "UTC" was taken for "nothing was found".  (On a machine that is itself
+ * in UTC that half cannot fail; the ones with a colon and a path can.)
+ */
+static void
+test_the_zone_is_the_one_in_force(void)
+{
+	static const struct {
+		const gchar *tz;
+		const gchar *name;
+	} cases[] = {
+		{ "UTC", "UTC" },
+		{ "", "UTC" },
+		{ "America/Chicago", "America/Chicago" },
+		{ ":America/Chicago", "America/Chicago" },
+		{ "/usr/share/zoneinfo/Asia/Tokyo", "Asia/Tokyo" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *name = NULL;
+
+		g_setenv("TZ", cases[i].tz, TRUE);
+		name = clawt_routine_calendar_zone_name();
+		g_setenv("TZ", ZONE, TRUE);
+
+		g_assert_cmpstr(name, ==, cases[i].name);
+	}
+}
+
 int
 main(
 	int   argc,
@@ -1490,6 +1522,8 @@ main(
 	g_setenv("TZ", ZONE, TRUE);
 	clawt_test_init(&argc, &argv);
 
+	g_test_add_func("/calendar/zone/the-one-in-force",
+	                test_the_zone_is_the_one_in_force);
 	g_test_add_func("/calendar/cron/hourly-dst", test_hourly_across_dst);
 	g_test_add_func("/calendar/cron/daily-dst", test_daily_across_dst);
 	g_test_add_func("/calendar/cron/dom-or-dow",
