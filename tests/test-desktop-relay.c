@@ -1092,6 +1092,85 @@ test_an_ssh_is_ended_alone(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * A relay that was started with SIGCHLD ignored: it ends its server's group
+ * and answers for the server that exited, as any other does.  The server's
+ * pid stays the server's, dead and unreaped, for as long as anything of its
+ * group runs; and the server does not inherit the disposition.
+ */
+static void
+test_a_relay_that_ignores_its_children(void)
+{
+    g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+    g_autofree gchar *dir = make_dir();
+    g_autofree gchar *word = g_build_filename(dir, "sigchld", NULL);
+    g_autofree gchar *script = g_strdup_printf(
+        "trap '' TERM HUP; sleep 60 < /dev/null > /dev/null 2>&1 & "
+        "echo $! > %s/child; echo $$ > %s/server; read a; exit 3", dir, dir);
+    g_autofree gchar *stat = NULL;
+    g_autofree gchar *said = NULL;
+    g_autofree gchar *text = NULL;
+    g_autoptr(GDataInputStream) out = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSubprocess) relay = NULL;
+    g_autoptr(GSubprocess) asking = NULL;
+    gboolean running = TRUE;
+    gint server;
+    gint child;
+    gint i;
+
+    relay = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+        &error, self, "--childless-relay", "sh", "-c", script, NULL);
+    g_assert_no_error(error);
+    server = read_pid(dir, "server");
+    child = read_pid(dir, "child");
+    stat = g_strdup_printf("/proc/%d/stat", server);
+    g_assert_true(g_output_stream_write_all(
+        g_subprocess_get_stdin_pipe(relay), CALL("1"), strlen(CALL("1")),
+        NULL, NULL, NULL));
+
+    /* Looked at in this order: a child that still runs ran then too. */
+    for (i = 0; running && i < 2000; i++) {
+        gboolean kept = g_file_test(stat, G_FILE_TEST_EXISTS);
+
+        running = !has_gone(child);
+
+        if (running && !kept) {
+            (void)kill(child, SIGKILL);
+            g_error("the server was reaped before its group had gone");
+        }
+
+        g_usleep(2000);
+    }
+
+    wait_for_relay(relay);
+    assert_gone(child, "the server's child");
+    assert_gone(server, "the server");
+    g_assert_true(g_subprocess_get_if_exited(relay));
+
+    out = g_data_input_stream_new(g_subprocess_get_stdout_pipe(relay));
+    said = g_data_input_stream_read_line(out, NULL, NULL, NULL);
+    g_assert_nonnull(said);
+    g_assert_nonnull(strstr(said, "\"id\":1"));
+    g_assert_nonnull(strstr(said, "error"));
+
+    asking = g_subprocess_new(
+        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+        &error, self, "--childless-relay", self, "--says-sigchld", word, NULL);
+    g_assert_no_error(error);
+    wait_for_relay(asking);
+    g_assert_true(g_file_get_contents(word, &text, NULL, NULL));
+    g_assert_cmpstr(text, ==, "default");
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * A server that writes down what it hears and says nothing.  Its stdout is
+ * kept open: one that closes it has gone, and is ended before it has read.
+ */
+#define LISTENER "exec 3>&1; exec tee %s > /dev/null"
+
 #define GATED_CALL(id, tool) \
     "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"tools/call\"," \
     "\"params\":{\"name\":\"" tool "\",\"arguments\":{}}}\n"
@@ -1111,8 +1190,7 @@ test_a_call_left_at_the_gate_is_not_made(void)
         g_autofree gchar *dir = make_dir();
         g_autofree gchar *heard = g_build_filename(dir, "heard", NULL);
         g_autofree gchar *open = g_build_filename(dir, "open", NULL);
-        g_autofree gchar *script = g_strdup_printf("exec tee %s >/dev/null",
-                                                   heard);
+        g_autofree gchar *script = g_strdup_printf(LISTENER, heard);
         g_autofree gchar *text = NULL;
         g_autoptr(GError) error = NULL;
         g_autoptr(GSubprocess) relay = g_subprocess_new(
@@ -1204,7 +1282,7 @@ test_an_approval_is_not_waited_for_ever(void)
     g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
     g_autofree gchar *dir = make_dir();
     g_autofree gchar *heard = g_build_filename(dir, "heard", NULL);
-    g_autofree gchar *script = g_strdup_printf("exec tee %s >/dev/null", heard);
+    g_autofree gchar *script = g_strdup_printf(LISTENER, heard);
     g_autofree gchar *text = NULL;
     g_autofree gchar *said = NULL;
     g_autoptr(GDataInputStream) out = NULL;
@@ -1254,6 +1332,17 @@ main(int argc, char *argv[])
 {
     if (argc == 3 && g_strcmp0(argv[1], "--unreadable") == 0)
         return be_unreadable(argv[2]);
+
+    if (argc == 3 && g_strcmp0(argv[1], "--says-sigchld") == 0)
+        return g_file_set_contents(argv[2],
+                                   signal(SIGCHLD, SIG_DFL) == SIG_IGN
+                                       ? "ignored" : "default", -1, NULL)
+            ? 0 : 1;
+
+    if (argc > 3 && g_strcmp0(argv[1], "--childless-relay") == 0) {
+        (void)signal(SIGCHLD, SIG_IGN);
+        return clawt_mcp_relay_run_unfiltered(argv + 2, NULL);
+    }
 
     if (argc >= 3 && g_strcmp0(argv[1], "--credentialed-relay") == 0) {
         gchar *server[] = { argc > 3 ? argv[3] : (gchar *)"sh",
@@ -1307,6 +1396,8 @@ main(int argc, char *argv[])
                     test_a_call_left_at_the_gate_is_not_made);
     g_test_add_func("/desktop-relay/a-stray-with-the-credential-goes",
                     test_a_stray_with_the_credential_goes);
+    g_test_add_func("/desktop-relay/a-relay-that-ignores-its-children",
+                    test_a_relay_that_ignores_its_children);
     g_test_add_func("/desktop-relay/an-ssh-is-ended-alone",
                     test_an_ssh_is_ended_alone);
     g_test_add_func("/desktop-relay/a-stray-without-a-credential-stays",

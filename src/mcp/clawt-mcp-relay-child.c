@@ -147,6 +147,7 @@ child_setup(gpointer user_data)
 
 	/* The relay ignores it; the server is owed the usual. */
 	(void)signal(SIGPIPE, SIG_DFL);
+	(void)signal(SIGCHLD, SIG_DFL);
 	clawt_descriptors_restore();
 }
 
@@ -447,6 +448,21 @@ report_strays(ClawtMcpRelayChild *self)
 			           (gint)one->pid, name);
 		}
 	}
+}
+
+/*
+ * A relay started with SIGCHLD ignored, which it inherits, has its dead
+ * reaped by the kernel.  The server's pid is the group's id and is only
+ * ours while the server is unreaped, so that has to be left to us.
+ */
+static void
+keep_the_dead(void)
+{
+	struct sigaction now;
+
+	if (sigaction(SIGCHLD, NULL, &now) == 0 &&
+	    (now.sa_handler == SIG_IGN || (now.sa_flags & SA_NOCLDWAIT) != 0))
+		(void)signal(SIGCHLD, SIG_DFL);
 }
 
 /* Before the server is started: from here its orphans come to us. */
@@ -824,6 +840,7 @@ clawt_mcp_relay_child_spawn(
 			self->mark = g_strconcat(credential, "=", value, NULL);
 	}
 
+	keep_the_dead();
 	adopt_start(self);
 
 	if (!g_spawn_async_with_pipes(NULL, argv, environment,

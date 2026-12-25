@@ -121,6 +121,10 @@ ends it if =/proc/PID/environ= still has that variable with that value.
   sessions, which is ~ControlMaster auto~ with no ~ControlPersist~, does
   take them with it; set ~ControlPersist~, or ~-o ControlMaster=no~ on the
   connector.
+- An ssh that a wrapper starts (~bash -c "ssh ..."~) is not an ssh connector:
+  the wrapper's whole group is ended.  A shared master that goes through a
+  ProxyCommand can then still end, because the ProxyCommand stays in that
+  group.  ~command: ssh~ directly avoids it.
 - Any other shared helper that a server given a credential starts first
   /is/ ended, since it was started with the credential: a language server or
   a cache daemon two relays share, for one.  Start such a helper outside the
