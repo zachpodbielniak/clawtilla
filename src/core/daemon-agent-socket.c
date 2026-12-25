@@ -520,12 +520,25 @@ clawt_daemon_agent_may_type_in_room(
     const gchar *agent_id,
     const gchar *room_id
 ){
+    ClawtAgent *agent;
     ClawtRoom *room;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
 
     if (agent_id == NULL || room_id == NULL || *room_id == '\0')
         return FALSE;
+
+    /*
+     * A turn on what clawtilla itself handed it there.  It may have left
+     * the room since -- its task was handed on, it was taken out of a
+     * group -- and refused, the turn never began for the daemon: the agent
+     * read "working" for good and nothing else was delivered to it
+     * (VENTURE #1033).
+     */
+    agent = (self->agents != NULL)
+        ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    if (agent != NULL && clawt_agent_awaits_turn_in(agent, room_id))
+        return TRUE;
 
     /* A room of this daemon's: its members, and nobody else. */
     room = (self->rooms != NULL)

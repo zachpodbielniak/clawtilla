@@ -1150,6 +1150,23 @@ clawt_task_get_owner_history(ClawtTask *self)
 }
 
 gboolean
+clawt_task_has_left(ClawtTask *self, const gchar *agent_id)
+{
+    guint i;
+
+    g_return_val_if_fail(self != NULL, FALSE);
+
+    if (agent_id == NULL || g_strcmp0(self->assignee, agent_id) == 0)
+        return FALSE;
+
+    for (i = 0; self->owners != NULL && i < self->owners->len; i++)
+        if (g_strcmp0(g_ptr_array_index(self->owners, i), agent_id) == 0)
+            return TRUE;
+
+    return FALSE;
+}
+
+gboolean
 clawt_task_transfer_owner(ClawtTask *self, const gchar *new_owner)
 {
     g_return_val_if_fail(self != NULL, FALSE);

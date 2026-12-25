@@ -340,6 +340,7 @@ static void
 move_task(ClawtDaemon *self, ClawtTask *task, const gchar *to)
 {
     g_autofree gchar *what = NULL;
+    g_autofree gchar *was = g_strdup(clawt_task_get_assignee(task));
 
     if (!clawt_task_transfer_owner(task, to))
         return;
@@ -351,6 +352,10 @@ move_task(ClawtDaemon *self, ClawtTask *task, const gchar *to)
 
     what = g_strdup_printf("handed over to %s", to);
     clawt_task_manager_save(self->tasks, task, what);
+
+    /* What it was still to be told goes with it, once that is written. */
+    if (self->router != NULL)
+        clawt_mailbox_router_task_moved(self->router, task, was);
 
     /* Its new owner is whom it waited on, and nobody asks themselves. */
     if (g_strcmp0(clawt_task_get_waiting_on(task), to) == 0 &&

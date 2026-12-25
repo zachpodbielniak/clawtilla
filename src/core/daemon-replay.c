@@ -339,6 +339,16 @@ veto_settled_task(
 		 */
 		if (task != NULL && clawt_task_is_finished(task))
 			return "the task it was working on had already ended";
+
+		/*
+		 * The work itself, which was handed on.  Anything else goes back
+		 * to the queue, and from there to whoever has the task now.
+		 */
+		if (task != NULL && clawt_task_has_left(task,
+				clawt_mailbox_get_agent_id(mailbox)) &&
+			clawt_mailbox_router_item_moved(item, task,
+				clawt_mailbox_get_agent_id(mailbox)))
+			return "the task it was working on had been handed on";
 	}
 
 	return NULL;

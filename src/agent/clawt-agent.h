@@ -1271,6 +1271,21 @@ const gchar *clawt_agent_get_turn_origin_in(ClawtAgent  *self,
                                             const gchar *room_id);
 
 /**
+ * clawt_agent_awaits_turn_in:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): the room being asked about
+ *
+ * Whether the agent was handed something in @room_id that no turn has
+ * taken yet.  The turn that takes it is one clawtilla started, whatever
+ * has become of the room's membership since.
+ *
+ * Returns: %TRUE when a delivery there waits for its turn
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_agent_awaits_turn_in(ClawtAgent *self, const gchar *room_id);
+
+/**
  * clawt_agent_is_typing_in:
  * @self: a #ClawtAgent
  * @room_id: (nullable): the room being asked about

@@ -3076,6 +3076,25 @@ on_link_step(ClawtLinkServer *server,
 static void turn_was_capped(ClawtDaemon *self, ClawtAgent *agent,
                             const gchar *room_id);
 
+/*
+ * The task @agent's turn in @room_id is work on, or NULL.
+ *
+ * Only its assignee starts a task.  A turn is also about a task when it
+ * answers a notice to its delegator, or a brief its agent was handed just
+ * before the task went to somebody else (VENTURE #1033).
+ */
+static const gchar *
+task_worked_on(ClawtDaemon *self, ClawtAgent *agent, const gchar *room_id)
+{
+    const gchar *task_id = clawt_agent_get_turn_task_id_in(agent, room_id);
+    ClawtTask *task = (task_id != NULL)
+        ? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+    return (task != NULL && g_strcmp0(clawt_task_get_assignee(task),
+                                      clawt_agent_get_id(agent)) == 0)
+        ? task_id : NULL;
+}
+
 static void
 on_link_typing(ClawtLinkServer *server,
                const gchar     *agent_id,
@@ -3212,17 +3231,15 @@ on_link_typing(ClawtLinkServer *server,
          */
         if (self->tasks != NULL && (edge & CLAWT_TYPING_EDGE_ROOM) != 0) {
             clawt_task_manager_start_in_turn(
-                self->tasks,
-                clawt_agent_get_turn_task_id_in(agent, room_id),
+                self->tasks, task_worked_on(self, agent, room_id),
                 clawt_agent_get_turn_id_in(agent, room_id));
             clawt_daemon_provenance_turn_began(self, agent, room_id);
             /* a rehearsal's copy: its turn limit (VENTURE #148) */
             clawt_daemon_rehearsal_turn_began(self,
                                               clawt_agent_get_id(agent));
         } else if (self->tasks != NULL) {
-            clawt_task_manager_start(
-                self->tasks,
-                clawt_agent_get_turn_task_id_in(agent, room_id));
+            clawt_task_manager_start(self->tasks,
+                                     task_worked_on(self, agent, room_id));
         }
     }
 

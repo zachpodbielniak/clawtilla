@@ -511,6 +511,21 @@ gchar *clawt_task_assignment_guidance(const gchar *task_id);
 GPtrArray *clawt_task_get_owner_history(ClawtTask *self);
 
 /**
+ * clawt_task_has_left:
+ * @self: a #ClawtTask
+ * @agent_id: (nullable): an agent
+ *
+ * Whether the task was @agent_id's once and is somebody else's now, so
+ * what is still on its way to @agent_id as work on it is not @agent_id's
+ * to do.
+ *
+ * Returns: %TRUE when it was handed on from @agent_id
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_task_has_left(ClawtTask *self, const gchar *agent_id);
+
+/**
  * clawt_task_transfer_owner:
  * @self: a #ClawtTask
  * @new_owner: who owns it now

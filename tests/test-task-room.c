@@ -16,6 +16,8 @@
  *   - the giver's closing words still reach the delegator;
  *   - a held task handed on past the hop limit stays where it was;
  *   - more tasks released at once than the rate limit allows all go out;
+ *   - what waited for the giver as work on the task does not reach it, and
+ *     what was said about the work reaches the new owner;
  *   - an answer to what a task's assignee asked is the answer, whichever
  *     task the tool took the message to be about.
  *
@@ -1055,6 +1057,210 @@ test_a_result_is_not_handed_to_its_reviewer(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── What still waited for the one that gave it away ─────────────── */
+
+/* chief delegates @work to worker, which may not take it yet. */
+static ClawtTask *
+chief_queues(Fixture *fixture, const gchar *work)
+{
+	g_autofree gchar *said = tool_ok(fixture, "chief", NULL,
+		"clawtilla_delegate", g_strdup_printf(
+			"{\"agent_id\":\"worker\",\"task\":\"%s\","
+			"\"thread\":\"new\"}", work));
+	g_autoptr(GPtrArray) live = clawt_task_manager_list(
+		fixture->daemon->tasks, "worker", FALSE);
+
+	g_assert_nonnull(said);
+	g_assert_cmpuint(live->len, ==, 1);
+
+	return g_ptr_array_index(live, 0);
+}
+
+/* chief hands @task to helper, in a turn of its own. */
+static void
+chief_moves(Fixture *fixture, Link *chief, ClawtTask *task)
+{
+	const gchar *chat = room_of(fixture, "chief", "user");
+
+	turn(fixture, chief, chat, TRUE);
+	hand_on(fixture, "chief", chat, task, "helper");
+	turn(fixture, chief, chat, FALSE);
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "helper");
+}
+
+/*
+ * The operator writes to @link's agent, and that is the next thing it is
+ * handed: nothing older came first, and it takes mail at all.
+ */
+static void
+assert_next_is_the_operators(Fixture *fixture, Link *link, const gchar *text)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) in = NULL;
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture->daemon->router,
+		"user", link->id, text, NULL, 0, &error), >=, 0);
+	g_assert_no_error(error);
+
+	in = link_expect_message(fixture, link, "");
+	g_assert_nonnull(in);
+	g_assert_nonnull(strstr(json_object_get_string_member(in, "body"),
+		text));
+}
+
+/*
+ * #1033.  A team lead takes one turn at a time, so a task given to it
+ * while it works waits in its mailbox.  Handed on from there, the task
+ * was still delivered to the lead when its turn ended: into a room it was
+ * no longer in, where its turn was refused and it took nothing again.
+ */
+static void
+test_a_brief_still_queued_is_withdrawn(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *said = NULL;
+	const gchar *chat;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	chat = room_of(&fixture, "worker", "user");
+	turn(&fixture, &worker, chat, TRUE);
+	task = chief_queues(&fixture, "Build the parser.");
+	room = g_strdup(clawt_task_get_thread_room(task));
+	said = tool_ok(&fixture, "chief", NULL, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"worker\","
+		         "\"body\":\"Mind the tabs.\"}"));
+
+	chief_moves(&fixture, &chief, task);
+	assert_members(&fixture, room, "chief", "helper");
+
+	/* What was said about the work went with it, saying whom it was for. */
+	{
+		g_autoptr(JsonObject) in = link_expect_message(&fixture, &helper,
+			"Mind the tabs.");
+
+		g_assert_nonnull(in);
+		g_assert_cmpstr(json_object_get_string_member(in, "room_id"), ==,
+			room);
+		g_assert_nonnull(strstr(json_object_get_string_member(in, "body"),
+			"This was for worker"));
+	}
+
+	turn(&fixture, &worker, chat, FALSE);
+	link_flush(&fixture, &worker);
+	assert_next_is_the_operators(&fixture, &worker, "What next?");
+	turn(&fixture, &worker, chat, TRUE);
+	turn(&fixture, &worker, chat, FALSE);
+	assert_next_is_the_operators(&fixture, &worker, "And then?");
+
+	link_close(&chief);
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The other half: the brief is already with the agent's runtime, which
+ * begins its turn on it after the task has gone.  That turn is accepted,
+ * is not the new owner starting, and ends.
+ */
+static void
+test_a_brief_already_delivered_still_ends(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	g_autofree gchar *room = NULL;
+	const gchar *chat;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	task = chief_delegates(&fixture, &worker, "Build the lexer.",
+		",\"thread\":\"new\"", &room);
+	chief_moves(&fixture, &chief, task);
+	assert_members(&fixture, room, "chief", "helper");
+
+	turn(&fixture, &worker, room, TRUE);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+	turn(&fixture, &worker, room, FALSE);
+	link_closes(&worker, room, task, "The lexer is built.");
+	link_flush(&fixture, &worker);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+	g_assert_false(clawt_agent_get_busy(clawt_agent_manager_get(
+		fixture.daemon->agents, "worker")));
+
+	/* Once: it may not type there again. */
+	g_assert_false(clawt_daemon_agent_may_type_in_room(fixture.daemon,
+		"worker", room));
+
+	chat = room_of(&fixture, "worker", "user");
+	assert_next_is_the_operators(&fixture, &worker, "What next?");
+	turn(&fixture, &worker, chat, TRUE);
+	turn(&fixture, &worker, chat, FALSE);
+
+	turn(&fixture, &helper, room, TRUE);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	turn(&fixture, &helper, room, FALSE);
+
+	link_close(&chief);
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+static gboolean
+is_unlinked(gpointer data)
+{
+	return !is_linked(data);
+}
+
+/* And one the runtime lost goes back to the queue, not to the agent. */
+static void
+test_a_brief_the_link_lost_is_not_sent_again(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	Link helper = { 0 };
+	LinkedWait gone = { &fixture, "worker" };
+	g_autofree gchar *room = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	link_open(&fixture, &helper, "helper");
+
+	task = chief_delegates(&fixture, &worker, "Build the printer.",
+		",\"thread\":\"new\"", &room);
+	chief_moves(&fixture, &chief, task);
+
+	link_close(&worker);
+	g_assert_true(wait_until(&fixture, is_unlinked, &gone));
+	memset(&worker, 0, sizeof(worker));
+	link_open(&fixture, &worker, "worker");
+
+	assert_next_is_the_operators(&fixture, &worker, "What next?");
+
+	link_close(&chief);
+	link_close(&worker);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
 /* ── More released than may be sent in a minute ──────────────────── */
 
 static guint
@@ -1258,6 +1464,12 @@ main(int argc, char *argv[])
 		test_a_held_task_too_deep_stays_put);
 	g_test_add_func("/task-room/not-to-the-reviewer",
 		test_a_result_is_not_handed_to_its_reviewer);
+	g_test_add_func("/task-room/queued-brief",
+		test_a_brief_still_queued_is_withdrawn);
+	g_test_add_func("/task-room/delivered-brief",
+		test_a_brief_already_delivered_still_ends);
+	g_test_add_func("/task-room/lost-brief",
+		test_a_brief_the_link_lost_is_not_sent_again);
 	g_test_add_func("/task-room/burst", test_a_burst_of_releases_waits_its_turn);
 	g_test_add_func("/task-room/answer", test_an_answer_to_the_assignee);
 	g_test_add_func("/task-room/answer-in-thread",

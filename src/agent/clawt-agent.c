@@ -2504,6 +2504,24 @@ clawt_agent_get_turn_origin_in(ClawtAgent *self, const gchar *room_id)
 }
 
 gboolean
+clawt_agent_awaits_turn_in(ClawtAgent *self, const gchar *room_id)
+{
+    GList *l;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+    for (l = self->pending->head; l != NULL; l = l->next) {
+        TurnSetup *setup = l->data;
+
+        if (setup->delivered_at > 0 && setup->room != NULL &&
+            g_strcmp0(setup->room, room_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+gboolean
 clawt_agent_is_typing_in(ClawtAgent *self, const gchar *room_id)
 {
     g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);

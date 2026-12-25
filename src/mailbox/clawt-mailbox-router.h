@@ -935,6 +935,44 @@ void clawt_mailbox_router_release_held(ClawtMailboxRouter *self);
 guint clawt_mailbox_router_drain_all(ClawtMailboxRouter *self);
 
 /**
+ * clawt_mailbox_router_item_moved:
+ * @item: a message to @agent_id
+ * @task: the task it is about
+ * @agent_id: an agent @task was handed on from (clawt_task_has_left())
+ *
+ * Returns: whether @item is the work itself, which @agent_id is not to
+ *   be handed again; what was said about the work goes to whoever has it
+ *   now, at the next drain
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_mailbox_router_item_moved(ClawtMailboxItem *item,
+                                         ClawtTask        *task,
+                                         const gchar      *agent_id);
+
+/**
+ * clawt_mailbox_router_task_moved:
+ * @self: a #ClawtMailboxRouter
+ * @task: a task that has just changed hands
+ * @from: (nullable): the agent that had it until now
+ *
+ * Takes what still waits in @from's mailbox as work on @task out of it.
+ * The assignment itself is dropped, since the new owner has its own; a
+ * correction, a reviewer's notes or an answer goes to the new owner, in
+ * the conversation the work is in.
+ *
+ * Every drain does the same for what comes back to the queue later -- a
+ * delivery the link lost, a turn a restart runs again.
+ *
+ * Returns: how many items were taken out
+ *
+ * Since: 0.106.0
+ */
+guint clawt_mailbox_router_task_moved(ClawtMailboxRouter *self,
+                                      ClawtTask          *task,
+                                      const gchar        *from);
+
+/**
  * clawt_mailbox_router_sweep:
  * @self: a #ClawtMailboxRouter
  *
