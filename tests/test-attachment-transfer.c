@@ -295,7 +295,7 @@ test_files_of_one_name_are_kept_apart(Fixture *f, gconstpointer data)
     g_autofree gchar *own = NULL;
     g_autofree gchar *link = NULL;
     g_autofree gchar *leaf = NULL;
-    g_autofree gchar *ids[5] = { NULL };
+    gchar *ids[5] = { NULL };
     guint i;
 
     (void)data;
@@ -326,8 +326,10 @@ test_files_of_one_name_are_kept_apart(Fixture *f, gconstpointer data)
     g_assert_true(g_str_has_suffix(bare, "/.notes"));
     g_assert_true(g_str_has_suffix(bare_again, "/.notes-2"));
 
-    for (i = 0; i < G_N_ELEMENTS(ids); i++)
+    for (i = 0; i < G_N_ELEMENTS(ids); i++) {
         g_assert_nonnull(ids[i]);
+        g_free(ids[i]);
+    }
 }
 
 /*
