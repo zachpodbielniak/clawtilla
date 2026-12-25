@@ -365,7 +365,8 @@ test_no_credential_is_staged(void)
 		"agents/a/.mcp.json", "agents/a/project/.env",
 		"agents/a/.ssh/id_ed25519", "agents/a/config.yaml",
 		"secrets/connectors/x/token.json", "devices.yaml",
-		"ephemeral.yaml", "rehearsals/r1/a/SOUL.org", NULL
+		"ephemeral.yaml", "rehearsals/r1/a/SOUL.org",
+		"launch/a/mcp.json", NULL
 	};
 	static const gchar *const kept[] = {
 		"agents/a/SOUL.org", "agents/a/workspace/browsers/list.org",
