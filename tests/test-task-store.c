@@ -2369,7 +2369,7 @@ test_fields_are_the_task_object(void)
 	g_assert_true(g_file_get_contents(path, &source, NULL, &error));
 	g_assert_no_error(error);
 
-	p = strstr(source, "\nclawt_daemon_add_task_object(JsonBuilder");
+	p = strstr(source, "\nclawt_daemon_add_task_object_raw(JsonBuilder");
 	g_assert_nonnull(p);
 	end = strstr(p, "\n}\n");
 	g_assert_nonnull(end);
