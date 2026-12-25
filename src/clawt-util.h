@@ -641,6 +641,14 @@ gboolean clawt_secure_equals(const gchar *a, const gchar *b);
 gchar *clawt_redact_secrets(const gchar *text);
 
 /**
+ * CLAWT_REDACT_COULD_RUN:
+ *
+ * What clawt_redact_for_approval_kinds() adds to the kinds when the command
+ * a value was masked in may hand it on to something that runs it.
+ */
+#define CLAWT_REDACT_COULD_RUN "something the command could run"
+
+/**
  * clawt_redact_for_approval:
  * @text: (nullable): text somebody is asked to approve
  * @prose: whether it is a message or a file's contents, rather than what
@@ -672,7 +680,8 @@ gchar *clawt_redact_for_approval(const gchar *text, gboolean prose);
  *
  * It therefore hides less than clawt_redact_secrets(), and whoever shows
  * the result says that something is hidden, and what: @kinds is empty when
- * nothing was.
+ * nothing was, and has %CLAWT_REDACT_COULD_RUN when the command names a
+ * shell or another interpreter, or pipes into a program that may be one.
  *
  * Returns: (transfer full) (nullable): the text to show
  */

@@ -329,6 +329,30 @@ test_a_private_key_line_by_line(void)
         g_assert_cmpstr(out, ==, lines[i][1]);
     }
 
+    /* PuTTY's says how many lines it is, and a PGP one has headers. */
+    {
+        static const gchar *const others[][2] = {
+            { "Private-Lines: 2", "Private-Lines: 2" },
+            { KEY_LINE_1, "[REDACTED]" },
+            { "c2hvcnQ=", "[REDACTED]" },
+            { "Private-MAC: 00", "Private-MAC: 00" },
+            { KEY_LINE_1, KEY_LINE_1 },
+            { "-----BEGIN PGP PRIVATE KEY BLOCK-----", "[REDACTED]" },
+            { "Version: GnuPG v2", "Version: GnuPG v2" },
+            { "", "" },
+            { KEY_LINE_1, "[REDACTED]" },
+            { "-----END PGP PRIVATE KEY BLOCK-----",
+              "-----END PGP PRIVATE KEY BLOCK-----" }
+        };
+
+        for (i = 0; i < G_N_ELEMENTS(others); i++) {
+            g_autofree gchar *out =
+                clawt_redact_log_line(&state, others[i][0]);
+
+            g_assert_cmpstr(out, ==, others[i][1]);
+        }
+    }
+
     /* One that never ends does not hold the log for ever. */
     g_free(clawt_redact_log_line(&state, KEY_BEGIN));
     for (i = 0; i < 8; i++)
@@ -354,7 +378,7 @@ test_hostile_text_is_bounded(void)
         "-----BEGIN PRIVATE KEY-----\n",
         "-----BEGIN PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n",
         "-----BEGIN ", "docker ", "docker -u a:", " -u a", "mysql -p",
-        "http://a:", "sk-", "Private-Lines: 1\n", "password: ", "eyJ."
+        "http://a:", "sk-", "$A:", "${A}", "-u $A:", "Private-Lines: 1\n", "password: ", "eyJ."
     };
 #if defined(__SANITIZE_ADDRESS__)
     const gdouble bound = 40.0;
@@ -401,6 +425,36 @@ test_many_open_keys_are_quick(void)
     out = clawt_redact_secrets(text->str);
     g_assert_cmpint(g_get_monotonic_time() - started, <, 20 * G_USEC_PER_SEC);
     g_assert_null(strstr(out, KEY_LINE_1));
+}
+
+/*
+ * A variable's name is no secret, nor is a word a setting has instead of
+ * one, nor a column; each was masked, and so held for a person.
+ */
+static void
+test_no_secret_is_left(void)
+{
+    static const gchar *const same[] = {
+        "curl -u \"$USER:$PASS\" https://h", "mysql -p$MYSQL_PWD shop",
+        "sshpass -p \"$PW\" ssh h", "PASSWORD=$OTHER", "TOKEN=\"$A:$B\"",
+        "tool --token auto", "AUTH=none", "token: null",
+        "--sort-key=created_at", "foreign_key: users.id",
+        "primary-key: id_number", NULL
+    };
+    guint i;
+
+    for (i = 0; same[i] != NULL; i++) {
+        g_autofree gchar *out = clawt_redact_secrets(same[i]);
+
+        g_assert_cmpstr(out, ==, same[i]);
+    }
+
+    /* And these are values. */
+    assert_redacted("password=$ecretword", "$ecretword");
+    assert_redacted("password=nonesuch1", "nonesuch1");
+    assert_redacted("password=$A:hunter2x", "hunter2x");
+    assert_redacted("STRIPE_KEY=abcd1234", "abcd1234");
+    assert_redacted("api_key: users.id", "users.id");
 }
 
 /* The shapes that were already covered, so widening did not narrow. */
@@ -686,6 +740,7 @@ main(int argc, char *argv[])
                     test_a_private_key_line_by_line);
     g_test_add_func("/redaction/many-open-keys",
                     test_many_open_keys_are_quick);
+    g_test_add_func("/redaction/no-secret-is-left", test_no_secret_is_left);
     g_test_add_func("/redaction/original-shapes",
                     test_the_original_shapes_still_match);
     g_test_add_func("/redaction/prose-untouched",

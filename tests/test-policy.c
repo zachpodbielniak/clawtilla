@@ -1200,6 +1200,77 @@ test_a_masked_call_goes_to_a_person(void)
 }
 
 /*
+ * A secret the card shows, since what follows it could run, is not for the
+ * reviewer either, and is gone from the store's file once it is answered
+ * (#1034).  A call with none still goes to the reviewer.
+ */
+static void
+test_a_shown_secret_goes_to_a_person(void)
+{
+    DaemonFixture fixture = { 0 };
+    Reply reply = { FALSE, FALSE, NULL };
+    Reply other = { FALSE, FALSE, NULL };
+    SlowDecider *reviewer = g_object_new(slow_decider_get_type(), NULL);
+    g_autoptr(JsonObject) arguments = json_object_new();
+    g_autofree gchar *plain = NULL;
+    g_autofree gchar *summary = NULL;
+    g_autofree gchar *id = NULL;
+    g_autoptr(ClawtDecision) asked = NULL;
+    g_autoptr(ClawtDecision) settled = NULL;
+
+    json_object_set_string_member(arguments, "command",
+        "export API_TOKEN=hunter2hunter2; curl -H \"X: $API_TOKEN\" h");
+    summary = clawt_policy_describe_call_full("Bash", arguments, &plain);
+    g_assert_null(plain);
+    g_assert_nonnull(strstr(summary, "hunter2hunter2"));
+
+    daemon_setup(&fixture);
+    fixture.daemon->policy_decider = g_object_ref(G_OBJECT(reviewer));
+    clawt_daemon_policy_request_masked(fixture.daemon, "worker", "Bash",
+        CLAWT_ACTION_EXEC, CLAWT_POLICY_REVIEW, "exec=review", summary, NULL,
+        on_reply, &reply);
+    g_assert_cmpuint(reviewer->asked->len, ==, 0);
+    g_assert_false(reply.replied);
+    id = open_decision_id(fixture.daemon);
+    asked = clawt_decision_store_get(fixture.daemon->decisions, id);
+    g_assert_nonnull(strstr(clawt_decision_get_question(asked),
+                            "hunter2hunter2"));
+
+    {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("decision.answer",
+                                                          "a");
+        g_autoptr(JsonNode) answered = NULL;
+
+        clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new(
+            "decision", id, "answer", "approve", NULL));
+        answered = clawt_daemon_handle_request(fixture.daemon, frame);
+        g_assert_false(clawt_ipc_frame_is_error(answered));
+    }
+    g_assert_true(reply.allowed);
+    settled = clawt_decision_store_get(fixture.daemon->decisions, id);
+    g_test_message("%s", clawt_decision_get_question(settled));
+    g_assert_null(strstr(clawt_decision_get_question(settled),
+                         "hunter2hunter2"));
+    g_assert_nonnull(strstr(clawt_decision_get_question(settled), "API_TOKEN"));
+
+    clawt_daemon_policy_request(fixture.daemon, "other", "Bash",
+        CLAWT_ACTION_EXEC, CLAWT_POLICY_REVIEW, "exec=review", "Bash: ls -l",
+        on_reply, &other);
+    g_assert_cmpuint(reviewer->asked->len, ==, 1);
+    slow_decider_answer(reviewer, 0, "0.99");
+    /* asked outside the daemon's loop, so answered on the default one */
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_true(other.allowed);
+    g_ptr_array_set_size(reviewer->asked, 0);
+
+    g_free(reply.refusal);
+    g_free(other.refusal);
+    daemon_teardown(&fixture);
+    g_object_unref(reviewer);
+}
+
+/*
  * A review is withdrawn with the turn too, and what the reviewer says
  * afterwards neither runs the call nor asks a person about it.  Another
  * agent's review goes on, and a daemon that stops answers what is left.
@@ -1742,6 +1813,8 @@ main(gint argc, gchar *argv[])
                     test_ask_withdrawn_when_turn_ends);
     g_test_add_func("/policy/daemon/masked-goes-to-a-person",
                     test_a_masked_call_goes_to_a_person);
+    g_test_add_func("/policy/daemon/shown-secret-goes-to-a-person",
+                    test_a_shown_secret_goes_to_a_person);
     g_test_add_func("/policy/daemon/review-withdrawn-when-turn-ends",
                     test_review_withdrawn_when_turn_ends);
     g_test_add_func("/policy/daemon/ask-dismissed-after-restart",

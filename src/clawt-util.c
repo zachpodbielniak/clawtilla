@@ -1600,7 +1600,10 @@ redact_shapes(void)
         { "private[_-]?key", "private key" },
         { "(?<![a-z])pass(?:phrase)?(?![a-z])", "password" },
         { "(?<![a-z])pw(?![a-z])", "password" },
-        { "(?<=[_-])key(?![a-z])", "key" }
+        /* not what a table is sorted, joined or split by */
+        { "(?<=[_-])(?<!sort[_-]|foreign[_-]|primary[_-]|partition[_-]|"
+          "group[_-]|order[_-]|cache[_-]|index[_-]|unique[_-]|composite[_-]|"
+          "routing[_-]|public[_-])key(?![a-z])", "key" }
     };
     /*
      * Each of these is matched only where a token can start (the loop
@@ -2042,6 +2045,7 @@ key_body_start(const gchar *from, const gchar *marker)
 /* What is being shown to somebody who approves it. */
 typedef struct {
     gboolean   prose;   /* for a person, or a file's: not a command line */
+    gboolean   passes_on;   /* passes_text_on() said so of it */
     GPtrArray *kinds;   /* what was masked, each once; may be %NULL */
 } ApprovalText;
 
@@ -2059,6 +2063,8 @@ typedef struct {
     gboolean     odd;       /* the word is not letters as they stand */
     gboolean     assigns;   /* it has an `=` in it */
     gboolean     program;   /* the command's program has been named */
+    const gchar *named;     /* and is this, as it stands, or %NULL */
+    gsize        named_length;
     gboolean     unsure;    /* what comes next may be a program, even so */
 } CommandRead;
 
@@ -2074,10 +2080,17 @@ typedef struct {
 static void
 note_kind(const ApprovalText *approval, const gchar *kind)
 {
-    if (approval->kinds != NULL &&
-        !g_ptr_array_find_with_equal_func(approval->kinds, kind, g_str_equal,
+    if (approval->kinds == NULL)
+        return;
+
+    if (!g_ptr_array_find_with_equal_func(approval->kinds, kind, g_str_equal,
                                           NULL))
         g_ptr_array_add(approval->kinds, (gpointer)kind);
+    if (approval->passes_on &&
+        !g_ptr_array_find_with_equal_func(approval->kinds,
+                                          CLAWT_REDACT_COULD_RUN, g_str_equal,
+                                          NULL))
+        g_ptr_array_add(approval->kinds, (gpointer)CLAWT_REDACT_COULD_RUN);
 }
 
 /*
@@ -2220,15 +2233,16 @@ word_is_one_of(const gchar *word, gsize length, const gchar *const *list)
  * Whether something in @text may take a quoted text, or a here document,
  * for a program: a shell, and what hands a command to one.
  */
+static const gchar *const interpreters[] = {
+    "eval", "source", "alias", "trap", "xargs", "parallel", "watch", "su",
+    "script", "at", "batch", "crontab", "python", "python3", "perl",
+    "ruby", "node", "sh", "bash", "zsh", "dash", "ksh", "mksh", "csh",
+    "tcsh", "fish", "ash", "busybox", "ssh", NULL
+};
+
 static gboolean
 names_a_shell(const gchar *text)
 {
-    static const gchar *const runners[] = {
-        "eval", "source", "alias", "trap", "xargs", "parallel", "watch", "su",
-        "script", "at", "batch", "crontab", "python", "python3", "perl",
-        "ruby", "node", "sh", "bash", "zsh", "dash", "ksh", "mksh", "csh",
-        "tcsh", "fish", "ash", "busybox", "ssh", NULL
-    };
     const gchar *p = text;
 
     while (*p != '\0') {
@@ -2248,10 +2262,94 @@ names_a_shell(const gchar *text)
             (length >= 1 && word > text && word[-1] == '-' &&
              memchr(word, 'c', length) != NULL && length <= 4) ||
             (word > text && word[-1] == '$') ||
-            word_is_one_of(word, length, runners))
+            word_is_one_of(word, length, interpreters))
             return TRUE;
         if (length == 0 && *p != '\0')
             p++;
+    }
+
+    return FALSE;
+}
+
+/* After a `|` at @p: whether what reads it only shows, counts or sorts. */
+static gboolean
+pipe_is_quiet(const gchar *p)
+{
+    static const gchar *const quiet[] = {
+        "jq", "yq", "grep", "egrep", "fgrep", "rg", "head", "tail", "wc",
+        "sort", "uniq", "cut", "tr", "cat", "column", "nl", "base64",
+        "sha256sum", "md5sum", NULL
+    };
+    const gchar *word;
+
+    if (*p == '&')
+        p++;
+    while (g_ascii_isspace(*p))
+        p++;
+    word = p;
+    while (g_ascii_isalnum(*p))
+        p++;
+
+    return (*p == '\0' || g_ascii_isspace(*p) || *p == '|' || *p == ';') &&
+           word_is_one_of(word, (gsize)(p - word), quiet);
+}
+
+/*
+ * Whether the command @text may hand a text that is in it to something that
+ * runs it: `echo password=x | sed s/password=// | sh` runs x.  A masked
+ * value there is said to be one that could run (#1031).  What is certain
+ * not to is what is listed: any other program at the end of a pipe counts,
+ * and so does a file that is written while more of the command follows.
+ */
+static gboolean
+passes_text_on(const gchar *text)
+{
+    static const gchar *const readers[] = {
+        "awk", "gawk", "mawk", "nawk", "sed", "gsed", "php", "lua", "luajit",
+        "tclsh", "wish", "expect", "Rscript", "R", "julia", "ghc", "runghc",
+        "guile", "emacs", "ed", "ex", "vi", "vim", "nvim", "m4", "dc", "make",
+        "gmake", "gdb", "sqlite", "psql", "bun", "deno", "pwsh", "pypy",
+        "tee", "dd", "exec", "env", "find", NULL
+    };
+    const gchar *p;
+
+    if (names_a_shell(text) || strstr(text, "$(") != NULL ||
+        strstr(text, "${") != NULL || strstr(text, "<(") != NULL ||
+        strstr(text, ">(") != NULL || strchr(text, '`') != NULL)
+        return TRUE;
+
+    for (p = text; *p != '\0'; p++) {
+        if (g_ascii_isalnum(*p) && (p == text || !g_ascii_isalnum(p[-1]))) {
+            const gchar *word = p;
+            gsize length;
+
+            while (g_ascii_isalnum(p[1]) || p[1] == '.')
+                p++;
+            /* `python3.11` is python */
+            length = (gsize)(p + 1 - word);
+            while (length > 1 && (g_ascii_isdigit(word[length - 1]) ||
+                                  word[length - 1] == '.'))
+                length--;
+            if (word_is_one_of(word, length, readers) ||
+                (length < (gsize)(p + 1 - word) &&
+                 (word_is_one_of(word, length, interpreters))))
+                return TRUE;
+            /* `s"h"`, `s\h`: a name spelled so that it is not read as one */
+            if ((p[1] == '"' || p[1] == '\'' || p[1] == '\\') &&
+                g_ascii_isalnum(p[1 + strspn(p + 1, "\"'\\")]))
+                return TRUE;
+        } else if (*p == '|') {
+            if (p[1] == '|')
+                p++;
+            else if (!pipe_is_quiet(p + 1))
+                return TRUE;
+        } else if (*p == '>') {
+            const gchar *file = p + 1 + strspn(p + 1, "> \t");
+
+            if (*file != '&' && !starts_with(file, "/dev/null") &&
+                strpbrk(file, ";&|\n") != NULL)
+                return TRUE;
+        }
     }
 
     return FALSE;
@@ -2325,6 +2423,34 @@ is_a_key_in_prose(const gchar *body, const gchar *next)
 }
 
 /*
+ * After the header lines a PGP key has between its BEGIN line and its body
+ * at @body: they are left in, since a comment can say anything.
+ */
+static const gchar *
+after_armor_headers(const gchar *body, const gchar *next)
+{
+    static const gchar *const headers[] = {
+        "Version: ", "Comment: ", "Charset: ", "Hash: ", "MessageID: "
+    };
+    const gchar *p = skip_key_separators(body);
+    const gchar *start = body;
+    gsize i = 0;
+
+    while (i < G_N_ELEMENTS(headers)) {
+        if (!starts_with(p, headers[i])) {
+            i++;
+            continue;
+        }
+        while (p < next && !at_line_end(p))
+            p++;
+        p = start = skip_key_separators(p);
+        i = 0;
+    }
+
+    return start;
+}
+
+/*
  * @text with its private keys taken out whole, or %NULL when it has none.
  *
  * Only the BEGIN line was taken for as long as this was a pattern among
@@ -2366,6 +2492,13 @@ redact_private_keys(const gchar *text, const ApprovalText *approval)
             end = key_body_end(body, limit, closed != NULL);
             if (end > body && closed != NULL)
                 end = closed;
+
+            if (approval != NULL && approval->prose && closed != NULL) {
+                const gchar *armor = after_armor_headers(body, next);
+
+                if (armor > body)
+                    start = body = armor;
+            }
 
             if (approval != NULL &&
                 (end == body ||
@@ -2628,8 +2761,11 @@ end_command_word(CommandRead *read, const gchar *end)
     if (!read->program) {
         if (word_is_one_of(read->word, length, grammar))
             read->unsure = TRUE;
-        else if (!read->assigns && !word_is_one_of(read->word, length, opens))
+        else if (!read->assigns && !word_is_one_of(read->word, length, opens)) {
             read->program = TRUE;
+            read->named = read->odd ? NULL : read->word;
+            read->named_length = length;
+        }
         if (read->odd)
             read->unsure = TRUE;
     }
@@ -2678,7 +2814,7 @@ read_command(CommandRead *read, const gchar *text, gsize at)
             end_command_word(read, p);
             read->unsure = TRUE;
         } else if (*p == '\n' || *p == ';' || *p == '&' || *p == '|') {
-            read->word = read->first = NULL;
+            read->word = read->first = read->named = NULL;
             read->odd = read->assigns = FALSE;
             read->program = read->unsure = FALSE;
         } else if (*p == '#' && read->word == NULL) {
@@ -2712,9 +2848,67 @@ read_command(CommandRead *read, const gchar *text, gsize at)
 }
 
 /*
+ * Whether the flag at @at of a command is a word of its own, and the
+ * command's own program is one of @list.  Any word used to do: in
+ * `A=sshpass command -p x` and `echo mysql; x -px` nothing of the kind is
+ * run, and x is hidden from whoever is asked about it.
+ */
+static gboolean
+flag_is_of(RedactPass *pass, const gchar *text, gsize at,
+           const gchar *const *list)
+{
+    const CommandRead *read = &pass->read;
+    const gchar *name;
+    gsize length;
+    gsize i;
+
+    read_command(&pass->read, text, at);
+    if (read->lost || read->comment || read->unsure || read->quote != '\0' ||
+        read->word != NULL || !read->program || read->named == NULL)
+        return FALSE;
+
+    name = read->named;
+    length = read->named_length;
+    for (i = 0; i < read->named_length; i++)
+        if (read->named[i] == '/') {
+            name = read->named + i + 1;
+            length = read->named_length - i - 1;
+        }
+
+    return word_is_one_of(name, length, list);
+}
+
+/*
+ * Whether every word between a command's program and the flag at @at is
+ * dashes and letters of @flags, none of which takes the next word: after
+ * `sshpass -f x` comes a command, and `curl -o -u a:b` fetches a:b.
+ */
+static gboolean
+only_flags_before(const RedactPass *pass, const gchar *text, gsize at,
+                  const gchar *flags)
+{
+    const gchar *p = pass->read.named + pass->read.named_length;
+
+    while (p < text + at) {
+        while (p < text + at && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p == text + at)
+            break;
+        if (*p++ != '-')
+            return FALSE;
+        while (p < text + at && *p != ' ' && *p != '\t')
+            if (strchr(flags, *p++) == NULL)
+                return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
  * Whether the bytes from @start to @end of a command are no program's name
- * but an argument of a program that has been named.  A rule of what is certain, because each thing left
- * to be uncertain has been a way to have a program run unseen (#1031).
+ * but an argument of a program that has been named.  A rule of what is
+ * certain, because each thing left to be uncertain has been a way to have
+ * a program run unseen (#1031).
  */
 static gboolean
 is_an_argument(RedactPass *pass, const gchar *text, gsize start, gsize end)
@@ -2806,7 +3000,8 @@ approval_hides_key(RedactPass *pass, const gchar *text, gsize start,
             return name_is_used(text, word) ? 0 : end - start;
     }
 
-    if (names_a_shell(text) || !is_an_argument(pass, text, start, end))
+    /* What could run it is not certain not to: shown, and not only said. */
+    if (kind->passes_on || !is_an_argument(pass, text, start, end))
         return 0;
 
     /* Not after one that runs, installs or fetches what it is given. */
@@ -2876,17 +3071,84 @@ follow_command(RedactPass *pass, const gchar *text, gsize upto)
     return pass->program;
 }
 
-/* `-u name:password` is curl's; `python -u x:y.py` runs a file. */
+/*
+ * Whether the flag matched at @at of a command, one of the three that mean
+ * a password to one program only, is that program's: `-u name:password` is
+ * curl's, and `python -u x:y.py` runs a file.
+ */
 static gboolean
-approval_flag_is_curl(const gchar *text, gsize match_start)
+approval_flag_fits(RedactPass *pass, const gchar *text, gsize at)
 {
-    const gchar *start = text + match_start;
-    const gchar *p = start;
+    static const gchar *const curl[] = { "curl", NULL };
+    static const gchar *const sshpass[] = { "sshpass", NULL };
+    static const gchar *const mysqls[] = {
+        "mysql", "mariadb", "mysqldump", "mysqladmin", "mariadb-dump",
+        "mariadb-admin", NULL
+    };
 
-    while (p > text && strchr(";&|\n`(", p[-1]) == NULL)
-        p--;
+    while (g_ascii_isspace(text[at]))
+        at++;
 
-    return g_strstr_len(p, start - p, "curl") != NULL;
+    switch (pass->shape->where) {
+    case REDACT_SSHPASS:
+        return flag_is_of(pass, text, at, sshpass) &&
+               only_flags_before(pass, text, at, "v");
+    case REDACT_MYSQL:
+        return flag_is_of(pass, text, at, mysqls);
+    case REDACT_NOT_CONTAINER:
+        return flag_is_of(pass, text, at, curl) &&
+               (only_flags_before(pass, text, at, "sSfLkivgGNOJRI#0") ||
+                flag_has_a_value(text, text + at));
+    case REDACT_ANYWHERE:
+        break;
+    }
+
+    return TRUE;
+}
+
+/*
+ * Whether the value at @value, of @length, is one that is no secret: the
+ * name of a variable, or two (`$USER:$PASS`), which says where a secret is
+ * and not what; or a word a setting has instead of one (`--token auto`,
+ * `AUTH=none`).  A name is in capitals, since a password may well begin
+ * with a dollar sign.  What `$(...)` holds runs, and is no name.
+ */
+static gboolean
+is_no_secret(const gchar *value, gsize length)
+{
+    static const gchar *const words[] = {
+        "none", "null", "true", "false", "auto", "default", "basic",
+        "enabled", "disabled", "required", "optional", "undefined", "never",
+        "always", "prompt", NULL
+    };
+    const gchar *end = value + length;
+    const gchar *p = value;
+
+    if (word_is_one_of(value, length, words))
+        return TRUE;
+
+    while (p < end && *p == '$') {
+        gboolean braced = p[1] == '{';
+        const gchar *name = p + (braced ? 2 : 1);
+
+        if (!g_ascii_isupper(*name) && *name != '_')
+            return FALSE;
+        for (p = name; p < end && (g_ascii_isupper(*p) ||
+                                   g_ascii_isdigit(*p) || *p == '_'); p++)
+            ;
+        /* the patterns end a value before the brace */
+        if (braced && *p != '}')
+            return FALSE;
+        if (braced && p < end)
+            p++;
+        if (p == end)
+            return TRUE;
+        if (*p != ':')
+            return FALSE;
+        p++;
+    }
+
+    return FALSE;
 }
 
 /* One match, replaced by as much of a mask as what it is in allows. */
@@ -2922,15 +3184,22 @@ mask_match(const GMatchInfo *info, GString *out, gpointer data)
         return FALSE;
     }
 
-    if (approval == NULL) {
+    if (shape->keeps_prefix &&
+        is_no_secret(text + value, (gsize)(value_end - value))) {
+        hidden = 0;
+    } else if (approval == NULL) {
+        hidden = (gsize)(value_end - value);
+    } else if (approval->prose && !shape->approval_only &&
+               g_strcmp0(shape->kind, "private key") == 0 &&
+               starts_with(text + start, "Private-Lines")) {
+        /* Nothing but lines of base64, which is all it matches. */
         hidden = (gsize)(value_end - value);
     } else if (!shape->keeps_prefix) {
         hidden = approval_hides_key(pass, text, (gsize)start,
                                     (gsize)end);
     } else if (shape->where != REDACT_ANYWHERE && !approval->prose) {
         /* the program's own word, whose value nothing else separates */
-        if (shape->where != REDACT_NOT_CONTAINER ||
-            approval_flag_is_curl(text, (gsize)start))
+        if (approval_flag_fits(pass, text, (gsize)start))
             hidden = inert_length(text + value, (gsize)(value_end - value));
     } else if (shape->approval_only) {
         const gchar *flag = text + start;
@@ -2997,19 +3266,16 @@ redact_text(const gchar *text, const ApprovalText *approval)
         if (shape->approval_only && (approval == NULL || approval->prose))
             continue;
 
-        if (approval != NULL || shape->where != REDACT_ANYWHERE) {
+        if (approval != NULL || shape->keeps_prefix) {
             RedactPass pass = { 0 };
 
             pass.approval = approval;
             pass.shape = shape;
             replaced = g_regex_replace_eval(shape->regex, work, -1, 0, 0,
                                             mask_match, &pass, NULL);
-        } else if (!shape->keeps_prefix) {
+        } else {
             replaced = g_regex_replace_literal(shape->regex, work, -1, 0,
                                                "[REDACTED]", 0, NULL);
-        } else {
-            replaced = g_regex_replace(shape->regex, work, -1, 0,
-                                       "\\1[REDACTED]", 0, NULL);
         }
 
         if (replaced == NULL) {
@@ -3049,6 +3315,7 @@ clawt_redact_for_approval_kinds(const gchar *text, gboolean prose,
         return NULL;
 
     kind.prose = prose;
+    kind.passes_on = !prose && passes_text_on(text);
     kind.kinds = kinds;
     return redact_text(text, &kind);
 }
@@ -3096,6 +3363,17 @@ clawt_redact_log_line(ClawtRedactLines *lines, const gchar *line)
         lines->remaining = strstr(p, "-----END ") == NULL &&
             (*rest == '\0' || end - rest >= REDACT_KEY_LINE / 2)
             ? REDACT_KEY_LINES : 0;
+        lines->idle = 0;
+        return clean;
+    }
+
+    /* PuTTY's has no markers, and says how many lines it is. */
+    p = strstr(line, "Private-Lines: ");
+    if (p != NULL) {
+        guint64 count = g_ascii_strtoull(p + strlen("Private-Lines: "), NULL,
+                                         10);
+
+        lines->remaining = (guint)MIN(count, REDACT_KEY_LINES - 1);
         lines->idle = 0;
         return clean;
     }

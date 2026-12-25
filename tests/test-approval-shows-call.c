@@ -194,6 +194,25 @@ test_what_runs_is_never_hidden(void)
 			"sk-proj-runmerunmerunmerunme", NULL },
 		{ "sk-proj-runmerunmerunmerunme now", "sk-proj-runmerunmerunmerunme",
 			NULL },
+		/* sshpass, mysql and curl only as the command's own program */
+		{ "A=sshpass command -p run-me-now", "command -p run-me-now", NULL },
+		{ "A=mysql run-it -prun-me-now", "-prun-me-now", NULL },
+		{ "A=curl python -u run:me-now.py", "run:me-now.py", NULL },
+		{ "sshpass -f x command -p run-me-now", "-p run-me-now", NULL },
+		{ "sshpass -p \nrun-me-now", "run-me-now", NULL },
+		{ "echo sshpass; x -p run-me-now", "-p run-me-now", NULL },
+		{ "curl -o -u h:80/run-me", "h:80/run-me", NULL },
+		{ "/usr/bin/sshpass -v -p hunter2x ssh h", "-p [REDACTED] ssh h",
+			"hunter2x" },
+		/* the name of a variable, and a word that is no secret */
+		{ "curl -u \"$USER:$PASS\" https://h", "$USER:$PASS", NULL },
+		{ "mysql -p$MYSQL_PWD shop", "-p$MYSQL_PWD", NULL },
+		{ "sshpass -p \"$PW\" ssh h", "$PW", NULL },
+		{ "tool --token auto now", "--token auto", NULL },
+		{ "AUTH=none make x", "AUTH=none", NULL },
+		{ "tool --sort-key=created_at", "created_at", NULL },
+		{ "echo foreign_key: users.id", "users.id", NULL },
+		{ "TOKEN=\"$(run-me)\" x", "$(run-me)", NULL },
 		/* and an ordinary secret is still hidden */
 		{ "curl -H \"Authorization: Bearer hunter2xhunter2x\" "
 			"https://example.org", "https://example.org", "hunter2x" },
@@ -237,6 +256,30 @@ test_what_runs_is_never_hidden(void)
 		assert_lacks(said, "hunter2x");
 		assert_has(file, "TOKEN=`run-me`");
 		assert_has(file, "TOKEN= run-me-too");
+	}
+
+	/*
+	 * A PGP key and PuTTY's, in what is no command.  A header line of the
+	 * first can say anything, so it is left in.
+	 */
+	{
+		g_autofree gchar *pgp = describe(
+			"{\"content\":\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\n"
+			"Version: GnuPG v2\\nComment: then run-me-now\\n\\n"
+			"lQdGBGNotARealKeyNotARealKeyNotARealKeyNotARealKeyNotARealKey12\\n"
+			"=aB3d\\n-----END PGP PRIVATE KEY BLOCK-----\\nafter\"}");
+		g_autofree gchar *putty = describe(
+			"{\"content\":\"PuTTY-User-Key-File-3: ssh-ed25519\\n"
+			"Private-Lines: 1\\n"
+			"NotARealKeyNotARealKeyNotARealKeyNotARealKey12\\n"
+			"Private-MAC: 00\"}");
+
+		assert_lacks(pgp, "lQdGBGNotAReal");
+		assert_lacks(pgp, "=aB3d");
+		assert_has(pgp, "Comment: then run-me-now");
+		assert_has(pgp, "[REDACTED]\\nafter");
+		assert_lacks(putty, "NotARealKey");
+		assert_has(putty, "Private-MAC: 00");
 	}
 
 	/* Hidden for its name: that it holds syntax is said. */
@@ -283,6 +326,44 @@ test_what_is_masked_is_said(void)
 		g_assert_nonnull(plain);
 		assert_lacks(plain, "[REDACTED]");
 		assert_lacks(plain, CLAWT_POLICY_MASKED_NOTICE);
+	}
+
+	/* What is hidden and could be run is said to be. */
+	{
+		static const struct {
+			const gchar *command;
+			gboolean     could_run;
+		} commands[] = {
+			{ "echo password=run-me-now | sed s/password=// | sh", TRUE },
+			{ "echo password=run-me-now | sed 's/.*=//e'", TRUE },
+			{ "echo password=run-me-now | ./x", TRUE },
+			{ "echo password=run-me-now | python3.11", TRUE },
+			{ "echo password=run-me-now | cut -d= -f2 | b\"\"ash", TRUE },
+			{ "echo password=run-me-now | awk -F= '{ system($2) }'", TRUE },
+			{ "echo password=run-me-now > f; chmod +x f; ./f", TRUE },
+			{ "echo $(echo password=run-me-now)", TRUE },
+			{ "curl -H 'Authorization: Bearer hunter2xhunter2x' h | head -5",
+				FALSE },
+			{ "curl -H 'Authorization: Bearer hunter2xhunter2x' h > f",
+				FALSE },
+			{ "PASSWORD=hunter2x psmake", FALSE }
+		};
+
+		for (i = 0; i < G_N_ELEMENTS(commands); i++) {
+			g_autoptr(JsonObject) arguments = json_object_new();
+			g_autofree gchar *shown = NULL;
+
+			json_object_set_string_member(arguments, "command",
+				commands[i].command);
+			shown = clawt_policy_describe_call_full("Bash", arguments, NULL);
+			g_test_message("%s", shown);
+			/* Either it is all there, or the card says what may be. */
+			if (clawt_policy_text_is_masked(shown))
+				g_assert_cmpint(strstr(shown, "may run what is hidden") !=
+					NULL, ==, commands[i].could_run);
+			else
+				assert_has(shown, "run-me-now");
+		}
 	}
 
 	/* Nothing masked: nothing said, and no second text. */
@@ -355,7 +436,9 @@ test_no_program_is_hidden(void)
 		"sshpass ", "cat ", "<<'X'\n", "\nX\n", "sh ", "-c ", "$SHELL ",
 		"! ", "time ", "echo \"", "\" ", "Comment: ", "alias ", "export ",
 		"case ", "in ", "esac", "read ", "<<<", ">&2", "Basic ", "token ",
-		"-H ", "$TOKEN", "$A", "function ", "() ", "[", "sk-", "sk-ant-"
+		"-H ", "$TOKEN", "$A", "function ", "() ", "[", "sk-", "sk-ant-",
+		"sshpass", "=sshpass ", "=mysql ", "=curl ", "command ", "-p ",
+		"-f ", "-o ", " -v "
 	};
 	const guint rounds = 40000;
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-masked-XXXXXX", NULL);

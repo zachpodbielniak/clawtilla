@@ -273,6 +273,21 @@ start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
         return;
     }
 
+    /*
+     * Nor a value the card shows because it could run: the person who
+     * decides has to see it, and a model of another company's need not.
+     */
+    {
+        g_autofree gchar *redacted = clawt_redact_secrets(summary);
+
+        if (g_strcmp0(redacted, summary) != 0) {
+            post_ask(self, agent_id, rule, summary, NULL,
+                     "The reviewer was not asked: the call holds something "
+                     "shaped like a password or a key.", reply, reply_data);
+            return;
+        }
+    }
+
     decider = self->policy_decider != NULL
         ? g_object_ref(self->policy_decider)
         : ai_provider_factory_new_decider(reviewer, NULL, &error);

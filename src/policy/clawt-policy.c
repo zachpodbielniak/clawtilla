@@ -804,6 +804,7 @@ clawt_policy_describe_call_full(const gchar *label, JsonObject *arguments,
     g_autoptr(GPtrArray) kinds = g_ptr_array_new();
     g_autoptr(GString) named = NULL;
     g_autofree gchar *shown = NULL;
+    gboolean could_run = FALSE;
     guint i;
 
     g_return_val_if_fail(label != NULL, NULL);
@@ -816,15 +817,23 @@ clawt_policy_describe_call_full(const gchar *label, JsonObject *arguments,
         return g_steal_pointer(&shown);
 
     named = g_string_new(NULL);
-    for (i = 0; i < kinds->len; i++)
-        g_string_append_printf(named, "%s%s", i > 0 ? ", " : "",
-                               (const gchar *)g_ptr_array_index(kinds, i));
+    for (i = 0; i < kinds->len; i++) {
+        const gchar *kind = g_ptr_array_index(kinds, i);
+
+        if (g_strcmp0(kind, CLAWT_REDACT_COULD_RUN) == 0)
+            could_run = TRUE;
+        else
+            g_string_append_printf(named, "%s%s", named->len > 0 ? ", " : "",
+                                   kind);
+    }
 
     if (out_plain != NULL)
         *out_plain = describe_call(label, arguments, TRUE, kinds);
 
-    return g_strdup_printf("%s\n\n" CLAWT_POLICY_MASKED_NOTICE " %s.", shown,
-                           named->str);
+    return g_strdup_printf("%s\n\n" CLAWT_POLICY_MASKED_NOTICE " %s.%s", shown,
+                           named->str, could_run
+                               ? " The command may run what is hidden: look at "
+                                 "it before you approve." : "");
 }
 
 gchar *

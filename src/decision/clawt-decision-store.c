@@ -190,6 +190,9 @@ clawt_decision_store_new(const gchar *path, GError **error)
     sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
 
+    /* What a settled question no longer says is not left in a free page. */
+    sqlite3_exec(self->db, "PRAGMA secure_delete=ON;", NULL, NULL, NULL);
+
     if (sqlite3_exec(self->db, SCHEMA, NULL, NULL, &message) != SQLITE_OK) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                     "could not create the decision schema: %s",
@@ -241,6 +244,7 @@ clawt_decision_store_post(
 ){
     sqlite3_stmt *stmt = NULL;
     g_autofree gchar *joined = NULL;
+    g_autofree gchar *redacted = NULL;
     gchar *id;
 
     g_return_val_if_fail(CLAWT_IS_DECISION_STORE(self), NULL);
@@ -261,12 +265,21 @@ clawt_decision_store_post(
 
     joined = options_join(decision);
 
+    /*
+     * A question is kept whole while it waits, for whoever answers has to
+     * see what they allow, a password in it included.  Once settled it is
+     * a record, and those hold no secret (#1034).
+     */
+    if (clawt_decision_get_state(decision) != CLAWT_DECISION_OPEN)
+        redacted = clawt_redact_secrets(clawt_decision_get_question(decision));
+
     sqlite3_bind_text(stmt, 1, clawt_decision_get_id(decision), -1,
                       SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, clawt_decision_get_agent(decision), -1,
                       SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, clawt_decision_get_question(decision), -1,
-                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, redacted != NULL
+                          ? redacted : clawt_decision_get_question(decision),
+                      -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 4, joined, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 5, clawt_decision_get_default(decision), -1,
                       SQLITE_TRANSIENT);
