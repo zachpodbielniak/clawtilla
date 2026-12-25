@@ -171,7 +171,9 @@ build_sandbox(ClawtAgentConfig *agent_config)
      * A host agent's mounts are its allowlist.  There is nothing to mount
      * on the host, but somebody writing mounts on a host computer plainly
      * means "these are the directories I want it to work with", and
-     * ignoring them would be the wrong reading.
+     * ignoring them would be the wrong reading.  In the mode they were
+     * given, as host_provision() adds them again: as an allowed path a
+     * read-only one was writable in the box until the computer started.
      */
     {
         g_autoptr(GPtrArray) mounts =
@@ -183,7 +185,9 @@ build_sandbox(ClawtAgentConfig *agent_config)
             const gchar *source = clawt_mount_get_source(mount);
 
             if (source != NULL)
-                clawt_sandbox_add_allow_path(sandbox, source);
+                clawt_sandbox_add_mount_path(
+                    sandbox, source,
+                    clawt_mount_get_mode(mount) == CLAWT_MOUNT_MODE_RW);
         }
     }
 
