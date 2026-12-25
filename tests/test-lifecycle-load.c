@@ -443,8 +443,11 @@ test_a_stop_ends_a_restart(void)
     Ask reset;
     Ask waiting;
     Ask stop;
+    Ask stop_b;
 
     fixture_setup(&fixture, "agents:\n  - id: a\n  - id: b\n");
+    /* on a loaded machine too, b's reset is not over when its stop comes */
+    fixture.daemon->reset_delay_ms = 1500;
     ask_ok(&fixture, "agent.start", "a");
     ask_ok(&fixture, "agent.start", "b");
 
@@ -453,10 +456,13 @@ test_a_stop_ends_a_restart(void)
     ask_begin(&fixture, &reset, "agent.reset", "b");
     iterate_for(fixture.context, 100 * 1000);
     ask_begin(&fixture, &stop, "agent.stop", "a");
+    ask_begin(&fixture, &stop_b, "agent.stop", "b");
     ask_wait(&fixture, &stop, 20);
     g_assert_no_error(stop.error);
     ask_clear(&stop);
-    ask_ok(&fixture, "agent.stop", "b");
+    ask_wait(&fixture, &stop_b, 20);
+    g_assert_no_error(stop_b.error);
+    ask_clear(&stop_b);
 
     ask_wait(&fixture, &restart, 20);
     g_assert_error(restart.error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE);
