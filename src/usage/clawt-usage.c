@@ -777,7 +777,7 @@ clawt_usage_drain(ClawtUsage *self, const gchar *agent_id,
 }
 
 /*
- * Writes @func's answer for each row past the watermark.
+ * Writes @func's answer, or @row_func's, for each row past the watermark.
  *
  * A tag that cannot be written is logged and dropped: the ledger is a
  * report, and refusing to charge a task because its turn could not be
@@ -790,12 +790,13 @@ tag_rows(
 	const gchar          *agent_id,
 	const gchar          *db_path,
 	ClawtUsageOriginFunc  func,
+	ClawtUsageRowFunc     row_func,
 	gpointer              user_data
 ){
 	g_autofree gchar *ledger_path = NULL;
 	guint i;
 
-	if (func == NULL || rows == NULL)
+	if ((func == NULL && row_func == NULL) || rows == NULL)
 		return;
 
 	ledger_path = clawt_usage_ledger_path_beside(db_path);
@@ -807,7 +808,12 @@ tag_rows(
 		if (row->id <= min_id)
 			continue;
 
-		origin = func(agent_id, row->room, row->channel, user_data);
+		/* -1 is a cost the provider did not give, never a refund */
+		origin = row_func != NULL
+			? row_func(agent_id, row->room, row->channel,
+			           row->recorded_at, MAX(row->cost_usd_micros, 0),
+			           user_data)
+			: func(agent_id, row->room, row->channel, user_data);
 		if (origin == NULL)
 			continue;
 
@@ -878,7 +884,8 @@ clawt_usage_drain_tagged(ClawtUsage *self, const gchar *agent_id,
 
     /* history from before the baseline is not ours to label */
     if (mark->primed)
-        tag_rows(rows, mark->last_id, agent_id, db_path, func, user_data);
+        tag_rows(rows, mark->last_id, agent_id, db_path, func, NULL,
+                 user_data);
     g_ptr_array_unref(rows);
 
     mark->last_id          = max_id;
@@ -929,7 +936,7 @@ typedef struct {
 	ClawtUsage            *self;       /* owned */
 	gchar                 *agent_id;
 	gchar                 *db_path;
-	ClawtUsageOriginFunc   origin;
+	ClawtUsageRowFunc      origin;
 	ClawtUsageDrainedFunc  done;
 	gpointer               user_data;
 	GDestroyNotify         destroy;
@@ -963,6 +970,17 @@ drain_job_free(
 	g_free(job);
 }
 
+static gint
+compare_row_ids(
+	gconstpointer a,
+	gconstpointer b
+){
+	const LcDbTokenUsage *left = a;
+	const LcDbTokenUsage *right = b;
+
+	return (left->id > right->id) - (left->id < right->id);
+}
+
 /*
  * Back on the caller's context: tag the new turns, then say what it cost.
  * Once, whether its source or clawt_usage_land_pending() gets there first.
@@ -979,9 +997,13 @@ drain_job_land_now(
 	g_queue_remove(&job->self->landing, job);
 	g_mutex_unlock(&job->self->lock);
 
+	/* As the turns ran: the database answers newest first. */
+	if (job->rows != NULL)
+		g_ptr_array_sort_values(job->rows, compare_row_ids);
+
 	if (job->rows != NULL)
 		tag_rows(job->rows, job->min_id, job->agent_id, job->db_path,
-		         job->origin, job->user_data);
+		         NULL, job->origin, job->user_data);
 
 	if (job->done != NULL)
 		job->done(job->self, job->agent_id, job->cost_micros, job->user_data);
@@ -1096,7 +1118,7 @@ clawt_usage_drain_tagged_async(
 	ClawtUsage            *self,
 	const gchar           *agent_id,
 	const gchar           *db_path,
-	ClawtUsageOriginFunc   origin,
+	ClawtUsageRowFunc      origin,
 	ClawtUsageDrainedFunc  done,
 	gpointer               user_data,
 	GDestroyNotify         destroy

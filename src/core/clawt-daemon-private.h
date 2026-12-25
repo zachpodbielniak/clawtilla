@@ -287,6 +287,12 @@ struct _ClawtDaemon {
     ClawtMailboxRouter *router;
     ClawtLoopGuard     *guard;
     ClawtUsage         *usage;
+
+    /*
+     * agent id -> its last turns that replied, for the usage rows that
+     * turn up after the reply (charge_turn_to_task()); NULL until one has.
+     */
+    GHashTable         *turn_replies;
     /*
      * Task id -> the routine or trigger run that created it, as a
      * ClawtUsageOrigin.  The task itself only knows its sender, which

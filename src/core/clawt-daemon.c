@@ -3597,17 +3597,159 @@ clawt_daemon_usage_origin(
 }
 
 /*
- * One reply's charge, from the moment it arrives to the moment its drain
- * lands (VENTURE #361).  The daemon is held weakly: a drain landing after
- * the daemon has gone charges nothing.
+ * A turn that replied: whose task it was, and when.  Kept after the reply
+ * because what the turn cost is a row libreclaw may write a moment later,
+ * and the row says only which room and when the turn ended (VENTURE #1034).
  */
 typedef struct {
-	GWeakRef      daemon;
-	gchar        *agent_id;
-	gchar        *task_id;
-	gchar        *turn_id;
 	gchar        *room_id;
-	TurnSnapshot  turn;      /* the replying turn, as it was at the reply */
+	gchar        *task_id;
+	TurnSnapshot  turn;        /* the turn, as it was at the reply */
+	gint64        replied_at;  /* unix seconds, as libreclaw's rows are */
+	gboolean      paid;        /* a row has been found for it */
+} RepliedTurn;
+
+/* An agent's last turns that replied, and the look for a row still owed. */
+typedef struct {
+	ClawtDaemon *daemon;       /* unowned: it owns this */
+	gchar       *agent_id;
+	GQueue       turns;        /* RepliedTurn references, oldest first */
+	GSource     *again;        /* owned: the next look, or NULL */
+	guint        looks;        /* since the last reply */
+} TurnReplies;
+
+/* How many turns are remembered for an agent; a row is late by moments. */
+#define REPLIED_TURNS_MAX (64)
+
+static void
+replied_turn_clear(
+	gpointer data
+){
+	RepliedTurn *turn = data;
+
+	g_free(turn->room_id);
+	g_free(turn->task_id);
+	turn_snapshot_clear(&turn->turn);
+}
+
+static void
+replied_turn_unref(
+	gpointer data
+){
+	g_rc_box_release_full(data, replied_turn_clear);
+}
+
+static void
+turn_replies_free(
+	gpointer data
+){
+	TurnReplies *replies = data;
+
+	if (replies->again != NULL) {
+		g_source_destroy(replies->again);
+		g_source_unref(replies->again);
+	}
+	g_queue_clear_full(&replies->turns, replied_turn_unref);
+	g_free(replies->agent_id);
+	g_free(replies);
+}
+
+static TurnReplies *
+turn_replies_of(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	return self->turn_replies != NULL
+		? g_hash_table_lookup(self->turn_replies, agent_id) : NULL;
+}
+
+/*
+ * Remembers the turn that has just replied.  A turn that speaks in parts
+ * is one turn, dated from its last part.
+ *
+ * Returns: (transfer full): the turn
+ */
+static RepliedTurn *
+turn_replies_note(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	const gchar *task_id,
+	const gchar *turn_id,
+	const gchar *room_id
+){
+	TurnReplies *replies = turn_replies_of(self, agent_id);
+	RepliedTurn *turn = NULL;
+	GList *l;
+
+	if (replies == NULL) {
+		if (self->turn_replies == NULL)
+			self->turn_replies = g_hash_table_new_full(
+				g_str_hash, g_str_equal, NULL, turn_replies_free);
+		replies = g_new0(TurnReplies, 1);
+		replies->daemon = self;
+		replies->agent_id = g_strdup(agent_id);
+		g_queue_init(&replies->turns);
+		g_hash_table_insert(self->turn_replies, replies->agent_id, replies);
+	}
+	replies->looks = 0;
+
+	for (l = replies->turns.tail; turn_id != NULL && l != NULL; l = l->prev) {
+		RepliedTurn *known = l->data;
+
+		if (g_strcmp0(known->turn.turn, turn_id) == 0 &&
+		    g_strcmp0(known->room_id, room_id) == 0) {
+			turn = known;
+			g_queue_delete_link(&replies->turns, l);
+			break;
+		}
+	}
+
+	if (turn == NULL) {
+		turn = g_rc_box_new0(RepliedTurn);
+		turn->room_id = g_strdup(room_id);
+		turn_snapshot_take(self, agent_id, room_id, &turn->turn);
+		if (turn->turn.turn == NULL)
+			turn->turn.turn = g_strdup(turn_id);
+	}
+	if (task_id != NULL) {
+		g_free(turn->task_id);
+		turn->task_id = g_strdup(task_id);
+	}
+	turn->replied_at = g_get_real_time() / G_USEC_PER_SEC;
+	g_queue_push_tail(&replies->turns, turn);
+
+	while (g_queue_get_length(&replies->turns) > REPLIED_TURNS_MAX)
+		replied_turn_unref(g_queue_pop_head(&replies->turns));
+
+	return g_rc_box_acquire(turn);
+}
+
+/* What one turn is charged by one drain. */
+typedef struct {
+	RepliedTurn *turn;         /* a reference */
+	gint64       cost_micros;
+} TurnBill;
+
+static void
+turn_bill_free(
+	gpointer data
+){
+	TurnBill *bill = data;
+
+	replied_turn_unref(bill->turn);
+	g_free(bill);
+}
+
+/*
+ * One drain, from the reply that asked for it to where it lands (VENTURE
+ * #361).  The daemon is held weakly: a drain landing after the daemon has
+ * gone charges nothing.
+ */
+typedef struct {
+	GWeakRef     daemon;
+	gchar       *agent_id;
+	RepliedTurn *turn;         /* the turn that replied: a reference */
+	GPtrArray   *bills;        /* TurnBill, filled as it lands */
 } TurnCharge;
 
 static void
@@ -3618,40 +3760,132 @@ turn_charge_free(
 
 	g_weak_ref_clear(&charge->daemon);
 	g_free(charge->agent_id);
-	g_free(charge->task_id);
-	g_free(charge->turn_id);
-	g_free(charge->room_id);
-	turn_snapshot_clear(&charge->turn);
+	replied_turn_unref(charge->turn);
+	g_ptr_array_unref(charge->bills);
 	g_free(charge);
 }
 
 /*
- * The #ClawtUsageOriginFunc for a drain: a row recorded in the room the
- * reply came from is the turn that replied, described as it was then; any
- * other room's row is described as that room's turn is now -- the same
- * answer the synchronous drain gave, since it was not this turn's.
+ * The turn a row is, by the room it was recorded in and when it ended.
+ *
+ * A turn ends before its reply is sent, so the row is the first turn to
+ * have replied there since it ended -- one with no row yet before one that
+ * has, for two in a second.  When none has, it is the turn that room is on
+ * now, whose reply is still to come.  A row whose room says nothing (a
+ * subagent's) is the replying turn's, as every row once was.
+ *
+ * Returns: (transfer full): the turn
+ */
+static RepliedTurn *
+turn_of_row(
+	ClawtDaemon *self,
+	TurnCharge  *charge,
+	const gchar *room,
+	gint64       recorded_at
+){
+	TurnReplies *replies = turn_replies_of(self, charge->agent_id);
+	RepliedTurn *paid = NULL;
+	RepliedTurn *latest = NULL;
+	RepliedTurn *turn;
+	guint i;
+	GList *l;
+
+	if (room == NULL)
+		return g_rc_box_acquire(charge->turn);
+
+	for (l = replies != NULL ? replies->turns.head : NULL; l != NULL;
+	     l = l->next) {
+		RepliedTurn *known = l->data;
+
+		if (g_strcmp0(known->room_id, room) != 0)
+			continue;
+		latest = known;
+		if (known->replied_at < recorded_at)
+			continue;
+		if (!known->paid)
+			return g_rc_box_acquire(known);
+		if (paid == NULL)
+			paid = known;
+	}
+	if (paid != NULL)
+		return g_rc_box_acquire(paid);
+
+	turn = g_rc_box_new0(RepliedTurn);
+	turn->room_id = g_strdup(room);
+	turn_snapshot_take(self, charge->agent_id, room, &turn->turn);
+	turn->task_id = g_strdup(turn->turn.task_id);
+
+	if (turn->turn.turn == NULL ||
+	    (latest != NULL &&
+	     g_strcmp0(latest->turn.turn, turn->turn.turn) == 0)) {
+		replied_turn_unref(turn);
+		return g_rc_box_acquire(latest != NULL ? latest : charge->turn);
+	}
+
+	/* The same turn twice in one drain is one bill. */
+	for (i = 0; i < charge->bills->len; i++) {
+		TurnBill *bill = g_ptr_array_index(charge->bills, i);
+
+		if (g_strcmp0(bill->turn->turn.turn, turn->turn.turn) == 0) {
+			replied_turn_unref(turn);
+			return g_rc_box_acquire(bill->turn);
+		}
+	}
+
+	return turn;
+}
+
+/*
+ * The #ClawtUsageRowFunc for a drain: puts the row on its turn's bill, and
+ * describes it as that turn was.  One charged to the replying turn though
+ * recorded in another room is described as that room is now.
  */
 static ClawtUsageOrigin *
-origin_for_charge(
+bill_row(
 	const gchar *agent_id,
 	const gchar *room,
 	const gchar *channel,
+	gint64       recorded_at,
+	gint64       cost_micros,
 	gpointer     user_data
 ){
 	TurnCharge *charge = user_data;
 	g_autoptr(ClawtDaemon) self = g_weak_ref_get(&charge->daemon);
+	RepliedTurn *turn;
+	TurnBill *bill = NULL;
+	guint i;
 
 	if (self == NULL)
 		return NULL;
 
-	if (room != NULL && g_strcmp0(room, charge->room_id) == 0)
-		return usage_origin_described(self, agent_id, channel, &charge->turn);
+	turn = turn_of_row(self, charge, room, recorded_at);
+	turn->paid = TRUE;
+
+	for (i = 0; i < charge->bills->len && bill == NULL; i++) {
+		TurnBill *open = g_ptr_array_index(charge->bills, i);
+
+		if (open->turn == turn)
+			bill = open;
+	}
+	if (bill == NULL) {
+		bill = g_new0(TurnBill, 1);
+		bill->turn = g_rc_box_acquire(turn);
+		g_ptr_array_add(charge->bills, bill);
+	}
+	bill->cost_micros += cost_micros;
+	replied_turn_unref(turn);
+
+	if (room != NULL && g_strcmp0(room, bill->turn->room_id) == 0)
+		return usage_origin_described(self, agent_id, channel,
+		                              &bill->turn->turn);
 
 	return clawt_daemon_usage_origin(self, agent_id, room, channel);
 }
 
+static void look_again_for_row(ClawtDaemon *self, const gchar *agent_id);
+
 /*
- * Where a reply's drain lands, on the daemon's main context: the cost,
+ * Where a drain lands, on the daemon's main context: each turn's cost,
  * charged.  Everything here is memory -- the caps' figure is read again
  * on a worker, the event goes on the bus, the tree's spend is a counter.
  */
@@ -3664,6 +3898,8 @@ on_turn_drained(
 ){
 	TurnCharge *charge = user_data;
 	g_autoptr(ClawtDaemon) self = g_weak_ref_get(&charge->daemon);
+	gboolean rehearsed;
+	guint i;
 
 	(void)usage;
 
@@ -3679,47 +3915,129 @@ on_turn_drained(
 	if (self->router != NULL)
 		clawt_mailbox_router_note_spend(self->router, agent_id);
 
-	/*
-	 * Into the event log as well, so `clawtilla sentinel` can see what a
-	 * day of turns cost without opening anybody's usage database -- the
-	 * scanner reads the log and nothing else.  The drain is what makes
-	 * this once per spend: it advances the watermark.
-	 */
-	if (cost_micros > 0 && self->bus != NULL) {
-		g_autoptr(ClawtEvent) event = clawt_event_new("turn.cost", agent_id);
-		g_autofree gchar *cost = g_strdup_printf("%" G_GINT64_FORMAT,
-		                                         cost_micros);
-
-		clawt_event_set_detail(event, "cost_micros", cost);
-
-		if (charge->task_id != NULL)
-			clawt_event_set_detail(event, "task", charge->task_id);
-
-		/* The turn the spend was drained on (VENTURE #149). */
-		if (charge->turn_id != NULL)
-			clawt_event_set_detail(event, "turn", charge->turn_id);
-
-		clawt_event_bus_publish(self->bus, event);
-	}
+	if (!charge->turn->paid)
+		look_again_for_row(self, agent_id);
 
 	/*
 	 * A rehearsal's copy (VENTURE #148): charged to the rehearsal, which
 	 * the watchdog holds to its own budget -- never to a real task's
 	 * tree, whose task_budget_usd it must not count against.
 	 */
-	if (clawt_daemon_rehearsal_charge(self, agent_id, cost_micros))
+	rehearsed = clawt_daemon_rehearsal_charge(self, agent_id, cost_micros);
+
+	for (i = 0; i < charge->bills->len; i++) {
+		TurnBill *bill = g_ptr_array_index(charge->bills, i);
+
+		if (bill->cost_micros <= 0)
+			continue;
+
+		/*
+		 * Into the event log as well, so `clawtilla sentinel` can see
+		 * what a day of turns cost without opening anybody's usage
+		 * database -- the scanner reads the log and nothing else.  The
+		 * drain is what makes this once per spend: it advances the
+		 * watermark.
+		 */
+		if (self->bus != NULL) {
+			g_autoptr(ClawtEvent) event = clawt_event_new("turn.cost",
+			                                              agent_id);
+			g_autofree gchar *cost = g_strdup_printf(
+				"%" G_GINT64_FORMAT, bill->cost_micros);
+
+			clawt_event_set_detail(event, "cost_micros", cost);
+
+			if (bill->turn->task_id != NULL)
+				clawt_event_set_detail(event, "task",
+				                       bill->turn->task_id);
+
+			/* The turn that spent it (VENTURE #149). */
+			if (bill->turn->turn.turn != NULL)
+				clawt_event_set_detail(event, "turn",
+				                       bill->turn->turn.turn);
+
+			clawt_event_bus_publish(self->bus, event);
+		}
+
+		if (!rehearsed && bill->turn->task_id != NULL)
+			clawt_daemon_tree_charge(self, bill->turn->task_id,
+			                         (gdouble)bill->cost_micros /
+			                         1000000.0);
+	}
+}
+
+/* Asks for a drain for @turn, landing on the context the daemon serves. */
+static void
+drain_for_turn(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	RepliedTurn *turn
+){
+	g_autofree gchar *state_dir = clawt_config_agent_state_dir(self->config,
+	                                                           agent_id);
+	g_autofree gchar *db_path = NULL;
+	TurnCharge *charge;
+
+	if (self->usage == NULL || state_dir == NULL)
 		return;
 
-	if (charge->task_id == NULL || cost_micros <= 0)
-		return;
+	db_path = clawt_usage_database_path(state_dir);
 
-	clawt_daemon_tree_charge(self, charge->task_id,
-	                         (gdouble)cost_micros / 1000000.0);
+	charge = g_new0(TurnCharge, 1);
+	g_weak_ref_init(&charge->daemon, self);
+	charge->agent_id = g_strdup(agent_id);
+	charge->turn = g_rc_box_acquire(turn);
+	charge->bills = g_ptr_array_new_with_free_func(turn_bill_free);
+
+	if (self->main_context != NULL)
+		g_main_context_push_thread_default(self->main_context);
+	clawt_usage_drain_tagged_async(self->usage, agent_id, db_path,
+	                               bill_row, on_turn_drained,
+	                               charge, turn_charge_free);
+	if (self->main_context != NULL)
+		g_main_context_pop_thread_default(self->main_context);
+}
+
+static gboolean
+on_look_again(
+	gpointer user_data
+){
+	TurnReplies *replies = user_data;
+	RepliedTurn *turn = g_queue_peek_tail(&replies->turns);
+
+	g_clear_pointer(&replies->again, g_source_unref);
+	if (turn != NULL && !turn->paid)
+		drain_for_turn(replies->daemon, replies->agent_id, turn);
+
+	return G_SOURCE_REMOVE;
 }
 
 /*
- * Charge what an agent has spent since its last turn to the task it is
- * answering about.
+ * The last turn to reply has no row yet: libreclaw queues it as the turn
+ * ends and may write it after the reply is out.  Looked for again a few
+ * times and then left to the next reply's drain, since a turn can also
+ * have none.  Without this the spend waited for whenever the agent next
+ * spoke, and the task's budget did not count it until then.
+ */
+static void
+look_again_for_row(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	static const guint after[] = { 1, 3, 10 };
+	TurnReplies *replies = turn_replies_of(self, agent_id);
+
+	if (!self->running || replies == NULL || replies->again != NULL ||
+	    replies->looks >= G_N_ELEMENTS(after))
+		return;
+
+	replies->again = g_timeout_source_new_seconds(after[replies->looks++]);
+	g_source_set_callback(replies->again, on_look_again, replies, NULL);
+	g_source_attach(replies->again, self->main_context);
+}
+
+/*
+ * Charge what an agent has spent since its last turn, each turn's to the
+ * task it was about.
  *
  * `orchestration.task_budget_usd` has been enabled by default since the
  * schema was written, the guard has always checked it, and nothing had
@@ -3727,10 +4045,14 @@ on_turn_drained(
  * one limit built to stop an expensive loop could never fire.  Same
  * shape as the hop counter before it: a limit nothing reaches.
  *
- * Drained on every reply, not only on the ones carrying a task, because
- * the drain is what advances the watermark.  Skipping the untasked
- * turns would bank them and hand the whole accumulated bill to whatever
- * task happened to be answered next.
+ * Drained on every reply, not only on the ones carrying a task, so an
+ * untasked turn's spend is found while it is known to be untasked.
+ *
+ * What the drain finds is not all the replying turn's.  Another room's
+ * turn may have ended, and this turn's own row may not be written yet: it
+ * then turns up in the next drain, where it was charged to whichever task
+ * replied next (VENTURE #1034).  So each row is matched to its turn
+ * (turn_of_row()), and a row still owed is looked for again.
  *
  * The drain reads the agent's libreclaw database, so it runs on the
  * store writer, never here (VENTURE #361), and the charge lands a moment
@@ -3745,35 +4067,14 @@ charge_turn_to_task(ClawtDaemon *self, const gchar *agent_id,
                     const gchar *task_id, const gchar *turn_id,
                     const gchar *room_id)
 {
-    g_autofree gchar *state_dir = NULL;
-    g_autofree gchar *db_path = NULL;
-    TurnCharge *charge;
+    RepliedTurn *turn;
 
     if (self->usage == NULL)
         return;
 
-    state_dir = clawt_config_agent_state_dir(self->config, agent_id);
-    if (state_dir == NULL)
-        return;
-
-    db_path = clawt_usage_database_path(state_dir);
-
-    charge = g_new0(TurnCharge, 1);
-    g_weak_ref_init(&charge->daemon, self);
-    charge->agent_id = g_strdup(agent_id);
-    charge->task_id = g_strdup(task_id);
-    charge->turn_id = g_strdup(turn_id);
-    charge->room_id = g_strdup(room_id);
-    turn_snapshot_take(self, agent_id, room_id, &charge->turn);
-
-    /* Lands on the context the daemon serves (the drain's caller's). */
-    if (self->main_context != NULL)
-        g_main_context_push_thread_default(self->main_context);
-    clawt_usage_drain_tagged_async(self->usage, agent_id, db_path,
-                                   origin_for_charge, on_turn_drained,
-                                   charge, turn_charge_free);
-    if (self->main_context != NULL)
-        g_main_context_pop_thread_default(self->main_context);
+    turn = turn_replies_note(self, agent_id, task_id, turn_id, room_id);
+    drain_for_turn(self, agent_id, turn);
+    replied_turn_unref(turn);
 }
 
 /* ── One answer, in the conversation that asked ──────────────────── */
@@ -11467,6 +11768,7 @@ release_components(ClawtDaemon *self)
     g_clear_object(&self->router);
     g_clear_object(&self->notifier);
     g_clear_object(&self->guard);
+    g_clear_pointer(&self->turn_replies, g_hash_table_unref);
     g_clear_object(&self->usage);
     g_clear_object(&self->task_sources);
     g_clear_object(&self->tasks);
@@ -15201,6 +15503,7 @@ clawt_daemon_stop(ClawtDaemon *self)
     clawt_store_writer_flush();
     if (self->usage != NULL)
         clawt_usage_land_pending(self->usage);
+    g_clear_pointer(&self->turn_replies, g_hash_table_unref);
 
     /*
      * The usage ledger's queued tags, once no link is left to queue
