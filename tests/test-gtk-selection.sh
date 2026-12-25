@@ -60,6 +60,77 @@ check unexplained fail '    ask(self);
     /* selection-now: */
     act(self->selected_agent);'
 
+# a file on its way and a connection being made wait like any request
+for waits in put_attachment get_attachment subscribe connect
+do
+    check "after-${waits}" fail "    clawt_client_${waits}(self->client, NULL);
+    act(self->selected_agent);"
+done
+
+# asking whether the place holds is not the same as acting on the answer
+check place-asked-only fail '    gboolean here;
+    ask(self);
+    here = clawt_gtk_place_holds(place, self);
+    act(self->selected_agent);
+    say(here);'
+check place-after-the-branch fail '    ask(self);
+    if (clawt_gtk_place_holds(place, self))
+        say("here");
+    act(self->selected_agent);'
+check place-not-left fail '    ask(self);
+    if (!clawt_gtk_place_holds(place, self)) {
+        say("gone");
+    }
+    act(self->selected_agent);'
+check place-in-the-wrong-arm fail '    ask(self);
+    if (!clawt_gtk_place_holds(place, self)) {
+        act(self->selected_agent);
+        return;
+    }'
+check place-mixed fail '    ask(self);
+    if (agent != NULL && !clawt_gtk_place_holds(place, self))
+        return;
+    act(self->selected_agent);'
+check place-stale fail '    gboolean here;
+    ask(self);
+    here = clawt_gtk_place_holds(place, self);
+    ask(self);
+    if (here)
+        act(self->selected_agent);'
+check files-queued fail '    ask(self);
+    send(self->pending);'
+check the-menu fail '    ask(self);
+    act(self->menu_agent);'
+
+check place-kept pass '    gboolean here;
+    ask(self);
+    here = clawt_gtk_place_agent_holds(place, self);
+    if (here)
+        act(self->selected_agent);'
+check place-kept-and-left pass '    gboolean here;
+    ask(self);
+    here = clawt_gtk_place_agent_holds(place, self);
+    say("x");
+    if (!here)
+        return;
+    act(self->selected_agent);'
+check place-around pass '    ask(self);
+    if (reply != NULL && clawt_gtk_place_holds(place, self)) {
+        act(self->selected_agent);
+        say("here");
+    }'
+check place-left-in-a-block pass '    ask(self);
+    if (reply == NULL || !clawt_gtk_place_holds(place, self)) {
+        say("gone");
+        return;
+    }
+    act(self->selected_agent);'
+check place-other-arm pass '    ask(self);
+    if (!clawt_gtk_place_holds(place, self))
+        say("gone");
+    else
+        act(self->selected_agent);'
+
 check in-the-request pass '    ask_with(clawt_window_request(self, "x", self->selected_agent));'
 check compared pass '    ask(self);
     if (g_strcmp0(self->selected_agent, agent) != 0)
