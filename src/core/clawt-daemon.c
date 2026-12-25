@@ -15189,6 +15189,9 @@ clawt_daemon_stop(ClawtDaemon *self)
      */
     clawt_vm_computer_end_qemus(STOP_QEMUS_WAIT_SECONDS);
 
+    /* A session's start or its clear, still on its worker (VENTURE #1032). */
+    clawt_daemon_fresh_quiesce(self);
+
     /*
      * The store writer's jobs first (VENTURE #361): mailbox writes, usage
      * drains, media spend, waited for once nothing is left to push more.

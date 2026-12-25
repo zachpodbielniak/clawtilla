@@ -122,8 +122,7 @@ struct _ClawtDaemon {
     /*
      * Session work not over yet: a fresh session's idle not yet run, and
      * jobs handed to session_io whose answer has not run on the loop.
-     * Touched on the loop only.  Tests wait for 0 before they remove the
-     * state directory a job may still be writing into.
+     * Touched on the loop only.  clawt_daemon_stop() waits for 0.
      */
     guint session_jobs;
 
@@ -5683,6 +5682,13 @@ void clawt_daemon_task_scope_setup(ClawtDaemon *self);
  * per router, after it is made.
  */
 void clawt_daemon_fresh_setup(ClawtDaemon *self);
+
+/*
+ * Waits until the session work asked for so far is on disk and has been
+ * answered: a stopping daemon's, whose process may be gone the moment
+ * after.  Turns the daemon's context, for a bounded time.
+ */
+void clawt_daemon_fresh_quiesce(ClawtDaemon *self);
 
 /* Drops @agent_id's session, from an idle, as the router asks for it. */
 void clawt_daemon_fresh_session(ClawtDaemon *self, const gchar *agent_id);

@@ -130,6 +130,7 @@ clawt_session_started_keep(const gchar  *state_dir,
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *dir = NULL;
 	g_autofree gchar *line = NULL;
+	g_autoptr(GError) local = NULL;
 	gint64 kept;
 
 	g_return_val_if_fail(state_dir != NULL, 0);
@@ -156,9 +157,17 @@ clawt_session_started_keep(const gchar  *state_dir,
 
 	line = g_strdup_printf("%" G_GINT64_FORMAT "\n", started_at);
 
-	if (!clawt_beneath_mkdir(state_dir, dir, FALSE, 0700, error) ||
-	    !clawt_beneath_write(state_dir, path, FALSE, line, -1, 0600, error))
+	if (!clawt_beneath_mkdir(state_dir, dir, FALSE, 0700, &local) ||
+	    !clawt_beneath_write(state_dir, path, FALSE, line, -1, 0600,
+	                         &local)) {
+		/* Or it went between the look above and the write: the same. */
+		if (g_error_matches(local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+			g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_NOENT,
+			                    local->message);
+		else
+			g_propagate_error(error, g_steal_pointer(&local));
 		return 0;
+	}
 
 	return started_at;
 }
