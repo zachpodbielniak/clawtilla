@@ -225,6 +225,7 @@ test_spawn_copy_strips_inherited(void)
     g_autoptr(ClawtConfig) config = NULL;
     g_autoptr(GError) error = NULL;
     ClawtAgentConfig *helper;
+    ClawtAgentConfig *second;
     ClawtAgentConfig *parent;
 
     config = clawt_config_load_from_string(INHERIT_YAML, &error);
@@ -244,6 +245,24 @@ test_spawn_copy_strips_inherited(void)
                     ==, "container");
     g_assert_true(clawt_agent_config_has_key(parent,
                                              "libreclaw.hooks.session_start"));
+
+    /*
+     * Nor what only a helper has, from a parent that is one: each name
+     * is taken out while the members are being listed (VENTURE #1030).
+     */
+    clawt_agent_config_set_ephemeral_string(helper, "parent", "other");
+    clawt_agent_config_set_ephemeral_string(helper, "purpose", "a chore");
+    clawt_agent_config_set_ephemeral_string(helper, "expires", "1");
+    second = clawt_config_add_ephemeral_agent(config, "third-helper",
+                                              "turbo-narwhal", &error);
+    g_assert_no_error(error);
+    g_assert_null(clawt_agent_config_get_ephemeral_string(second, "parent"));
+    g_assert_null(clawt_agent_config_get_ephemeral_string(second, "purpose"));
+    g_assert_null(clawt_agent_config_get_ephemeral_string(second, "expires"));
+    /* Adding one reads the agents again, so it is looked up again. */
+    helper = clawt_config_get_agent(config, "turbo-narwhal");
+    g_assert_cmpstr(clawt_agent_config_get_ephemeral_string(helper, "parent"),
+                    ==, "other");
 
     /* defaults.autostart reaches a copy with no key; false is written. */
     helper = clawt_config_add_ephemeral_agent(config, "feral-kazoo", "quiet",
