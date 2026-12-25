@@ -296,4 +296,20 @@ gint clawt_decision_store_rename_agent(ClawtDecisionStore *self,
  */
 guint clawt_decision_store_count_open(ClawtDecisionStore *self);
 
+/**
+ * clawt_decision_store_checkpoint:
+ * @self: a #ClawtDecisionStore
+ *
+ * Folds the write-ahead log into the file and empties it, so that what a
+ * settled question no longer says is in neither.  It writes to the disk and
+ * waits for it, which is for a daemon that starts or stops and not for one
+ * that is running; for another program that has the file open it does not
+ * wait longer than a fraction of a second.
+ *
+ * Returns: whether the log is empty now
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_decision_store_checkpoint(ClawtDecisionStore *self);
+
 G_END_DECLS

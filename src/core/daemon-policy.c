@@ -611,7 +611,12 @@ on_default_tick(gpointer user_data)
  * asks in the inbox for the next one to show, each with an Approve that
  * could do nothing: the hook that asked had been told no, or killed.
  * Found live by restarting a daemon with an ask open. A fresh daemon is
- * waiting on none, so at setup this is every open one.
+ * waiting on none, so at setup this is every open one; and so is one that
+ * stops, once it has told whoever waited, or the question would keep a
+ * secret it shows until the next start (#1034).
+ *
+ * The log beside the file is emptied both times, and only then: it is a
+ * write the loop waits for.
  */
 static void
 sweep_orphaned_asks(ClawtDaemon *self)
@@ -634,6 +639,10 @@ sweep_orphaned_asks(ClawtDaemon *self)
         if (clawt_decision_store_dismiss(self->decisions, id, NULL))
             clawt_daemon_publish_decision_settled(self, decision, "dismissed");
     }
+
+    if (!clawt_decision_store_checkpoint(self->decisions))
+        g_message("decisions: the log could not be folded in now, and may "
+                  "hold what settled questions said until it is");
 }
 
 void
@@ -695,6 +704,8 @@ clawt_daemon_policy_teardown(ClawtDaemon *self)
             wait->reply(FALSE, "The daemon stopped before anybody answered, so it was "
                                "not done.", wait->reply_data);
         }
+        g_hash_table_remove_all(self->policy_waits);
+        sweep_orphaned_asks(self);
         g_clear_pointer(&self->policy_waits, g_hash_table_unref);
     }
 }

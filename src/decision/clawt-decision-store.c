@@ -104,6 +104,10 @@ add_later_columns(sqlite3 *db, GError **error)
     return TRUE;
 }
 
+/* How long a write waits for another program's, and a checkpoint. */
+#define BUSY_MS            (2000)
+#define BUSY_CHECKPOINT_MS (250)
+
 struct _ClawtDecisionStore {
     GObject  parent_instance;
     sqlite3 *db;
@@ -185,7 +189,7 @@ clawt_decision_store_new(const gchar *path, GError **error)
      * the notice and federation stores on the same loop wait (VENTURE
      * #829).
      */
-    sqlite3_busy_timeout(self->db, 2000);
+    sqlite3_busy_timeout(self->db, BUSY_MS);
 
     sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(self->db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
@@ -893,4 +897,19 @@ clawt_decision_store_count_open(ClawtDecisionStore *self)
     sqlite3_finalize(stmt);
 
     return count;
+}
+
+gboolean
+clawt_decision_store_checkpoint(ClawtDecisionStore *self)
+{
+    gint rc;
+
+    g_return_val_if_fail(CLAWT_IS_DECISION_STORE(self), FALSE);
+
+    sqlite3_busy_timeout(self->db, BUSY_CHECKPOINT_MS);
+    rc = sqlite3_wal_checkpoint_v2(self->db, NULL, SQLITE_CHECKPOINT_TRUNCATE,
+                                   NULL, NULL);
+    sqlite3_busy_timeout(self->db, BUSY_MS);
+
+    return rc == SQLITE_OK;
 }
