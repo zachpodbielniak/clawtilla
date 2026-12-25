@@ -18,12 +18,20 @@
 #include "clawtilla.h"
 #include "agent/clawt-matrix-state.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <glib/gstdio.h>
+#include <yaml-glib.h>
 
 /* The most of libreclaw's answer an error message carries. */
 #define FORGET_OUTPUT_LIMIT (512)
+
+/* An agent has one name, and one more per rename; it can make up others. */
+#define STATE_NAMES_MAX (16)
 
 /*
  * What only a libreclaw with the matrix-glib channel contains: the name of
@@ -46,32 +54,65 @@ clawt_matrix_state_dir(const gchar *agent_state_dir,
 	                        agent_name, "matrix", NULL);
 }
 
+/*
+ * The names under @sessions' `agents` that hold a `matrix`, no link
+ * followed: the whole of it is the agent's to write.  Any name, because
+ * an agent renamed since it last ran left its state under the old one.
+ */
+static GPtrArray *
+state_names(gint sessions)
+{
+	GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+	gint agents = openat(sessions, "agents", O_RDONLY | O_DIRECTORY |
+	                                         O_NOFOLLOW | O_CLOEXEC);
+	DIR *listing = agents >= 0 ? fdopendir(agents) : NULL;
+	struct dirent *entry;
+
+	if (listing == NULL) {
+		if (agents >= 0)
+			close(agents);
+		return names;
+	}
+
+	while (names->len < STATE_NAMES_MAX &&
+	       (entry = readdir(listing)) != NULL) {
+		struct stat info;
+		gint own;
+
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0)
+			continue;
+
+		own = openat(agents, entry->d_name, O_RDONLY | O_DIRECTORY |
+		                                    O_NOFOLLOW | O_CLOEXEC);
+		if (own < 0)
+			continue;
+		if (fstatat(own, "matrix", &info, AT_SYMLINK_NOFOLLOW) == 0)
+			g_ptr_array_add(names, g_strdup(entry->d_name));
+		close(own);
+	}
+	closedir(listing);
+
+	return names;
+}
+
 gboolean
 clawt_matrix_state_present(const gchar *agent_state_dir)
 {
-	g_autofree gchar *agents = NULL;
-	g_autoptr(GDir) dir = NULL;
-	const gchar *name;
+	g_autoptr(GPtrArray) names = NULL;
+	gint sessions;
 
 	g_return_val_if_fail(agent_state_dir != NULL, FALSE);
 
-	agents = g_build_filename(agent_state_dir, "sessions", "agents", NULL);
-	dir = g_dir_open(agents, 0, NULL);
-
-	if (dir == NULL)
+	sessions = clawt_beneath_open_dir(agent_state_dir, "sessions", FALSE,
+	                                  NULL);
+	if (sessions < 0)
 		return FALSE;
 
-	/* Any name: an agent renamed since it last ran left its state under the old one. */
-	while ((name = g_dir_read_name(dir)) != NULL) {
-		g_autofree gchar *matrix = g_build_filename(agents, name, "matrix",
-		                                            NULL);
+	names = state_names(sessions);
+	close(sessions);
 
-		if (g_file_test(matrix, G_FILE_TEST_EXISTS) ||
-		    g_file_test(matrix, G_FILE_TEST_IS_SYMLINK))
-			return TRUE;
-	}
-
-	return FALSE;
+	return names->len > 0;
 }
 
 /* ── Running `libreclaw matrix-forget` ─────────────────────────────── */
@@ -130,42 +171,21 @@ forget_output_summary(const gchar *output)
 	return g_strdup(g_strstrip(copy));
 }
 
-gboolean
-clawt_matrix_state_forget(const gchar  *libreclaw,
-                          const gchar  *agent_state_dir,
-                          guint         timeout_seconds,
-                          GError      **error)
+/* One `matrix-forget -c @config --yes`, waited for. */
+static gboolean
+run_forget(const gchar  *libreclaw,
+           const gchar  *config,
+           guint         timeout_seconds,
+           GError      **error)
 {
 	g_autoptr(GMainContext) context = NULL;
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GSubprocess) process = NULL;
 	g_autoptr(GCancellable) cancellable = NULL;
 	g_autoptr(GSource) deadline = NULL;
-	g_autofree gchar *config = NULL;
 	g_autofree gchar *said = NULL;
 	Forget forget = { NULL, NULL, FALSE, FALSE, NULL, NULL };
 	gboolean ok = FALSE;
-
-	g_return_val_if_fail(libreclaw != NULL, FALSE);
-	g_return_val_if_fail(agent_state_dir != NULL, FALSE);
-
-	/*
-	 * The rule this whole function is shaped by: the daemon's loop never
-	 * waits on a process.  A real error rather than a g_return_val_if_fail(),
-	 * which G_DISABLE_CHECKS would compile out.
-	 */
-	if (g_main_context_is_owner(g_main_context_default())) {
-		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		                    "libreclaw matrix-forget waits for a process; "
-		                    "it runs on a worker thread, never the "
-		                    "daemon's loop");
-		return FALSE;
-	}
-
-	if (timeout_seconds == 0)
-		timeout_seconds = CLAWT_MATRIX_FORGET_TIMEOUT_SECONDS;
-
-	config = clawt_agent_launch_find_config(agent_state_dir);
 
 	/*
 	 * A context of this thread's own, pushed as its default, so the
@@ -254,6 +274,162 @@ clawt_matrix_state_forget(const gchar  *libreclaw,
 	g_main_context_pop_thread_default(context);
 
 	return ok;
+}
+
+/*
+ * The two settings matrix-forget reads, for the state under @name in the
+ * directory @sessions is a descriptor of.
+ *
+ * Named through this process's descriptor: libreclaw opens the root of
+ * the state following links, and by its path the agent could have put
+ * one there that leads to another agent's.
+ */
+static gboolean
+write_forget_config(const gchar  *path,
+                    gint          sessions,
+                    const gchar  *name,
+                    GError      **error)
+{
+	g_autoptr(YamlNode) root = yaml_node_new_mapping(NULL);
+	g_autoptr(YamlNode) agent = yaml_node_new_mapping(NULL);
+	g_autoptr(YamlNode) session = yaml_node_new_mapping(NULL);
+	g_autoptr(YamlGenerator) generator = yaml_generator_new();
+	g_autofree gchar *persist = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *at;
+
+	/* No variable to expand and no line of its own in the file. */
+	for (at = name; *at != '\0'; at++) {
+		if (g_ascii_iscntrl(*at) || *at == '$')
+			break;
+	}
+	if (*at != '\0' || !g_utf8_validate(name, -1, NULL)) {
+		g_autofree gchar *shown = g_strescape(name, NULL);
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "\"%s\" is not a name clawtilla gives an agent", shown);
+		return FALSE;
+	}
+
+	persist = g_strdup_printf("/proc/%d/fd/%d", (gint)getpid(), sessions);
+	yaml_mapping_set_string_member(yaml_node_get_mapping(agent), "name",
+	                               name);
+	yaml_mapping_set_string_member(yaml_node_get_mapping(session),
+	                               "persist_dir", persist);
+	yaml_mapping_set_member(yaml_node_get_mapping(root), "agent", agent);
+	yaml_mapping_set_member(yaml_node_get_mapping(root), "session",
+	                        session);
+	yaml_generator_set_root(generator, root);
+	text = yaml_generator_to_data(generator, NULL, error);
+
+	return text != NULL &&
+	       clawt_write_file_atomic(path, text, -1, 0600, FALSE, error);
+}
+
+gboolean
+clawt_matrix_state_forget(const gchar  *libreclaw,
+                          const gchar  *agent_state_dir,
+                          guint         timeout_seconds,
+                          GError      **error)
+{
+	g_autofree gchar *agents = NULL;
+	g_autofree gchar *agents_name = NULL;
+	g_autofree gchar *top = NULL;
+	g_autofree gchar *launch = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *config = NULL;
+	g_autoptr(GPtrArray) names = NULL;
+	g_autoptr(GError) first = NULL;
+	gint64 until;
+	gint sessions;
+	guint i;
+
+	g_return_val_if_fail(libreclaw != NULL, FALSE);
+	g_return_val_if_fail(agent_state_dir != NULL, FALSE);
+
+	/*
+	 * The rule this whole function is shaped by: the daemon's loop never
+	 * waits on a process.  A real error rather than a g_return_val_if_fail(),
+	 * which G_DISABLE_CHECKS would compile out.
+	 */
+	if (g_main_context_is_owner(g_main_context_default())) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		                    "libreclaw matrix-forget waits for a process; "
+		                    "it runs on a worker thread, never the "
+		                    "daemon's loop");
+		return FALSE;
+	}
+
+	if (timeout_seconds == 0)
+		timeout_seconds = CLAWT_MATRIX_FORGET_TIMEOUT_SECONDS;
+
+	/*
+	 * A config of its own, beside the agents' launch directories, which
+	 * no agent can write.  The one in the state directory is the agent's
+	 * to edit when it is its workspace, and what it names is deleted; and
+	 * a purge a restart finishes may find neither.
+	 */
+	agents = g_path_get_dirname(agent_state_dir);
+	agents_name = g_path_get_basename(agents);
+	if (g_strcmp0(agents_name, "agents") != 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		            "%s is not an agent's state directory", agent_state_dir);
+		return FALSE;
+	}
+
+	sessions = clawt_beneath_open_dir(agent_state_dir, "sessions", FALSE,
+	                                  error);
+	if (sessions < 0)
+		return FALSE;
+
+	top = g_path_get_dirname(agents);
+	launch = clawt_agent_launch_root(top);
+	dir = g_build_filename(launch, ".forget-XXXXXX", NULL);
+	if (!clawt_ensure_dir(launch, 0700, error)) {
+		close(sessions);
+		return FALSE;
+	}
+	if (g_mkdtemp_full(dir, 0700) == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "no directory for matrix-forget's config in %s: %s",
+		            launch, g_strerror(errno));
+		close(sessions);
+		return FALSE;
+	}
+	config = g_build_filename(dir, "config.yaml", NULL);
+
+	/* One deadline for them all: how many there are is the agent's word. */
+	until = g_get_monotonic_time() +
+	        (gint64)timeout_seconds * G_USEC_PER_SEC;
+	names = state_names(sessions);
+	for (i = 0; i < names->len; i++) {
+		gint64 left = until - g_get_monotonic_time();
+		GError **into = first == NULL ? &first : NULL;
+
+		if (left <= 0) {
+			g_set_error(into, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
+			            "%s matrix-forget took more than %u s", libreclaw,
+			            timeout_seconds);
+			break;
+		}
+
+		if (write_forget_config(config, sessions,
+		                        g_ptr_array_index(names, i), into))
+			run_forget(libreclaw, config,
+			           (guint)((left + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC),
+			           into);
+	}
+
+	g_unlink(config);
+	g_rmdir(dir);
+	close(sessions);
+
+	if (first != NULL) {
+		g_propagate_error(error, g_steal_pointer(&first));
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 gboolean

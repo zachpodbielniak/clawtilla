@@ -229,7 +229,8 @@ without being told: beside ~clawtillad~ first, then the
 So a fresh clone works, with nothing set.  If it ever cannot find one it
 says all three places it looked, and ~defaults.libreclaw_binary~
 overrides the lot -- worth setting only when the one to run is somewhere
-else, such as a second checkout.
+else, such as a second checkout.  Name the program itself: an agent with
+~computer.confine_tools~ does not start on a wrapper script.
 
 Worth not setting it otherwise.  A key somebody set once and forgot is a
 config that answers for a machine rather than for the software: this

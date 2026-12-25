@@ -5531,10 +5531,11 @@ purge_done_idle(gpointer data)
  * would delete it anyway -- but only libreclaw knows to overwrite the
  * root key everything else is sealed under before unlinking it, and that
  * code is in the libreclaw executable alone (decision 0b6f1393), so it
- * runs as `libreclaw matrix-forget`.  First, while the rendered
- * config.yaml it reads is still there: the workspace removal takes it
- * when the two directories are one.  Only when there is state to forget,
- * so deleting an agent that never had an encrypted room runs nothing.
+ * runs as `libreclaw matrix-forget`, on a config made for it alone: the
+ * agent's rendered config.yaml is in its workspace, and whose keys go is
+ * not the agent's to say (VENTURE #1030).  Only when there is state to
+ * forget, so deleting an agent that never had an encrypted room runs
+ * nothing.
  *
  * On the store writer, like everything else here: a directory read, a
  * spawn and a wait, none of it on the daemon's loop.  Bounded by

@@ -399,6 +399,10 @@ Set it when the one to run is somewhere else -- a second checkout, or
 an installed copy you want in preference to the build tree. Naming it
 here wins over all three.
 
+It has to be the libreclaw program itself: an agent with
+computer.confine_tools does not start on a wrapper script, since what
+that would start cannot be checked.
+
 ### `defaults.restart`
 
 - Type: enum

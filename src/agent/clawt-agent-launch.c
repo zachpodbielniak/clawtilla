@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -121,24 +122,6 @@ clawt_agent_launch_config_path(
 	g_return_val_if_fail(agent_state_dir != NULL, NULL);
 
 	return path_for(agent, agent_state_dir, "config.yaml");
-}
-
-gchar *
-clawt_agent_launch_find_config(
-	const gchar *agent_state_dir
-){
-	g_autofree gchar *dir = NULL;
-	g_autofree gchar *path = NULL;
-
-	g_return_val_if_fail(agent_state_dir != NULL, NULL);
-
-	dir = clawt_agent_launch_dir(agent_state_dir);
-	path = g_build_filename(dir, "config.yaml", NULL);
-
-	if (g_file_test(path, G_FILE_TEST_EXISTS))
-		return g_steal_pointer(&path);
-
-	return g_build_filename(agent_state_dir, "config.yaml", NULL);
 }
 
 gchar *
@@ -292,6 +275,39 @@ clawt_libreclaw_contains(
 	return TRUE;
 }
 
+/* Whether @path is an executable itself and not a script around one. */
+static gboolean
+is_program(
+	const gchar  *path,
+	GError      **error
+){
+	gchar magic[4] = { 0 };
+	gssize got;
+	gint fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0) {
+		gint saved = errno;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "cannot read %s to see whether it has ai.mcp_config: %s",
+		            path, g_strerror(saved));
+		return FALSE;
+	}
+
+	got = read(fd, magic, sizeof magic);
+	close(fd);
+	if (got == (gssize)sizeof magic && memcmp(magic, "\177ELF", 4) == 0)
+		return TRUE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+	            "%s is not a program but a script or something else, and "
+	            "what it starts cannot be checked. "
+	            "defaults.libreclaw_binary has to be the libreclaw program "
+	            "itself; what a script sets for it belongs in the agent's "
+	            "`env`", path);
+	return FALSE;
+}
+
 gboolean
 clawt_libreclaw_takes_mcp_config(
 	const gchar  *libreclaw,
@@ -304,6 +320,12 @@ clawt_libreclaw_takes_mcp_config(
 		*out_takes = lc_config_get_mcp_config != NULL;
 		return TRUE;
 	}
+
+	*out_takes = FALSE;
+
+	/* A script that names the key says nothing about what it starts. */
+	if (!is_program(libreclaw, error))
+		return FALSE;
 
 	return clawt_libreclaw_contains(libreclaw, MCP_CONFIG_MARKER,
 	                                "ai.mcp_config", out_takes, error);

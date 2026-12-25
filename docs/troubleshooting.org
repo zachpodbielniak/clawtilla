@@ -527,6 +527,13 @@ still there before anything else:
 clawtilla config show | grep libreclaw_binary
 #+end_src
 
+It has to name the libreclaw program, not a script that starts it, when
+an agent has ~computer.confine_tools~: such an agent starts only on a
+libreclaw that is known to honour what keeps it in, and that is read from
+the program.  "/is not a program but a script or something else/" is that
+check.  Point the key at the program and put what the script set in the
+agent's ~env~.
+
 An *older* message said "the libreclaw binary is not on PATH", which sent
 people to install something they had already built, minutes earlier, with
 the same ~make~ that produced the daemon doing the complaining.

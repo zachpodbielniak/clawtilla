@@ -220,8 +220,9 @@ test_an_older_libreclaw_is_refused(Fixture *f, gconstpointer data)
 
 	(void)data;
 
-	put(f->dir, "older", "a build with ai.confine_tools in it");
-	put(f->dir, "newer", "a build with ai.confine_tools and ai.mcp_config");
+	put(f->dir, "older", "\177ELF a build with ai.confine_tools in it");
+	put(f->dir, "newer",
+	    "\177ELF a build with ai.confine_tools and ai.mcp_config");
 
 	g_assert_false(clawt_agent_launch_check_libreclaw(TRUE, older, &error));
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
@@ -237,6 +238,42 @@ test_an_older_libreclaw_is_refused(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_true(clawt_agent_launch_check_libreclaw(FALSE, older, &error));
 	g_assert_no_error(error);
+}
+
+/*
+ * A script around libreclaw is not checked by what it says: that is not
+ * what runs.  And the answer is what to do, not to rebuild it.
+ */
+static void
+test_a_script_is_not_libreclaw(Fixture *f, gconstpointer data)
+{
+	static const gchar *const scripts[] = {
+		"#!/bin/sh\nexec /opt/libreclaw \"$@\"\n",
+		"#!/bin/sh\n# for ai.mcp_config\nexec /opt/libreclaw \"$@\"\n",
+		"",
+	};
+	g_autofree gchar *path = g_build_filename(f->dir, "wrapper", NULL);
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < G_N_ELEMENTS(scripts); i++) {
+		g_autoptr(GError) error = NULL;
+
+		put(f->dir, "wrapper", scripts[i]);
+		g_assert_false(clawt_agent_launch_check_libreclaw(TRUE, path,
+		                                                  &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+		g_assert_nonnull(strstr(error->message, path));
+		g_assert_nonnull(strstr(error->message,
+		                        "defaults.libreclaw_binary has to be the "
+		                        "libreclaw program itself"));
+		g_assert_null(strstr(error->message, "Rebuild"));
+
+		/* It is only asked of an agent that rests on the answer. */
+		g_assert_true(clawt_agent_launch_check_libreclaw(FALSE, path,
+		                                                 NULL));
+	}
 }
 
 /* And by the runtime that would have started it. */
@@ -310,11 +347,24 @@ static const gchar CONNECTORS[] =
 	"    scope: selected\n"
 	"    agents: [coder, neighbour]\n"
 	"    tools: [look]\n"
+	"    client_id: an-id\n"
+	"    client_secret: {file: \"/fake/secret-one\"}\n"
+	"    token: {file: \"/fake/secret-two\"}\n"
+	"    password: fake-secret-three\n"
+	"    access_token: {command: \"echo fake-secret-four\"}\n"
+	"    env:\n"
+	"      SOME_KEY: fake-secret-five\n"
 	"    per_agent:\n"
 	"      coder:\n"
 	"        account_label: work\n"
+	"        client_secret: {file: \"/fake/secret-six\"}\n"
+	"        token: fake-secret-seven\n"
+	"        more:\n"
+	"          - password: fake-secret-eight\n"
+	"            deeper: {admin_token: fake-secret-nine}\n"
 	"      neighbour:\n"
 	"        account_label: neighbours-label\n"
+	"        token: fake-secret-ten\n"
 	"  - name: theirs\n"
 	"    type: connector\n"
 	"    provider: bearer\n"
@@ -373,6 +423,13 @@ test_a_relay_reads_its_agents_own(Fixture *f, gconstpointer data)
 	text = text_of(f->launch, "relay.yaml");
 	g_assert_null(strstr(text, "neighbour"));
 	g_assert_null(strstr(text, "theirs"));
+
+	/* Nor a secret, or where one is, at any depth. */
+	if (strstr(text, "fake") != NULL)
+		g_error("a secret is left in it:\n%s", text);
+	g_assert_null(strstr(text, "client_secret"));
+	g_assert_null(strstr(text, "password"));
+	g_assert_nonnull(strstr(text, "an-id"));
 
 	/* And what a relay asks is answered as the fleet's file does. */
 	read = clawt_config_load(relay, &error);
@@ -501,6 +558,7 @@ main(gint argc, gchar **argv)
 	ADD("out-of-its-computers-reach", test_out_of_its_computers_reach);
 	ADD("the-switch-goes-off", test_the_switch_goes_off);
 	ADD("an-older-libreclaw-is-refused", test_an_older_libreclaw_is_refused);
+	ADD("a-script-is-not-libreclaw", test_a_script_is_not_libreclaw);
 	ADD("the-runtime-asks", test_the_runtime_asks);
 	ADD("a-relay-reads-its-agents-own", test_a_relay_reads_its_agents_own);
 	ADD("a-credential-goes-with-its-use", test_a_credential_goes_with_its_use);

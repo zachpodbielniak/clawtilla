@@ -491,7 +491,7 @@ The agent comes back as a new Matrix *device* on the same account: its crypto st
 
 - a ~runtime.confine: bwrap~ agent has it read-write through the box's bind of that directory, and nothing else needs binding;
 - resetting an agent's sessions does not touch it -- the agent stays the same device;
-- *deleting the agent with its files* (~agent.remove~ with ~remove_files~, a scratch agent, a rehearsal copy) runs ~libreclaw matrix-forget -c CONFIG --yes~ (its generated ~config.yaml~) first, on the store writer rather than the daemon's loop, bounded at 20 s, and only when such a directory exists.  libreclaw overwrites the root key with zeros before unlinking it, which is the one thing a plain tree removal would not do.  If it fails -- most often a libreclaw built without ~MATRIX_GLIB=1~, which has no ~matrix-forget~ -- the daemon logs why and the files are removed anyway, without the overwrite.
+- *deleting the agent with its files* (~agent.remove~ with ~remove_files~, a scratch agent, a rehearsal copy) runs ~libreclaw matrix-forget -c CONFIG --yes~ (a config the daemon writes for that run in ~<daemon.state_dir>/launch/~, never the one in the agent's directory) first, on the store writer rather than the daemon's loop, bounded at 20 s, and only when such a directory exists.  libreclaw overwrites the root key with zeros before unlinking it, which is the one thing a plain tree removal would not do.  If it fails -- most often a libreclaw built without ~MATRIX_GLIB=1~, which has no ~matrix-forget~ -- the daemon logs why and the files are removed anyway, without the overwrite.
 
 A deleted agent is a new device if it is created again, and the people in its rooms see a new, unverified session.
 

@@ -607,7 +607,11 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Set it when the one to run is somewhere else -- a second checkout, or\n"
   "an installed copy you want in preference to the build tree. Naming it\n"
-  "here wins over all three.",
+  "here wins over all three.\n"
+  "\n"
+  "It has to be the libreclaw program itself: an agent with\n"
+  "computer.confine_tools does not start on a wrapper script, since what\n"
+  "that would start cannot be checked.",
   "0.1.0" },
 
 { "defaults.restart", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,

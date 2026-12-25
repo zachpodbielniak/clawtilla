@@ -6544,8 +6544,8 @@ test_a_start_that_loses_to_removal_is_refused(void)
 /*
  * Deleting an agent with its files runs `libreclaw matrix-forget` first
  * when it has Matrix encryption state (VENTURE #475): with the agent's
- * own rendered config, while that config is still there, and with the
- * libreclaw agents are started with.  An agent without such state runs
+ * own state and a config the daemon made for it, and with the libreclaw
+ * agents are started with.  An agent without such state runs
  * nothing.  The forget itself runs on the store writer, in the purge job
  * (tests/test-matrix-state.c checks it refuses the loop's thread).
  */
@@ -6573,10 +6573,11 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     script = g_build_filename(fixture.dir, "fake-libreclaw", NULL);
     body = g_strdup_printf(
         "#!/bin/sh\n"
-        "echo \"$*\" >> '%s'\n"
-        "if [ -f \"$3\" ]; then echo config-present >> '%s'; fi\n"
+        "echo \"$1 $2 $4\" >> '%s'\n"
+        "grep -c 'name: .*sealed' \"$3\" >> '%s'\n"
+        "case \"$3\" in '%s'/state/launch/*) echo ours >> '%s' ;; esac\n"
         "exit 0\n",
-        log, log);
+        log, log, fixture.dir, log);
     g_assert_true(g_file_set_contents(script, body, -1, NULL));
     g_assert_cmpint(g_chmod(script, 0755), ==, 0);
     clawt_daemon_set_libreclaw_binary(fixture.daemon, script);
@@ -6589,8 +6590,9 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     config = g_build_filename(state, "config.yaml", NULL);
     matrix = clawt_matrix_state_dir(state, "sealed");
     g_assert_cmpint(g_mkdir_with_parents(matrix, 0700), ==, 0);
-    if (!g_file_test(config, G_FILE_TEST_EXISTS))
-        g_assert_true(g_file_set_contents(config, "agent: {}\n", -1, NULL));
+    /* Its workspace, so what this says is the agent's word. */
+    g_assert_true(g_file_set_contents(config, "agent: {name: other}\n", -1,
+                                      NULL));
 
     removed = request(&fixture, "agent.remove",
                       "{\"agent\":\"sealed\",\"remove_files\":true}");
@@ -6598,8 +6600,7 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     clawt_store_writer_flush();
 
     g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
-    expected = g_strdup_printf("matrix-forget -c %s --yes\nconfig-present\n",
-                               config);
+    expected = g_strdup("matrix-forget -c --yes\n1\nours\n");
     g_assert_cmpstr(said, ==, expected);
     g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
 

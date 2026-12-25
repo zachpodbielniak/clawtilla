@@ -17,7 +17,7 @@ make install-deps INSTALL_DEPS_FLAGS=--print # package list (ostree hosts: layer
 - `make install-deps` refuses an ostree-booted host (prints the list, exits 2) and Enterprise Linux. Flags via `INSTALL_DEPS_FLAGS`: `--build-only`, `--runtime-only`, `--print`, `--dry-run`, `--yes`, `--distro fedora|debian|arch`.
 - `glib.h: No such file or directory` means one package in `PKG_DEPS` is missing (pkg-config fails for the whole list).
 - Runtime tools only for features that use them: `podman` (container), `distrobox`, `bubblewrap` (bwrap confinement), libvirt + qemu + `qemu-img` + `virtiofsd` + `passt` + `xorriso` (VMs), `Xvfb` (`GSURF=1` browsers). See [computers.md](computers.md).
-- The daemon finds `libreclaw` beside `clawtillad`, then `deps/libreclaw/build/release`, then `PATH`. Leave `defaults.libreclaw_binary` unset unless the binary is elsewhere.
+- The daemon finds `libreclaw` beside `clawtillad`, then `deps/libreclaw/build/release`, then `PATH`. Leave `defaults.libreclaw_binary` unset unless the binary is elsewhere; it must name the program itself, not a wrapper script (a `computer.confine_tools` agent refuses to start on one: put what the script set in the agent's `env`).
 - `make install` installs to `PREFIX` (`/usr/local`).
 
 ## First run

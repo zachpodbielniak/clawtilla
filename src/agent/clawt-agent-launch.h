@@ -86,20 +86,6 @@ gchar *clawt_agent_launch_config_path(ClawtAgentConfig *agent,
                                       const gchar      *agent_state_dir);
 
 /**
- * clawt_agent_launch_find_config:
- * @agent_state_dir: an agent's state directory
- *
- * The config.yaml an agent was last rendered with, for a caller that has
- * its files and no longer its configuration: the one the daemon alone
- * writes when there is one.
- *
- * Returns: (transfer full): the path, which need not exist
- *
- * Since: 0.106.0
- */
-gchar *clawt_agent_launch_find_config(const gchar *agent_state_dir);
-
-/**
  * clawt_agent_launch_settings_path:
  * @agent: an agent's configuration
  * @agent_state_dir: its state directory

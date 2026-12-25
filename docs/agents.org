@@ -1837,8 +1837,13 @@ nobody can get rid of because a directory was read-only.
 (since 0.93.0, VENTURE #475).  When the state directory holds Matrix
 end-to-end encryption state (~sessions/agents/<name>/matrix/~, which an
 agent with ~encryption: true~ on its Matrix integration has), the same
-store-writer job runs ~libreclaw matrix-forget -c <state_dir>/config.yaml
---yes~ before it removes anything: libreclaw overwrites the root key with
+store-writer job runs ~libreclaw matrix-forget -c CONFIG --yes~ before it
+removes anything, once for each name there is state under.  CONFIG is
+written for that one run in ~<daemon.state_dir>/launch/~ and removed
+after it: it names this agent's ~sessions~ directory and nothing else.
+The ~config.yaml~ in the agent's own directory is never used for this,
+since a confined agent can edit it, and a ~sessions~ that is a link is
+refused (since 0.106.0, VENTURE #1030). libreclaw overwrites the root key with
 zeros before it unlinks it, which a tree removal does not.  It runs with
 the libreclaw agents are started with, is killed after 20 s, and a
 failure -- most often a libreclaw built without ~make MATRIX_GLIB=1~ -- is
