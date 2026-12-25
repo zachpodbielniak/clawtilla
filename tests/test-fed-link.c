@@ -4913,6 +4913,9 @@ test_an_alias_is_one_fleets(void)
     if (!wait_for_line(&p, p.cb, "fed:alpha:b-chief:user", "between us"))
         goto out;
     must(p.cb, "federation.peer.revoke", "{\"alias\":\"alpha\"}");
+    /* told before it goes down: B has nobody to tell once it has forgotten */
+    if (!wait_for(&p, p.ca, "status", "revoked"))
+        goto out;
     must(p.cb, "federation.peer.forget", "{\"alias\":\"alpha\"}");
 
     /* Another fleet altogether, called Alpha, on A's machine. */
@@ -4970,9 +4973,7 @@ test_an_alias_is_one_fleets(void)
         g_clear_pointer(&accept_req, g_free);
         g_clear_pointer(&accepted, json_object_unref);
         g_clear_pointer(&invite, json_object_unref);
-        if (!wait_for(&p, p.ca, "status", "revoked")
-            && g_strcmp0(peer_field(p.ca, "status"), "active") == 0)
-            must(p.ca, "federation.peer.revoke", "{\"alias\":\"bravo-lab\"}");
+        g_assert_cmpstr(peer_field(p.ca, "status"), ==, "revoked");
         invite = ask(p.cb, "federation.invite.create", payload_of(req), &error);
         g_assert_no_error(error);
         accept_req = g_strdup_printf("{\"invite\":\"%s\",\"tier\":\"trusted\"}",
