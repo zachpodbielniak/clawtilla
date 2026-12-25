@@ -474,7 +474,7 @@ clawt_inbox_store_forget(
  *
  * Returns: %TRUE when another mailbox's rows were forgotten
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 gboolean
 clawt_inbox_store_set_source(

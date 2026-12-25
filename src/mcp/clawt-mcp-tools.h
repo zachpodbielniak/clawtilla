@@ -505,7 +505,7 @@ typedef AiLibresearchSearch *(*ClawtMcpSearchFunc)(const gchar  *agent_id,
  *
  * How a request for the agent's search client is answered, exactly once.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 typedef void (*ClawtMcpSearchReply)(AiLibresearchSearch *client,
                                     const GError        *error,
@@ -523,7 +523,7 @@ typedef void (*ClawtMcpSearchReply)(AiLibresearchSearch *client,
  * the spot and so ran a `command:` token's program on the loop, for the
  * tool list as well as for a call.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 typedef struct {
     gboolean (*available)(const gchar *agent_id, gpointer user_data);
@@ -1009,7 +1009,7 @@ void clawt_mcp_tools_set_search_func(ClawtMcpTools      *self,
  *
  * Asked before clawt_mcp_tools_set_search_func()'s function when set.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 void clawt_mcp_tools_set_search_hooks(ClawtMcpTools             *self,
                                       const ClawtMcpSearchHooks *hooks,

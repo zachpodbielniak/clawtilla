@@ -229,7 +229,7 @@ gboolean clawt_beneath_write(const gchar  *root,
  *
  * Returns: %TRUE if it was written
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 gboolean clawt_beneath_write_new(const gchar  *root,
                                  const gchar  *path,

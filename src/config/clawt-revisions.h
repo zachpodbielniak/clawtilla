@@ -89,7 +89,7 @@ gint64 clawt_revisions_record(ClawtRevisions  *self,
  *
  * Returns: %TRUE if so
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 gboolean clawt_revisions_is_kind(const gchar *kind);
 

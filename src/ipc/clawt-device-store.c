@@ -560,7 +560,7 @@ save_or_warn(ClawtDeviceStore *self, const gchar *what)
 /*
  * A file clawtilla itself wrote badly, read as it was meant.
  *
- * Until 0.105.1 a device's name was written with whatever control
+ * Until 0.106.0 a device's name was written with whatever control
  * characters it held.  Making those spaces changes a name and nothing
  * else -- they are never structure, and an id or a hash has none -- so
  * when that alone lets the file be read, it is, rather than leaving every
