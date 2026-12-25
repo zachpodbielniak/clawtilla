@@ -17,7 +17,11 @@
 
 #include <clawtilla.h>
 
+#include <fcntl.h>
+#include <gio/gunixinputstream.h>
+#include <gio/gunixoutputstream.h>
 #include <gio/gunixsocketaddress.h>
+#include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <json-glib/json-glib.h>
 #include <string.h>
@@ -1023,6 +1027,341 @@ test_an_undialable_url_still_answers(void)
     g_assert_nonnull(strstr(json_object_get_string_member(
         json_object_get_object_member(json_node_get_object(node), "error"),
         "message"), "cannot be dialled"));
+}
+
+/* ── A conversation with the bridge ──────────────────────────────── */
+
+/*
+ * A client that holds its end open and reads as it goes, which the ones
+ * above do not: what it says next depends on what it was told.
+ */
+typedef struct {
+    RelayRun          run;
+    SoupServer       *server;
+    gchar            *dir;
+    GThread          *thread;
+    guint             watchdog;
+    GOutputStream    *say;
+    GDataInputStream *hear;
+    GInputStream     *relay_in;
+    GOutputStream    *relay_out;
+    GPtrArray        *lines;
+} Talk;
+
+static gpointer
+talk_thread(gpointer data)
+{
+    Talk *talk = data;
+    g_autoptr(GMainContext) context = g_main_context_new();
+    g_autoptr(SoupSession) session = NULL;
+
+    g_main_context_push_thread_default(context);
+    session = soup_session_new_with_options(
+        "remote-connectable", talk->run.address, "max-conns-per-host", 8,
+        "timeout", 0, NULL);
+    talk->run.status = clawt_connector_relay_run_http_on(
+        talk->run.plan, NULL, NULL, NULL, session, talk->relay_in,
+        talk->relay_out);
+    g_output_stream_close(talk->relay_out, NULL, NULL);
+    g_clear_object(&session);
+    g_main_context_pop_thread_default(context);
+
+    g_atomic_int_set(&talk->run.done, 1);
+    g_main_context_wakeup(NULL);
+
+    return NULL;
+}
+
+static void
+on_talk_line(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    Talk *talk = user_data;
+    gchar *line = g_data_input_stream_read_line_finish(
+        G_DATA_INPUT_STREAM(source), result, NULL, NULL);
+
+    if (line == NULL)
+        return;
+
+    g_ptr_array_add(talk->lines, line);
+    g_data_input_stream_read_line_async(talk->hear, G_PRIORITY_DEFAULT, NULL,
+                                        on_talk_line, talk);
+}
+
+/* @handler NULL for nobody listening at all. */
+static void
+talk_start(Talk *talk, SoupServerCallback handler, gpointer data,
+           guint reply_ms)
+{
+    g_autofree gchar *path = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GInputStream) from_relay = NULL;
+    gint in[2];
+    gint out[2];
+
+    memset(talk, 0, sizeof *talk);
+    talk->dir = g_dir_make_tmp("clawt-relay-XXXXXX", NULL);
+    path = g_build_filename(talk->dir, "mcp.sock", NULL);
+    talk->run.address = g_unix_socket_address_new(path);
+
+    if (handler != NULL) {
+        talk->server = soup_server_new(NULL, NULL);
+        soup_server_add_handler(talk->server, NULL, handler, data, NULL);
+        g_assert_true(soup_server_listen(talk->server, talk->run.address, 0,
+                                         &error));
+        g_assert_no_error(error);
+    }
+
+    talk->run.plan = g_new0(ClawtConnectorPlan, 1);
+    talk->run.plan->name = g_strdup("fake");
+    talk->run.plan->url = g_strdup("http://mcp.test/mcp");
+    talk->run.plan->reply_timeout_ms = reply_ms;
+
+    g_assert_true(g_unix_open_pipe(in, FD_CLOEXEC, NULL));
+    g_assert_true(g_unix_open_pipe(out, FD_CLOEXEC, NULL));
+    talk->relay_in = g_unix_input_stream_new(in[0], TRUE);
+    talk->say = g_unix_output_stream_new(in[1], TRUE);
+    talk->relay_out = g_unix_output_stream_new(out[1], TRUE);
+    from_relay = g_unix_input_stream_new(out[0], TRUE);
+    talk->hear = g_data_input_stream_new(from_relay);
+    talk->lines = g_ptr_array_new_with_free_func(g_free);
+
+    talk->thread = g_thread_new("relay", talk_thread, talk);
+    talk->watchdog = g_timeout_add_seconds(20, relay_watchdog, NULL);
+    g_data_input_stream_read_line_async(talk->hear, G_PRIORITY_DEFAULT, NULL,
+                                        on_talk_line, talk);
+}
+
+static void
+talk_say(Talk *talk, const gchar *text)
+{
+    g_assert_true(g_output_stream_write_all(talk->say, text, strlen(text),
+                                            NULL, NULL, NULL));
+}
+
+/* The @n-th line the client was given, waited for. */
+static const gchar *
+talk_hear(Talk *talk, guint n)
+{
+    while (talk->lines->len < n)
+        g_main_context_iteration(NULL, TRUE);
+
+    return g_ptr_array_index(talk->lines, n - 1);
+}
+
+/* The client closes; every line it was ever given is in @talk->lines. */
+static void
+talk_close(Talk *talk)
+{
+    g_output_stream_close(talk->say, NULL, NULL);
+
+    while (!g_atomic_int_get(&talk->run.done))
+        g_main_context_iteration(NULL, TRUE);
+
+    g_thread_join(talk->thread);
+    g_assert_cmpint(talk->run.status, ==, EXIT_SUCCESS);
+
+    if (talk->server != NULL)
+        soup_server_disconnect(talk->server);
+
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+
+    g_source_remove(talk->watchdog);
+}
+
+static void
+talk_clear(Talk *talk)
+{
+    g_clear_object(&talk->server);
+    g_clear_object(&talk->say);
+    g_clear_object(&talk->hear);
+    g_clear_object(&talk->relay_in);
+    g_clear_object(&talk->relay_out);
+    g_clear_object(&talk->run.address);
+    g_ptr_array_unref(talk->lines);
+    clawt_connector_plan_free(talk->run.plan);
+    clawt_test_remove_tree(talk->dir);
+    g_free(talk->dir);
+}
+
+typedef struct {
+    SoupServerMessage *open;        /* the tools/call being answered */
+    guint              calls;
+    guint              cancels;
+    gboolean           silent;      /* never says anything to a call */
+    gboolean           forever;     /* never ends its stream */
+} AskingServer;
+
+static void
+say_event(SoupServerMessage *message, const gchar *json)
+{
+    g_autofree gchar *event = g_strdup_printf("data: %s\n\n", json);
+
+    soup_message_body_append(soup_server_message_get_response_body(message),
+                             SOUP_MEMORY_COPY, event, strlen(event));
+    soup_server_message_unpause(message);
+}
+
+/*
+ * A server that asks its client something in the middle of a tool call,
+ * and says no more until it has been told.
+ */
+static void
+asking_handler(SoupServer        *server,
+               SoupServerMessage *message,
+               const char        *path,
+               GHashTable        *query,
+               gpointer           user_data)
+{
+    AskingServer *self = user_data;
+    g_autoptr(GBytes) body = soup_message_body_flatten(
+        soup_server_message_get_request_body(message));
+    g_autofree gchar *text = g_strndup(g_bytes_get_data(body, NULL),
+                                       g_bytes_get_size(body));
+    static const gchar pong[] = "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}";
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    soup_server_message_set_status(message, 202, NULL);
+
+    if (strstr(text, "notifications/cancelled") != NULL) {
+        self->cancels++;
+        return;
+    }
+
+    if (strstr(text, "\"ping\"") != NULL) {
+        soup_server_message_set_status(message, 200, NULL);
+        soup_server_message_set_response(message, "application/json",
+                                         SOUP_MEMORY_STATIC, pong,
+                                         strlen(pong));
+        return;
+    }
+
+    if (strstr(text, "tools/call") != NULL) {
+        self->calls++;
+
+        if (self->silent) {
+            g_set_object(&self->open, message);
+            soup_server_message_pause(message);
+            return;
+        }
+
+        soup_server_message_set_status(message, 200, NULL);
+        soup_message_headers_set_encoding(
+            soup_server_message_get_response_headers(message),
+            SOUP_ENCODING_CHUNKED);
+        soup_message_headers_replace(
+            soup_server_message_get_response_headers(message),
+            "Content-Type", "text/event-stream");
+        g_set_object(&self->open, message);
+        say_event(message, "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\","
+                           "\"method\":\"elicitation/create\","
+                           "\"params\":{\"message\":\"Sure?\"}}");
+        return;
+    }
+
+    /* The client's answer: the call can be finished. */
+    if (strstr(text, "ask-1") != NULL && self->open != NULL) {
+        say_event(self->open, "{\"jsonrpc\":\"2.0\",\"id\":7,"
+                              "\"result\":{\"in\":9}}");
+
+        if (!self->forever)
+            soup_message_body_complete(
+                soup_server_message_get_response_body(self->open));
+    }
+}
+
+/*
+ * A server may ask its client something before it answers, and the
+ * client's reply has to reach it while the answer is still open.  So does
+ * anything else the client says.  Sent one request at a time, all of it
+ * waited behind the answer that was waiting for it.  The stream is one
+ * the server never ends, and that holds nothing up either.
+ */
+static void
+test_the_bridge_answers_a_server_that_asks(void)
+{
+    AskingServer asking = { 0 };
+    Talk talk;
+
+    asking.forever = TRUE;
+    talk_start(&talk, asking_handler, &asking, 0);
+    talk_say(&talk, ODD_CALL);
+    g_assert_nonnull(strstr(talk_hear(&talk, 1), "elicitation/create"));
+
+    /* with the call still open */
+    talk_say(&talk, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n");
+    g_assert_nonnull(strstr(talk_hear(&talk, 2), "\"id\":8"));
+
+    talk_say(&talk, "{\"jsonrpc\":\"2.0\",\"id\":\"ask-1\","
+                    "\"result\":{\"action\":\"accept\"}}\n");
+    g_assert_nonnull(strstr(talk_hear(&talk, 3), "\"in\":9"));
+
+    talk_close(&talk);
+    g_assert_cmpuint(talk.lines->len, ==, 3);
+    g_assert_cmpuint(asking.calls, ==, 1);
+    g_clear_object(&asking.open);
+    talk_clear(&talk);
+}
+
+/*
+ * A call the server took and said nothing about may have been done, and
+ * the agent is told that: "could not reach" is an invitation to ask for it
+ * again.  A server nobody reached is still said to be that.
+ */
+static void
+test_a_slow_answer_is_not_a_missing_server(void)
+{
+    AskingServer asking = { 0 };
+    Talk talk;
+
+    asking.silent = TRUE;
+    talk_start(&talk, asking_handler, &asking, 300);
+    talk_say(&talk, ODD_CALL);
+    g_assert_nonnull(strstr(talk_hear(&talk, 1), "\"id\":7"));
+    g_assert_nonnull(strstr(talk_hear(&talk, 1), "is not known"));
+    g_assert_null(strstr(talk_hear(&talk, 1), "could not reach"));
+    talk_close(&talk);
+    g_assert_cmpuint(talk.lines->len, ==, 1);
+    g_assert_cmpuint(asking.calls, ==, 1);
+    g_clear_object(&asking.open);
+    talk_clear(&talk);
+
+    talk_start(&talk, NULL, NULL, 300);
+    talk_say(&talk, ODD_CALL);
+    g_assert_nonnull(strstr(talk_hear(&talk, 1), "could not reach"));
+    talk_close(&talk);
+    talk_clear(&talk);
+}
+
+/*
+ * A call the client has cancelled is let go: the server is told while it
+ * is still working, nothing is written for it, and the relay does not wait
+ * for an answer nobody will read.
+ */
+static void
+test_a_cancelled_call_is_let_go(void)
+{
+    AskingServer asking = { 0 };
+    Talk talk;
+
+    asking.silent = TRUE;
+    talk_start(&talk, asking_handler, &asking, 0);
+    talk_say(&talk, ODD_CALL);
+
+    while (asking.calls == 0)
+        g_main_context_iteration(NULL, TRUE);
+
+    talk_say(&talk, "{\"jsonrpc\":\"2.0\","
+                    "\"method\":\"notifications/cancelled\","
+                    "\"params\":{\"requestId\":7}}\n");
+    talk_close(&talk);
+    g_assert_cmpuint(asking.cancels, ==, 1);
+    g_assert_cmpuint(talk.lines->len, ==, 0);
+    g_clear_object(&asking.open);
+    talk_clear(&talk);
 }
 
 /* ── The registry import, over a socket ──────────────────────────── */
@@ -2519,6 +2858,12 @@ main(int argc, char *argv[])
                     test_the_bridge_opens_a_new_session);
     g_test_add_func("/connector/undialable-url-still-answers",
                     test_an_undialable_url_still_answers);
+    g_test_add_func("/connector/http-relay/answers-a-server-that-asks",
+                    test_the_bridge_answers_a_server_that_asks);
+    g_test_add_func("/connector/http-relay/slow-is-not-missing",
+                    test_a_slow_answer_is_not_a_missing_server);
+    g_test_add_func("/connector/http-relay/cancelled-is-let-go",
+                    test_a_cancelled_call_is_let_go);
     g_test_add_func("/connector/registry-that-misbehaves-is-a-failure",
                     test_a_registry_that_misbehaves_is_a_failure);
     g_test_add_func("/connector/registry-malformed-entry-warned",

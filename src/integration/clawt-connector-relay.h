@@ -76,6 +76,10 @@ G_BEGIN_DECLS
  *   credential is read again before each request
  * @credential_binding: (nullable): the binding the credential is for
  * @credential_dir: (nullable): where the daemon keeps credentials
+ * @connect_timeout_ms: how long an HTTP request may take to be under way,
+ *   0 for the default
+ * @reply_timeout_ms: how long an HTTP server may then say nothing, 0 for
+ *   the default; far longer, because it may be doing the work
  *
  * Everything needed to reach one connector's tools, worked out before
  * anything is started.
@@ -158,6 +162,9 @@ typedef struct {
     ClawtConnectorInfo      *credential_info;
     ClawtIntegrationBinding *credential_binding;
     gchar                   *credential_dir;
+
+    guint                    connect_timeout_ms;
+    guint                    reply_timeout_ms;
 } ClawtConnectorPlan;
 
 /**
@@ -345,8 +352,9 @@ gint clawt_connector_relay_run_full(ClawtConnectorPlan *plan,
  * process uses stdin, stdout and a session of its own; this is for
  * tests, which point @session's `remote-connectable` at a server on a
  * unix socket so a successful reply runs the whole forwarding path with
- * no network.  Synchronous, like the relay: run it off the thread whose
- * context serves the server.
+ * no network.  Runs a loop on the thread-default context until @in ends and
+ * everything asked is answered: run it off the thread whose context serves
+ * the server, with the context @session was made under pushed.
  *
  * Returns: the exit status the relay process would have
  */

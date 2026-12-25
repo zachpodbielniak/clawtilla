@@ -64,6 +64,12 @@ Built-ins plus YAML in `connectors.dir` (default `$XDG_CONFIG_HOME/clawtilla/con
 
 Pack fields: `id`, `name`, `summary`, `category`, `auth` (`none|device|pkce|api_key`), `auth_url`, `token_url`, `revoke_url`, `scopes`, `client_id_help`, `docs_url`, `default_instance`, `server_command`, `server_args`, `server_url`, `known_tools`, `placement` (`env|header`), `credential_name`, `credential_format` (one `%s`), and optionally `identity_keys` / `identity_note`. With `default_instance` set every URL field is a path joined to `instance:`; `server_url` needs `placement: header`. Generic entries `api-key` and `bearer` cover any key-in-env or bearer-on-HTTP server. The open MCP registry (off by default) only fills gaps, ids prefixed `registry:`.
 
+## When a call goes wrong
+
+- "could not reach its tool server" / "answered HTTP N, so nothing ran": the request was not carried out; safe to ask again once fixed.
+- "was sent this request but did not answer it ... not known": a write may have happened. Look before calling again. The relay waits up to an hour of silence.
+- A stdio server is ended (its whole process group: SIGTERM, then SIGKILL) shortly after the agent's CLI closes or signals the relay, so a server must not count on outliving the session.
+
 ## Grants and narrowing
 
 - Scope as any integration: `--scope all`, `--scope selected --agents a,b`, or inline. Sharing one connector is fine (one account the fleet reads through) except where the entry declares identity keys (VENTURE: one token = one actor; give each agent its own).

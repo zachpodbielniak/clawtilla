@@ -94,10 +94,28 @@ and nowhere in ~argv~.  That is not something you can see by reading the
 code that builds the argv; it is something you see by looking for the
 value in the result.
 
-The relay also closes the child's stdin when the agent's CLI goes away.
-A stdio MCP server exits when its stdin closes and nothing else tells it
-to, so waiting for both directions left an abandoned process holding a
-live credential indefinitely.
+The relay also ends the server when the agent's CLI goes away.  It closes
+the server's stdin, which is how a stdio MCP server is told to exit, and
+one that does is left to finish.  Not all do -- a timer, a socket or an ssh
+session is reason enough to stay -- and each one left behind was a process
+holding a live credential, one more for every turn.  So after three
+seconds, or a minute while it still owes an answer, the server is asked to
+stop with a SIGTERM and killed a second and a half later.  The server leads
+a session of its own, and all of that goes to its whole process group:
+whatever it started goes with it.  The same happens when the CLI ends the
+relay with a signal, and a relay killed outright still has its server
+asked to stop.
+
+Through a remote (HTTP) connector several messages are under way at once,
+up to 31 requests, because a server may ask the client something in the
+middle of answering it (elicitation, sampling, roots) and the client's
+reply has to get there while that answer is still open.  Nothing overtakes
+the handshake, a request waits while another is waiting for an approval,
+and a call the CLI cancels is let go.  A server that has been sent a
+request may take an hour of silence over it; one that then has not
+answered, or whose connection dropped, is reported as /not known to have
+been done/, with a request to check before asking again.  Only a server
+that never got the request is reported as one that could not be reached.
 
 And when the *server* goes away -- it crashed, or its ssh dropped -- every
 request it had not answered is answered with a JSON-RPC error saying so,
