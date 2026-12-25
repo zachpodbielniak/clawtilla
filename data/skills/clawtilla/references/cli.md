@@ -175,7 +175,7 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla task checkout-remove <task> [--force]` | remove its checkout (keeps the branch) |
 | `clawtilla task venture-retry <task>` | resend to VENTURE |
 | `clawtilla task cancel <task>` | cancel it and what it spawned, stalled or not; non-zero exit naming the state when nothing was cancelled |
-| `clawtilla task retry <task\|inc-id> [reason]` | send a failed run round again |
+| `clawtilla task retry <task\|inc-id> [reason]` | send a failed run round again; refused for a best-of group (delegate again) |
 | `clawtilla task incidents` | broken runs, and who was told |
 | `clawtilla decision [list [--all]]` | what agents asked you, with each one's `options:` when it has a fixed set |
 | `clawtilla decision answer <id> "<free text>"` / `dismiss <id>` / `delete <id>` | answer; dismiss = agent uses its default; delete = remove for good. In an agent's shell the answer is recorded as yours; you cannot answer what you asked yourself (dismiss/delete it to withdraw), nor touch a `review-*` or `best-of-*` card, which is the operator's (use `task review` if you are the reviewer) |

@@ -1845,8 +1845,7 @@ refresh_tasks_once(ClawtWindow *self)
              * Retry where the daemon would accept it -- the library's
              * rule, so the button and the refusal cannot disagree.
              */
-            if (clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, state, &value) &&
-                clawt_task_state_is_retryable((ClawtTaskState)value))
+            if (clawt_task_json_retryable(task))
                 adw_action_row_add_suffix(
                     ADW_ACTION_ROW(row),
                     retry_button(self, "task",

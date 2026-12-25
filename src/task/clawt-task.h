@@ -840,6 +840,20 @@ const gchar *clawt_task_consult_label(void);
 gboolean clawt_task_state_is_retryable(ClawtTaskState state);
 
 /**
+ * clawt_task_json_retryable:
+ * @task: a task object as the daemon sends one
+ *
+ * Whether to offer Retry on @task: the daemon's own answer, its
+ * `retryable`, or the rule by state from a daemon older than 0.106.0,
+ * which does not say.
+ *
+ * Returns: %TRUE when task.retry would take it
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_task_json_retryable(JsonObject *task);
+
+/**
  * clawt_task_state_is_finished:
  * @state: a #ClawtTaskState
  *

@@ -1449,6 +1449,22 @@ clawt_task_state_is_retryable(ClawtTaskState state)
 }
 
 gboolean
+clawt_task_json_retryable(JsonObject *task)
+{
+    gint state = 0;
+
+    g_return_val_if_fail(task != NULL, FALSE);
+
+    if (json_object_has_member(task, "retryable"))
+        return clawt_ipc_payload_boolean(task, "retryable", FALSE);
+
+    return clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE,
+                                clawt_ipc_payload_string(task, "state"),
+                                &state) &&
+           clawt_task_state_is_retryable((ClawtTaskState)state);
+}
+
+gboolean
 clawt_task_state_is_finished(ClawtTaskState state)
 {
     /* Every state named, no default: -Wswitch catches the next one. */

@@ -1653,15 +1653,9 @@ task_card(JsonObject *task, guint depth)
      * Retry where the daemon would accept it -- the library's rule, so
      * the button and the refusal cannot disagree.
      */
-    {
-        gint value = 0;
-
-        if (clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, state, &value) &&
-            clawt_task_state_is_retryable((ClawtTaskState)value))
-            clawt_lrg_row_add_suffix(
-                row, retry_button("task",
-                                  clawt_ipc_payload_string(task, "id")));
-    }
+    if (clawt_task_json_retryable(task))
+        clawt_lrg_row_add_suffix(
+            row, retry_button("task", clawt_ipc_payload_string(task, "id")));
 
     clawt_lrg_take(body, row);
 

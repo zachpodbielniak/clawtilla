@@ -43,7 +43,12 @@ incident_retryable(
 	if (task == NULL)
 		return clawt_incident_get_routine_id(incident) != NULL;
 
-	return clawt_task_state_is_retryable(clawt_task_get_state(task));
+	/* A routine is run again, whatever became of its last run's task. */
+	if (clawt_incident_get_routine_id(incident) != NULL)
+		return clawt_task_state_is_retryable(clawt_task_get_state(task));
+
+	return clawt_task_manager_can_retry(self->tasks, clawt_task_get_id(task),
+	                                    NULL);
 }
 
 static void
@@ -3751,6 +3756,10 @@ task_is_carried(
 	    clawt_task_get_kept_open_at(task) != 0)
 		return TRUE;
 
+	/* Its attempts, and then its ranking (clawt_daemon_best_of_resume()). */
+	if (clawt_task_is_best_of_group(task))
+		return TRUE;
+
 	if (self->task_store != NULL &&
 	    clawt_task_store_has_delivery(self->task_store, task_id))
 		return TRUE;
@@ -6210,15 +6219,21 @@ tell_blocker_ended(
 
 	body = g_strdup_printf(
 		"[clawtilla] Task %s (%s) is waiting for task %s (%s), which %s. "
-		"It will not be handed over until that one completes. Retry it "
-		"(clawtilla_task_retry), cancel the waiting task "
+		"It will not be handed over until that one completes. %s "
+		"cancel the waiting task "
 		"(clawtilla_task_cancel), or stop waiting for it "
 		"(clawtilla_task_link with remove: true), which hands the work "
 		"over now if nothing else holds it.",
 		clawt_task_get_id(dependent), title, clawt_task_get_id(blocker),
 		blocker_title,
 		g_strcmp0(how, "cancelled") == 0 ? "was cancelled" :
-		g_strcmp0(how, "stalled") == 0 ? "stalled" : "failed");
+		g_strcmp0(how, "stalled") == 0 ? "stalled" : "failed",
+		/* A cancelled one, or a best-of group, would be refused. */
+		clawt_task_manager_can_retry(self->tasks,
+		                             clawt_task_get_id(blocker), NULL)
+			? "Retry it (clawtilla_task_retry),"
+			: "It cannot be retried: delegate its work again if it is "
+			  "still wanted and link the new task,");
 
 	if (origin == NULL || g_strcmp0(origin, "user") == 0 ||
 	    clawt_agent_manager_get(self->agents, origin) == NULL) {

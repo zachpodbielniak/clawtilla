@@ -10544,6 +10544,15 @@ requeue_for_stop(ClawtDaemon *self, const gchar *agent_id)
     for (i = 0; tasks != NULL && i < tasks->len; i++) {
         ClawtTask *task = g_ptr_array_index(tasks, i);
 
+        /*
+         * Not a best-of group: its attempts carry it, and they go on
+         * whether or not the delegator it is filed under is up.  Handed
+         * back, it was ordinary work nobody could complete, and pending it
+         * was never ranked (#1034).
+         */
+        if (clawt_task_is_best_of_group(task))
+            continue;
+
         if (clawt_task_state_is_active(clawt_task_get_state(task)) &&
             g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0)
             g_ptr_array_add(ids, g_strdup(clawt_task_get_id(task)));
@@ -10625,6 +10634,7 @@ clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now)
         gint64 *since;
 
         if (!clawt_task_state_is_active(clawt_task_get_state(task)) ||
+            clawt_task_is_best_of_group(task) ||
             agent == NULL ||
             clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STOPPED) {
             if (self->stop_requeued != NULL)
@@ -17119,7 +17129,8 @@ clawt_daemon_task_object_fields(void)
         "reviewer", "review_round", "cancelled_by", "stopped_by", "result", "reason",
         "model", "progress_note", "question", "result_inferred", "parent",
         "thread_room", "consult", "stuck_since", "stuck_nudges", "depth",
-        "retries", "retried_by", "retried_after_restart", NULL
+        "retries", "retried_by", "retried_after_restart",
+        "retryable", NULL
     };
 
     return fields;
@@ -17388,6 +17399,20 @@ clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
     if (clawt_task_get_retried_after_restart(task)) {
         json_builder_set_member_name(builder, "retried_after_restart");
         json_builder_add_boolean_value(builder, TRUE);
+    }
+
+    /*
+     * Whether task.retry would take it, said for every task that failed or
+     * stalled: a best-of group is one and cannot be, which its state does
+     * not say (#1034).  Clients read it with clawt_task_json_retryable().
+     */
+    if (task_manager_for_wire != NULL &&
+        clawt_task_state_is_retryable(clawt_task_get_state(task))) {
+        json_builder_set_member_name(builder, "retryable");
+        json_builder_add_boolean_value(
+            builder, clawt_task_manager_can_retry(
+                         task_manager_for_wire, clawt_task_get_id(task),
+                         NULL));
     }
 
     json_builder_end_object(builder);
