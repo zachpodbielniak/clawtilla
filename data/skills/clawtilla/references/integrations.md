@@ -200,7 +200,7 @@ No `events` key means the defaults below; `events: []` means none at all. An emp
 
 - `quiet_hours: "23:00-07:00"` (local, wraps midnight) silences that instance fully; an unparseable range is refused when set (0.105.0+, as is any `events`, `priority`, `backend` or other choice the type does not have); one already in the file silences nothing. Two instances with different `events`/quiet hours = buzz for errors at night but not questions.
 - Muted agents (`clawtilla mute <agent> [--for 2h]`) are skipped by every notifier.
-- Credentials resolve at config load; an unresolvable one disables that notifier with a warning.
+- Credentials resolve at config load and on reload, off the main loop (0.105.1). A failed resolve keeps the credential that worked (a warning says so); with none, sends are refused with "could not be resolved" and it is retried at a later notification or at once by `integration test` -- no reload needed.
 - `integration health` says nothing useful about a notifier (always "ok"); `integration test` is the check.
 - Apprise URL is never on argv: written to a fresh 0600 temp file per send.
 

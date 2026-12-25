@@ -630,6 +630,234 @@ test_the_notifier_resolves_apprise_url(void)
     clawt_test_remove_tree(dir);
 }
 
+/* A notifier whose credential is a program's answer, and its files. */
+typedef struct {
+    gchar         *dir;
+    gchar         *value;     /* what the program prints; it fails without */
+    gchar         *release;   /* the program waits for this, up to 3 s */
+    gchar         *finished;  /* and leaves this when it is done */
+    gchar         *received;  /* the URL the fake apprise was given */
+    ClawtConfig   *config;
+    ClawtNotifier *notifier;
+    guint          warnings;
+    guint          handler;
+    GLogLevelFlags fatal;
+} CredentialFixture;
+
+static void
+count_credential_warning(const gchar *domain, GLogLevelFlags level,
+                         const gchar *message, gpointer data)
+{
+    CredentialFixture *fixture = data;
+
+    (void)domain;
+    (void)level;
+
+    g_assert_null(strstr(message, "SECRET-BOT-TOKEN"));
+
+    if (strstr(message, "could not resolve") != NULL)
+        fixture->warnings++;
+}
+
+static void
+credential_setup(CredentialFixture *fixture)
+{
+    g_autofree gchar *fake = g_build_filename(CLAWT_TEST_FIXTURES,
+                                              "fake-apprise", NULL);
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *prefix = NULL;
+    g_autoptr(GError) error = NULL;
+
+    fixture->dir = g_dir_make_tmp("clawt-notify-secret-XXXXXX", NULL);
+    fixture->value = g_build_filename(fixture->dir, "value", NULL);
+    fixture->release = g_build_filename(fixture->dir, "release", NULL);
+    fixture->finished = g_build_filename(fixture->dir, "finished", NULL);
+    prefix = g_build_filename(fixture->dir, "run", NULL);
+    fixture->received = g_strconcat(prefix, ".config", NULL);
+
+    script = g_build_filename(fixture->dir, "secret", NULL);
+    text = g_strdup_printf(
+        "#!/bin/sh\n"
+        "i=0\n"
+        "while [ ! -e '%s' ] && [ $i -lt 30 ]; do\n"
+        "    sleep 0.1; i=$((i + 1))\n"
+        "done\n"
+        ": > '%s'\n"
+        "exec cat '%s'\n",
+        fixture->release, fixture->finished, fixture->value);
+    g_assert_true(g_file_set_contents(script, text, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+
+    yaml = g_strdup_printf(
+        "integrations:\n"
+        "  - name: phone\n"
+        "    type: notify\n"
+        "    scope: all\n"
+        "    backend: apprise\n"
+        "    apprise_url: {command: \"%s\"}\n"
+        "    command: \"%s\"\n", script, fake);
+    fixture->config = clawt_config_load_from_string(yaml, &error);
+    g_assert_no_error(error);
+
+    g_setenv("CLAWT_FAKE_APPRISE_OUT", prefix, TRUE);
+    g_setenv("CLAWT_FAKE_APPRISE_EXIT", "0", TRUE);
+
+    /* A failed resolve warns, which is what it should do here. */
+    fixture->fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    fixture->handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING,
+                                         count_credential_warning, fixture);
+}
+
+static void
+credential_teardown(CredentialFixture *fixture)
+{
+    g_log_remove_handler("Clawtilla", fixture->handler);
+    g_log_set_always_fatal(fixture->fatal);
+    g_clear_object(&fixture->notifier);
+    g_clear_object(&fixture->config);
+    g_unsetenv("CLAWT_FAKE_APPRISE_OUT");
+    g_unsetenv("CLAWT_FAKE_APPRISE_EXIT");
+    clawt_test_remove_tree(fixture->dir);
+    g_free(fixture->dir);
+    g_free(fixture->value);
+    g_free(fixture->release);
+    g_free(fixture->finished);
+    g_free(fixture->received);
+}
+
+/* Press Test and wait; what the fake apprise was handed, or the refusal. */
+static gchar *
+press_test(CredentialFixture *fixture, gboolean *ok)
+{
+    SendResult sent = { FALSE, FALSE, NULL };
+    gboolean expired = FALSE;
+    gchar *received = NULL;
+    guint watchdog;
+
+    g_unlink(fixture->received);
+    clawt_notifier_test_async(fixture->notifier, "phone", NULL, on_tested,
+                              &sent);
+
+    watchdog = g_timeout_add_seconds(30, on_watchdog, &expired);
+    while (!sent.done && !expired)
+        g_main_context_iteration(NULL, TRUE);
+    g_assert_false(expired);
+    g_source_remove(watchdog);
+
+    *ok = sent.ok;
+
+    if (!sent.ok) {
+        g_assert_false(g_file_test(fixture->received, G_FILE_TEST_EXISTS));
+        return sent.message;
+    }
+
+    g_assert_true(g_file_get_contents(fixture->received, &received, NULL,
+                                      NULL));
+    g_free(sent.message);
+    return received;
+}
+
+/*
+ * A password manager that waits for a touch does not hold the daemon: a
+ * reload asks for the credential and returns while the program is still
+ * waiting, and a test pressed meanwhile goes out once it has answered.
+ * It used to be run on the loop, up to its whole timeout per notifier.
+ */
+static void
+test_a_slow_credential_does_not_hold_the_reload(void)
+{
+    CredentialFixture fixture = { 0 };
+    g_autofree gchar *received = NULL;
+    gboolean ok = FALSE;
+
+    credential_setup(&fixture);
+    g_assert_true(g_file_set_contents(fixture.value, APPRISE_URL, -1, NULL));
+
+    fixture.notifier = clawt_notifier_new(fixture.config);
+    g_assert_false(g_file_test(fixture.finished, G_FILE_TEST_EXISTS));
+    clawt_notifier_reload(fixture.notifier, fixture.config);
+    g_assert_false(g_file_test(fixture.finished, G_FILE_TEST_EXISTS));
+
+    g_assert_true(g_file_set_contents(fixture.release, "", -1, NULL));
+    received = press_test(&fixture, &ok);
+    g_assert_true(ok);
+    g_assert_cmpstr(received, ==, APPRISE_URL);
+    g_assert_cmpuint(fixture.warnings, ==, 0);
+
+    credential_teardown(&fixture);
+}
+
+/*
+ * A reload while the password manager is locked keeps the credential that
+ * worked, says so, and takes the new one when there is one.  It used to
+ * leave the notifier with none, sending into refusals it called sent.
+ */
+static void
+test_a_failed_resolve_keeps_the_credential(void)
+{
+    CredentialFixture fixture = { 0 };
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *rotated = NULL;
+    gboolean ok = FALSE;
+
+    credential_setup(&fixture);
+    g_assert_true(g_file_set_contents(fixture.release, "", -1, NULL));
+    g_assert_true(g_file_set_contents(fixture.value, APPRISE_URL, -1, NULL));
+
+    fixture.notifier = clawt_notifier_new(fixture.config);
+    first = press_test(&fixture, &ok);
+    g_assert_true(ok);
+    g_assert_cmpstr(first, ==, APPRISE_URL);
+
+    g_assert_cmpint(g_unlink(fixture.value), ==, 0);
+    clawt_notifier_reload(fixture.notifier, fixture.config);
+    kept = press_test(&fixture, &ok);
+    g_assert_true(ok);
+    g_assert_cmpstr(kept, ==, APPRISE_URL);
+    g_assert_cmpuint(fixture.warnings, >=, 1);
+
+    g_assert_true(g_file_set_contents(fixture.value, APPRISE_URL "/2", -1,
+                                      NULL));
+    clawt_notifier_reload(fixture.notifier, fixture.config);
+    rotated = press_test(&fixture, &ok);
+    g_assert_true(ok);
+    g_assert_cmpstr(rotated, ==, APPRISE_URL "/2");
+
+    credential_teardown(&fixture);
+}
+
+/*
+ * With no credential yet, a test is refused for that reason rather than
+ * sent without one -- and works once there is one, with no reload.
+ */
+static void
+test_no_credential_is_said_and_recovers(void)
+{
+    CredentialFixture fixture = { 0 };
+    g_autofree gchar *refusal = NULL;
+    g_autofree gchar *received = NULL;
+    gboolean ok = TRUE;
+
+    credential_setup(&fixture);
+    g_assert_true(g_file_set_contents(fixture.release, "", -1, NULL));
+
+    fixture.notifier = clawt_notifier_new(fixture.config);
+    refusal = press_test(&fixture, &ok);
+    g_assert_false(ok);
+    g_assert_nonnull(strstr(refusal, "could not be resolved"));
+    g_assert_cmpuint(fixture.warnings, >=, 1);
+
+    g_assert_true(g_file_set_contents(fixture.value, APPRISE_URL, -1, NULL));
+    received = press_test(&fixture, &ok);
+    g_assert_true(ok);
+    g_assert_cmpstr(received, ==, APPRISE_URL);
+
+    credential_teardown(&fixture);
+}
+
 static gboolean
 count_notify_tick(gpointer data)
 {
@@ -739,6 +967,12 @@ main(int argc, char *argv[])
                     test_apprise_without_a_url_is_refused);
     g_test_add_func("/notify/apprise/notifier-resolves-apprise-url",
                     test_the_notifier_resolves_apprise_url);
+    g_test_add_func("/notify/credential/slow-does-not-hold-the-reload",
+                    test_a_slow_credential_does_not_hold_the_reload);
+    g_test_add_func("/notify/credential/failed-resolve-keeps-it",
+                    test_a_failed_resolve_keeps_the_credential);
+    g_test_add_func("/notify/credential/none-is-said-and-recovers",
+                    test_no_credential_is_said_and_recovers);
     g_test_add_func("/notify/command-empty-body",
                     test_an_empty_body_appends_nothing);
 

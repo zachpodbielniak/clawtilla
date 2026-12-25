@@ -21538,6 +21538,79 @@ ask_over_socket(Fixture *fixture, ClawtClient *client, const gchar *kind,
 }
 
 /*
+ * Listing an account's rooms waits for its token off the loop.  A
+ * password manager that takes its time stopped every client and every
+ * agent for as long, up to the command's whole timeout.  The program here
+ * waits for a file a timer on that same loop makes, and fails if it never
+ * comes, so a token at all is one the loop ran under.
+ */
+static gboolean
+release_the_secret(gpointer path)
+{
+    g_assert_true(g_file_set_contents(path, "", -1, NULL));
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_a_slow_matrix_token_does_not_hold_the_loop(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *socket = NULL;
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-rooms-token-XXXXXX", NULL);
+    g_autofree gchar *script = g_build_filename(dir, "secret", NULL);
+    g_autofree gchar *release = g_build_filename(dir, "release", NULL);
+    g_autofree gchar *text = g_strdup_printf(
+        "#!/bin/sh\ni=0\n"
+        "while [ ! -e '%s' ]; do\n"
+        "    [ $i -lt 50 ] || exit 1\n"
+        "    sleep 0.1; i=$((i + 1))\ndone\n"
+        "echo a-token\n", release);
+    g_autofree gchar *yaml = g_strdup_printf(
+        "agents:\n  - id: chief\n    runtime:\n      autostart: false\n"
+        "integrations:\n"
+        "  - name: chat\n    type: matrix\n    scope: none\n"
+        "    homeserver: \"not a url\"\n"
+        "    access_token: {command: \"%s\"}\n", script);
+    g_autoptr(ClawtClient) client = NULL;
+    SaveProbe probe = { 0 };
+    GSource *timer;
+
+    g_assert_true(g_file_set_contents(script, text, -1, NULL));
+    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+
+    fixture_setup(&fixture, yaml);
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    socket = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket);
+    g_assert_true(clawt_client_connect(client, NULL));
+
+    timer = g_timeout_source_new(300);
+    g_source_set_callback(timer, release_the_secret, release, NULL);
+    g_source_attach(timer, fixture.context);
+
+    clawt_client_request_async(client, "integration.matrix_rooms",
+        clawt_ipc_payload_new("integration", "chat", NULL), NULL,
+        on_save_probe, &probe);
+    while (!probe.done)
+        g_main_context_iteration(fixture.context, TRUE);
+
+    g_assert_nonnull(probe.error);
+    g_test_message("%s", probe.error->message);
+    /* past the token, then: what is wrong is the homeserver */
+    g_assert_false(g_error_matches(probe.error, CLAWT_ERROR,
+                                   CLAWT_ERROR_SECRET));
+    g_clear_error(&probe.error);
+
+    g_source_destroy(timer);
+    g_source_unref(timer);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * VENTURE #252: revision.restore of a config reads the version on the
  * history's thread and writes it on the config's writer, and the reload
  * after it runs once it has landed -- it used to write the whole file
@@ -22267,6 +22340,8 @@ main(int argc, char *argv[])
                     test_an_agent_create_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-create-agent-tool-call-does-not-hold-the-loop",
                     test_a_create_agent_tool_call_does_not_hold_the_loop);
+    g_test_add_func("/daemon/a-slow-matrix-token-does-not-hold-the-loop",
+                    test_a_slow_matrix_token_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-restore-does-not-hold-the-loop",
                     test_a_restore_does_not_hold_the_loop);
     g_test_add_func("/daemon/a-fleet-import-does-not-hold-the-loop",

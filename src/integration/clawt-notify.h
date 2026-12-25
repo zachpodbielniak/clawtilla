@@ -197,8 +197,8 @@ GStrv clawt_notify_expand_argv(const gchar        *command,
  *
  * The token is passed in rather than resolved here, because resolving a
  * `command` reference can block for as long as its timeout and this runs
- * on the daemon's main context.  #ClawtNotifier resolves it once when
- * the configuration loads.
+ * on the daemon's main context.  #ClawtNotifier resolves it on a worker
+ * when the configuration loads, and holds a send that needs it.
  */
 void clawt_notify_send_async(ClawtIntegrationBinding *binding,
                              ClawtNotification       *notification,
@@ -269,6 +269,9 @@ G_DECLARE_FINAL_TYPE(ClawtNotifier, clawt_notifier, CLAWT, NOTIFIER, GObject)
  * clawt_notifier_new:
  * @config: the fleet configuration
  *
+ * The notifier works on the main context that is thread-default when it
+ * is made: a credential that comes from a program answers there.
+ *
  * Returns: (transfer full): a new #ClawtNotifier
  */
 ClawtNotifier *clawt_notifier_new(ClawtConfig *config);
@@ -278,11 +281,15 @@ ClawtNotifier *clawt_notifier_new(ClawtConfig *config);
  * @self: a #ClawtNotifier
  * @config: the fleet configuration
  *
- * Rereads the notify integrations and resolves their credentials.
+ * Rereads the notify integrations and asks for their credentials again.
+ * A `command:` one is run on a worker, so this never waits for it.
  *
- * A credential that cannot be resolved disables *that* notifier with a
- * warning rather than failing the reload: being unable to buzz a phone
- * is not a reason to stop a fleet.
+ * A credential that cannot be resolved is a warning, not a failed
+ * reload: being unable to buzz a phone is not a reason to stop a fleet.
+ * The notifier keeps the one it had, if any; with none, what would have
+ * gone through it is refused with the reason rather than sent without a
+ * credential, and it is asked for again at a later notification or at
+ * once by clawt_notifier_test_async().
  */
 void clawt_notifier_reload(ClawtNotifier *self, ClawtConfig *config);
 

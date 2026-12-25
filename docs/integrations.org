@@ -980,7 +980,7 @@ clawtilla integration test phone
 
 A file may hold several URLs, one per line, and every one of them is
 notified.  The daemon resolves the reference when the configuration
-loads, as for any token, and at each notification writes the URLs to a
+loads, as for any token (see /Credentials/ below), and at each notification writes the URLs to a
 fresh 0600 file in the temporary directory, runs ~apprise --config FILE
 --title TITLE~ with the body on standard input, and deletes the file
 when apprise exits -- whether it succeeded or not.  The URL is never on
@@ -1025,15 +1025,11 @@ Since 0.52.0 an agent can be muted -- from any client's agent list, or with =cla
 
 *** Credentials
 
-Resolved once when the configuration loads, not on every notification.  A
-=command= reference to a locked password manager blocks until it times
-out, and doing that each time something needed saying would make the
-notifier the slowest thing in the daemon -- on the path that exists to be
-fast.
+Resolved when the configuration loads and on every reload, not on every notification.  A =command= reference to a locked password manager waits until it times out, so it runs beside the daemon, never on its main loop (since 0.105.1): a start or a reload does not wait for it, and a notification raised meanwhile goes out when the answer is there.
 
-A credential that cannot be resolved disables *that notifier* with a
-warning naming the reference.  Being unable to buzz a phone is not a
-reason to stop a fleet.
+- *It fails, and there was one before.*  The credential that worked stays in use, and the log warns, naming the reference and never the value.
+- *It fails, and there is none.*  Nothing is sent through *that notifier*, and each refusal says that the credential could not be resolved and why.  It is never sent without: a server that wants a token would refuse it after clawtilla had called it delivered.  Being unable to buzz a phone is not a reason to stop a fleet.
+- *It is tried again* by itself, at the next notification at least 15 seconds after the failure, and at once by =integration test=.  Unlocking the password manager is enough; no reload is needed.
 
 *** Testing one
 
