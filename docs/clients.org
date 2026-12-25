@@ -2986,7 +2986,10 @@ anywhere until the message is actually sent, so an abandoned draft
 leaves nothing behind for the agent to find.  In GTK, a message the daemon refuses gives its text and its files back to the composer.
 
 On send, each one goes to the daemon over ~attachment.put~, which writes
-it into that agent's exchange directory. The message body then names
+it into that agent's exchange directory under a name nothing there has:
+a second ~image.png~ becomes ~image-2.png~ (since 0.105.1; before, it
+replaced the first, and the agent read one picture under both messages).
+The message body then names
 them, with *both* paths:
 
 #+begin_example

@@ -73,7 +73,7 @@ fixture_setup(Fixture *f, gconstpointer data)
         "skills:\n  dir: \"%s/skills\"\n"
         "defaults:\n  workspace_root: \"%s/agents\"\n"
         "  exchange_dir: \"%s/exchange\"\n"
-        "agents:\n  - id: alpha\n",
+        "agents:\n  - id: alpha\n  - id: beta\n",
         f->dir, f->socket, f->dir, f->dir, f->dir, f->dir);
     g_assert_true(g_file_set_contents(config, yaml, -1, NULL));
 
@@ -247,18 +247,87 @@ test_over_the_limit_is_refused(Fixture *f, gconstpointer data)
 }
 
 static gchar *
-put_small(Fixture *f, const gchar *name, const gchar *text, gchar **host_path)
+put_small_for(Fixture *f, const gchar *agent, const gchar *name,
+              const gchar *text, gchar **host_path)
 {
     g_autoptr(GBytes) bytes = g_bytes_new(text, strlen(text));
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonNode) reply = clawt_client_put_attachment(
-        f->client, "alpha", name, bytes, &error);
+        f->client, agent, name, bytes, &error);
 
     g_assert_no_error(error);
     *host_path = g_strdup(clawt_ipc_payload_string(
         json_node_get_object(reply), "host_path"));
     return g_strdup(clawt_ipc_payload_string(json_node_get_object(reply),
                                              "id"));
+}
+
+static gchar *
+put_small(Fixture *f, const gchar *name, const gchar *text, gchar **host_path)
+{
+    return put_small_for(f, "alpha", name, text, host_path);
+}
+
+static void
+assert_holds(const gchar *path, const gchar *text)
+{
+    g_autofree gchar *held = NULL;
+
+    g_assert_true(g_file_get_contents(path, &held, NULL, NULL));
+    g_assert_cmpstr(held, ==, text);
+}
+
+/*
+ * Files of one name do not replace each other, nor one the agent left in
+ * its drop-box, nor what a link it left there leads to: each gets a name
+ * of its own, which is the one the message carries.  Every pasted picture
+ * is image.png, and the agent read the last one under every message.
+ */
+static void
+test_files_of_one_name_are_kept_apart(Fixture *f, gconstpointer data)
+{
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *after = NULL;
+    g_autofree gchar *bare = NULL;
+    g_autofree gchar *bare_again = NULL;
+    g_autofree gchar *folder = NULL;
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *leaf = NULL;
+    g_autofree gchar *ids[5] = { NULL };
+    guint i;
+
+    (void)data;
+
+    ids[0] = put_small(f, "image.png", "FIRST", &first);
+    ids[1] = put_small(f, "image.png", "SECOND", &second);
+    g_assert_cmpstr(first, !=, second);
+    assert_holds(first, "FIRST");
+    assert_holds(second, "SECOND");
+    g_assert_true(g_str_has_suffix(second, "/image-2.png"));
+
+    /* the agent's own file, and a link of its */
+    folder = g_path_get_dirname(first);
+    own = g_build_filename(folder, "image-3.png", NULL);
+    link = g_build_filename(folder, "image-4.png", NULL);
+    g_assert_true(g_file_set_contents(own, "MINE", -1, NULL));
+    g_assert_cmpint(symlink("image-3.png", link), ==, 0);
+
+    ids[2] = put_small(f, "image.png", "THIRD", &after);
+    leaf = g_path_get_basename(after);
+    g_assert_cmpstr(leaf, ==, "image-5.png");
+    assert_holds(after, "THIRD");
+    assert_holds(own, "MINE");
+
+    /* and a name with no extension */
+    ids[3] = put_small(f, ".notes", "a", &bare);
+    ids[4] = put_small(f, ".notes", "b", &bare_again);
+    g_assert_true(g_str_has_suffix(bare, "/.notes"));
+    g_assert_true(g_str_has_suffix(bare_again, "/.notes-2"));
+
+    for (i = 0; i < G_N_ELEMENTS(ids); i++)
+        g_assert_nonnull(ids[i]);
 }
 
 /*
@@ -283,16 +352,17 @@ test_a_removed_file_is_removed_everywhere(Fixture *f, gconstpointer data)
 
     (void)data;
 
-    /* By name: the file as it is now, and the copy of that. */
-    g_assert_cmpstr(path, ==, path_again);
+    /* By name: that file, and the copy of it. */
+    g_assert_cmpstr(path, !=, path_again);
     reply = clawt_client_request(
         f->client, "attachment.remove",
         clawt_ipc_payload_new("agent", "alpha", "name", "my notes.txt", NULL),
         &error);
     g_assert_no_error(error);
     g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
-    g_assert_false(clawt_attachment_is_stored(store, second));
-    g_assert_true(clawt_attachment_is_stored(store, first));
+    g_assert_false(clawt_attachment_is_stored(store, first));
+    g_assert_true(clawt_attachment_is_stored(store, second));
+    g_assert_true(g_file_test(path_again, G_FILE_TEST_EXISTS));
     g_assert_true(clawt_attachment_is_stored(store, other));
     g_clear_pointer(&reply, json_node_unref);
 
@@ -306,15 +376,16 @@ test_a_removed_file_is_removed_everywhere(Fixture *f, gconstpointer data)
 
     /* One whose file the exchange lost already: the copy still goes. */
     g_clear_pointer(&reply, json_node_unref);
+    g_assert_cmpint(g_unlink(path_again), ==, 0);
     reply = clawt_client_request(
         f->client, "attachment.remove",
-        clawt_ipc_payload_new("agent", "alpha", "name", first, NULL), &error);
+        clawt_ipc_payload_new("agent", "alpha", "name", second, NULL), &error);
     g_assert_no_error(error);
-    g_assert_false(clawt_attachment_is_stored(store, first));
+    g_assert_false(clawt_attachment_is_stored(store, second));
 
     missing = clawt_client_request(
         f->client, "attachment.remove",
-        clawt_ipc_payload_new("agent", "alpha", "name", first, NULL), &error);
+        clawt_ipc_payload_new("agent", "alpha", "name", second, NULL), &error);
     g_assert_null(missing);
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
 }
@@ -335,8 +406,8 @@ test_another_agents_copy_stays(Fixture *f, gconstpointer data)
     g_autofree gchar *path = NULL;
     g_autofree gchar *path_again = NULL;
     g_autofree gchar *mine = put_small(f, "my \"plan\".txt", "one", &path);
-    g_autofree gchar *theirs = put_small(f, "my \"plan\".txt", "one",
-                                         &path_again);
+    g_autofree gchar *theirs = put_small_for(f, "beta", "my \"plan\".txt",
+                                             "one", &path_again);
     g_autofree gchar *folder = g_path_get_dirname(path);
     g_autofree gchar *root = g_path_get_dirname(folder);
     g_autofree gchar *leaf = g_path_get_basename(path);
@@ -881,6 +952,8 @@ main(int argc, char *argv[])
     ADD("a-wrong-piece-drops-the-upload",
         test_a_wrong_piece_drops_the_upload);
     ADD("a-cancelled-send-is-forgotten", test_a_cancelled_send_is_forgotten);
+    ADD("files-of-one-name-are-kept-apart",
+        test_files_of_one_name_are_kept_apart);
     ADD("a-removed-file-is-removed-everywhere",
         test_a_removed_file_is_removed_everywhere);
     ADD("another-agents-copy-stays", test_another_agents_copy_stays);

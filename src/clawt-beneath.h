@@ -215,6 +215,31 @@ gboolean clawt_beneath_write(const gchar  *root,
                              GError      **error);
 
 /**
+ * clawt_beneath_write_new:
+ * @root: the directory the path is below
+ * @path: the file to create, absolute or relative to @root
+ * @follow: whether links in the directories below @root may be followed
+ * @contents: (array length=length) (element-type guint8): the bytes
+ * @length: how many, or -1 when @contents is a string
+ * @mode: the file's mode
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_beneath_write() for a name that must be free: %G_IO_ERROR_EXISTS
+ * when anything has it, a link included, and that is left as it is.
+ *
+ * Returns: %TRUE if it was written
+ *
+ * Since: 0.105.1
+ */
+gboolean clawt_beneath_write_new(const gchar  *root,
+                                 const gchar  *path,
+                                 gboolean      follow,
+                                 const gchar  *contents,
+                                 gssize        length,
+                                 gint          mode,
+                                 GError      **error);
+
+/**
  * clawt_beneath_write_if_unchanged:
  * @root: the directory the path is below
  * @path: the file to write, absolute or relative to @root

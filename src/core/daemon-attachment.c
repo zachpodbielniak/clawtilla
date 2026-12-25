@@ -66,13 +66,75 @@ save_job_free(gpointer data)
     g_free(job);
 }
 
+/* How many files of one name an agent's drop-box takes. */
+#define SAME_NAME_MAX (1000)
+
+/* @name as it is, or its @nth: "shot.png", "shot-2.png", "shot-3.png". */
+static gchar *
+nth_name(const gchar *name, guint nth)
+{
+    const gchar *dot = strrchr(name, '.');
+
+    if (nth <= 1)
+        return g_strdup(name);
+
+    /* ".bashrc" has no extension */
+    if (dot == NULL || dot == name)
+        return g_strdup_printf("%s-%u", name, nth);
+
+    return g_strdup_printf("%.*s-%u%s", (gint)(dot - name), name, nth, dot);
+}
+
+/*
+ * The agent's copy, under a name nothing in its drop-box has: every
+ * pasted picture is called image.png, and a second one written over the
+ * first left the agent reading the wrong picture under both messages.
+ * A file the agent left there itself is as safe.  The name is claimed by
+ * the write, so two sent at once cannot both take it.
+ */
+static gboolean
+save_job_place(SaveJob *job, const gchar *dir, const gchar *data,
+               gsize length)
+{
+    const gchar *root = clawt_exchange_get_root(job->exchange);
+    guint nth;
+
+    for (nth = 1; nth <= SAME_NAME_MAX; nth++) {
+        g_autofree gchar *name = nth_name(job->safe, nth);
+        g_autofree gchar *path = g_build_filename(dir, name, NULL);
+        g_autoptr(GError) error = NULL;
+
+        /* asked first, so a taken name does not cost writing the file */
+        if (clawt_beneath_exists(root, path, FALSE))
+            continue;
+
+        if (clawt_beneath_write_new(root, path, FALSE, data, (gssize)length,
+                                    0600, &error)) {
+            job->host_path = g_steal_pointer(&path);
+            g_free(job->safe);
+            job->safe = g_steal_pointer(&name);
+            return TRUE;
+        }
+
+        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_EXISTS)) {
+            g_propagate_error(&job->error, g_steal_pointer(&error));
+            return FALSE;
+        }
+    }
+
+    g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+                "%s already has %d files called %s; remove some, or send it "
+                "under another name", job->agent_id, SAME_NAME_MAX,
+                job->safe);
+    return FALSE;
+}
+
 /* Disk only: the agent's copy in the exchange, then the daemon's own. */
 static void
 save_job_write(SaveJob *job)
 {
     g_autoptr(GError) store_error = NULL;
-    g_autofree gchar *relative = g_build_filename(job->agent_id, job->safe,
-                                                  NULL);
+    g_autofree gchar *dir = NULL;
     gsize length = 0;
     const gchar *data = g_bytes_get_data(job->bytes, &length);
 
@@ -80,14 +142,11 @@ save_job_write(SaveJob *job)
      * Resolved here, next to the write, and not before the worker was
      * started: the answer is about links on disk at this moment.
      */
-    job->host_path = clawt_exchange_resolve(job->exchange, job->agent_id,
-                                            relative, TRUE, &job->error);
+    dir = clawt_exchange_resolve(job->exchange, job->agent_id, job->agent_id,
+                                 TRUE, &job->error);
 
     /* and written below the exchange, whose directories agents can change */
-    if (job->host_path == NULL ||
-        !clawt_beneath_write(clawt_exchange_get_root(job->exchange),
-                             job->host_path, FALSE, data, (gssize)length,
-                             0600, &job->error))
+    if (dir == NULL || !save_job_place(job, dir, data, length))
         return;
 
     /*
@@ -99,8 +158,8 @@ save_job_write(SaveJob *job)
      * and the exchange's size cap would have taken even a local one's
      * picture in time.  Best effort: the agent has its file either way.
      *
-     * From the bytes, not from the path: two files of one name sent at
-     * once share the path, and each id must name its own.
+     * From the bytes, not from the path, which the agent can write; and
+     * under the name the agent's copy got, so removing one finds both.
      */
     if (job->store_dir == NULL)
         return;

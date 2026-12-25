@@ -681,6 +681,80 @@ clawt_beneath_write(const gchar *root, const gchar *path, gboolean follow,
 	return ok;
 }
 
+/*
+ * Gives @tmp the name @name, refused when the name is taken, where a
+ * plain rename replaces it.  %TRUE leaves nothing at @tmp to remove, or
+ * @linked set and @tmp a second name that is.
+ *
+ * Not a linkat() and an unlink() first: between the two the file has two
+ * names, which every reader here refuses, and a daemon that ended there
+ * would have left it so for good.  Only a file system without
+ * RENAME_NOREPLACE gets that.
+ */
+static gboolean
+name_new(gint dir, const gchar *tmp, const gchar *name, const gchar *path,
+         gboolean *linked, GError **error)
+{
+	gint saved;
+
+	*linked = FALSE;
+
+	if (renameat2(dir, tmp, dir, name, RENAME_NOREPLACE) == 0)
+		return TRUE;
+
+	saved = errno;
+
+	if (saved == EINVAL || saved == ENOSYS) {
+		if (linkat(dir, tmp, dir, name, 0) == 0) {
+			*linked = TRUE;
+			return TRUE;
+		}
+		saved = errno;
+	}
+
+	if (saved == EEXIST)
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS,
+		            "%s already exists", path);
+	else
+		set_errno(error, saved, "create", path);
+
+	return FALSE;
+}
+
+gboolean
+clawt_beneath_write_new(const gchar *root, const gchar *path, gboolean follow,
+                        const gchar *contents, gssize length, gint mode,
+                        GError **error)
+{
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *tmp = NULL;
+	gboolean linked = FALSE;
+	gboolean ok = FALSE;
+	gint dir;
+
+	g_return_val_if_fail(root != NULL, FALSE);
+	g_return_val_if_fail(path != NULL, FALSE);
+	g_return_val_if_fail(contents != NULL, FALSE);
+
+	dir = open_parent(root, path, follow, &name, error);
+	if (dir < 0)
+		return FALSE;
+
+	tmp = write_temporary(dir, name, contents,
+	                      length < 0 ? strlen(contents) : (gsize)length,
+	                      mode, path, error);
+
+	if (tmp != NULL) {
+		ok = name_new(dir, tmp, name, path, &linked, error);
+
+		if (!ok || linked)
+			unlinkat(dir, tmp, 0);
+	}
+
+	close(dir);
+	return ok;
+}
+
 /* The same bytes at @name still, read as late as possible. */
 static gboolean
 still_holds(gint dir, const gchar *name, gboolean follow, const gchar *path,
@@ -711,7 +785,7 @@ clawt_beneath_write_if_unchanged(const gchar *root, const gchar *path,
 	g_autofree gchar *name = NULL;
 	g_autofree gchar *tmp = NULL;
 	gboolean ok = FALSE;
-	gint saved;
+	gboolean linked = FALSE;
 	gint dir;
 
 	g_return_val_if_fail(root != NULL, FALSE);
@@ -741,34 +815,9 @@ clawt_beneath_write_if_unchanged(const gchar *root, const gchar *path,
 		goto out;
 	}
 
-	/*
-	 * Refused when the name is taken, where a plain rename replaces it.
-	 * Not a linkat() and an unlink() first: between the two the file has
-	 * two names, which every reader here refuses, and a daemon that ended
-	 * there would have left it so for good.  Only a file system without
-	 * RENAME_NOREPLACE gets that.
-	 */
-	if (renameat2(dir, tmp, dir, name, RENAME_NOREPLACE) == 0) {
-		ok = TRUE;
+	ok = name_new(dir, tmp, name, path, &linked, error);
+	if (ok && !linked)
 		g_clear_pointer(&tmp, g_free);
-		goto out;
-	}
-
-	saved = errno;
-
-	if (saved == EINVAL || saved == ENOSYS) {
-		if (linkat(dir, tmp, dir, name, 0) == 0) {
-			ok = TRUE;
-			goto out;
-		}
-		saved = errno;
-	}
-
-	if (saved == EEXIST)
-		g_set_error(error, G_IO_ERROR, G_IO_ERROR_EXISTS,
-		            "%s already exists", path);
-	else
-		set_errno(error, saved, "create", path);
 
 out:
 	if (tmp != NULL)
