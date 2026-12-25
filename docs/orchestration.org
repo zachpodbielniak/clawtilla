@@ -1390,6 +1390,7 @@ What a retry does:
 - *A task stopped with a conversation clawtilla ended* carries that room (~stalled_room~), and its work would be refused there. The operator's retry reopens the room first and resumes the other tasks stopped with it. An agent's retry does not reopen anything: the task moves into a room of its own (~task:<id>~) and is delivered there, so its delegator can pick it up at once while the ended conversation stays ended. See "A stalled exchange, and how it restarts".
 - *A routine's run* is run again through the routine runner (~routine.run~'s path), so it reads the routine as it is now, in its own room, with its own model. The new run's task carries the incident from then on.
 - *An unstartable incident* is refused: its work is still queued for an agent that will run it once it starts, and retrying would queue it twice.
+- *A delivery that still waits* is replaced (since 0.106.0, VENTURE #1034). A task that failed while its assignee was stopped still had its brief in the mailbox, and a retry put a second one beside it: the work was done twice. The waiting one is taken back, as a dead letter that says why; other messages about the task stay.
 
 Every retry is recorded on the incident and as a line in its room.
 

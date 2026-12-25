@@ -174,6 +174,7 @@ static JsonArray *shares_of(ClawtDaemon *self, const gchar *room);
 static void save_shares(ClawtDaemon *self);
 static void apply_delivery(ClawtDaemon *self, const gchar *alias, const gchar *id,
                            const gchar *state, const gchar *detail);
+static void out_ends(ClawtDaemon *self, FedOut *out, const gchar *state, const gchar *why);
 static void forward_from_room(ClawtDaemon *self, ClawtEvent *event);
 static void flush_outbox(ClawtDaemon *self, const gchar *alias);
 static void expire_outbox(ClawtDaemon *self);
@@ -5650,6 +5651,7 @@ clawt_daemon_federation_teardown(
     g_clear_pointer(&self->fed_holds, g_hash_table_unref);
     g_clear_pointer(&self->fed_invites, g_hash_table_unref);
     g_clear_pointer(&self->fed_sent, g_hash_table_unref);
+    g_clear_pointer(&self->fed_unsent, g_free);
     g_clear_pointer(&self->fed_heard, g_hash_table_unref);
     g_clear_pointer(&self->fed_heard_counts, g_hash_table_unref);
     g_clear_pointer(&self->fed_aliases, g_hash_table_unref);
@@ -5746,8 +5748,11 @@ give_token(
  * a time: a restart sends what had not been sent.  Every change used to
  * write the whole outbox again, and a fleet that acknowledged two thousand
  * items in one word held the loop for half a minute (VENTURE #1032).
+ *
+ * FALSE when it could not be written.  With no federation.db at all the
+ * outbox is in memory only, which the start of the daemon said.
  */
-static void
+static gboolean
 outbox_store(
     ClawtDaemon *self,
     FedOut      *out
@@ -5755,7 +5760,7 @@ outbox_store(
     g_autoptr(JsonObject) o = NULL;
 
     if (self->fed_store == NULL)
-        return;
+        return TRUE;
     o = json_object_new();
     json_object_set_string_member(o, "id", out->id);
     json_object_set_string_member(o, "alias", out->alias);
@@ -5764,7 +5769,7 @@ outbox_store(
     if (out->room != NULL)
         json_object_set_string_member(o, "room", out->room);
     json_object_set_int_member(o, "queued", out->queued);
-    clawt_fed_store_outbox_put(self->fed_store, o);
+    return clawt_fed_store_outbox_put(self->fed_store, o);
 }
 
 /* Takes item @index out of the outbox and off the disk; the caller frees it. */
@@ -6144,7 +6149,18 @@ outbox_find_for(
     return NULL;
 }
 
-static void
+/*
+ * Queues @body for @alias.  FALSE when it could not be written down: it is
+ * not queued then, and who said it is told that it was not sent, as for
+ * one the other fleet refuses.  It was sent from memory with a line in the
+ * log, so a restart before the fleet answered lost it and the sender went
+ * on believing it was on its way (VENTURE #1034).
+ *
+ * News that nobody waits on here -- a task's state, a cancel, a delivery, a
+ * reaction, an unshare -- still goes from memory: a fleet that hears it late or twice is better off
+ * than one that never does.
+ */
+static gboolean
 enqueue(
     ClawtDaemon *self,
     const gchar *alias,
@@ -6164,7 +6180,7 @@ enqueue(
     if (waiting != NULL && g_strcmp0(kind, "delivery") == 0) {
         waiting->pushed_at = 0;
         flush_outbox(self, alias);
-        return;
+        return TRUE;
     }
     out = g_new0(FedOut, 1);
     out->alias = g_strdup(alias);
@@ -6181,7 +6197,6 @@ enqueue(
     out->id = outbox_find(self, id, NULL) != NULL && out->token != NULL && g_strcmp0(kind, "message") != 0
               && g_strcmp0(kind, "task") != 0
         ? g_strdup_printf("%s-%s", id, out->token) : g_strdup(id);
-    g_ptr_array_add(self->fed_outbox, out);
     /*
      * Only a message hears back as a delivery, which is what takes the
      * entry out again: a post's or a reaction's stayed for as long as the
@@ -6192,8 +6207,20 @@ enqueue(
     /* the message's first tick: waiting to go (0.73.0) */
     if (room != NULL && g_strcmp0(kind, "message") == 0 && self->fed_store != NULL)
         clawt_fed_store_delivery_set(self->fed_store, id, room, "queued", NULL);
-    outbox_store(self, out);
+    if (!outbox_store(self, out)) {
+        g_warning("federation: %s: a %s could not be written to federation.db", alias, kind);
+        if (g_strcmp0(kind, "message") == 0 || g_strcmp0(kind, "task") == 0
+            || g_strcmp0(kind, "room.post") == 0 || g_strcmp0(kind, "room.share") == 0) {
+            out_ends(self, out, "refused",
+                     "it was not sent: this fleet could not write it to federation.db "
+                     "(its log says why)");
+            fed_out_free(out);
+            return FALSE;
+        }
+    }
+    g_ptr_array_add(self->fed_outbox, out);
     flush_outbox(self, alias);
+    return TRUE;
 }
 
 typedef struct {
@@ -6241,6 +6268,22 @@ room_refused(
     if (note != NULL && self->router != NULL
         && clawt_room_manager_get(self->rooms, out->room) != NULL)
         clawt_mailbox_router_note(self->router, out->room, note, NULL);
+}
+
+/* Tells who said @out, which has left the outbox, that it did not arrive. */
+static void
+out_ends(
+    ClawtDaemon *self,
+    FedOut      *out,
+    const gchar *state,
+    const gchar *why
+){
+    if (g_strcmp0(out->kind, "message") == 0)
+        apply_delivery(self, out->alias, out->id, state, why);
+    else if (g_strcmp0(out->kind, "task") == 0)
+        apply_task_answer(self, out->alias, out->id, NULL, why);
+    else if (g_str_has_prefix(out->kind, "room."))
+        room_refused(self, out, state, why);
 }
 
 /*
@@ -6312,12 +6355,8 @@ on_out_answer(
                                o != NULL ? obj_str(o, "detail") : NULL);
             else if (g_strcmp0(out->kind, "task") == 0)
                 apply_task_answer(self, call->alias, call->id, o, NULL);
-        } else if (g_strcmp0(out->kind, "message") == 0) {
-            apply_delivery(self, call->alias, call->id, "refused", error->message);
-        } else if (g_strcmp0(out->kind, "task") == 0) {
-            apply_task_answer(self, call->alias, call->id, NULL, error->message);
-        } else if (g_str_has_prefix(out->kind, "room.")) {
-            room_refused(self, out, "refused", error->message);
+        } else {
+            out_ends(self, out, "refused", error->message);
         }
         fed_out_free(out);
     }
@@ -6357,12 +6396,7 @@ expire_outbox(
         }
         /* Taken out first: what is said about it may queue something. */
         outbox_take(self, i);
-        if (g_strcmp0(out->kind, "message") == 0)
-            apply_delivery(self, out->alias, out->id, "expired", why);
-        else if (g_strcmp0(out->kind, "task") == 0)
-            apply_task_answer(self, out->alias, out->id, NULL, why);
-        else if (g_str_has_prefix(out->kind, "room."))
-            room_refused(self, out, "expired", why);
+        out_ends(self, out, "expired", why);
         fed_out_free(out);
     }
     outbox_batch(self, FALSE);
@@ -7184,7 +7218,10 @@ forward_from_room(
     body = object_text(o);
     g_hash_table_replace(self->fed_room_seen, g_strdup(room),
                          GINT_TO_POINTER((gint)(now_s() & 0x7fffffff)));
-    enqueue(self, alias, "message", id, body, room);
+    if (!enqueue(self, alias, "message", id, body, room)) {
+        g_free(self->fed_unsent);
+        self->fed_unsent = g_strdup(id);
+    }
 }
 
 /*
@@ -7370,6 +7407,13 @@ clawt_daemon_federation_send_ref(
                          GINT_TO_POINTER(invites ? 1 : 0));
     if (clawt_mailbox_router_send(self->router, message, error) < 0) {
         g_hash_table_remove(self->fed_invites, clawt_message_get_id(message));
+        return FALSE;
+    }
+    /* forward_from_room() has run: said in the room, and to the caller. */
+    if (g_strcmp0(self->fed_unsent, clawt_message_get_id(message)) == 0) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "it was not sent: this fleet could not write it to federation.db "
+                    "(its log says why)");
         return FALSE;
     }
     if (out_room != NULL)
@@ -8516,7 +8560,12 @@ clawt_daemon_federation_delegate(
         json_object_set_string_member(o, "reason", reason);
     json_object_set_int_member(o, "depth", depth);
     body = object_text(o);
-    enqueue(self, alias, "task", clawt_task_get_id(task), body, NULL);
+    if (!enqueue(self, alias, "task", clawt_task_get_id(task), body, NULL)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "task %s was not sent and has failed: this fleet could not write it to "
+                    "federation.db (its log says why)", clawt_task_get_id(task));
+        return NULL;
+    }
     return g_strdup(clawt_task_get_id(task));
 }
 
@@ -9854,7 +9903,10 @@ clawt_daemon_federation_handle_room(
         }
         json_object_set_string_member(o, "room", room);
         body = object_text(o);
-        enqueue(self, alias, "room.share", out_id, body, room);
+        if (!enqueue(self, alias, "room.share", out_id, body, room))
+            return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                                       "the room is not shared: this fleet could not write it to "
+                                       "federation.db (its log says why)");
     } else {
         JsonArray *list = shares_of(self, room);
         g_autoptr(JsonObject) o = json_object_new();

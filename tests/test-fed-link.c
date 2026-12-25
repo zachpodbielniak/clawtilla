@@ -6416,6 +6416,11 @@ test_given_work_stays_theirs(void)
     worker_has_it_here(&p, 2);
     g_assert_true(worker_is_out_of_reach(&p, 2));
 
+    /* Again before it was read: in the queue once, as the newest attempt. */
+    clawt_task_manager_fail(p.b->tasks, tid, "boom once more");
+    must(p.cb, "task.retry", req);
+    g_assert_cmpuint(handed_as_theirs(&p, "b-worker", "b-chief", "PROMPT-X"), ==, 1);
+
     empty_mailbox(p.b, "b-worker");
     clawt_task_manager_start(p.b->tasks, tid);
     /* A task has one such retry, and this one's is spent above. */
@@ -6682,6 +6687,111 @@ test_no_word_without_a_record(void)
     }
     g_assert_true(heard_stored(p.a, key));
     g_assert_cmpuint(lines_with(p.ca, mirror, "kept on record"), ==, 1);
+out:
+    pair_down(&p);
+}
+
+/* @kind on A is refused, and the refusal says it was not sent. */
+static void
+not_sent(
+    Pair        *p,
+    ClawtClient *client,
+    const gchar *kind,
+    const gchar *json
+){
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) r = ask(client, kind, payload_of(json), &error);
+
+    (void)p;
+    g_assert_null(r);
+    g_assert_nonnull(error);
+    if (strstr(error->message, "could not write it to federation.db") == NULL)
+        g_error("%s: %s", kind, error->message);
+}
+
+/*
+ * VENTURE #1034.  What could not be written to the outbox was sent from
+ * memory with a line in the log, and its sender was told it was on its
+ * way: a restart lost it.  It is said not to be sent, to whoever asked and
+ * where it was said, and nothing of it reaches the other fleet.
+ */
+static void
+test_unwritten_is_not_sent(void)
+{
+    static const gchar *const room = "fed:bravo-lab:a-chief:b-chief";
+    Pair p;
+    guint refused = 0;
+    guint handler;
+    GLogLevelFlags fatal;
+    gboolean is_error = FALSE;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) tasks = NULL;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *said = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    must(p.cb, "federation.peer.set", "{\"alias\":\"alpha\",\"grant\":{\"delegate\":\"allow\"}}");
+    must(p.ca, "federation.peer.set",
+         "{\"alias\":\"bravo-lab\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.ca, "room.create", "{\"room\":\"design\",\"members\":\"a-chief\"}");
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+
+    tell_store(&p, "a", "CREATE TRIGGER no_out BEFORE INSERT ON msg_outbox BEGIN "
+                        "SELECT RAISE(ABORT, 'the disk said no'); END;");
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING | G_LOG_LEVEL_CRITICAL,
+                                count_refusals, &refused);
+
+    /* An agent's message. */
+    g_assert_false(clawt_daemon_federation_send_ref(p.a, "a-chief", "b-chief@bravo-lab",
+                                                    "WORD-X", TRUE, NULL, &error));
+    g_assert_nonnull(strstr(error->message, "it was not sent"));
+    g_assert_cmpuint(lines_with(p.ca, room, "Not delivered to"), ==, 1);
+
+    /* The operator's, work and a room. */
+    not_sent(&p, p.ca, "msg.send", "{\"target\":\"b-chief@bravo-lab\",\"body\":\"WORD-Y\"}");
+    not_sent(&p, p.ca, "task.create", "{\"agent\":\"b-chief@bravo-lab\",\"prompt\":\"WORK-X\"}");
+    not_sent(&p, p.ca, "room.share", "{\"room\":\"design\",\"alias\":\"bravo-lab\"}");
+
+    /* And an agent's work: its tool says so, and the task is over. */
+    said = call_tool(p.a, "a-chief", "clawtilla_delegate",
+                     "{\"agent_id\":\"b-chief@bravo-lab\",\"task\":\"WORK-Y\"}", &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(said, "was not sent and has failed"));
+    tasks = clawt_task_manager_list(p.a->tasks, NULL, TRUE);
+    {
+        guint n = 0;
+        guint i;
+
+        for (i = 0; i < tasks->len; i++) {
+            ClawtTask *task = g_ptr_array_index(tasks, i);
+
+            if (clawt_task_get_remote_peer(task) == NULL)
+                continue;
+            n++;
+            g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+        }
+        g_assert_cmpuint(n, ==, 2);
+    }
+    run_for(&p, 300);
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(fatal);
+    g_assert_cmpuint(refused, >=, 5);
+    g_assert_cmpuint(p.a->fed_outbox->len, ==, 0);
+    g_assert_false(mailbox_has(p.b, "b-chief", "WORD-"));
+    g_assert_false(mailbox_has(p.b, "b-chief", "WORK-"));
+
+    /* The disk is back: the next one goes. */
+    tell_store(&p, "a", "DROP TRIGGER no_out;");
+    g_free(delegate_to_b(&p, "WORK-Z"));
+    {
+        HandedWait w = { "b-chief", "fleet:alpha:a-chief", "WORK-Z" };
+
+        wait_until(&p, "B to get the next one", probe_handed, &w);
+    }
 out:
     pair_down(&p);
 }
@@ -7235,6 +7345,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/heard-is-kept-for-each-fleet", test_heard_is_kept_for_each_fleet);
     g_test_add_func("/fed-link/two-fleets-may-use-one-id", test_two_fleets_may_use_one_id);
     g_test_add_func("/fed-link/a-shell-reads-fenced-words", test_a_shell_reads_fenced_words);
+    g_test_add_func("/fed-link/unwritten-is-not-sent", test_unwritten_is_not_sent);
     g_test_add_func("/fed-link/a-hello-moves-only-so-far", test_a_hello_moves_only_so_far);
     g_test_add_func("/fed-link/a-claimed-owner-earns-nothing", test_a_claimed_owner_earns_nothing);
     g_test_add_func("/fed-link/an-unsaved-revoke-is-an-error", test_an_unsaved_revoke_is_an_error);

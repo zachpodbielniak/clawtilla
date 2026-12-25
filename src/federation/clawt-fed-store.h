@@ -134,9 +134,11 @@ JsonArray *clawt_fed_store_nonces(ClawtFedStore *self,
  * clawt_fed_store_outbox_put:
  * @self: a #ClawtFedStore
  * @out: `{id, alias, kind, body, room?, queued}`
+ *
+ * Returns: whether it was written; the log says why when it was not
  */
-void clawt_fed_store_outbox_put(ClawtFedStore *self,
-                                JsonObject    *out);
+gboolean clawt_fed_store_outbox_put(ClawtFedStore *self,
+                                    JsonObject    *out);
 
 /**
  * clawt_fed_store_outbox_remove:

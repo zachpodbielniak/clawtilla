@@ -2213,8 +2213,12 @@ send:
 	 * the delegator it is sent from: a room of tasks reopened together,
 	 * or all that a restart cut, would fail every one past its rate limit.
 	 */
-	if (message != NULL)
+	if (message != NULL) {
 		clawt_message_set_redelivery(message, redelivery);
+		/* One that still waits is this work too: it would be done twice. */
+		clawt_mailbox_router_supersede_assignment(self->router, assignee,
+		                                          task);
+	}
 
 	if (message == NULL ||
 	    clawt_mailbox_router_send(self->router, message, &local) < 0) {

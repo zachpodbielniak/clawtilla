@@ -393,18 +393,18 @@ clawt_fed_store_nonces(
     return out;
 }
 
-void
+gboolean
 clawt_fed_store_outbox_put(
     ClawtFedStore *self,
     JsonObject    *out
 ){
     sqlite3_stmt *stmt;
 
-    g_return_if_fail(CLAWT_IS_FED_STORE(self));
+    g_return_val_if_fail(CLAWT_IS_FED_STORE(self), FALSE);
     stmt = prepare(self, "INSERT OR REPLACE INTO msg_outbox(id, alias, kind, body, room, queued) "
                          "VALUES (?, ?, ?, ?, ?, ?)");
     if (stmt == NULL)
-        return;
+        return FALSE;
     sqlite3_bind_text(stmt, 1, str_or(out, "id", ""), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, str_or(out, "alias", ""), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, str_or(out, "kind", ""), -1, SQLITE_TRANSIENT);
@@ -414,7 +414,7 @@ clawt_fed_store_outbox_put(
     else
         sqlite3_bind_null(stmt, 5);
     sqlite3_bind_int64(stmt, 6, json_object_get_int_member_with_default(out, "queued", 0));
-    finish(self, stmt);
+    return finish(self, stmt);
 }
 
 void
