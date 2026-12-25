@@ -523,6 +523,113 @@ test_missing_for_too_long(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A task ended while its agent was missing, either way that leaves it to
+ * be retried, and is retried once that agent is back and at work on another.
+ * The other is not begun a second time: nothing has just come back.
+ */
+typedef enum {
+	ENDED_STALLED = 1 << 0,   /* or else failed */
+	ENDED_RESTART   = 1 << 1,   /* back by a restart, not a reload */
+	ENDED_OLD_MARK  = 1 << 2    /* stored as a daemon left it that kept it */
+} EndedHow;
+
+static void
+test_ended_while_missing(gconstpointer data)
+{
+	EndedHow how = (EndedHow)GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *busy = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	id = started(&fixture, "chief", "worker");
+	take_in(&fixture, FALSE, FALSE);
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	g_assert_cmpstr(clawt_task_get_missing_agent(task), ==, "worker");
+
+	if (how & ENDED_STALLED)
+		g_assert_true(clawt_task_manager_stall(fixture.daemon->tasks, id,
+			"Nobody is there."));
+	else
+		g_assert_true(clawt_task_manager_fail(fixture.daemon->tasks, id,
+			"It broke."));
+	g_assert_null(clawt_task_get_missing_agent(task));
+	if (how & ENDED_OLD_MARK) {
+		clawt_task_set_missing(task, "worker",
+			g_get_real_time() / G_USEC_PER_SEC);
+		clawt_task_manager_save(fixture.daemon->tasks, task, "as it was");
+	}
+
+	take_in(&fixture, TRUE, (how & ENDED_RESTART) != 0);
+	busy = started(&fixture, "chief", "worker");
+	g_assert_true(clawt_task_manager_retry(fixture.daemon->tasks, id, "user",
+		&error));
+	g_assert_no_error(error);
+	g_assert_null(clawt_task_get_missing_agent(clawt_task_manager_get(
+		fixture.daemon->tasks, id)));
+
+	clawt_daemon_missing_check(fixture.daemon,
+		g_get_real_time() / G_USEC_PER_SEC, FALSE);
+	settle(&fixture);
+	assert_state(&fixture, busy, CLAWT_TASK_RUNNING);
+	g_assert_false(is_told(&fixture, "worker", busy));
+
+	fixture_teardown(&fixture);
+}
+
+/* Only being added is coming back: a mark by itself starts nothing. */
+static void
+test_a_mark_is_not_a_return(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	id = started(&fixture, "chief", "worker");
+	task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	clawt_task_set_missing(task, "worker",
+		g_get_real_time() / G_USEC_PER_SEC);
+
+	clawt_daemon_missing_check(fixture.daemon,
+		g_get_real_time() / G_USEC_PER_SEC, FALSE);
+	settle(&fixture);
+	assert_state(&fixture, id, CLAWT_TASK_RUNNING);
+	g_assert_false(is_told(&fixture, "worker", id));
+	g_assert_null(clawt_task_get_missing_agent(task));
+
+	fixture_teardown(&fixture);
+}
+
+/* The clock is set back a year: a day is still a day. */
+static void
+test_missing_as_the_clock_goes_back(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	gint64 before;
+
+	fixture_setup(&fixture);
+	id = started(&fixture, "chief", "worker");
+	take_in(&fixture, FALSE, FALSE);
+	before = clawt_task_get_missing_since(clawt_task_manager_get(
+		fixture.daemon->tasks, id)) - 365 * 24 * 60 * 60;
+
+	clawt_daemon_missing_check(fixture.daemon, before, FALSE);
+	g_assert_cmpint(clawt_task_get_missing_since(clawt_task_manager_get(
+		fixture.daemon->tasks, id)), ==, before);
+	clawt_daemon_missing_check(fixture.daemon, before + 24 * 60 * 60 - 1,
+	                           FALSE);
+	assert_state(&fixture, id, CLAWT_TASK_RUNNING);
+	clawt_daemon_missing_check(fixture.daemon, before + 24 * 60 * 60, FALSE);
+	assert_state(&fixture, id, CLAWT_TASK_FAILED);
+
+	fixture_teardown(&fixture);
+}
+
 /* `stopped_assignee_hours: 0`: no time is too long. */
 static void
 test_missing_for_ever(void)
@@ -604,6 +711,24 @@ main(int argc, char *argv[])
 	                     test_missing_for_a_moment);
 	g_test_add_func("/agent-gone/too-long", test_missing_for_too_long);
 	g_test_add_func("/agent-gone/for-ever", test_missing_for_ever);
+	g_test_add_data_func("/agent-gone/ended/stalled",
+	                     GINT_TO_POINTER(ENDED_STALLED),
+	                     test_ended_while_missing);
+	g_test_add_data_func("/agent-gone/ended/failed", GINT_TO_POINTER(0),
+	                     test_ended_while_missing);
+	g_test_add_data_func("/agent-gone/ended/old-mark",
+	                     GINT_TO_POINTER(ENDED_OLD_MARK),
+	                     test_ended_while_missing);
+	g_test_add_data_func("/agent-gone/ended/stalled-restart",
+	                     GINT_TO_POINTER(ENDED_STALLED | ENDED_RESTART),
+	                     test_ended_while_missing);
+	g_test_add_data_func("/agent-gone/ended/old-mark-restart",
+	                     GINT_TO_POINTER(ENDED_RESTART | ENDED_OLD_MARK),
+	                     test_ended_while_missing);
+	g_test_add_func("/agent-gone/mark-is-not-a-return",
+	                test_a_mark_is_not_a_return);
+	g_test_add_func("/agent-gone/clock-back",
+	                test_missing_as_the_clock_goes_back);
 	g_test_add_func("/agent-gone/rename", test_a_rename_is_not_a_removal);
 	g_test_add_func("/agent-gone/unblock",
 	                test_unblocking_what_nobody_has_is_refused);

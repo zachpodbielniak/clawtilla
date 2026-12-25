@@ -2057,6 +2057,7 @@ on_agent_removed_announce(ClawtAgentManager *manager,
     if (self->degraded_said != NULL)
         g_hash_table_remove(self->degraded_said, agent_id);
 
+    clawt_daemon_missing_removed(self, agent_id);
     clawt_daemon_notices_forget_agent(self, agent_id);
     if (self->turn_replies != NULL)
         g_hash_table_remove(self->turn_replies, agent_id);
@@ -2093,7 +2094,7 @@ on_agent_added_keeps_its_machine(ClawtAgentManager *manager,
 
     clawt_daemon_teardown_adopted(self, agent_id);
     if (self->running)
-        clawt_daemon_missing_check_soon(self);
+        clawt_daemon_missing_added(self, agent_id);
 }
 
 /*

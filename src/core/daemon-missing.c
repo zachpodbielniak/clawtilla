@@ -112,7 +112,6 @@ missing_party(
 /* The tasks that missed an agent, until it can be given them. */
 typedef struct {
 	GPtrArray *task_ids;
-	gboolean   at_start;       /* the start itself hands work back */
 } Back;
 
 static void
@@ -126,8 +125,10 @@ back_free(
 }
 
 /*
- * What @agent_id missed, now that it is here.  Its process ended when it
- * went, so what it was working on is handed back as after a stop; a task
+ * What @agent_id missed, now that it is here.  If it was added again, its
+ * process ended when it went, and what it was working on is handed back as
+ * after a stop.  Never otherwise: it is at work, or this is a start, which
+ * hands work back itself, and it would do the same work twice.  A task
  * whose blockers completed meanwhile is released; and a result that came
  * in for it to review is put to it.
  */
@@ -144,7 +145,8 @@ give_back(
 		return;
 
 	/* The turns it was cut in, which nobody could settle then. */
-	if (!back->at_start) {
+	if (self->missing_added != NULL &&
+	    g_hash_table_contains(self->missing_added, agent_id)) {
 		if (clawt_agent_get_link(agent) == NULL)
 			clawt_daemon_turns_recover(self, agent_id);
 		clawt_daemon_tasks_requeue_for_stop(self, agent_id);
@@ -194,6 +196,15 @@ give_back_ready(
 	gpointer agent_id;
 	guint i;
 
+	/* Added, and no task missed it: what it is given from now on is new. */
+	if (self->missing_added != NULL) {
+		g_hash_table_iter_init(&iter, self->missing_added);
+		while (g_hash_table_iter_next(&iter, &agent_id, NULL))
+			if (self->missing_back == NULL ||
+			    !g_hash_table_contains(self->missing_back, agent_id))
+				g_hash_table_iter_remove(&iter);
+	}
+
 	if (self->missing_back == NULL)
 		return;
 
@@ -229,6 +240,8 @@ give_back_ready(
 
 		key = stolen_key;
 		give_back(self, key, stolen);
+		if (self->missing_added != NULL)
+			g_hash_table_remove(self->missing_added, key);
 		back_free(stolen);
 	}
 }
@@ -295,6 +308,18 @@ clawt_daemon_missing_check(
 		if (who != NULL && g_strcmp0(who, was) == 0) {
 			gint64 since = clawt_task_get_missing_since(task);
 
+			/*
+			 * The clock was set back.  Counted from a time yet to come,
+			 * it had that much longer to be back in.
+			 */
+			if (now < since) {
+				since = now;
+				clawt_task_set_missing(task, who, since);
+				clawt_task_manager_save(self->tasks, task,
+					"the clock was set back; the time its agent has been "
+					"missing is counted from now");
+			}
+
 			if (is_throwaway(who) ||
 			    (hours > 0 && now - since >= hours * 60 * 60))
 				g_hash_table_add(over, g_strdup(who));
@@ -314,7 +339,6 @@ clawt_daemon_missing_check(
 			back = g_hash_table_lookup(self->missing_back, was);
 			if (back == NULL) {
 				back = g_new0(Back, 1);
-				back->at_start = starting;
 				back->task_ids = g_ptr_array_new_with_free_func(g_free);
 				g_hash_table_insert(self->missing_back, g_strdup(was),
 				                    back);
@@ -386,6 +410,33 @@ clawt_daemon_missing_check_soon(
 }
 
 void
+clawt_daemon_missing_added(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	g_return_if_fail(agent_id != NULL);
+
+	if (self->missing_added == NULL)
+		self->missing_added = g_hash_table_new_full(g_str_hash, g_str_equal,
+		                                            g_free, NULL);
+	g_hash_table_add(self->missing_added, g_strdup(agent_id));
+
+	clawt_daemon_missing_check_soon(self);
+}
+
+void
+clawt_daemon_missing_removed(
+	ClawtDaemon *self,
+	const gchar *agent_id
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->missing_added != NULL && agent_id != NULL)
+		g_hash_table_remove(self->missing_added, agent_id);
+}
+
+void
 clawt_daemon_missing_stop(
 	ClawtDaemon *self
 ){
@@ -395,4 +446,5 @@ clawt_daemon_missing_stop(
 	}
 
 	g_clear_pointer(&self->missing_back, g_hash_table_unref);
+	g_clear_pointer(&self->missing_added, g_hash_table_unref);
 }

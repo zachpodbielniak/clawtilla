@@ -4065,6 +4065,10 @@ on_restart_retry(
 	 */
 	if (task != NULL && clawt_task_state_is_active(clawt_task_get_state(task))
 	    && !clawt_task_get_retried_after_restart(task)) {
+		g_autofree gchar *missing = g_strdup(
+			clawt_task_get_missing_agent(task));
+		gint64 since = clawt_task_get_missing_since(task);
+
 		/* Set first, so the re-queue's save carries it. */
 		clawt_task_set_retried_after_restart(task, TRUE);
 
@@ -4079,6 +4083,17 @@ on_restart_retry(
 			                        "not work. Retry it to run it again.");
 		} else {
 			g_message("tasks: %s is retried once after the restart", id);
+
+			/*
+			 * The reviewer it misses is no nearer for that, and a restart
+			 * does not start its time again.
+			 */
+			if (missing != NULL &&
+			    clawt_daemon_agent_is_gone(self, missing)) {
+				clawt_task_set_missing(task, missing, since);
+				clawt_task_manager_save(self->tasks, task,
+					"it still misses an agent");
+			}
 		}
 	}
 

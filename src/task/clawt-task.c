@@ -539,6 +539,7 @@ clawt_task_reopen(ClawtTask *self, const gchar *who)
     self->kept_open_at = 0;
     self->result_inferred = FALSE;
     self->finished_at = 0;
+    clawt_task_set_missing(self, NULL, 0);
 
     /*
      * A reviewer the last attempt's inference brought in goes with the
@@ -913,6 +914,14 @@ clawt_task_set_state(ClawtTask *self, ClawtTaskState state)
      */
     if (clawt_task_is_finished(self) && self->finished_at == 0)
         self->finished_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    /*
+     * It needs nobody any more.  Left there, the mark outlived the agent's
+     * absence, and once the task was retried it read as an agent that had
+     * only now come back (#1034).
+     */
+    if (clawt_task_is_finished(self))
+        clawt_task_set_missing(self, NULL, 0);
 }
 
 void
@@ -2070,6 +2079,10 @@ clawt_task_new_from_json(JsonNode *node, GError **error)
     }
 
     self->state = (ClawtTaskState)state_value;
+
+    /* One saved before the mark went with the ending. */
+    if (clawt_task_is_finished(self))
+        clawt_task_set_missing(self, NULL, 0);
 
     if (self->session_key == NULL)
         self->session_key = g_strdup_printf("clawtilla-task-%s", self->id);

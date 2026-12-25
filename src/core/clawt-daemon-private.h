@@ -189,6 +189,8 @@ struct _ClawtDaemon {
     GHashTable         *gone_for_good;
     /* agent id -> the tasks that missed it, now it is back (daemon-missing.c) */
     GHashTable         *missing_back;
+    /* agent ids a reload added, until they are given what they missed */
+    GHashTable         *missing_added;
     GSource            *missing_soon;
     /* agent ids whose agent.import is copying on a worker (VENTURE #441) */
     GHashTable         *importing;
@@ -4916,13 +4918,24 @@ gboolean clawt_daemon_agent_is_gone(ClawtDaemon *self, const gchar *who);
  * Marks each open task that needs an agent the fleet does not have, with
  * since when; settles those whose agent has been missing for
  * orchestration.stopped_assignee_hours, as a removal would; and gives an
- * agent that is back its work again.  @starting: at daemon start, where
+ * agent that was added again (clawt_daemon_missing_added()) its work.  @starting: at daemon start, where
  * the restart's own reconcile hands work on.
  */
 void clawt_daemon_missing_check(ClawtDaemon *self, gint64 now,
                                 gboolean starting);
 
-/* The same from an idle: a reload is adding agents one at a time. */
+/*
+ * clawt_daemon_missing_added:
+ * @agent_id was not in the fleet and is now, so whatever it was working on
+ * ended with it and is handed back at the next check.  Nothing else says
+ * so: a task's own mark can be older than the agent's return.
+ */
+void clawt_daemon_missing_added(ClawtDaemon *self, const gchar *agent_id);
+
+/* @agent_id has left again before that. */
+void clawt_daemon_missing_removed(ClawtDaemon *self, const gchar *agent_id);
+
+/* The check from an idle: a reload is adding agents one at a time. */
 void clawt_daemon_missing_check_soon(ClawtDaemon *self);
 
 /* What it holds, dropped. */
