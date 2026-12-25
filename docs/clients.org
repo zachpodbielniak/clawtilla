@@ -906,7 +906,7 @@ A text setting emptied and saved goes back to its default, a container image or 
 :CUSTOM_ID: configuration-reloaded
 :END:
 
-~clawtilla config reload~, or anything else that has the daemon read =clawtilla.yaml= again, publishes ~daemon.reloaded~.  Every graphical client then reads the fleet again, and the GTK and libregnum clients the page in front too, once for a burst of reloads.  A conversation is not configuration and is left alone.
+~clawtilla config reload~, or anything else that has the daemon read ~clawtilla.yaml~ again, publishes ~daemon.reloaded~.  Every graphical client then reads the fleet again, and the GTK and libregnum clients the page in front too, once for a burst of reloads.  A conversation is not configuration and is left alone.
 
 *** Settings that take a fixed set of values
 :PROPERTIES:
