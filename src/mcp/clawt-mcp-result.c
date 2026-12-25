@@ -448,6 +448,7 @@ typedef struct {
 	gchar   *id;
 	gint64   mtime;
 	guint64  size;
+	ino_t    inode;
 } HeldEntry;
 
 static void
@@ -503,7 +504,11 @@ name_id(const gchar *name, const gchar *suffix)
 		? (gchar *)g_steal_pointer(&id) : NULL;
 }
 
-/* Whether the partial result @name in @dir_fd is still being written. */
+/*
+ * Whether the partial result @name in @dir_fd is still being written.  One
+ * that is not is removed, while its lock is held here and only if the name
+ * is still that file's: finished in the meantime, it has another.
+ */
 static gboolean
 part_is_written(gint dir_fd, const gchar *name)
 {
@@ -515,6 +520,17 @@ part_is_written(gint dir_fd, const gchar *name)
 		return FALSE;
 
 	held = flock(fd, LOCK_EX | LOCK_NB) != 0;
+
+	if (!held) {
+		struct stat ours;
+		struct stat named;
+
+		if (fstat(fd, &ours) == 0 &&
+		    fstatat(dir_fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    ours.st_dev == named.st_dev && ours.st_ino == named.st_ino)
+			(void)unlinkat(dir_fd, name, 0);
+	}
+
 	close(fd);
 
 	return held;
@@ -555,6 +571,18 @@ held_bytes(const gchar *dir)
 	close(fd);
 
 	return bytes;
+}
+
+/* Whether what @entry was listed as is what its name still is. */
+static gboolean
+entry_is_same(const gchar *dir, const HeldEntry *entry)
+{
+	g_autofree gchar *path = clawt_mcp_result_path(dir, entry->id);
+	GStatBuf st;
+
+	return path != NULL && g_lstat(path, &st) == 0 &&
+	       S_ISREG(st.st_mode) && st.st_ino == entry->inode &&
+	       (gint64)st.st_mtime == entry->mtime;
 }
 
 /* clawt_mcp_result_sweep(), to a total of @keep_bytes. */
@@ -609,8 +637,15 @@ sweep_to(
 		HeldEntry *entry;
 
 		g_autofree gchar *part = name_id(name, ".part");
+		g_autofree gchar *fresh = name_id(name, ".new");
 
 		id = name_id(name, ".json");
+
+		/* Empty, and has that name for a moment: a relay died in it. */
+		if (fresh != NULL && fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISREG(st.st_mode) && now - (gint64)st.st_mtime > keep_seconds &&
+		    !part_is_written(fd, name))
+			removed++;
 
 		if (id == NULL && part == NULL)
 			continue;
@@ -625,7 +660,6 @@ sweep_to(
 			if (part_is_written(fd, name)) {
 				kept += (guint64)MAX(st.st_size, 0);
 			} else {
-				remove_held(dir, part);
 				removed++;
 			}
 
@@ -636,6 +670,7 @@ sweep_to(
 		entry->id = g_steal_pointer(&id);
 		entry->mtime = (gint64)st.st_mtime;
 		entry->size = (guint64)MAX(st.st_size, 0);
+		entry->inode = st.st_ino;
 		g_ptr_array_add(entries, entry);
 	}
 
@@ -650,8 +685,12 @@ sweep_to(
 		 */
 		if (i >= keep_count || now - entry->mtime > keep_seconds ||
 		    kept + entry->size > keep_bytes) {
-			remove_held(dir, entry->id);
-			removed++;
+			/* Looked at again: the list was made a while ago. */
+			if (entry_is_same(dir, entry)) {
+				remove_held(dir, entry->id);
+				removed++;
+			}
+
 			continue;
 		}
 
@@ -2848,6 +2887,7 @@ start_spill(ClawtMcpReader *self)
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *root = NULL;
 	g_autofree gchar *name = NULL;
+	g_autofree gchar *fresh = NULL;
 	gint dir;
 	gint fd;
 
@@ -2869,10 +2909,29 @@ start_spill(ClawtMcpReader *self)
 		return;
 	}
 
+	/*
+	 * Under a name no sweep looks at until its lock is held: between the
+	 * two, another relay's sweep took it for one abandoned.
+	 */
 	name = g_path_get_basename(path);
+	fresh = g_strconcat(self->spill_id, ".new", NULL);
 	dir = clawt_beneath_open_dir(root, self->spill_dir, FALSE, NULL);
-	fd = dir >= 0 ? openat(dir, name, O_WRONLY | O_CREAT | O_EXCL |
+	fd = dir >= 0 ? openat(dir, fresh, O_WRONLY | O_CREAT | O_EXCL |
 	                       O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+
+	if (fd >= 0) {
+		(void)flock(fd, LOCK_EX | LOCK_NB);
+
+		if (renameat(dir, fresh, dir, name) != 0) {
+			gint saved = errno;
+
+			(void)unlinkat(dir, fresh, 0);
+			close(fd);
+			fd = -1;
+			errno = saved;
+		}
+	}
+
 	if (dir >= 0) {
 		gint saved = errno;
 
@@ -2887,7 +2946,6 @@ start_spill(ClawtMcpReader *self)
 		return;
 	}
 
-	(void)flock(fd, LOCK_EX | LOCK_NB);
 	self->spill = fdopen(fd, "wb");
 
 	if (self->spill == NULL) {

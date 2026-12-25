@@ -69,7 +69,7 @@ Pack fields: `id`, `name`, `summary`, `category`, `auth` (`none|device|pkce|api_
 - "could not reach its tool server" / "answered HTTP N, so nothing ran": the request was not carried out; safe to ask again once fixed.
 - "was sent this request but did not answer it ... not known": a write may have happened. Look before calling again. The relay waits up to an hour of silence (a minute for a notification, two minutes once the CLI has closed).
 - "did not relay that call: its client had closed before it was let through": the approval came after the turn was over. Nothing ran; ask again.
-- A stdio server that puts something in the background does not leave it there: all it started ends with the relay, whatever session it is in (Linux). Run a service that must stay some other way.
+- A stdio server's process group ends with the relay. What it put in a session of its own (`setsid`) stays, unless its environment still carries the credential clawtilla gave the server (Linux): then it ends too. An `ssh` in the background always stays. A helper that must stay is started outside the connector or without that variable. "left process N (name) running" on stderr: its environment could not be read.
 - A stdio server is ended (its whole process group: SIGTERM, then SIGKILL) shortly after the agent's CLI closes or signals the relay, so a server must not count on outliving the session.
 
 ## Grants and narrowing

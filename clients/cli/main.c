@@ -12942,9 +12942,25 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
     g_autoptr(ClawtClient) client = connect_to_daemon();
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(GError) error = NULL;
+    GCancellable *over = g_cancellable_get_current();
+    gulong watch = 0;
 
     if (client == NULL)
         return TRUE;
+
+    /*
+     * The relay cancels this when its own client has been gone too long
+     * for an approval to run anything.  Hanging up ends the wait, which
+     * the hour below would otherwise hold the relay and its server for.
+     */
+    if (over != NULL)
+        watch = g_signal_connect_swapped(over, "cancelled",
+                                         G_CALLBACK(clawt_client_disconnect),
+                                         client);
+
+    /* Which may have been while this was connecting. */
+    if (over != NULL && g_cancellable_is_cancelled(over))
+        clawt_client_disconnect(client);
 
     /*
      * The room the CLI's session is in, so a connector write marks that
@@ -12973,6 +12989,9 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
                           NULL),
             3600, &error);
     }
+
+    if (watch != 0)
+        g_signal_handler_disconnect(over, watch);
 
     /*
      * Reached and asked: from here only a yes runs the call

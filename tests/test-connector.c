@@ -1392,7 +1392,8 @@ undecided_gate(const gchar *tool, JsonObject *arguments, gchar **refusal,
 
     g_atomic_int_set(&gate_asked, 1);
 
-    while (!g_atomic_int_get(&gate_open)) {
+    while (!g_atomic_int_get(&gate_open) &&
+           !g_cancellable_is_cancelled(g_cancellable_get_current())) {
         g_main_context_iteration(g_main_context_get_thread_default(), FALSE);
         g_usleep(1000);
     }
@@ -1647,12 +1648,14 @@ test_an_unanswered_notification_holds_nothing_up(void)
 
     noting_init(&server);
     server.deaf_to_initialized = TRUE;
-    talk_plan.notice_timeout_ms = 200;
     talk_start(&talk, noting_handler, &server, 0);
-    talk_plan.notice_timeout_ms = 0;
     talk_say(&talk, INITIALIZE INITIALIZED CALL("2", "after"));
     g_assert_nonnull(strstr(talk_hear(&talk, 2), "\"id\":2"));
     talk_close(&talk);
+
+    /* and the server had it first */
+    g_assert_nonnull(strstr(g_ptr_array_index(server.heard, 1),
+                            "initialized"));
     g_assert_cmpuint(talk.lines->len, ==, 2);
     noting_clear(&server);
     talk_clear(&talk);
@@ -1691,6 +1694,26 @@ test_a_late_answer_brings_no_session_back(void)
     g_assert_cmpuint(noting_count(&server, "[s-2] {\"jsonrpc\":\"2.0\",\"id\":3"),
                      ==, 1);
     g_assert_cmpuint(server.opened, ==, 2);
+    noting_clear(&server);
+    talk_clear(&talk);
+}
+
+/* Nobody decides at all: the wait for them ends, and the relay with it. */
+static void
+test_an_approval_nobody_gives_is_given_up(void)
+{
+    NotingServer server;
+    Talk talk;
+
+    talk_plan.gone_timeout_ms = 300;
+    undecided_start(&talk, &server);
+    talk_plan.gone_timeout_ms = 0;
+    talk_close(&talk);
+    talk_gate = NULL;
+
+    g_assert_cmpuint(server.heard->len, ==, 0);
+    g_assert_cmpuint(talk.lines->len, ==, 1);
+    g_assert_nonnull(strstr(talk_hear(&talk, 1), "error"));
     noting_clear(&server);
     talk_clear(&talk);
 }
@@ -3325,6 +3348,8 @@ main(int argc, char *argv[])
                     test_a_call_cancelled_at_the_gate_is_not_made);
     g_test_add_func("/connector/http-bridge-drops-a-call-approved-too-late",
                     test_a_call_approved_too_late_is_not_made);
+    g_test_add_func("/connector/http-bridge-gives-an-approval-up",
+                    test_an_approval_nobody_gives_is_given_up);
     g_test_add_func("/connector/http-bridge-does-not-wait-on-a-notification",
                     test_an_unanswered_notification_holds_nothing_up);
     g_test_add_func("/connector/http-bridge-keeps-a-dead-session-dead",

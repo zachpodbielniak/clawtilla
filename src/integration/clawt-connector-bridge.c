@@ -72,6 +72,14 @@
  */
 #define ANSWERED_GRACE_MS (5 * 1000)
 
+/*
+ * How long what the client says next waits for the answer to its
+ * `initialized`, once that has been sent.  A server that needs it answers
+ * in a round trip, and some refuse a call that overtakes it; one that
+ * never answers is not waited for.
+ */
+#define INITIALIZED_GRACE_MS 250
+
 /* How long the client's unanswered requests have once it has closed. */
 #define CLIENT_GONE_MS (CLAWT_MCP_RELAY_GONE_BUSY_SECONDS * 1000)
 
@@ -155,6 +163,9 @@ typedef struct {
     guint                      notice_ms;
     guint                      reply_ms;
     guint                      gone_ms;
+
+    /* Cancelled when a gate still asking somebody should stop. */
+    GCancellable              *gave_up;
 } HttpBridge;
 
 /* Why the bridge sent a message of its own accord. */
@@ -180,6 +191,8 @@ struct _Exchange {
     GInputStream   *response;
     GCancellable   *cancellable;
     GSource        *timer;
+    GSource        *grace;      /* until nothing waits behind it */
+    gboolean        let_go;     /* and nothing does */
     guint           waits_ms;   /* what the timer was last set to */
     gchar          *session;    /* the one it was sent in */
     gchar          *chunk;
@@ -576,6 +589,12 @@ static void
 exchange_free(Exchange *self)
 {
     exchange_disarm(self);
+
+    if (self->grace != NULL) {
+        g_source_destroy(self->grace);
+        g_source_unref(self->grace);
+    }
+
     exchange_drop_response(self);
 
     if (self->message != NULL)
@@ -729,6 +748,7 @@ exchange_done(Exchange *self)
     HttpBridge *bridge = self->bridge;
     OwnMessage own = self->own;
     gboolean opened = self->answered;
+    gboolean let_go = self->let_go;
 
     exchange_retire(self);
 
@@ -737,7 +757,7 @@ exchange_done(Exchange *self)
                      "{\"jsonrpc\":\"2.0\","
                      "\"method\":\"notifications/initialized\"}",
                      LINE_NOTICE, 0, OWN_INITIALIZED, FALSE, FALSE, NULL);
-    else if (own != OWN_NONE)
+    else if (own != OWN_NONE && !let_go)
         reopen_finished(bridge, own == OWN_INITIALIZED);
 
     pump(bridge);
@@ -1283,6 +1303,62 @@ on_sent(GObject *source, GAsyncResult *result, gpointer user_data)
     exchange_read_response(self, NULL, 0);
 }
 
+/* A client that has closed does not wait for one of those to be answered. */
+static void
+drop_let_go(HttpBridge *bridge)
+{
+    GList *link;
+
+    for (link = bridge->live; link != NULL; link = link->next) {
+        Exchange *one = link->data;
+
+        if (one->let_go) {
+            one->abandoned = TRUE;
+            g_cancellable_cancel(one->cancellable);
+        }
+    }
+}
+
+/*
+ * The server has had its `initialized` for long enough.  The exchange goes
+ * on until its own limit; it only stops being waited for.
+ */
+static gboolean
+on_initialized_grace(gpointer user_data)
+{
+    Exchange *self = user_data;
+    HttpBridge *bridge = self->bridge;
+
+    self->let_go = TRUE;
+    exchange_release_handshake(self);
+
+    /* Nothing of @self from here: either of these may turn the loop. */
+    if (self->own == OWN_INITIALIZED)
+        reopen_finished(bridge, TRUE);
+
+    pump(bridge);
+
+    if (bridge->eof)
+        drop_let_go(bridge);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+on_wrote_initialized(SoupMessage *message, gpointer user_data)
+{
+    Exchange *self = user_data;
+
+    (void)message;
+
+    if (self->grace != NULL || self->let_go)
+        return;
+
+    self->grace = g_timeout_source_new(INITIALIZED_GRACE_MS);
+    g_source_set_callback(self->grace, on_initialized_grace, self, NULL);
+    g_source_attach(self->grace, self->bridge->context);
+}
+
 /* Sends it, for the first time or in a new session. */
 static void
 exchange_send(Exchange *self)
@@ -1313,6 +1389,12 @@ exchange_send(Exchange *self)
     self->session = g_strdup(bridge->session_id);
     g_signal_connect(self->message, "wrote-headers",
                      G_CALLBACK(on_wrote_headers), self);
+
+    if (self->kind == LINE_NOTICE &&
+        (self->handshake || self->own == OWN_INITIALIZED))
+        g_signal_connect(self->message, "wrote-body",
+                         G_CALLBACK(on_wrote_initialized), self);
+
     exchange_arm(self, bridge->connect_ms);
     soup_session_send_async(bridge->session, self->message,
                             G_PRIORITY_DEFAULT, self->cancellable, on_sent,
@@ -1474,8 +1556,10 @@ send_line(HttpBridge *bridge, ClientLine *item)
      * rule on a connector reached over HTTP was never asked.
      */
     bridge->judging = g_list_prepend(bridge->judging, item);
+    g_cancellable_push_current(bridge->gave_up);
     clawt_mcp_relay_policy_outbound(bridge->policy, item->line, &to_server,
                                     &to_client);
+    g_cancellable_pop_current(bridge->gave_up);
     bridge->judging = g_list_remove(bridge->judging, item);
 
     /*
@@ -1485,8 +1569,9 @@ send_line(HttpBridge *bridge, ClientLine *item)
     if (item->cancelled) {
         g_clear_pointer(&to_server, g_free);
         g_clear_pointer(&to_client, g_free);
-    } else if (to_server != NULL &&
-               clawt_mcp_relay_held_past_end(began, bridge->ended_at)) {
+    } else if (g_cancellable_is_cancelled(bridge->gave_up) ||
+               (to_server != NULL &&
+                clawt_mcp_relay_held_past_end(began, bridge->ended_at))) {
         g_clear_pointer(&to_server, g_free);
         g_free(to_client);
         to_client = clawt_mcp_relay_gone_reply(item->line);
@@ -1579,6 +1664,9 @@ on_client_gone_long(gpointer user_data)
 
     refuse_queue(bridge);
 
+    /* Nor is a person's answer waited for: a yes would run nothing. */
+    g_cancellable_cancel(bridge->gave_up);
+
     for (link = bridge->live; link != NULL; link = link->next) {
         Exchange *one = link->data;
 
@@ -1616,6 +1704,7 @@ on_client_line(GObject *source, GAsyncResult *result, gpointer user_data)
         g_source_set_callback(bridge->gone, on_client_gone_long, bridge,
                               NULL);
         g_source_attach(bridge->gone, bridge->context);
+        drop_let_go(bridge);
         maybe_finish(bridge);
         return;
     }
@@ -1665,6 +1754,7 @@ clawt_connector_bridge_run(ClawtConnectorPlan        *plan,
     g_autoptr(GMainContext) context = g_main_context_ref_thread_default();
     g_autoptr(GMainLoop) loop = g_main_loop_new(context, FALSE);
     g_autoptr(GCancellable) reading = g_cancellable_new();
+    g_autoptr(GCancellable) gave_up = g_cancellable_new();
     ClientLine *item;
     GList *link;
     gint per_host = 0;
@@ -1686,6 +1776,7 @@ clawt_connector_bridge_run(ClawtConnectorPlan        *plan,
     bridge.gated = gated;
     bridge.in = reader;
     bridge.reading = reading;
+    bridge.gave_up = gave_up;
     bridge.most_requests = (guint)MAX(per_host - 1, 1);
     bridge.connect_ms = plan->connect_timeout_ms > 0
         ? plan->connect_timeout_ms : CONNECT_TIMEOUT_MS;

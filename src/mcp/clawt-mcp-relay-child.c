@@ -12,11 +12,12 @@
  * left behind is another process holding a live credential.
  *
  * One that made a session of its own is out of the group's reach, and once
- * its parent has gone it is init's.  Where the kernel offers it the relay
- * is asked for those instead, so whatever the server started is below the
- * relay in the process tree until the relay has gone.  A relay killed
- * outright does nothing at all: the group's leader is then ended by the
- * kernel, and a process that left the group is not.
+ * its parent has gone it is init's.  Most of those are meant to stay: an
+ * ssh master the operator's terminal goes through, a helper two programs
+ * talk to.  The one that is not is the one that still has the credential
+ * this relay gave its server, and only that is ended: the relay is given
+ * the server's orphans where the kernel offers it, and reads each one's
+ * environment.  What it cannot read it leaves alone, and says so.
  */
 
 #include "clawtilla.h"
@@ -72,14 +73,24 @@ struct _ClawtMcpRelayChild {
 	 */
 	GPid              pid;
 	gboolean          reaped;
+	gboolean          group_gone;   /* and its id may be anybody's */
 	gboolean          ended;
+
+	/*
+	 * An ssh is ended by itself.  What else is in its group can be the
+	 * ProxyCommand of a master it left behind, with other people's
+	 * sessions on it; one that serves only this ssh ends when it does.
+	 */
+	gboolean          alone;
 	GMutex            lock;
 
 	/*
 	 * Whether this process is given its descendants' orphans because of
 	 * this server, and the children it had already, which are not its.
+	 * Only for a server given a credential, `NAME=value` in @mark.
 	 */
 	gboolean          adopting;
+	gchar            *mark;
 	GArray           *others;
 
 	/* The signal watch: a pipe the handler writes and a thread reads. */
@@ -147,6 +158,8 @@ typedef struct {
 	pid_t session;
 	guint64 started;    /* with the pid, this one and no other */
 	gchar state;
+	gchar name[32];
+	gboolean ssh;       /* it, its session's leader or an ancestor is one */
 } Process;
 
 static gboolean
@@ -154,19 +167,24 @@ read_process(pid_t pid, Process *out)
 {
 	g_autofree gchar *path = g_strdup_printf("/proc/%d/stat", (gint)pid);
 	g_autofree gchar *text = NULL;
-	const gchar *rest;
+	const gchar *begin;
+	gchar *rest;
 	gint parent;
 	gint group;
 	gint session;
 
 	/* The name is in brackets and may hold any byte, these included. */
 	if (!g_file_get_contents(path, &text, NULL, NULL) ||
-	    (rest = strrchr(text, ')')) == NULL ||
+	    (begin = strchr(text, '(')) == NULL ||
+	    (rest = strrchr(text, ')')) == NULL || rest < begin ||
 	    sscanf(rest + 1, " %c %d %d %d %*d %*d %*u %*u %*u %*u %*u %*u "
 	           "%*u %*d %*d %*d %*d %*d %*d %" G_GUINT64_FORMAT,
 	           &out->state, &parent, &group, &session, &out->started) != 5)
 		return FALSE;
 
+	*rest = '\0';
+	g_strlcpy(out->name, begin + 1, sizeof out->name);
+	out->ssh = FALSE;
 	out->pid = pid;
 	out->parent = (pid_t)parent;
 	out->group = (pid_t)group;
@@ -203,6 +221,39 @@ has_pid(const GArray *pids, pid_t pid)
 	for (i = 0; i < pids->len; i++)
 		if (g_array_index(pids, pid_t, i) == pid)
 			return TRUE;
+
+	return FALSE;
+}
+
+static const Process *
+find_process(const GArray *all, pid_t pid)
+{
+	guint i;
+
+	for (i = 0; i < all->len; i++)
+		if (g_array_index(all, Process, i).pid == pid)
+			return &g_array_index(all, Process, i);
+
+	return NULL;
+}
+
+/* Whether @one is an ssh, or was started by one or in its session. */
+static gboolean
+belongs_to_ssh(const GArray *all, const Process *one)
+{
+	pid_t here = getpid();
+	guint steps;
+
+	/* The list is not of one moment, so a circle in it is possible. */
+	for (steps = 0; one != NULL && one->pid != here && steps < 64; steps++) {
+		const Process *leader = find_process(all, one->session);
+
+		if (g_str_equal(one->name, "ssh") ||
+		    (leader != NULL && g_str_equal(leader->name, "ssh")))
+			return TRUE;
+
+		one = find_process(all, one->parent);
+	}
 
 	return FALSE;
 }
@@ -248,15 +299,62 @@ find_strays(ClawtMcpRelayChild *self)
 			g_array_append_val(below, one->pid);
 			more = TRUE;
 
-			if (one->group != self->pid && one->pid != self->pid)
-				g_array_append_val(strays, *one);
-			else if (one->pid != self->pid && one->state == 'Z' &&
-			         one->parent == here)
+			if (one->group != self->pid && one->pid != self->pid) {
+				Process stray = *one;
+
+				stray.ssh = belongs_to_ssh(all, one);
+				g_array_append_val(strays, stray);
+			} else if (one->pid != self->pid && one->state == 'Z' &&
+			         one->parent == here) {
 				(void)waitpid(one->pid, NULL, WNOHANG);
+			}
 		}
 	}
 
 	return strays;
+}
+
+typedef enum {
+	STRAY_LEAVE,        /* somebody else's, for all that is known */
+	STRAY_HOLDS,        /* it has the credential */
+	STRAY_UNREADABLE    /* nobody can say, so it is left too */
+} StrayKind;
+
+/*
+ * What becomes of @stray.  An ssh is left whatever it holds: one that went
+ * into the background is a master, and other people's sessions run over it.
+ * So is what an ssh started: without its ProxyCommand the master ends too.
+ */
+static StrayKind
+judge_stray(ClawtMcpRelayChild *self, const Process *stray)
+{
+	g_autofree gchar *path = NULL;
+	gchar *text = NULL;
+	gsize length = 0;
+	gsize at;
+	StrayKind kind = STRAY_LEAVE;
+
+	if (self->mark == NULL || stray->ssh)
+		return STRAY_LEAVE;
+
+	path = g_strdup_printf("/proc/%d/environ", (gint)stray->pid);
+
+	/* One that has ended in the meantime has nothing to say either. */
+	if (!g_file_get_contents(path, &text, &length, NULL))
+		return kill(stray->pid, 0) != 0 && errno == ESRCH
+			? STRAY_LEAVE : STRAY_UNREADABLE;
+
+	/* Terminated by GLib past its end, so the last one is a string too. */
+	for (at = 0; at < length; at += strlen(text + at) + 1)
+		if (g_str_equal(text + at, self->mark)) {
+			kind = STRAY_HOLDS;
+			break;
+		}
+
+	memset((void *volatile)text, 0, length);
+	g_free(text);
+
+	return kind;
 }
 
 /*
@@ -265,7 +363,7 @@ find_strays(ClawtMcpRelayChild *self)
  * that is before anything is sent.
  */
 static void
-signal_stray(const Process *stray, gint number)
+signal_stray(ClawtMcpRelayChild *self, const Process *stray, gint number)
 {
 #if defined(__linux__) && defined(SYS_pidfd_open) && \
     defined(SYS_pidfd_send_signal)
@@ -275,11 +373,13 @@ signal_stray(const Process *stray, gint number)
 	if (fd < 0)
 		return;
 
-	if (read_process(stray->pid, &now) && now.started == stray->started)
+	if (read_process(stray->pid, &now) && now.started == stray->started &&
+	    judge_stray(self, stray) == STRAY_HOLDS)
 		(void)syscall(SYS_pidfd_send_signal, fd, number, NULL, 0);
 
 	close(fd);
 #else
+	(void)self;
 	(void)stray;
 	(void)number;
 #endif
@@ -287,8 +387,8 @@ signal_stray(const Process *stray, gint number)
 
 /*
  * Goes through the strays: the dead that are this process's to reap are
- * reaped, and the rest are sent @number, a SIGTERM once each.  @number 0
- * only reaps.  Returns how many are running.
+ * reaped, and those that hold the credential are sent @number, a SIGTERM
+ * once each.  @number 0 only reaps.  Returns how many of them are running.
  */
 static guint
 end_strays(ClawtMcpRelayChild *self, gint number, GArray *told)
@@ -307,12 +407,15 @@ end_strays(ClawtMcpRelayChild *self, gint number, GArray *told)
 			continue;
 		}
 
+		if (number == 0 || judge_stray(self, one) != STRAY_HOLDS)
+			continue;
+
 		running++;
 
 		if (number == SIGKILL) {
-			signal_stray(one, number);
-		} else if (number != 0 && !has_pid(told, one->pid)) {
-			signal_stray(one, number);
+			signal_stray(self, one, number);
+		} else if (!has_pid(told, one->pid)) {
+			signal_stray(self, one, number);
 			g_array_append_val(told, one->pid);
 		}
 	}
@@ -320,11 +423,40 @@ end_strays(ClawtMcpRelayChild *self, gint number, GArray *told)
 	return running;
 }
 
+/* Names what was left running because nobody could say what it holds. */
+static void
+report_strays(ClawtMcpRelayChild *self)
+{
+	g_autoptr(GArray) strays = find_strays(self);
+	guint i;
+
+	for (i = 0; i < strays->len; i++) {
+		const Process *one = &g_array_index(strays, Process, i);
+
+		if (one->state == 'Z' || one->state == 'X' ||
+		    judge_stray(self, one) != STRAY_UNREADABLE)
+			continue;
+
+		/* The name is the program's own to choose. */
+		{
+			g_autofree gchar *name = g_strescape(one->name, NULL);
+
+			g_printerr("clawtilla: relay: left process %d (%s) running: "
+			           "the tool server started it, and whether it holds "
+			           "the connector's credential cannot be read\n",
+			           (gint)one->pid, name);
+		}
+	}
+}
+
 /* Before the server is started: from here its orphans come to us. */
 static void
 adopt_start(ClawtMcpRelayChild *self)
 {
 	self->others = g_array_new(FALSE, FALSE, sizeof(pid_t));
+
+	if (self->mark == NULL)
+		return;
 
 #if defined(__linux__) && defined(PR_SET_CHILD_SUBREAPER) && \
     defined(SYS_pidfd_open)
@@ -363,30 +495,107 @@ adopt_stop(ClawtMcpRelayChild *self)
 
 	self->adopting = FALSE;
 	g_clear_pointer(&self->others, g_array_unref);
+
+	if (self->mark != NULL)
+		memset((void *volatile)self->mark, 0, strlen(self->mark));
+
+	g_clear_pointer(&self->mark, g_free);
 }
 
-/* Whether anything of the group is still running.  Reaps the leader. */
+/* Whether the leader has ended.  It is left to be reaped. */
+static gboolean
+leader_is_dead(ClawtMcpRelayChild *self)
+{
+	siginfo_t info;
+
+	memset(&info, 0, sizeof info);
+
+	if (waitid(P_PID, (id_t)self->pid, &info,
+	           WEXITED | WNOHANG | WNOWAIT) != 0)
+		return errno != EINTR;
+
+	return info.si_pid != 0;
+}
+
+static void
+reap_leader(ClawtMcpRelayChild *self)
+{
+	while (waitpid(self->pid, NULL, 0) < 0 && errno == EINTR)
+		;
+}
+
+/*
+ * Whether anything of the group is still running.
+ *
+ * The leader is reaped only when nothing else is, and with that the
+ * group's id is anybody's: a process started a moment later can be given
+ * it and lead a group of its own.  So from there it is @group_gone, and
+ * the number is not used again, to ask or to signal.
+ */
 static gboolean
 group_is_alive(ClawtMcpRelayChild *self)
 {
-	if (!self->reaped) {
-		pid_t got = waitpid(self->pid, NULL, WNOHANG);
+	g_autoptr(GArray) all = NULL;
+	gboolean running = FALSE;
+	guint i;
 
-		if (got == 0)
-			return TRUE;
+	if (self->group_gone)
+		return FALSE;
 
-		if (got < 0 && errno == EINTR)
-			return TRUE;
+	if (!self->reaped && !leader_is_dead(self))
+		return TRUE;
 
+	if (self->alone) {
+		reap_leader(self);
 		self->reaped = TRUE;
+		self->group_gone = TRUE;
+		return FALSE;
 	}
 
-	/* Its orphans are ours when dead too, and a dead one still counts. */
-	while (self->adopting && waitpid(-self->pid, NULL, WNOHANG) > 0)
-		;
+	all = read_processes();
 
-	/* What is left of it holds the id, so the id is still the group's. */
-	return kill(-self->pid, 0) == 0;
+	for (i = 0; i < all->len; i++) {
+		const Process *one = &g_array_index(all, Process, i);
+
+		if (one->group != self->pid || one->pid == self->pid)
+			continue;
+
+		if (one->state != 'Z' && one->state != 'X')
+			running = TRUE;
+		else if (one->parent == getpid())
+			(void)waitpid(one->pid, NULL, WNOHANG);
+	}
+
+	if (running)
+		return TRUE;
+
+	if (all->len > 0) {
+		/* One forked while the list was read, and is not in it. */
+		if (!self->reaped)
+			(void)kill(-self->pid, SIGKILL);
+	} else {
+		/*
+		 * Nothing to read them from: the leader is reaped first, since
+		 * dead it still answers for the group, and what is left of it
+		 * holds the id meanwhile.
+		 */
+		if (!self->reaped)
+			reap_leader(self);
+
+		self->reaped = TRUE;
+
+		if (kill(-self->pid, 0) == 0)
+			return TRUE;
+	}
+
+	self->group_gone = TRUE;
+
+	if (!self->reaped)
+		reap_leader(self);
+
+	self->reaped = TRUE;
+
+	return FALSE;
 }
 
 /*
@@ -408,17 +617,22 @@ end_group(ClawtMcpRelayChild *self, gint hurry)
 	}
 
 	/* Before anything is reaped, while the id is surely ours. */
-	(void)kill(-self->pid, SIGTERM);
+	(void)kill(self->alone ? self->pid : -self->pid, SIGTERM);
 	(void)end_strays(self, SIGTERM, told);
 	deadline = g_get_monotonic_time() + END_GRACE_USEC;
 
-	/* The group first: only when it has gone are all its orphans here. */
+	/*
+	 * The group first: only when it has gone are all its orphans here.
+	 * The strays may take longer, and its id is not waited on for them.
+	 */
 	while (group_is_alive(self) || end_strays(self, SIGTERM, told) > 0) {
 		struct pollfd wait = { hurry, POLLIN, 0 };
 		guint8 byte;
 
 		if (g_get_monotonic_time() >= deadline) {
-			(void)kill(-self->pid, SIGKILL);
+			if (!self->group_gone)
+				(void)kill(self->alone ? self->pid : -self->pid, SIGKILL);
+
 			break;
 		}
 
@@ -428,12 +642,11 @@ end_group(ClawtMcpRelayChild *self, gint hurry)
 			               g_get_monotonic_time() + END_HURRY_USEC);
 	}
 
-	if (!self->reaped) {
-		while (waitpid(self->pid, NULL, 0) < 0 && errno == EINTR)
-			;
+	if (!self->reaped)
+		reap_leader(self);
 
-		self->reaped = TRUE;
-	}
+	self->reaped = TRUE;
+	self->group_gone = TRUE;
 
 	/* What is still there; nothing, when the wait above ran out of it. */
 	for (pass = 0; pass < KILL_PASSES; pass++) {
@@ -443,6 +656,7 @@ end_group(ClawtMcpRelayChild *self, gint hurry)
 		g_usleep(END_POLL_MSEC * 1000);
 	}
 
+	report_strays(self);
 	self->ended = TRUE;
 	g_mutex_unlock(&self->lock);
 }
@@ -553,6 +767,7 @@ ClawtMcpRelayChild *
 clawt_mcp_relay_child_spawn(
 	GStrv           argv,
 	GStrv           envp,
+	const gchar    *credential,
 	GOutputStream **to_child,
 	GInputStream  **from_child,
 	GError        **error
@@ -591,6 +806,24 @@ clawt_mcp_relay_child_spawn(
 	 * this needs to see, in the place they are already looking.
 	 */
 	self = g_new0(ClawtMcpRelayChild, 1);
+
+	{
+		g_autofree gchar *program = g_path_get_basename(argv[0]);
+
+		self->alone = g_str_equal(program, "ssh");
+	}
+
+	/*
+	 * What a process that still has the credential has in its environment.
+	 * Not for an ssh: everything it leaves behind may be a master's.
+	 */
+	if (credential != NULL && !self->alone) {
+		const gchar *value = g_environ_getenv(envp, credential);
+
+		if (value != NULL && *value != '\0')
+			self->mark = g_strconcat(credential, "=", value, NULL);
+	}
+
 	adopt_start(self);
 
 	if (!g_spawn_async_with_pipes(NULL, argv, environment,

@@ -1183,6 +1183,8 @@ test_results_still_arriving_are_counted(void)
 		dir, "r00000000000000aa.part", NULL);
 	g_autofree gchar *orphan = g_build_filename(
 		dir, "r00000000000000bb.part", NULL);
+	g_autofree gchar *fresh = g_build_filename(
+		dir, "r00000000000000cc.new", NULL);
 	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
 	Collected big = { g_ptr_array_new_with_free_func(g_free), 0, NULL, NULL,
 	                  0, 0, FALSE };
@@ -1193,10 +1195,20 @@ test_results_still_arriving_are_counted(void)
 
 	close(start_a_partial(dir, "r00000000000000bb", 4096, FALSE));
 
+	/* One a relay is about to lock: not a sweep's yet, whatever it says. */
+	g_assert_true(g_file_set_contents(fresh, "", 0, NULL));
+
 	clawt_mcp_result_sweep(dir, now, CLAWT_MCP_RESULT_KEEP_COUNT,
 	                       CLAWT_MCP_RESULT_KEEP_SECONDS);
 	g_assert_true(g_file_test(taken, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(orphan, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(fresh, G_FILE_TEST_EXISTS));
+
+	/* A day later nobody is about to. */
+	clawt_mcp_result_sweep(dir, now + CLAWT_MCP_RESULT_KEEP_SECONDS + 60,
+	                       CLAWT_MCP_RESULT_KEEP_COUNT,
+	                       CLAWT_MCP_RESULT_KEEP_SECONDS);
+	g_assert_false(g_file_test(fresh, G_FILE_TEST_EXISTS));
 
 	reader = clawt_mcp_reader_new(CLAWT_MCP_FRAMING_LINES, 4096, dir, collect,
 	                              &big);

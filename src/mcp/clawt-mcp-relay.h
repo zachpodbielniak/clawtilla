@@ -84,6 +84,10 @@ gint clawt_mcp_relay_run(GStrv argv, GStrv envp, GStrv permitted,
  * race it prevented. Every real permission gate in clawtilla fails
  * closed; this is not one of them, and the difference is the point.
  *
+ * One that waits for a person watches g_cancellable_get_current(): the
+ * relay cancels it once the client has been gone for long enough that no
+ * answer can matter, and the gate then returns, whatever it answers.
+ *
  * Returns: %TRUE if the call may go through
  */
 typedef gboolean (*ClawtMcpRelayGate)(const gchar  *tool,
@@ -291,6 +295,12 @@ gchar *clawt_mcp_relay_filter_inbound(const gchar *line,
  *   calls outward is answered here with a synthetic success and never
  *   reaches the server -- judged in this process, with nobody to ask,
  *   so it cannot fail open the way @gate must
+ * @credential: (nullable): the variable a stdio server is given its secret
+ *   in.  What the server leaves in a session of its own ends with the
+ *   relay when it still has that secret, and is left alone otherwise
+ * @gone_timeout_ms: how long a stdio server that owes an answer, or a gate
+ *   still asking, has once the client has closed; 0 for
+ *   %CLAWT_MCP_RELAY_GONE_BUSY_SECONDS
  *
  * Everything the relay decides about a message, in one place, so the
  * stdio relay and the HTTP bridge decide it the same way.
@@ -314,6 +324,8 @@ typedef struct {
     ClawtMcpResults   *results;
     ClawtMcpApps      *apps;
     const gchar       *rehearsal_id;
+    const gchar       *credential;
+    guint              gone_timeout_ms;
 } ClawtMcpRelayPolicy;
 
 /**

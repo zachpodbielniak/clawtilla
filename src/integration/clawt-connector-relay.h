@@ -49,6 +49,7 @@ G_BEGIN_DECLS
  * @url: (nullable): an HTTP server to forward to
  * @envp: (array zero-terminated=1) (nullable): what to add to the
  *   server's environment, which is where the credential goes
+ * @credential_var: (nullable): the variable in @envp that is the credential
  * @header_name: (nullable): the header the credential goes in instead
  * @header_value: (nullable): its value, already formatted
  * @permitted: (array zero-terminated=1) (nullable): the only tools the
@@ -83,7 +84,8 @@ G_BEGIN_DECLS
  * @notice_timeout_ms: the same for what is not the client's request -- a
  *   notification, the bridge's own messages -- 0 for the default
  * @gone_timeout_ms: how long the unanswered requests of a client that has
- *   closed still have, 0 for the default
+ *   closed still have, and an approval still being waited for, 0 for the
+ *   default
  *
  * Everything needed to reach one connector's tools, worked out before
  * anything is started.
@@ -130,6 +132,7 @@ typedef struct {
     GStrv   argv;
     gchar  *url;
     GStrv   envp;
+    gchar  *credential_var;
     gchar  *header_name;
     gchar  *header_value;
     GStrv   permitted;

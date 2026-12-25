@@ -128,6 +128,7 @@ clawt_connector_plan_free(ClawtConnectorPlan *self)
 
     g_strfreev(self->argv);
     g_strfreev(self->envp);
+    g_free(self->credential_var);
     g_strfreev(self->permitted);
     g_free(self->name);
     g_free(self->account_prefix);
@@ -437,6 +438,7 @@ clawt_connector_plan_new(const ClawtConnectorInfo *info,
         formatted = clawt_connector_format_credential(info, credential);
 
         g_ptr_array_add(envp, g_strdup_printf("%s=%s", name, formatted));
+        plan->credential_var = g_strdup(name);
 
         /*
          * And which instance, for a stdio server that has to be told.
@@ -736,6 +738,9 @@ clawt_connector_relay_policy_from_plan(ClawtConnectorPlan  *plan,
 
     /* A rehearsal's relay stubs every write itself (VENTURE #148). */
     policy->rehearsal_id = plan->rehearsal_id;
+
+    policy->credential = plan->credential_var;
+    policy->gone_timeout_ms = plan->gone_timeout_ms;
 }
 
 /*

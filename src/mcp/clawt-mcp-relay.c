@@ -117,6 +117,10 @@ typedef struct {
     GQueue          held;
     HeldLine       *judging;
     gint64          ended_at;   /* when the client closed; 0 before */
+
+    /* Cancelled when a gate still asking somebody should stop. */
+    GCancellable *gave_up;
+    GSource      *patience;
 } Relay;
 
 static gboolean
@@ -1259,6 +1263,26 @@ on_deadline(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+/* How long what is still going on has once the client has closed. */
+static guint
+busy_ms(Relay *relay)
+{
+    return relay->policy->gone_timeout_ms > 0
+        ? relay->policy->gone_timeout_ms
+        : CLAWT_MCP_RELAY_GONE_BUSY_SECONDS * 1000;
+}
+
+/* Nobody is coming back for what a person is still being asked. */
+static gboolean
+on_patience(gpointer user_data)
+{
+    Relay *relay = user_data;
+
+    g_cancellable_cancel(relay->gave_up);
+
+    return G_SOURCE_REMOVE;
+}
+
 static void
 arm_deadline(Relay *relay)
 {
@@ -1267,9 +1291,9 @@ arm_deadline(Relay *relay)
         g_source_unref(relay->deadline);
     }
 
-    relay->deadline = g_timeout_source_new_seconds(
+    relay->deadline = g_timeout_source_new(
         g_hash_table_size(relay->waiting) > 0
-            ? CLAWT_MCP_RELAY_GONE_BUSY_SECONDS : CLIENT_GONE_SECONDS);
+            ? busy_ms(relay) : CLIENT_GONE_SECONDS * 1000);
     g_source_set_callback(relay->deadline, on_deadline, relay, NULL);
     g_source_attach(relay->deadline, g_main_loop_get_context(relay->loop));
 }
@@ -1480,8 +1504,10 @@ judge_line(Relay *relay, HeldLine *item)
     g_autofree gchar *to_server = NULL;
 
     relay->judging = item;
+    g_cancellable_push_current(relay->gave_up);
     clawt_mcp_relay_policy_outbound(relay->policy, item->line, &to_server,
                                     &to_client);
+    g_cancellable_pop_current(relay->gave_up);
     relay->judging = before;
 
     /*
@@ -1491,8 +1517,9 @@ judge_line(Relay *relay, HeldLine *item)
     if (item->cancelled) {
         g_clear_pointer(&to_server, g_free);
         g_clear_pointer(&to_client, g_free);
-    } else if (to_server != NULL &&
-               clawt_mcp_relay_held_past_end(began, relay->ended_at)) {
+    } else if (g_cancellable_is_cancelled(relay->gave_up) ||
+               (to_server != NULL &&
+                clawt_mcp_relay_held_past_end(began, relay->ended_at))) {
         HeldLine *later;
 
         g_clear_pointer(&to_server, g_free);
@@ -1610,6 +1637,15 @@ on_line(GObject *source, GAsyncResult *result, gpointer user_data)
             g_printerr("clawtilla: relay: %s\n", error->message);
 
         relay->ended_at = MAX(g_get_monotonic_time(), 1);
+
+        /* A yes from here runs nothing, so it is not waited for long. */
+        if (relay->judging != NULL && relay->patience == NULL) {
+            relay->patience = g_timeout_source_new(busy_ms(relay));
+            g_source_set_callback(relay->patience, on_patience, relay, NULL);
+            g_source_attach(relay->patience,
+                            g_main_loop_get_context(relay->loop));
+        }
+
         judge_held(relay);
         return;
     }
@@ -1759,6 +1795,7 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
     g_autoptr(GMainLoop) loop = NULL;
     g_autoptr(GHashTable) waiting = NULL;
     g_autoptr(GHashTable) asked = NULL;
+    g_autoptr(GCancellable) gave_up = g_cancellable_new();
     g_autoptr(GError) error = NULL;
     HeldLine *item;
 
@@ -1771,8 +1808,8 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
      */
     (void)signal(SIGPIPE, SIG_IGN);
 
-    child = clawt_mcp_relay_child_spawn(argv, envp, &to_guest, &from_guest,
-                                        &error);
+    child = clawt_mcp_relay_child_spawn(argv, envp, policy->credential,
+                                        &to_guest, &from_guest, &error);
 
     if (child == NULL) {
         g_printerr("clawtilla: could not start the tool server: %s\n",
@@ -1803,6 +1840,7 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
 
     relay.waiting = waiting;
     relay.asked = asked;
+    relay.gave_up = gave_up;
     g_queue_init(&relay.held);
     relay.loop = loop;
     relay.policy = policy;
@@ -1820,6 +1858,11 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
     if (relay.deadline != NULL) {
         g_source_destroy(relay.deadline);
         g_source_unref(relay.deadline);
+    }
+
+    if (relay.patience != NULL) {
+        g_source_destroy(relay.patience);
+        g_source_unref(relay.patience);
     }
 
     while ((item = g_queue_pop_head(&relay.held)) != NULL)
