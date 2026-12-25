@@ -623,8 +623,6 @@ gitlab_verify(ClawtTriggerHandler  *self,
     const gchar *token = header(headers, "x-gitlab-token");
 
     (void)self;
-    (void)body;
-    (void)body_length;
 
     /*
      * GitLab signs nothing.  It sends the shared secret itself, in the
@@ -659,18 +657,26 @@ gitlab_verify(ClawtTriggerHandler  *self,
             g_autoptr(GBytes) key = standard_webhook_key(secret);
             gsize key_length = 0;
             const guchar *key_data = g_bytes_get_data(key, &key_length);
-            g_autofree gchar *signed_payload = NULL;
+            g_autoptr(GHmac) hmac = NULL;
             g_autofree gchar *expected = NULL;
             g_auto(GStrv) offered = NULL;
             guint i;
 
-            signed_payload = g_strdup_printf(
-                "%s.%s.%.*s", id, stamp, (int)body_length,
-                body != NULL ? (const gchar *)body : "");
+            /*
+             * Fed in pieces, by length.  Formatted into one string the
+             * body stopped at its first NUL, and whatever followed was
+             * delivered without the signature covering it.
+             */
+            hmac = g_hmac_new(G_CHECKSUM_SHA256, key_data, key_length);
+            g_hmac_update(hmac, (const guchar *)id, -1);
+            g_hmac_update(hmac, (const guchar *)".", 1);
+            g_hmac_update(hmac, (const guchar *)stamp, -1);
+            g_hmac_update(hmac, (const guchar *)".", 1);
 
-            expected = g_compute_hmac_for_data(
-                G_CHECKSUM_SHA256, key_data, key_length,
-                (const guchar *)signed_payload, strlen(signed_payload));
+            if (body != NULL && body_length > 0)
+                g_hmac_update(hmac, body, (gssize)body_length);
+
+            expected = g_strdup(g_hmac_get_string(hmac));
 
             /*
              * The header carries a space-separated list, because a
