@@ -520,6 +520,41 @@ test_a_changed_ignore_leaves_no_backup(void)
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * A daemon stopped while git is still being asked is given nothing back:
+ * its context is one nobody runs again, and an answer left on it was the
+ * context, a source and a task that nothing freed.
+ */
+static void
+test_a_stop_during_the_check_leaves_nothing(void)
+{
+	Fixture fixture;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *state = NULL;
+
+	fixture_setup(&fixture);
+	clawt_daemon_stop(fixture.daemon);
+	clawt_test_daemon_stopped();
+
+	state = g_build_filename(fixture.dir, "state", NULL);
+	g_free(git_in(state, "init -q"));
+
+	g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+	g_assert_no_error(error);
+	/* The slow git is still asleep. */
+	g_assert_false(clawt_daemon_state_git_wait_checked(0));
+	clawt_daemon_stop(fixture.daemon);
+
+	while (g_main_context_iteration(fixture.context, FALSE))
+		;
+	g_assert_false(clawt_daemon_state_git_wait_checked(0));
+
+	g_assert_true(clawt_daemon_state_git_wait_checked(30 * G_USEC_PER_SEC));
+	g_assert_false(g_main_context_pending(fixture.context));
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -532,6 +567,8 @@ main(int argc, char **argv)
 
 	g_test_add_func("/state-git-init/no-credential-is-staged",
 	                test_no_credential_is_staged);
+	g_test_add_func("/state-git-init/a-stop-during-the-check-leaves-nothing",
+	                test_a_stop_during_the_check_leaves_nothing);
 	g_test_add_func("/state-git-init/a-linked-ignore-is-written-through",
 	                test_a_linked_ignore_is_written_through);
 

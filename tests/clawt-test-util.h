@@ -93,6 +93,7 @@ clawt_test_remove_tree(const gchar *path)
  */
 gboolean clawt_daemon_grok_wait_closed(gint64 timeout_usec);
 gboolean clawt_daemon_matrix_wait_swept(gint64 timeout_usec);
+gboolean clawt_daemon_state_git_wait_checked(gint64 timeout_usec);
 
 /*
  * After clawt_daemon_stop(), before the fixture's last iteration of the
@@ -116,6 +117,9 @@ clawt_test_daemon_stopped(void)
     if (!clawt_daemon_matrix_wait_swept(30 * G_USEC_PER_SEC))
         g_test_message("start's sweep of the secrets directory had not "
                        "finished 30 s after the daemon stopped");
+    if (!clawt_daemon_state_git_wait_checked(30 * G_USEC_PER_SEC))
+        g_test_message("start's look at what git tracks had not finished "
+                       "30 s after the daemon stopped");
 }
 
 /*

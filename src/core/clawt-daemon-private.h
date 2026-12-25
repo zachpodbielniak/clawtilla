@@ -2351,6 +2351,18 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
  */
 gchar *clawt_daemon_state_git_tracked(const gchar *state_dir);
 
+/*
+ * clawt_daemon_state_git_wait_checked: (skip)
+ * @timeout_usec: the longest to wait
+ *
+ * Test only.  Waits for the check above that a start leaves on a thread: a
+ * daemon stopped at once leaves its git reading the state directory the
+ * test is about to remove.
+ *
+ * Returns: %TRUE when none is running
+ */
+gboolean clawt_daemon_state_git_wait_checked(gint64 timeout_usec);
+
 
 void
 clawt_daemon_refresh_job_free(RefreshJob *job);

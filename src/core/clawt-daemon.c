@@ -939,33 +939,89 @@ clawt_daemon_state_git_tracked(const gchar *state_dir)
         "changes neither", n, state_dir, named->str);
 }
 
-static void
-state_git_tracked_thread(GTask *task, gpointer source_object,
-                         gpointer task_data, GCancellable *cancellable)
-{
-    g_autofree gchar *said = clawt_daemon_state_git_tracked(task_data);
+/* Checks still on their threads (clawt_daemon_state_git_wait_checked()). */
+static GMutex tracked_lock;
+static GCond  tracked_cond;
+static guint  tracked_running = 0;
 
-    (void)source_object;
-    (void)cancellable;
+static void
+state_git_tracked_done(void)
+{
+    g_mutex_lock(&tracked_lock);
+    tracked_running--;
+    g_cond_broadcast(&tracked_cond);
+    g_mutex_unlock(&tracked_lock);
+}
+
+/*
+ * A thread and not a GTask: nobody wants its answer, and a task's comes
+ * back to the daemon's context, which a stopped daemon no longer runs.
+ */
+static gpointer
+state_git_tracked_thread(gpointer data)
+{
+    g_autofree gchar *state_dir = data;
+    g_autofree gchar *said = clawt_daemon_state_git_tracked(state_dir);
 
     if (said != NULL)
         g_warning("state: %s", said);
 
-    g_task_return_boolean(task, TRUE);
+    g_clear_pointer(&said, g_free);
+    g_clear_pointer(&state_dir, g_free);
+    state_git_tracked_done();
+
+    return NULL;
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+gboolean
+clawt_daemon_state_git_wait_checked(gint64 timeout_usec)
+{
+    gint64 deadline = g_get_monotonic_time() + timeout_usec;
+    gboolean done;
+
+    g_mutex_lock(&tracked_lock);
+
+    while (tracked_running > 0 &&
+           g_cond_wait_until(&tracked_cond, &tracked_lock, deadline))
+        ;
+
+    done = tracked_running == 0;
+    g_mutex_unlock(&tracked_lock);
+
+    return done;
 }
 
 /* Asks on a worker: a start does not wait for git to read an index. */
 static void
 state_git_tracked_start(const gchar *state_dir)
 {
-    g_autoptr(GTask) task = NULL;
+    g_autoptr(GError) error = NULL;
+    GThread *thread;
+    gchar *dir;
 
     if (!inside_a_repository(state_dir))
         return;
 
-    task = g_task_new(NULL, NULL, NULL, NULL);
-    g_task_set_task_data(task, g_strdup(state_dir), g_free);
-    g_task_run_in_thread(task, state_git_tracked_thread);
+    dir = g_strdup(state_dir);
+
+    g_mutex_lock(&tracked_lock);
+    tracked_running++;
+    g_mutex_unlock(&tracked_lock);
+
+    thread = g_thread_try_new("clawt-git-tracked", state_git_tracked_thread,
+                              dir, &error);
+
+    if (thread != NULL) {
+        g_thread_unref(thread);
+        return;
+    }
+
+    /* The next start asks again. */
+    state_git_tracked_done();
+    g_warning("state: git was not asked whether it tracks credentials: %s",
+              error->message);
+    g_free(dir);
 }
 
 /*
