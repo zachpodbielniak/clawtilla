@@ -80,6 +80,10 @@ G_BEGIN_DECLS
  *   0 for the default
  * @reply_timeout_ms: how long an HTTP server may then say nothing, 0 for
  *   the default; far longer, because it may be doing the work
+ * @notice_timeout_ms: the same for what is not the client's request -- a
+ *   notification, the bridge's own messages -- 0 for the default
+ * @gone_timeout_ms: how long the unanswered requests of a client that has
+ *   closed still have, 0 for the default
  *
  * Everything needed to reach one connector's tools, worked out before
  * anything is started.
@@ -165,6 +169,8 @@ typedef struct {
 
     guint                    connect_timeout_ms;
     guint                    reply_timeout_ms;
+    guint                    notice_timeout_ms;
+    guint                    gone_timeout_ms;
 } ClawtConnectorPlan;
 
 /**

@@ -99,23 +99,46 @@ the server's stdin, which is how a stdio MCP server is told to exit, and
 one that does is left to finish.  Not all do -- a timer, a socket or an ssh
 session is reason enough to stay -- and each one left behind was a process
 holding a live credential, one more for every turn.  So after three
-seconds, or a minute while it still owes an answer, the server is asked to
-stop with a SIGTERM and killed a second and a half later.  The server leads
-a session of its own, and all of that goes to its whole process group:
-whatever it started goes with it.  The same happens when the CLI ends the
-relay with a signal, and a relay killed outright still has its server
-asked to stop.
+seconds, or two minutes while it still owes an answer, the server is asked
+to stop with a SIGTERM and killed a second and a half later.  The server
+leads a session of its own, and all of that goes to its whole process
+group: whatever it started goes with it.  So does what it started in a
+session of /its/ own, a daemon that put itself in the background for one:
+on Linux the relay is given its server's orphans (a child subreaper), looks
+for them in =/proc=, and ends them the same way.  A server that means
+something to stay after it has gone cannot start it from here.  The same
+happens when the CLI ends the relay with a signal.  A relay killed outright
+(SIGKILL) does less: its server is asked to stop by the kernel, and what
+the server had started in another session is left running.
 
 Through a remote (HTTP) connector several messages are under way at once,
 up to 31 requests, because a server may ask the client something in the
 middle of answering it (elicitation, sampling, roots) and the client's
 reply has to get there while that answer is still open.  Nothing overtakes
 the handshake, a request waits while another is waiting for an approval,
-and a call the CLI cancels is let go.  A server that has been sent a
-request may take an hour of silence over it; one that then has not
+and a call the CLI cancels is let go.  Only an answer to an ~initialize~
+sets the session, so a late one from a session the server has forgotten
+does not bring it back.  A server that has been sent a request of the
+client's may take an hour of silence over it, and a minute over anything
+else -- a notification, the relay's own messages -- because the client's
+next words may be waiting behind that.  One that then has not
 answered, or whose connection dropped, is reported as /not known to have
 been done/, with a request to check before asking again.  Only a server
 that never got the request is reported as one that could not be reached.
+
+A call that is waiting for an approval has not been sent, over either
+transport.  If the CLI cancels it, it is not sent whatever is then decided,
+and neither is the cancellation, which would name something the server never
+saw.  If the CLI has gone and the approval comes more than three seconds
+later, it is not made either, nor is anything that was waiting behind it;
+the relay ends once the approval is settled, which the end of the agent's
+turn does.
+
+What the server sends is judged a message at a time.  A JSON-RPC batch from
+a server is taken apart and each message in it goes through the tool list,
+the result budget and the rest as it would alone.  An answer to something
+nobody asked, or a second answer to one request, is dropped with a line on
+stderr.  A relay with nothing to enforce passes lines on as they are.
 
 And when the *server* goes away -- it crashed, or its ssh dropped -- every
 request it had not answered is answered with a JSON-RPC error saying so,
@@ -251,7 +274,7 @@ Run `clawtilla connector connect notion` to sign in.
 
 A server that publishes no sign-in is not an error: most MCP servers take a key, and the answer says so -- paste one with ~clawtilla connector key~.  A server that did not answer at all is told apart from it: the reply carries ~reached: false~ with the ~reason~, and every client says the server could not be asked and to check its URL, rather than asking for a token (~clawt_connector_no_sign_in_note()~).
 
-The ~url~ itself has to be a whole ~http~ or ~https~ address.  Anything else -- a name on its own, another scheme -- is refused where it is typed, by ~integration.add~ and ~integration.update~ (so by the CLI and every form alike) and by ~agent.set~; one already in ~clawtilla.yaml~ is a warning when it is loaded, and nothing else changes for it.
+The ~url~ itself has to be a whole ~http~ or ~https~ address.  Anything else -- a name on its own, another scheme -- is refused where it is typed, by ~integration.add~ and ~integration.update~ (so by the CLI and every form alike) and by ~agent.set~.  The exception is a provider whose catalogue entry has a ~default_instance~ (GitLab, Gitea, Matrix): there a ~url~ may be a path, ~/api/v4/mcp~, which is taken on the connector's ~instance~.  One already in ~clawtilla.yaml~ is a warning when it is loaded, and nothing else changes for it.
 
 **** What it refuses
 
@@ -1136,7 +1159,7 @@ The notes come on top of the budget: the budget is what the server's own content
 
 *** The whole result is held, and only its agent can read it
 
-Before the trimmed result goes out, the whole message is written to =<state_dir>/agents/<id>/mcp-results/<result_id>.json= -- the directory 0700, the file 0600 -- with a =.meta= beside it naming the connector, the tool, the size and the budget.  A result id is ~r~ and sixteen hex digits from the kernel.  Results are kept for a day, at most 64 per agent and at most 1 GiB per agent together, the oldest going first; every spill sweeps, and the sweep touches only files whose names are held-result ids.
+Before the trimmed result goes out, the whole message is written to =<state_dir>/agents/<id>/mcp-results/<result_id>.json= -- the directory 0700, the file 0600 -- with a =.meta= beside it naming the connector, the tool, the size and the budget.  A result id is ~r~ and sixteen hex digits from the kernel.  Results are kept for a day, at most 64 per agent and at most 1 GiB per agent together, the oldest going first; every spill sweeps, and so does a relay when it starts, and the sweep touches only files whose names are held-result ids.  A result still arriving is =<result_id>.part=, locked by the relay that is writing it: it counts against the 1 GiB for every relay of that agent, and one nobody holds the lock of was left by a relay that was killed, and is removed.
 
 ~clawtilla_mcp_result_query~ reads it:
 
@@ -1156,7 +1179,7 @@ The permission is where the lookup happens.  The daemon resolves the id inside t
 
 *** A limit applied while reading
 
-The relay used to read a whole line before looking at it -- ~g_data_input_stream_read_line_async()~ grows its buffer until it finds a newline -- so the size of one message was the server's to choose, and the HTTP bridge read a whole response body the same way.  Both now read a chunk at a time through ~ClawtMcpReader~, which holds at most =CLAWT_MCP_RESULT_HOLD_MAX= (64 MiB) of one message in memory.  Past that, the rest is written straight to the held result as it arrives and never held; the message is never parsed, and the agent is shown the start of its raw JSON, cut safely, between the same two notes, with ~search~ and ~offset~ to read the rest (a path cannot be followed into something too big to parse).  Those notes are clawtilla's own words and do not go through the budget again, so the size and the result id reach the agent as written.  The reader finds the message's top-level ~id~ as the bytes go past -- it may come after the result -- so the reply still answers the right call.
+The relay used to read a whole line before looking at it -- ~g_data_input_stream_read_line_async()~ grows its buffer until it finds a newline -- so the size of one message was the server's to choose, and the HTTP bridge read a whole response body the same way.  Both now read a chunk at a time through ~ClawtMcpReader~, which holds at most =CLAWT_MCP_RESULT_HOLD_MAX= (64 MiB) of one message in memory.  The HTTP bridge, which can have 31 answers arriving, holds 64 MiB of all of them together, with a megabyte that each may always have.  Past that, the rest is written straight to the held result as it arrives and never held; the message is never parsed, and the agent is shown the start of its raw JSON, cut safely, between the same two notes, with ~search~ and ~offset~ to read the rest (a path cannot be followed into something too big to parse).  Those notes are clawtilla's own words and do not go through the budget again, so the size and the result id reach the agent as written.  The reader finds the message's top-level ~id~ as the bytes go past -- it may come after the result -- so the reply still answers the right call.
 
 The disk is bounded as it is written, too.  At =CLAWT_MCP_RESULT_MESSAGE_MAX= (256 MiB) the message is ended there: what arrived is held, the agent is told the result was stopped by clawtilla before its end, and the server is let go -- a stdio server is stopped, an HTTP response is dropped.  A held result never takes the last 256 MiB of free space either, which is asked again as it grows: with less than that free, the agent is told the result could not be kept.  The filesystem is the one the fleet's mailboxes and tasks are on.
 

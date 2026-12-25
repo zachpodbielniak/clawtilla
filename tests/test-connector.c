@@ -1048,6 +1048,10 @@ typedef struct {
     GPtrArray        *lines;
 } Talk;
 
+/* What the next conversation is had with; talk_start() takes them. */
+static ClawtMcpRelayGate talk_gate = NULL;
+static ClawtConnectorPlan talk_plan = { 0 };
+
 static gpointer
 talk_thread(gpointer data)
 {
@@ -1060,7 +1064,7 @@ talk_thread(gpointer data)
         "remote-connectable", talk->run.address, "max-conns-per-host", 8,
         "timeout", 0, NULL);
     talk->run.status = clawt_connector_relay_run_http_on(
-        talk->run.plan, NULL, NULL, NULL, session, talk->relay_in,
+        talk->run.plan, talk_gate, NULL, NULL, session, talk->relay_in,
         talk->relay_out);
     g_output_stream_close(talk->relay_out, NULL, NULL);
     g_clear_object(&session);
@@ -1115,6 +1119,9 @@ talk_start(Talk *talk, SoupServerCallback handler, gpointer data,
     talk->run.plan->name = g_strdup("fake");
     talk->run.plan->url = g_strdup("http://mcp.test/mcp");
     talk->run.plan->reply_timeout_ms = reply_ms;
+    talk->run.plan->notice_timeout_ms = talk_plan.notice_timeout_ms;
+    talk->run.plan->gone_timeout_ms = talk_plan.gone_timeout_ms;
+    talk->run.plan->unauthorized = talk_plan.unauthorized;
 
     g_assert_true(g_unix_open_pipe(in, FD_CLOEXEC, NULL));
     g_assert_true(g_unix_open_pipe(out, FD_CLOEXEC, NULL));
@@ -1361,6 +1368,425 @@ test_a_cancelled_call_is_let_go(void)
     g_assert_cmpuint(asking.cancels, ==, 1);
     g_assert_cmpuint(talk.lines->len, ==, 0);
     g_clear_object(&asking.open);
+    talk_clear(&talk);
+}
+
+/* A person who has not made up their mind about `slow` yet. */
+static gint gate_asked = 0;
+static gint gate_open = 0;
+
+/*
+ * As the relay's own does, it waits with the loop turning -- which is what
+ * makes everything the client says meanwhile arrive in the middle of it.
+ */
+static gboolean
+undecided_gate(const gchar *tool, JsonObject *arguments, gchar **refusal,
+               gpointer user_data)
+{
+    (void)arguments;
+    (void)user_data;
+    *refusal = NULL;
+
+    if (g_strcmp0(tool, "slow") != 0)
+        return TRUE;
+
+    g_atomic_int_set(&gate_asked, 1);
+
+    while (!g_atomic_int_get(&gate_open)) {
+        g_main_context_iteration(g_main_context_get_thread_default(), FALSE);
+        g_usleep(1000);
+    }
+
+    return TRUE;
+}
+
+/* What the server below was sent, and what it is holding back. */
+typedef struct {
+    GPtrArray         *heard;
+    SoupServerMessage *held;
+    SoupServerMessage *opening;
+    guint              opened;
+    gboolean           deaf_to_initialized;
+} NotingServer;
+
+static void
+noting_init(NotingServer *self)
+{
+    memset(self, 0, sizeof *self);
+    self->heard = g_ptr_array_new_with_free_func(g_free);
+}
+
+static void
+noting_clear(NotingServer *self)
+{
+    g_ptr_array_unref(self->heard);
+    g_clear_object(&self->held);
+    g_clear_object(&self->opening);
+}
+
+/* How many of the messages sent to @self hold @text. */
+static guint
+noting_count(NotingServer *self, const gchar *text)
+{
+    guint n = 0;
+    guint i;
+
+    for (i = 0; i < self->heard->len; i++)
+        n += strstr(g_ptr_array_index(self->heard, i), text) != NULL;
+
+    return n;
+}
+
+static void
+noting_wait(NotingServer *self, const gchar *text)
+{
+    while (noting_count(self, text) == 0)
+        g_main_context_iteration(NULL, TRUE);
+}
+
+static void
+noting_answer(SoupServerMessage *message, const gchar *session,
+              const gchar *reply)
+{
+    if (session != NULL)
+        soup_message_headers_replace(
+            soup_server_message_get_response_headers(message),
+            "Mcp-Session-Id", session);
+
+    soup_server_message_set_status(message, 200, NULL);
+    soup_server_message_set_response(message, "application/json",
+                                     SOUP_MEMORY_COPY, reply, strlen(reply));
+}
+
+/*
+ * Writes down what it is sent, the session first.  A call is answered by
+ * its name: `late` when the test says so, `lost` by forgetting the session
+ * it came in, `batch` with several messages at once, `never` not at all.
+ */
+static void
+noting_handler(SoupServer        *server,
+               SoupServerMessage *message,
+               const char        *path,
+               GHashTable        *query,
+               gpointer           user_data)
+{
+    NotingServer *self = user_data;
+    g_autoptr(GBytes) body = soup_message_body_flatten(
+        soup_server_message_get_request_body(message));
+    g_autofree gchar *text = g_strndup(g_bytes_get_data(body, NULL),
+                                       g_bytes_get_size(body));
+    const gchar *session = soup_message_headers_get_one(
+        soup_server_message_get_request_headers(message), "Mcp-Session-Id");
+    g_autofree gchar *id = clawt_mcp_relay_request_id(text);
+    g_autofree gchar *reply = NULL;
+
+    (void)server;
+    (void)path;
+    (void)query;
+
+    g_ptr_array_add(self->heard, g_strdup_printf(
+        "[%s] %s", session != NULL ? session : "-", text));
+
+    if (strstr(text, "\"initialize\"") != NULL) {
+        self->opened++;
+
+        /* The second waits for the test, with no session meanwhile. */
+        if (self->opened > 1) {
+            g_set_object(&self->opening, message);
+            soup_server_message_pause(message);
+            return;
+        }
+    }
+
+    if (id == NULL) {
+        soup_server_message_set_status(message, 202, NULL);
+
+        if (self->deaf_to_initialized && strstr(text, "initialized") != NULL) {
+            g_set_object(&self->held, message);
+            soup_server_message_pause(message);
+        }
+
+        return;
+    }
+
+    if (strstr(text, "\"late\"") != NULL || strstr(text, "\"never\"") != NULL) {
+        g_set_object(&self->held, message);
+        soup_server_message_pause(message);
+        return;
+    }
+
+    if (strstr(text, "\"locked\"") != NULL) {
+        soup_server_message_set_status(message, 401, NULL);
+        return;
+    }
+
+    if (strstr(text, "\"lost\"") != NULL && g_strcmp0(session, "s-1") == 0) {
+        soup_server_message_set_status(message, 404, NULL);
+        return;
+    }
+
+    if (strstr(text, "\"batch\"") != NULL)
+        reply = g_strdup_printf(
+            "[{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"nobody\":1}},"
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"},"
+            "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"mine\":1}}]", id);
+    else
+        reply = g_strdup_printf(
+            "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"ok\":1}}", id);
+
+    noting_answer(message, self->opened > 0 ? "s-1" : NULL, reply);
+}
+
+#define CALL(id, tool) \
+    "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"tools/call\"," \
+    "\"params\":{\"name\":\"" tool "\",\"arguments\":{}}}\n"
+#define INITIALIZE \
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"," \
+    "\"params\":{\"capabilities\":{}}}\n"
+#define INITIALIZED \
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+
+static void
+undecided_start(Talk *talk, NotingServer *server)
+{
+    g_atomic_int_set(&gate_asked, 0);
+    g_atomic_int_set(&gate_open, 0);
+    noting_init(server);
+    talk_gate = undecided_gate;
+    talk_start(talk, noting_handler, server, 0);
+    talk_say(talk, CALL("5", "slow"));
+
+    while (!g_atomic_int_get(&gate_asked))
+        g_usleep(1000);
+}
+
+/*
+ * Withdrawn while a person was being asked about it: whatever they then
+ * say it does not run, and the server is not told of a cancellation of
+ * something it never saw.
+ */
+static void
+test_a_call_cancelled_at_the_gate_is_not_made(void)
+{
+    NotingServer server;
+    Talk talk;
+
+    undecided_start(&talk, &server);
+    talk_say(&talk, CALL("6", "queued"));
+    talk_say(&talk, "{\"jsonrpc\":\"2.0\","
+                    "\"method\":\"notifications/cancelled\","
+                    "\"params\":{\"requestId\":5}}\n"
+                    "{\"jsonrpc\":\"2.0\","
+                    "\"method\":\"notifications/cancelled\","
+                    "\"params\":{\"requestId\":6}}\n"
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}\n");
+    /* which goes past them, so they have been read */
+    noting_wait(&server, "notifications/x");
+    g_atomic_int_set(&gate_open, 1);
+
+    talk_say(&talk, CALL("7", "after"));
+    g_assert_nonnull(strstr(talk_hear(&talk, 1), "\"id\":7"));
+    talk_close(&talk);
+    talk_gate = NULL;
+
+    g_assert_cmpuint(talk.lines->len, ==, 1);
+    g_assert_cmpuint(noting_count(&server, "\"slow\""), ==, 0);
+    g_assert_cmpuint(noting_count(&server, "\"queued\""), ==, 0);
+    g_assert_cmpuint(noting_count(&server, "cancelled"), ==, 0);
+    noting_clear(&server);
+    talk_clear(&talk);
+}
+
+static gboolean
+open_the_gate(gpointer user_data)
+{
+    (void)user_data;
+    g_atomic_int_set(&gate_open, 1);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Approved after the client had gone: nobody is there for the answer, and
+ * by then the agent has been told something else.  It is not made, nor is
+ * what was waiting behind it, and the relay ends.
+ */
+static void
+test_a_call_approved_too_late_is_not_made(void)
+{
+    NotingServer server;
+    Talk talk;
+    guint i;
+
+    undecided_start(&talk, &server);
+    talk_say(&talk, CALL("6", "queued"));
+    g_timeout_add(3600, open_the_gate, NULL);
+    talk_close(&talk);
+    talk_gate = NULL;
+
+    g_assert_cmpuint(server.heard->len, ==, 0);
+    g_assert_cmpuint(talk.lines->len, ==, 2);
+
+    for (i = 0; i < 2; i++)
+        g_assert_nonnull(strstr(g_ptr_array_index(talk.lines, i), "error"));
+
+    noting_clear(&server);
+    talk_clear(&talk);
+}
+
+/*
+ * A server that never answers a notification, which needs no answer.  It
+ * is given a moment and not the hour a job may take, since the client's
+ * whole conversation waits behind that one.
+ */
+static void
+test_an_unanswered_notification_holds_nothing_up(void)
+{
+    NotingServer server;
+    Talk talk;
+
+    noting_init(&server);
+    server.deaf_to_initialized = TRUE;
+    talk_plan.notice_timeout_ms = 200;
+    talk_start(&talk, noting_handler, &server, 0);
+    talk_plan.notice_timeout_ms = 0;
+    talk_say(&talk, INITIALIZE INITIALIZED CALL("2", "after"));
+    g_assert_nonnull(strstr(talk_hear(&talk, 2), "\"id\":2"));
+    talk_close(&talk);
+    g_assert_cmpuint(talk.lines->len, ==, 2);
+    noting_clear(&server);
+    talk_clear(&talk);
+}
+
+/*
+ * An answer from the old session, arriving while the next is being opened
+ * and repeating the id it was given: the dead session stays dead.
+ */
+static void
+test_a_late_answer_brings_no_session_back(void)
+{
+    NotingServer server;
+    Talk talk;
+
+    noting_init(&server);
+    talk_start(&talk, noting_handler, &server, 0);
+    talk_say(&talk, INITIALIZE INITIALIZED CALL("2", "late"));
+    noting_wait(&server, "\"late\"");
+    talk_say(&talk, CALL("3", "lost"));
+
+    while (server.opening == NULL)
+        g_main_context_iteration(NULL, TRUE);
+
+    noting_answer(server.held, "s-1",
+                  "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}");
+    soup_server_message_unpause(server.held);
+    g_assert_nonnull(strstr(talk_hear(&talk, 2), "\"id\":2"));
+
+    noting_answer(server.opening, "s-2",
+                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    soup_server_message_unpause(server.opening);
+    g_assert_nonnull(strstr(talk_hear(&talk, 3), "\"id\":3"));
+    talk_close(&talk);
+
+    g_assert_cmpuint(noting_count(&server, "[s-2] {\"jsonrpc\":\"2.0\",\"id\":3"),
+                     ==, 1);
+    g_assert_cmpuint(server.opened, ==, 2);
+    noting_clear(&server);
+    talk_clear(&talk);
+}
+
+/* The reason a call ended is the one that ended it. */
+static void
+test_a_client_that_closed_is_said_to_have(void)
+{
+    NotingServer server;
+    Talk talk;
+
+    noting_init(&server);
+    talk_plan.gone_timeout_ms = 1000;
+    talk_start(&talk, noting_handler, &server, 0);
+    talk_plan.gone_timeout_ms = 0;
+    talk_say(&talk, CALL("4", "never"));
+    noting_wait(&server, "\"never\"");
+    talk_close(&talk);
+
+    g_assert_cmpuint(talk.lines->len, ==, 1);
+    g_assert_nonnull(strstr(talk_hear(&talk, 1),
+                            "1 seconds after the client closed"));
+    g_assert_null(strstr(talk_hear(&talk, 1), "3600"));
+    noting_clear(&server);
+    talk_clear(&talk);
+}
+
+/*
+ * Several messages in one: each is judged, and the client is not given an
+ * answer to something it did not ask.
+ */
+static void
+test_a_batched_answer_is_taken_apart(void)
+{
+    NotingServer server;
+    Talk talk;
+
+    noting_init(&server);
+    talk_gate = undecided_gate;
+    talk_start(&talk, noting_handler, &server, 0);
+    talk_say(&talk, CALL("9", "batch"));
+    g_assert_nonnull(strstr(talk_hear(&talk, 1), "notifications/progress"));
+    g_assert_nonnull(strstr(talk_hear(&talk, 2), "\"mine\":1"));
+    g_assert_cmpint(talk_hear(&talk, 2)[0], ==, '{');
+    talk_close(&talk);
+    talk_gate = NULL;
+    g_assert_cmpuint(talk.lines->len, ==, 2);
+    noting_clear(&server);
+    talk_clear(&talk);
+}
+
+static gint refusals = 0;
+
+/* Turns the loop, as telling the daemon does. */
+static void
+slow_to_hear(const gchar *name, const gchar *challenge, gboolean sent,
+             gpointer user_data)
+{
+    gint64 until = g_get_monotonic_time() + 100 * G_TIME_SPAN_MILLISECOND;
+
+    (void)name;
+    (void)challenge;
+    (void)sent;
+    (void)user_data;
+    g_atomic_int_inc(&refusals);
+
+    while (g_get_monotonic_time() < until) {
+        g_main_context_iteration(g_main_context_get_thread_default(), FALSE);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * The daemon is told of a 401 with the request it was for over and done:
+ * the client closes, or its next request is refused, while it listens.
+ */
+static void
+test_a_refusal_is_told_when_it_is_over(void)
+{
+    NotingServer server;
+    Talk talk;
+
+    noting_init(&server);
+    talk_plan.unauthorized = slow_to_hear;
+    talk_plan.gone_timeout_ms = 20;
+    talk_start(&talk, noting_handler, &server, 0);
+    talk_plan.unauthorized = NULL;
+    talk_plan.gone_timeout_ms = 0;
+    talk_say(&talk, CALL("1", "locked") CALL("2", "locked"));
+    noting_wait(&server, "\"id\":2");
+    (void)talk_hear(&talk, 1);
+    talk_close(&talk);
+
+    g_assert_cmpuint(talk.lines->len, ==, 2);
+    g_assert_cmpint(g_atomic_int_get(&refusals), >=, 1);
+    noting_clear(&server);
     talk_clear(&talk);
 }
 
@@ -2895,6 +3321,20 @@ main(int argc, char *argv[])
     g_test_add_func("/connector/shipped-gitlab-pack-credential-in-header",
                     test_the_gitlab_pack_puts_its_credential_in_a_header_not_argv);
 
+    g_test_add_func("/connector/http-bridge-drops-a-call-cancelled-at-the-gate",
+                    test_a_call_cancelled_at_the_gate_is_not_made);
+    g_test_add_func("/connector/http-bridge-drops-a-call-approved-too-late",
+                    test_a_call_approved_too_late_is_not_made);
+    g_test_add_func("/connector/http-bridge-does-not-wait-on-a-notification",
+                    test_an_unanswered_notification_holds_nothing_up);
+    g_test_add_func("/connector/http-bridge-keeps-a-dead-session-dead",
+                    test_a_late_answer_brings_no_session_back);
+    g_test_add_func("/connector/http-bridge-says-the-client-closed",
+                    test_a_client_that_closed_is_said_to_have);
+    g_test_add_func("/connector/http-bridge-takes-a-batch-apart",
+                    test_a_batched_answer_is_taken_apart);
+    g_test_add_func("/connector/http-bridge-tells-of-a-refusal-last",
+                    test_a_refusal_is_told_when_it_is_over);
     g_test_add_func("/connector/three-states",
                     test_a_connector_has_three_states);
     g_test_add_func("/connector/every-state-has-a-label",

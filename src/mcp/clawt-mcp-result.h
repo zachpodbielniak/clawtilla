@@ -85,8 +85,9 @@ G_BEGIN_DECLS
 /**
  * CLAWT_MCP_RESULT_KEEP_BYTES:
  *
- * The most one agent's held results take on disk together.  Past it the
- * oldest go, whatever their age or number.
+ * The most one agent's held results take on disk together, the ones still
+ * arriving included.  Past it the oldest go, whatever their age or number,
+ * and one there is still no room for is not kept.
  */
 #define CLAWT_MCP_RESULT_KEEP_BYTES (G_GUINT64_CONSTANT(1024) * 1024 * 1024)
 
@@ -280,7 +281,9 @@ gboolean clawt_mcp_result_spill(const gchar  *dir,
  * @keep_seconds: how old a result may be
  *
  * Removes held results older than @keep_seconds, then the oldest beyond
- * @keep_count.  Only files with a held-result id for a name are touched.
+ * @keep_count or %CLAWT_MCP_RESULT_KEEP_BYTES, and the beginnings of ones
+ * whose relay is gone.  Only files with a held-result id for a name are
+ * touched.
  *
  * Returns: how many results were removed
  */
@@ -539,6 +542,30 @@ void clawt_mcp_reader_feed(ClawtMcpReader *self,
 void clawt_mcp_reader_set_limits(ClawtMcpReader *self,
                                  gsize           most,
                                  guint64         reserve);
+
+/**
+ * ClawtMcpMemory: (skip)
+ * @limit: how much the readers sharing it hold between them
+ * @held: how much they hold now
+ *
+ * One bound on the memory of several readers, for clawt_mcp_reader_share_memory().
+ */
+typedef struct {
+	gsize limit;
+	gsize held;
+} ClawtMcpMemory;
+
+/**
+ * clawt_mcp_reader_share_memory: (skip)
+ * @self: a reader that has been fed nothing yet
+ * @memory: what it shares, which outlives it
+ *
+ * Counts what @self holds in @memory.  A message that would take the
+ * readers past the limit together is written out like one too big for
+ * @self alone, except that every reader may always hold a megabyte.
+ */
+void clawt_mcp_reader_share_memory(ClawtMcpReader *self,
+                                   ClawtMcpMemory *memory);
 
 /**
  * clawt_mcp_reader_is_stopped: (skip)

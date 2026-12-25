@@ -724,16 +724,54 @@ struct _ClawtMcpDirectory {
 	gboolean                active;
 
 	/*
-	 * A tool list in the middle of arriving.  `pending` maps the id a
-	 * `tools/list` went out under -- the client's own, or one of ours
-	 * for a page the directory fetched itself -- to the client's id,
-	 * which is what the finished answer has to carry.
+	 * Tool lists in the middle of arriving, each its own: a client may
+	 * ask twice at once.  `pending` maps the id a `tools/list` went out
+	 * under -- the client's own, or one of ours for a page the directory
+	 * fetched itself -- to its Gathering.  `offered` maps the cursor of a
+	 * page the client was handed to the one it will go on with.
 	 */
-	JsonArray              *collecting;
 	GHashTable             *pending;
-	guint                   pages;
+	GHashTable             *offered;
 	guint                   next_private;
 };
+
+/* One tool list, gathered page by page. */
+typedef struct {
+	JsonNode  *client_id;   /* what the finished answer has to carry */
+	JsonArray *tools;
+	guint      pages;
+	gboolean   partial;     /* its first pages were never seen */
+} Gathering;
+
+/* More lists than this left half read is a client that never goes on. */
+#define MAX_OFFERED 32
+
+static void
+gathering_free(gpointer data)
+{
+	Gathering *self = data;
+
+	json_node_unref(self->client_id);
+	json_array_unref(self->tools);
+	g_free(self);
+}
+
+/* The gathering for the client's request @id, going on with @from. */
+static Gathering *
+gathering_new(JsonNode *id, Gathering *from)
+{
+	Gathering *self = from;
+
+	if (self == NULL) {
+		self = g_new0(Gathering, 1);
+		self->tools = json_array_new();
+	}
+
+	g_clear_pointer(&self->client_id, json_node_unref);
+	self->client_id = json_node_copy(id);
+
+	return self;
+}
 
 enum {
 	SIGNAL_CATALOGUED,
@@ -756,8 +794,8 @@ clawt_mcp_directory_finalize(GObject *object)
 	g_free(self->account);
 	g_ptr_array_unref(self->entries);
 	g_hash_table_unref(self->by_name);
-	g_clear_pointer(&self->collecting, json_array_unref);
 	g_hash_table_unref(self->pending);
+	g_hash_table_unref(self->offered);
 
 	G_OBJECT_CLASS(clawt_mcp_directory_parent_class)->finalize(object);
 }
@@ -790,7 +828,9 @@ clawt_mcp_directory_init(ClawtMcpDirectory *self)
 	self->entries = g_ptr_array_new_with_free_func(entry_free);
 	self->by_name = g_hash_table_new(g_str_hash, g_str_equal);
 	self->pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-					      (GDestroyNotify)json_node_unref);
+					      gathering_free);
+	self->offered = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+					      gathering_free);
 }
 
 /*
@@ -952,14 +992,13 @@ may_present(ClawtMcpDirectory *self)
 					  G_MAXUINT64, G_MAXUINT64, 0, 0);
 }
 
-gboolean
-clawt_mcp_directory_load(
+/* Takes @tools as the catalogue, telling nobody yet. */
+static void
+load_tools(
 	ClawtMcpDirectory *self,
 	JsonArray         *tools
 ){
 	guint i;
-
-	g_return_val_if_fail(CLAWT_IS_MCP_DIRECTORY(self), FALSE);
 
 	g_hash_table_remove_all(self->by_name);
 	g_ptr_array_set_size(self->entries, 0);
@@ -993,10 +1032,22 @@ clawt_mcp_directory_load(
 						  self->n_chars,
 						  self->min_tools,
 						  self->min_chars);
+}
 
+gboolean
+clawt_mcp_directory_load(
+	ClawtMcpDirectory *self,
+	JsonArray         *tools
+){
+	gboolean active;
+
+	g_return_val_if_fail(CLAWT_IS_MCP_DIRECTORY(self), FALSE);
+
+	load_tools(self, tools);
+	active = self->active;
 	g_signal_emit(self, signals[SIGNAL_CATALOGUED], 0);
 
-	return self->active;
+	return active;
 }
 
 gboolean
@@ -2068,21 +2119,31 @@ clawt_mcp_directory_rewrite_outbound(
 	/*
 	 * A tool list on its way out: note its id, so its answer can be
 	 * gathered on the way back.  A first page starts a fresh list; a
-	 * page the client asked for by cursor continues the one in hand.
+	 * page the client asked for by cursor continues the one it came with.
 	 */
 	if (g_strcmp0(method, "tools/list") == 0 && !notification) {
 		g_autofree gchar *key = id_key(message);
 		gboolean continues = (params != NULL &&
 				      json_object_has_member(params, "cursor"));
+		g_autofree gchar *cursor = NULL;
+		g_autofree gchar *offered = NULL;
+		Gathering *from = NULL;
+		Gathering *gathering;
 
-		if (!continues) {
-			g_clear_pointer(&self->collecting, json_array_unref);
-			self->pages = 0;
+		if (continues) {
+			cursor = render_node(json_object_get_member(params,
+								    "cursor"));
+			g_hash_table_steal_extended(self->offered, cursor,
+						    (gpointer *)&offered,
+						    (gpointer *)&from);
 		}
 
+		gathering = gathering_new(json_object_get_member(message, "id"),
+					  from);
+		gathering->partial = gathering->partial ||
+				     (continues && from == NULL);
 		g_hash_table_replace(self->pending, g_steal_pointer(&key),
-				     json_node_copy(json_object_get_member(
-					     message, "id")));
+				     gathering);
 		return FALSE;
 	}
 
@@ -2255,13 +2316,16 @@ clawt_mcp_directory_rewrite_inbound(
 	gchar             **to_server
 ){
 	g_autoptr(JsonObject) message = NULL;
-	g_autoptr(JsonNode) client_id = NULL;
 	g_autofree gchar *key = NULL;
-	gpointer stolen_key = NULL;
-	gpointer stolen_value = NULL;
+	g_autofree gchar *stolen_key = NULL;
+	Gathering *gathering = NULL;
 	JsonObject *result;
+	JsonArray *page;
 	const gchar *cursor = NULL;
+	gboolean presented = TRUE;
+	gboolean loaded;
 	gboolean ours;
+	guint i;
 
 	g_return_val_if_fail(CLAWT_IS_MCP_DIRECTORY(self), FALSE);
 
@@ -2276,16 +2340,14 @@ clawt_mcp_directory_rewrite_inbound(
 	key = id_key(message);
 
 	if (key == NULL ||
-	    !g_hash_table_steal_extended(self->pending, key, &stolen_key,
-					 &stolen_value))
+	    !g_hash_table_steal_extended(self->pending, key,
+					 (gpointer *)&stolen_key,
+					 (gpointer *)&gathering))
 		return FALSE;
-
-	g_free(stolen_key);
-	client_id = stolen_value;
 
 	/* Whether this page was one the directory asked for itself. */
 	{
-		g_autofree gchar *client_key = render_node(client_id);
+		g_autofree gchar *client_key = render_node(gathering->client_id);
 
 		ours = (g_strcmp0(client_key, key) != 0);
 	}
@@ -2299,30 +2361,24 @@ clawt_mcp_directory_rewrite_inbound(
 	 */
 	if (result == NULL || !json_object_has_member(result, "tools") ||
 	    !JSON_NODE_HOLDS_ARRAY(json_object_get_member(result, "tools"))) {
-		g_clear_pointer(&self->collecting, json_array_unref);
+		if (ours) {
+			json_object_set_member(message, "id", json_node_copy(
+				gathering->client_id));
+			*to_client = render_object(message);
+		}
 
-		if (!ours)
-			return FALSE;
+		gathering_free(gathering);
 
-		json_object_set_member(message, "id", json_node_copy(client_id));
-		*to_client = render_object(message);
-		return TRUE;
+		return ours;
 	}
 
-	{
-		JsonArray *page = json_object_get_array_member(result, "tools");
-		guint i;
+	page = json_object_get_array_member(result, "tools");
 
-		if (self->collecting == NULL)
-			self->collecting = json_array_new();
+	for (i = 0; i < json_array_get_length(page); i++)
+		json_array_add_element(gathering->tools, json_node_copy(
+			json_array_get_element(page, i)));
 
-		for (i = 0; i < json_array_get_length(page); i++)
-			json_array_add_element(self->collecting,
-					       json_node_copy(json_array_get_element(
-						       page, i)));
-
-		self->pages++;
-	}
+	gathering->pages++;
 
 	if (json_object_has_member(result, "nextCursor") &&
 	    JSON_NODE_HOLDS_VALUE(json_object_get_member(result, "nextCursor")))
@@ -2339,10 +2395,18 @@ clawt_mcp_directory_rewrite_inbound(
 		 * Not ours to present: the client pages through itself and
 		 * the directory only keeps count as it goes.
 		 */
-		if (!may_present(self) && !ours)
-			return FALSE;
+		if (!may_present(self) && !ours) {
+			if (g_hash_table_size(self->offered) >= MAX_OFFERED)
+				g_hash_table_remove_all(self->offered);
 
-		if (self->pages < MAX_PAGES) {
+			g_hash_table_replace(self->offered,
+					     render_node(json_object_get_member(
+						     result, "nextCursor")),
+					     gathering);
+			return FALSE;
+		}
+
+		if (gathering->pages < MAX_PAGES) {
 			request = json_object_new();
 			params = json_object_new();
 			private_id = g_strdup_printf("clawtilla-directory-%u",
@@ -2358,8 +2422,7 @@ clawt_mcp_directory_rewrite_inbound(
 			id_node = json_node_new(JSON_NODE_VALUE);
 			json_node_set_string(id_node, private_id);
 			g_hash_table_replace(self->pending,
-					     render_node(id_node),
-					     g_steal_pointer(&client_id));
+					     render_node(id_node), gathering);
 			json_node_unref(id_node);
 
 			*to_server = render_object(request);
@@ -2369,39 +2432,46 @@ clawt_mcp_directory_rewrite_inbound(
 		g_warning("tool directory '%s': the server was still paging "
 			  "after %d pages; using the %u tools gathered so far",
 			  self->server, MAX_PAGES,
-			  json_array_get_length(self->collecting));
+			  json_array_get_length(gathering->tools));
 	}
 
-	/* The whole list is in. */
-	{
-		g_autoptr(JsonArray) gathered = g_steal_pointer(&self->collecting);
+	/*
+	 * The whole list is in -- or only its end, of one whose beginning was
+	 * never seen, which is no catalogue.
+	 */
+	loaded = !gathering->partial;
 
-		clawt_mcp_directory_load(self, gathered);
+	if (loaded)
+		load_tools(self, gathering->tools);
 
-		if (self->active) {
-			g_autoptr(JsonArray) three =
-				clawt_mcp_directory_list_tools(self);
+	/*
+	 * Not a directory after all.  A list the client asked for in one
+	 * page, or paged through itself, goes on untouched; one the directory
+	 * gathered across pages goes on whole, as the single page the client
+	 * is waiting for.
+	 */
+	if (self->active) {
+		g_autoptr(JsonArray) three =
+			clawt_mcp_directory_list_tools(self);
 
-			*to_client = finished_list(message, client_id, three);
-			return TRUE;
-		}
-
-		/*
-		 * Not a directory after all.  A list the client asked for in
-		 * one page goes on untouched; one the directory gathered
-		 * across pages goes on whole, as the single page the client
-		 * is waiting for.
-		 */
-		if (!ours && self->pages <= 1)
-			return FALSE;
-
-		if (ours) {
-			*to_client = finished_list(message, client_id, gathered);
-			return TRUE;
-		}
-
-		return FALSE;
+		*to_client = finished_list(message, gathering->client_id, three);
+	} else if (ours) {
+		*to_client = finished_list(message, gathering->client_id,
+					   gathering->tools);
+	} else {
+		presented = FALSE;
 	}
+
+	gathering_free(gathering);
+
+	/*
+	 * Said last, with the answer made: whoever is told may turn the loop,
+	 * and another list can be judged and loaded inside that.
+	 */
+	if (loaded)
+		g_signal_emit(self, signals[SIGNAL_CATALOGUED], 0);
+
+	return presented;
 }
 
 /* ── The census ──────────────────────────────────────────────────── */

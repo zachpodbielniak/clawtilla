@@ -48,6 +48,15 @@
 #define CONNECT_TIMEOUT_MS (60 * 1000)
 
 /*
+ * How long a server may say nothing to a message of the relay's own, or
+ * to one that wants no answer: a notification is taken note of, and the
+ * next page of a list is not a job.  Everything the client says waits
+ * behind the handshake, so one unanswered `initialized` held the connector
+ * for as long as a report may take.
+ */
+#define NOTICE_TIMEOUT_MS (60 * 1000)
+
+/*
  * How long a server may then say nothing at all.  A report, a deployment
  * or a media job answers in one piece after minutes of silence; the one
  * limit there used to be, two minutes for everything, turned each of those
@@ -64,7 +73,7 @@
 #define ANSWERED_GRACE_MS (5 * 1000)
 
 /* How long the client's unanswered requests have once it has closed. */
-#define CLIENT_GONE_MS (120 * 1000)
+#define CLIENT_GONE_MS (CLAWT_MCP_RELAY_GONE_BUSY_SECONDS * 1000)
 
 /*
  * Connections to the one server.  All but one may be requests waiting for
@@ -91,7 +100,9 @@ typedef struct {
     gchar    *line;
     LineKind  kind;
     gboolean  handshake;    /* nothing overtakes it */
+    gchar    *id;           /* a request's */
     gchar    *cancels;      /* the id a cancellation names */
+    gboolean  cancelled;    /* withdrawn while the policy had it */
 } ClientLine;
 
 typedef struct _Exchange Exchange;
@@ -115,6 +126,7 @@ typedef struct {
     GCancellable              *reading;
     gboolean                   reading_now;
     gboolean                   eof;
+    gint64                     ended_at;    /* when it closed; 0 before */
     GSource                   *gone;
     GQueue                     queue;
 
@@ -122,7 +134,7 @@ typedef struct {
     GList                     *live;
     guint                      requests;
     guint                      most_requests;
-    guint                      judging;     /* lines with the policy now */
+    GList                     *judging;     /* lines with the policy now */
     gboolean                   handshake;
 
     /*
@@ -136,8 +148,13 @@ typedef struct {
     gchar                     *old_session;
     GQueue                     parked;
 
+    /* What the answers arriving now hold in memory between them. */
+    ClawtMcpMemory             memory;
+
     guint                      connect_ms;
+    guint                      notice_ms;
     guint                      reply_ms;
+    guint                      gone_ms;
 } HttpBridge;
 
 /* Why the bridge sent a message of its own accord. */
@@ -154,6 +171,7 @@ struct _Exchange {
     LineKind        kind;
     guint           depth;      /* 0 for the client's own */
     OwnMessage      own;
+    gboolean        opens;      /* an `initialize`: it gives the session */
     gboolean        handshake;
     gboolean        counted;    /* in @bridge->requests */
     gchar          *cancels;
@@ -162,6 +180,7 @@ struct _Exchange {
     GInputStream   *response;
     GCancellable   *cancellable;
     GSource        *timer;
+    guint           waits_ms;   /* what the timer was last set to */
     gchar          *session;    /* the one it was sent in */
     gchar          *chunk;
 
@@ -173,6 +192,7 @@ struct _Exchange {
     gboolean        retried;
     gboolean        answered;
     gboolean        timed_out;
+    gboolean        client_gone;    /* timed out because of that */
     gboolean        abandoned;  /* the client no longer wants it */
     gboolean        closing;    /* only the grace after its answer is left */
     gboolean        ended;      /* read to its end, so nothing is cut off */
@@ -219,43 +239,64 @@ write_line(HttpBridge *bridge, const gchar *line)
 }
 
 /*
- * One message from the server, through the same decision the stdio
- * relay makes: filtered by the permitted list, then seen by the
- * directory, which may answer the client with a gathered list or ask the
- * server for the next page of one.  @own is a line clawtilla built in
- * place of one too big to hold.
+ * Whether the answer to @id is wanted, and by which request.  Usually the
+ * one it came back for.  A server that sends another's answer down this
+ * stream has answered that one, which then waits for nothing.
  */
-static void
-deliver_one(Exchange *self, const gchar *data, gboolean own)
+static gboolean
+was_asked(const gchar *id, gpointer user_data)
 {
-    HttpBridge *bridge = self->bridge;
-    g_autofree gchar *to_client = NULL;
-    g_autofree gchar *to_server = NULL;
+    Exchange *self = user_data;
+    GList *link;
 
-    if (own)
-        clawt_mcp_relay_policy_inbound_own(bridge->policy, data, &to_client,
-                                           &to_server);
-    else
-        clawt_mcp_relay_policy_inbound(bridge->policy, data, &to_client,
-                                       &to_server);
+    if (self->id != NULL && g_str_equal(self->id, id)) {
+        gboolean first = !self->answered;
 
-    /*
-     * An error the gateway sent is named as the gateway's, so the agent
-     * and whoever reads its transcript can tell "AnythingMCP refused it"
-     * from a refusal clawtilla made on the way.
-     */
-    if (to_client != NULL && bridge->plan->gateway != NULL) {
-        gchar *named = clawt_broker_annotate_reply(to_client,
-                                                   bridge->plan->gateway);
-
-        if (named != NULL) {
-            g_free(to_client);
-            to_client = named;
-        }
+        self->answered = TRUE;
+        return first;
     }
 
-    if (to_client != NULL)
-        write_line(bridge, to_client);
+    for (link = self->bridge->live; link != NULL; link = link->next) {
+        Exchange *other = link->data;
+
+        if (other->id == NULL || other->own != OWN_NONE || other->opens ||
+            other->answered || other->abandoned ||
+            !g_str_equal(other->id, id))
+            continue;
+
+        other->answered = TRUE;
+        other->abandoned = TRUE;
+        g_cancellable_cancel(other->cancellable);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* What the policy made of one message: for the client, for the server. */
+static void
+on_judged(const gchar *to_client, const gchar *to_server, gpointer user_data)
+{
+    Exchange *self = user_data;
+    HttpBridge *bridge = self->bridge;
+
+    /* A plain pipe goes through unread, and nobody asked whose it was. */
+    if (to_client != NULL && self->id != NULL && !self->answered &&
+        clawt_mcp_relay_line_answers(to_client, self->id))
+        self->answered = TRUE;
+
+    if (to_client != NULL) {
+        /*
+         * An error the gateway sent is named as the gateway's, so the
+         * agent and whoever reads its transcript can tell "AnythingMCP
+         * refused it" from a refusal clawtilla made on the way.
+         */
+        g_autofree gchar *named = bridge->plan->gateway != NULL
+            ? clawt_broker_annotate_reply(to_client, bridge->plan->gateway)
+            : NULL;
+
+        write_line(bridge, named != NULL ? named : to_client);
+    }
 
     if (to_server != NULL && self->depth < BRIDGE_MAX_DEPTH)
         exchange_new(bridge, to_server, LINE_REQUEST, self->depth + 1,
@@ -277,7 +318,8 @@ answer_client(Exchange *self, const gchar *reply)
     g_autofree gchar *to_client = NULL;
     g_autofree gchar *to_server = NULL;
 
-    if (reply == NULL || self->own != OWN_NONE || self->abandoned)
+    if (reply == NULL || self->own != OWN_NONE || self->abandoned ||
+        self->answered)
         return;
 
     self->answered = TRUE;
@@ -337,10 +379,24 @@ static void
 exchange_arm(Exchange *self, guint milliseconds)
 {
     exchange_disarm(self);
+    self->waits_ms = milliseconds;
     self->timer = g_timeout_source_new(milliseconds);
     g_source_set_priority(self->timer, G_PRIORITY_LOW);
     g_source_set_callback(self->timer, on_exchange_timer, self, NULL);
     g_source_attach(self->timer, self->bridge->context);
+}
+
+/*
+ * How long the server may be silent about it.  As long as a job takes for
+ * what the client asked, and no longer than a word takes for the rest.
+ */
+static guint
+exchange_patience(Exchange *self)
+{
+    gboolean clients = self->kind == LINE_REQUEST && self->depth == 0 &&
+                       self->own == OWN_NONE;
+
+    return clients ? self->bridge->reply_ms : self->bridge->notice_ms;
 }
 
 /* The server has the request: from here nobody knows what it did with it. */
@@ -352,7 +408,7 @@ on_wrote_headers(SoupMessage *message, gpointer user_data)
     (void)message;
 
     self->sent = TRUE;
-    exchange_arm(self, self->bridge->reply_ms);
+    exchange_arm(self, exchange_patience(self));
 }
 
 /* The handshake is over as far as the queue behind it is concerned. */
@@ -366,34 +422,31 @@ exchange_release_handshake(Exchange *self)
     self->bridge->handshake = FALSE;
 }
 
-/* Notes what @message says about the request it came back for. */
+/*
+ * Notes an error with a null id: a server that refuses before it reads the
+ * request, a session it does not know for one.  The client cannot tell
+ * which of its requests that was; here it is known.
+ */
 static void
-note_answer(Exchange *self, const gchar *message)
+note_refusal(Exchange *self, const gchar *message)
 {
     g_autoptr(JsonNode) node = NULL;
     JsonObject *object;
+    JsonNode *id;
 
     if (self->id == NULL || self->answered)
         return;
 
-    if (clawt_mcp_relay_line_answers(message, self->id)) {
-        self->answered = TRUE;
-        return;
-    }
-
-    /*
-     * An error with a null id: a server that refuses before it reads the
-     * request, a session it does not know for one.  The client cannot
-     * tell which of its requests that was; here it is known.
-     */
     node = json_from_string(message, NULL);
 
     if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
         return;
 
     object = json_node_get_object(node);
+    id = json_object_get_member(object, "id");
 
-    if (json_object_has_member(object, "error") &&
+    if ((id == NULL || JSON_NODE_HOLDS_NULL(id)) &&
+        json_object_has_member(object, "error") &&
         JSON_NODE_HOLDS_OBJECT(json_object_get_member(object, "error"))) {
         g_free(self->refusal);
         self->refusal = g_strdup(json_object_get_string_member_with_default(
@@ -433,10 +486,18 @@ on_response_message(const gchar             *message,
     if (line == NULL || line[strspn(line, " \t")] == '\0')
         return;
 
-    note_answer(self, line);
+    /* The bridge's own handshake is nobody else's business. */
+    if (self->own != OWN_NONE) {
+        if (self->id != NULL && clawt_mcp_relay_line_answers(line, self->id))
+            self->answered = TRUE;
 
-    if (self->own == OWN_NONE)
-        deliver_one(self, line, message == NULL);
+        return;
+    }
+
+    note_refusal(self, line);
+    clawt_mcp_relay_policy_receive(self->bridge->policy, line,
+                                   message == NULL, was_asked, on_judged,
+                                   self);
 }
 
 /*
@@ -535,7 +596,7 @@ exchange_free(Exchange *self)
 static void
 maybe_finish(HttpBridge *bridge)
 {
-    if (bridge->eof && bridge->live == NULL && bridge->judging == 0 &&
+    if (bridge->eof && bridge->live == NULL && bridge->judging == NULL &&
         g_queue_is_empty(&bridge->queue))
         g_main_loop_quit(bridge->loop);
 }
@@ -642,13 +703,11 @@ exchange_reopen(Exchange *self)
                  FALSE, FALSE, NULL);
 }
 
-/* It is over, answered or not. */
+/* Takes it off the bridge's books and frees it.  Nothing is called. */
 static void
-exchange_done(Exchange *self)
+exchange_retire(Exchange *self)
 {
     HttpBridge *bridge = self->bridge;
-    OwnMessage own = self->own;
-    gboolean opened = self->answered;
     g_autofree gchar *cancels = g_steal_pointer(&self->cancels);
 
     exchange_release_handshake(self);
@@ -661,6 +720,17 @@ exchange_done(Exchange *self)
 
     if (cancels != NULL)
         abandon_request(bridge, cancels);
+}
+
+/* It is over, answered or not. */
+static void
+exchange_done(Exchange *self)
+{
+    HttpBridge *bridge = self->bridge;
+    OwnMessage own = self->own;
+    gboolean opened = self->answered;
+
+    exchange_retire(self);
 
     if (own == OWN_INITIALIZE && opened)
         exchange_new(bridge,
@@ -769,12 +839,15 @@ exchange_no_response(Exchange *self, const GError *error, gboolean refused)
     ClawtConnectorPlan *plan = bridge->plan;
     g_autofree gchar *why = NULL;
 
-    if (self->timed_out && self->sent)
+    if (self->client_gone)
+        why = g_strdup_printf("it had not answered %u seconds after the "
+                              "client closed", bridge->gone_ms / 1000);
+    else if (self->timed_out && self->sent)
         why = g_strdup_printf("it said nothing for %u seconds",
-                              bridge->reply_ms / 1000);
+                              self->waits_ms / 1000);
     else if (self->timed_out)
         why = g_strdup_printf("no connection within %u seconds",
-                              bridge->connect_ms / 1000);
+                              self->waits_ms / 1000);
     else
         why = g_strdup(error->message);
 
@@ -926,7 +999,7 @@ exchange_read(Exchange *self)
      * there it is once, whatever else is sent.
      */
     if (self->kind == LINE_REQUEST && !self->answered) {
-        exchange_arm(self, self->bridge->reply_ms);
+        exchange_arm(self, exchange_patience(self));
     } else if (!self->closing) {
         self->closing = TRUE;
         exchange_arm(self, ANSWERED_GRACE_MS);
@@ -961,10 +1034,12 @@ exchange_read_response(Exchange *self, const gchar *head, gsize head_length)
                                                       "Mcp-Session-Id");
 
     /*
-     * Unless this one belongs to a session that has since been replaced:
-     * its answer can arrive after the new session's id did.
+     * Only an `initialize` gives a session.  Servers repeat the id on
+     * every answer, and one that was slow arrives after its session has
+     * been replaced -- or while the next is being opened, when there is
+     * none to compare it with, and it brought the dead one back.
      */
-    if (fresh != NULL &&
+    if (fresh != NULL && self->opens &&
         (bridge->session_id == NULL ||
          g_strcmp0(self->session, bridge->session_id) == 0)) {
         gchar *copy = g_strdup(fresh);
@@ -993,6 +1068,7 @@ exchange_read_response(Exchange *self, const gchar *head, gsize head_length)
             ? clawt_mcp_results_get_spill_dir(bridge->policy->results)
             : NULL,
         on_response_message, self);
+    clawt_mcp_reader_share_memory(self->reader, &bridge->memory);
 
     if (self->chunk == NULL)
         self->chunk = g_malloc(BRIDGE_BUFFER_BYTES);
@@ -1168,15 +1244,23 @@ on_sent(GObject *source, GAsyncResult *result, gpointer user_data)
             self->line, connector_name(bridge), plan->header_value != NULL);
 
         answer_client(self, reply);
+        g_printerr("clawtilla: %s answered 401; the connector '%s' needs "
+                   "a sign-in\n", plan->url, connector_name(bridge));
+
+        /*
+         * Over and off the books before the daemon is told, which turns
+         * the loop; and told before the next line goes, which may wait
+         * for a person.
+         */
+        exchange_retire(self);
 
         if (plan->unauthorized != NULL)
             plan->unauthorized(plan->name, challenge,
                                plan->header_value != NULL,
                                plan->unauthorized_data);
 
-        g_printerr("clawtilla: %s answered 401; the connector '%s' needs "
-                   "a sign-in\n", plan->url, connector_name(bridge));
-        exchange_done(self);
+        pump(bridge);
+        maybe_finish(bridge);
         return;
     }
 
@@ -1252,6 +1336,8 @@ exchange_new(HttpBridge  *bridge,
     self->kind = kind;
     self->depth = depth;
     self->own = own;
+    self->opens = kind == LINE_REQUEST &&
+                  (handshake || own == OWN_INITIALIZE);
     self->handshake = handshake;
     self->counted = counted;
     self->cancels = g_strdup(cancels);
@@ -1268,6 +1354,7 @@ static void
 client_line_free(ClientLine *self)
 {
     g_free(self->line);
+    g_free(self->id);
     g_free(self->cancels);
     g_free(self);
 }
@@ -1283,10 +1370,10 @@ client_line_new(const gchar *line)
     ClientLine *self = g_new0(ClientLine, 1);
     g_autoptr(JsonNode) node = json_from_string(line, NULL);
     JsonObject *object;
-    JsonNode *id;
     const gchar *method;
 
     self->line = g_strdup(line);
+    self->id = clawt_mcp_relay_request_id(line);
     self->kind = LINE_REQUEST;
 
     if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
@@ -1309,36 +1396,34 @@ client_line_new(const gchar *line)
 
     self->kind = LINE_NOTICE;
     self->handshake = g_strcmp0(method, "notifications/initialized") == 0;
-
-    if (g_strcmp0(method, "notifications/cancelled") != 0 ||
-        !json_object_has_member(object, "params") ||
-        !JSON_NODE_HOLDS_OBJECT(json_object_get_member(object, "params")))
-        return self;
-
-    id = json_object_get_member(json_object_get_object_member(object,
-                                                              "params"),
-                                "requestId");
-
-    /* Spelled as clawt_mcp_relay_request_id() spells the request's own. */
-    if (id != NULL && JSON_NODE_HOLDS_VALUE(id))
-        self->cancels = json_node_get_value_type(id) == G_TYPE_STRING
-            ? g_strdup(json_node_get_string(id)) : json_to_string(id, FALSE);
+    self->cancels = clawt_mcp_relay_cancelled_id(line);
 
     return self;
 }
 
-/* A cancellation of something still queued: neither of the two is sent. */
+/*
+ * A cancellation of something that has not gone to the server: neither of
+ * the two is sent.  One that is with the policy, waiting perhaps for a
+ * person, is marked, and dropped when it comes back whatever was decided.
+ */
 static gboolean
-cancel_queued(HttpBridge *bridge, const gchar *id)
+cancel_unsent(HttpBridge *bridge, const gchar *id)
 {
     GList *link;
 
+    for (link = bridge->judging; link != NULL; link = link->next) {
+        ClientLine *one = link->data;
+
+        if (one->id != NULL && g_str_equal(one->id, id)) {
+            one->cancelled = TRUE;
+            return TRUE;
+        }
+    }
+
     for (link = bridge->queue.head; link != NULL; link = link->next) {
         ClientLine *one = link->data;
-        g_autofree gchar *its = one->kind == LINE_REQUEST
-            ? clawt_mcp_relay_request_id(one->line) : NULL;
 
-        if (its != NULL && g_strcmp0(its, id) == 0) {
+        if (one->id != NULL && g_str_equal(one->id, id)) {
             g_queue_delete_link(&bridge->queue, link);
             client_line_free(one);
             return TRUE;
@@ -1348,6 +1433,22 @@ cancel_queued(HttpBridge *bridge, const gchar *id)
     return FALSE;
 }
 
+/* The client is gone: nothing it has queued is judged, or asked about. */
+static void
+refuse_queue(HttpBridge *bridge)
+{
+    ClientLine *item;
+
+    while ((item = g_queue_pop_head(&bridge->queue)) != NULL) {
+        g_autofree gchar *reply = clawt_mcp_relay_gone_reply(item->line);
+
+        if (reply != NULL)
+            write_line(bridge, reply);
+
+        client_line_free(item);
+    }
+}
+
 /* Judges one line and sends what is left of it.  Takes @item. */
 static void
 send_line(HttpBridge *bridge, ClientLine *item)
@@ -1355,6 +1456,7 @@ send_line(HttpBridge *bridge, ClientLine *item)
     g_autofree gchar *to_server = NULL;
     g_autofree gchar *to_client = NULL;
     gboolean counted = item->kind == LINE_REQUEST;
+    gint64 began = g_get_monotonic_time();
 
     /*
      * Before the policy is asked: it may wait there for an approval, with
@@ -1371,10 +1473,25 @@ send_line(HttpBridge *bridge, ClientLine *item)
      * used to apply the permitted list and nothing else, so an action
      * rule on a connector reached over HTTP was never asked.
      */
-    bridge->judging++;
+    bridge->judging = g_list_prepend(bridge->judging, item);
     clawt_mcp_relay_policy_outbound(bridge->policy, item->line, &to_server,
                                     &to_client);
-    bridge->judging--;
+    bridge->judging = g_list_remove(bridge->judging, item);
+
+    /*
+     * Let through too late.  The client has withdrawn it, and does not
+     * read an answer to it; or it is not there to read one.
+     */
+    if (item->cancelled) {
+        g_clear_pointer(&to_server, g_free);
+        g_clear_pointer(&to_client, g_free);
+    } else if (to_server != NULL &&
+               clawt_mcp_relay_held_past_end(began, bridge->ended_at)) {
+        g_clear_pointer(&to_server, g_free);
+        g_free(to_client);
+        to_client = clawt_mcp_relay_gone_reply(item->line);
+        refuse_queue(bridge);
+    }
 
     if (to_client != NULL)
         write_line(bridge, to_client);
@@ -1432,7 +1549,7 @@ next_line(HttpBridge *bridge)
          * hold the first call back after it was approved.
          */
         if (one->kind == LINE_REQUEST &&
-            (bridge->judging > 0 ||
+            (bridge->judging != NULL ||
              bridge->requests >= bridge->most_requests))
             continue;
 
@@ -1458,16 +1575,15 @@ static gboolean
 on_client_gone_long(gpointer user_data)
 {
     HttpBridge *bridge = user_data;
-    ClientLine *item;
     GList *link;
 
-    while ((item = g_queue_pop_head(&bridge->queue)) != NULL)
-        client_line_free(item);
+    refuse_queue(bridge);
 
     for (link = bridge->live; link != NULL; link = link->next) {
         Exchange *one = link->data;
 
         one->timed_out = TRUE;
+        one->client_gone = TRUE;
         g_cancellable_cancel(one->cancellable);
     }
 
@@ -1495,7 +1611,8 @@ on_client_line(GObject *source, GAsyncResult *result, gpointer user_data)
 
         /* What it asked before it closed is still answered. */
         bridge->eof = TRUE;
-        bridge->gone = g_timeout_source_new(CLIENT_GONE_MS);
+        bridge->ended_at = MAX(g_get_monotonic_time(), 1);
+        bridge->gone = g_timeout_source_new(bridge->gone_ms);
         g_source_set_callback(bridge->gone, on_client_gone_long, bridge,
                               NULL);
         g_source_attach(bridge->gone, bridge->context);
@@ -1514,7 +1631,7 @@ on_client_line(GObject *source, GAsyncResult *result, gpointer user_data)
          * until it has this.
          */
         send_line(bridge, item);
-    } else if (item->cancels != NULL && cancel_queued(bridge, item->cancels)) {
+    } else if (item->cancels != NULL && cancel_unsent(bridge, item->cancels)) {
         client_line_free(item);
     } else {
         g_queue_push_tail(&bridge->queue, item);
@@ -1574,6 +1691,11 @@ clawt_connector_bridge_run(ClawtConnectorPlan        *plan,
         ? plan->connect_timeout_ms : CONNECT_TIMEOUT_MS;
     bridge.reply_ms = plan->reply_timeout_ms > 0
         ? plan->reply_timeout_ms : REPLY_TIMEOUT_MS;
+    bridge.notice_ms = MIN(bridge.reply_ms, plan->notice_timeout_ms > 0
+        ? plan->notice_timeout_ms : NOTICE_TIMEOUT_MS);
+    bridge.gone_ms = plan->gone_timeout_ms > 0
+        ? plan->gone_timeout_ms : CLIENT_GONE_MS;
+    bridge.memory.limit = CLAWT_MCP_RESULT_HOLD_MAX;
     g_queue_init(&bridge.queue);
     g_queue_init(&bridge.parked);
 

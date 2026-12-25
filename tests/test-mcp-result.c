@@ -17,6 +17,8 @@
 #include <clawtilla.h>
 
 #include <string.h>
+#include <sys/file.h>
+#include <fcntl.h>
 #include <utime.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1104,6 +1106,136 @@ test_reader_leaves_the_disk_alone(void)
 }
 
 /*
+ * What several readers hold is one amount.  Each is under its own limit;
+ * together they would not be, and the later one is written out.
+ */
+static void
+test_readers_share_their_memory(void)
+{
+	const gsize mib = 1024 * 1024;
+	g_autofree gchar *dir = make_dir();
+	g_autofree gchar *flood = g_strnfill(3 * mib, 'x');
+	ClawtMcpMemory memory = { 5 * mib, 0 };
+	ClawtMcpReader *readers[2];
+	Collected got[2];
+	guint i;
+
+	for (i = 0; i < 2; i++) {
+		memset(&got[i], 0, sizeof got[i]);
+		got[i].messages = g_ptr_array_new_with_free_func(g_free);
+		readers[i] = clawt_mcp_reader_new(CLAWT_MCP_FRAMING_LINES, 4 * mib,
+		                                  dir, collect, &got[i]);
+		clawt_mcp_reader_share_memory(readers[i], &memory);
+		clawt_mcp_reader_feed(readers[i], "{\"id\":7,\"result\":\"", 18);
+		clawt_mcp_reader_feed(readers[i], flood, 3 * mib);
+
+		g_assert_cmpuint(memory.held, <=, memory.limit);
+	}
+
+	for (i = 0; i < 2; i++)
+		clawt_mcp_reader_feed(readers[i], "\"}\n", 3);
+
+	g_assert_cmpuint(got[0].messages->len, ==, 1);
+	g_assert_cmpuint(got[0].oversized, ==, 0);
+	g_assert_cmpuint(got[1].messages->len, ==, 0);
+	g_assert_cmpuint(got[1].oversized, ==, 1);
+	g_assert_nonnull(got[1].result_id);
+
+	for (i = 0; i < 2; i++) {
+		clawt_mcp_reader_free(readers[i]);
+		collected_clear(&got[i]);
+	}
+
+	/* and what they held is given back */
+	g_assert_cmpuint(memory.held, ==, 0);
+	clawt_test_remove_tree(dir);
+}
+
+/* A partial result in @dir, all length and no blocks; its descriptor. */
+static gint
+start_a_partial(const gchar *dir, const gchar *id, gsize length,
+                gboolean writing)
+{
+	g_autofree gchar *name = g_strconcat(id, ".part", NULL);
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+	gint fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+
+	g_assert_cmpint(fd, >=, 0);
+	g_assert_cmpint(ftruncate(fd, (off_t)length), ==, 0);
+
+	if (writing)
+		g_assert_cmpint(flock(fd, LOCK_EX | LOCK_NB), ==, 0);
+
+	return fd;
+}
+
+/*
+ * The directory is the agent's, and several relays write to it at once.
+ * What another is in the middle of counts against the limit; what a relay
+ * that was killed left behind is nobody's, and goes at the next start.
+ */
+static void
+test_results_still_arriving_are_counted(void)
+{
+	g_autofree gchar *dir = make_dir();
+	g_autofree gchar *flood = g_strnfill(20000, 'x');
+	g_autofree gchar *taken = g_build_filename(
+		dir, "r00000000000000aa.part", NULL);
+	g_autofree gchar *orphan = g_build_filename(
+		dir, "r00000000000000bb.part", NULL);
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	Collected big = { g_ptr_array_new_with_free_func(g_free), 0, NULL, NULL,
+	                  0, 0, FALSE };
+	ClawtMcpReader *reader;
+	gsize length;
+	gint fd = start_a_partial(dir, "r00000000000000aa",
+	                          CLAWT_MCP_RESULT_KEEP_BYTES, TRUE);
+
+	close(start_a_partial(dir, "r00000000000000bb", 4096, FALSE));
+
+	clawt_mcp_result_sweep(dir, now, CLAWT_MCP_RESULT_KEEP_COUNT,
+	                       CLAWT_MCP_RESULT_KEEP_SECONDS);
+	g_assert_true(g_file_test(taken, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(orphan, G_FILE_TEST_EXISTS));
+
+	reader = clawt_mcp_reader_new(CLAWT_MCP_FRAMING_LINES, 4096, dir, collect,
+	                              &big);
+	clawt_mcp_reader_feed(reader, "{\"id\":7,\"result\":\"", 17);
+	clawt_mcp_reader_feed(reader, flood, 20000);
+	clawt_mcp_reader_feed(reader, "\"}\n", 3);
+	clawt_mcp_reader_free(reader);
+
+	g_assert_cmpuint(big.oversized, ==, 1);
+	g_assert_null(big.result_id);
+	g_assert_cmpuint(count_held(dir, &length), ==, 0);
+	g_assert_true(g_file_test(taken, G_FILE_TEST_EXISTS));
+
+	close(fd);
+	collected_clear(&big);
+	clawt_test_remove_tree(dir);
+}
+
+/* A reader that goes in the middle of a message leaves nothing of it. */
+static void
+test_an_unfinished_result_is_not_left(void)
+{
+	g_autofree gchar *dir = make_dir();
+	g_autofree gchar *flood = g_strnfill(20000, 'x');
+	Collected big = { g_ptr_array_new_with_free_func(g_free), 0, NULL, NULL,
+	                  0, 0, FALSE };
+	ClawtMcpReader *reader = clawt_mcp_reader_new(
+		CLAWT_MCP_FRAMING_LINES, 4096, dir, collect, &big);
+	g_autoptr(GDir) handle = NULL;
+
+	clawt_mcp_reader_feed(reader, flood, 20000);
+	clawt_mcp_reader_free(reader);
+	handle = g_dir_open(dir, 0, NULL);
+	g_assert_null(g_dir_read_name(handle));
+	collected_clear(&big);
+	clawt_test_remove_tree(dir);
+}
+
+/*
  * Held results are counted by size as well as by number: a few are as
  * many as the disk has room for when the server says how big each is.
  */
@@ -1240,6 +1372,12 @@ main(int argc, char *argv[])
 	g_test_add_func("/mcp-result/reader/leaves-the-disk-alone",
 	                test_reader_leaves_the_disk_alone);
 	g_test_add_func("/mcp-result/retention-by-size", test_retention_by_size);
+	g_test_add_func("/mcp-result/readers-share-their-memory",
+	                test_readers_share_their_memory);
+	g_test_add_func("/mcp-result/results-still-arriving-are-counted",
+	                test_results_still_arriving_are_counted);
+	g_test_add_func("/mcp-result/an-unfinished-result-is-not-left",
+	                test_an_unfinished_result_is_not_left);
 	g_test_add_func("/mcp-result/oversized-keeps-its-own-words",
 	                test_an_oversized_reply_keeps_its_own_words);
 	g_test_add_func("/mcp-result/notice", test_notice);

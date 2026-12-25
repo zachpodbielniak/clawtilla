@@ -738,6 +738,20 @@ clawt_connector_relay_policy_from_plan(ClawtConnectorPlan  *plan,
     policy->rehearsal_id = plan->rehearsal_id;
 }
 
+/*
+ * What an earlier relay left, before this one adds to it: one that was
+ * killed swept nothing after itself.
+ */
+static void
+sweep_held_results(ClawtConnectorPlan *plan)
+{
+    if (plan->results != NULL)
+        (void)clawt_mcp_result_sweep(
+            clawt_mcp_results_get_spill_dir(plan->results),
+            g_get_real_time() / G_USEC_PER_SEC, CLAWT_MCP_RESULT_KEEP_COUNT,
+            CLAWT_MCP_RESULT_KEEP_SECONDS);
+}
+
 gint
 clawt_connector_relay_run_full(ClawtConnectorPlan *plan,
                                ClawtMcpRelayGate   gate,
@@ -750,6 +764,7 @@ clawt_connector_relay_run_full(ClawtConnectorPlan *plan,
 
     clawt_connector_relay_policy_from_plan(plan, gate, gate_data,
                                            directory, &policy);
+    sweep_held_results(plan);
 
     if (plan->url != NULL)
         return clawt_connector_bridge_run_stdio(plan, &policy);
@@ -775,6 +790,7 @@ clawt_connector_relay_run_http_on(ClawtConnectorPlan *plan,
 
     clawt_connector_relay_policy_from_plan(plan, gate, gate_data,
                                            directory, &policy);
+    sweep_held_results(plan);
 
     return clawt_connector_bridge_run(plan, &policy, session, FALSE, in, out);
 }

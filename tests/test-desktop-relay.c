@@ -492,6 +492,119 @@ test_the_command_reaches_the_session_account(void)
                     CLAWT_GUEST_DESKTOP_LAUNCHER);
 }
 
+typedef struct {
+    GPtrArray *client;      /* what it was given */
+    GPtrArray *asked;       /* the ids that are with the server */
+} Judged;
+
+static gboolean
+judged_asked(const gchar *id, gpointer user_data)
+{
+    Judged *self = user_data;
+    guint i;
+
+    for (i = 0; i < self->asked->len; i++)
+        if (g_str_equal(g_ptr_array_index(self->asked, i), id)) {
+            g_ptr_array_remove_index(self->asked, i);
+            return TRUE;
+        }
+
+    return FALSE;
+}
+
+static void
+judged_take(const gchar *to_client, const gchar *to_server, gpointer user_data)
+{
+    Judged *self = user_data;
+
+    g_assert_null(to_server);
+
+    if (to_client != NULL)
+        g_ptr_array_add(self->client, g_strdup(to_client));
+}
+
+/*
+ * A server may put several messages in one, and what is decided about a
+ * message is decided about each: a tool list among them is cut to what the
+ * agent may use, a long result to its budget, and an answer to something
+ * nobody asked goes nowhere, in a batch or alone.
+ */
+static void
+test_a_batch_is_judged_by_its_members(void)
+{
+    g_auto(GStrv) permitted = g_strsplit("look", ",", -1);
+    g_autoptr(ClawtMcpResults) results = clawt_mcp_results_new("t", 4096, NULL);
+    ClawtMcpRelayPolicy policy = { 0 };
+    g_autofree gchar *words = g_strnfill(20000, 'w');
+    g_autofree gchar *batch = g_strdup_printf(
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":["
+        "{\"name\":\"look\"},{\"name\":\"wipe\"}]}},"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{"
+        "\"type\":\"text\",\"text\":\"%s\"}]}},"
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}},"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"again\":1}},"
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}]", words);
+    Judged got = { g_ptr_array_new_with_free_func(g_free),
+                   g_ptr_array_new_with_free_func(g_free) };
+
+    policy.filter = TRUE;
+    policy.permitted = permitted;
+    policy.results = results;
+    g_ptr_array_add(got.asked, g_strdup("1"));
+    g_ptr_array_add(got.asked, g_strdup("2"));
+
+    clawt_mcp_relay_policy_receive(&policy, batch, FALSE, judged_asked,
+                                   judged_take, &got);
+    g_assert_cmpuint(got.client->len, ==, 3);
+    g_assert_nonnull(strstr(g_ptr_array_index(got.client, 0), "look"));
+    g_assert_null(strstr(g_ptr_array_index(got.client, 0), "wipe"));
+    g_assert_cmpuint(strlen(g_ptr_array_index(got.client, 1)), <, 8192);
+    g_assert_nonnull(strstr(g_ptr_array_index(got.client, 2), "progress"));
+
+    /* alone, the same */
+    clawt_mcp_relay_policy_receive(
+        &policy, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}", FALSE,
+        judged_asked, judged_take, &got);
+    g_assert_cmpuint(got.client->len, ==, 3);
+
+    /* what the server asks, and a refusal of what it could not read */
+    clawt_mcp_relay_policy_receive(
+        &policy, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}", FALSE,
+        judged_asked, judged_take, &got);
+    clawt_mcp_relay_policy_receive(
+        &policy, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{}}", FALSE,
+        judged_asked, judged_take, &got);
+    g_assert_cmpuint(got.client->len, ==, 5);
+
+    g_ptr_array_unref(got.client);
+    g_ptr_array_unref(got.asked);
+}
+
+/* A gate that opens when the file named by @user_data is there. */
+static gboolean
+file_gate(const gchar *tool, JsonObject *arguments, gchar **refusal,
+          gpointer user_data)
+{
+    const gchar *dir = user_data;
+    g_autofree gchar *asked = g_build_filename(dir, "asked", NULL);
+    g_autofree gchar *open = g_build_filename(dir, "open", NULL);
+
+    (void)arguments;
+    *refusal = NULL;
+
+    if (g_strcmp0(tool, "slow") != 0)
+        return TRUE;
+
+    g_file_set_contents(asked, "1\n", 2, NULL);
+
+    while (!g_file_test(open, G_FILE_TEST_EXISTS)) {
+        g_main_context_iteration(NULL, FALSE);
+        g_usleep(2000);
+    }
+
+    return TRUE;
+}
+
 /*
  * The relay as its own process, since it owns stdin and stdout: this
  * binary again, with a server that is one line of shell.
@@ -778,6 +891,118 @@ test_a_stopped_relay_takes_its_server(void)
 }
 
 /*
+ * What the server started in a session of its own is out of the group's
+ * reach, holds the credential all the same, and goes with it: whether its
+ * parent is still there or left it behind at once, and whether it listens.
+ */
+static void
+test_a_session_of_its_own_is_no_way_out(void)
+{
+    static const gchar *const ends[] = {
+        "exec sleep 60",    /* the parent is there when the relay ends it */
+        "read x",           /* and here it has gone first */
+    };
+    gsize i;
+
+    for (i = 0; i < 2 * G_N_ELEMENTS(ends); i++) {
+        gboolean by_signal = i >= G_N_ELEMENTS(ends);
+        g_autofree gchar *dir = make_dir();
+        g_autofree gchar *script = g_strdup_printf(
+            "setsid sh -c 'echo $$ > %s/meek; exec sleep 60' & "
+            "(setsid sh -c 'trap \"\" TERM HUP; echo $$ > %s/deaf; "
+            "exec sleep 60' &); "
+            "while ! test -s %s/meek || ! test -s %s/deaf; do sleep 0.02; done; "
+            "echo $$ > %s/server; %s",
+            dir, dir, dir, dir, dir, ends[i % G_N_ELEMENTS(ends)]);
+        g_autoptr(GSubprocess) relay = start_relay(script);
+        gint server = read_pid(dir, "server");
+        gint meek = read_pid(dir, "meek");
+        gint deaf = read_pid(dir, "deaf");
+
+        g_assert_false(has_gone(meek));
+        g_assert_false(has_gone(deaf));
+
+        if (by_signal)
+            g_subprocess_send_signal(relay, SIGTERM);
+        else
+            g_assert_true(g_output_stream_close(
+                g_subprocess_get_stdin_pipe(relay), NULL, NULL));
+
+        wait_for_relay(relay);
+        assert_gone(server, "the server");
+        assert_gone(meek, "the one with a session of its own");
+        assert_gone(deaf, "the one that does not listen");
+        clawt_test_remove_tree(dir);
+    }
+}
+
+#define GATED_CALL(id, tool) \
+    "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"method\":\"tools/call\"," \
+    "\"params\":{\"name\":\"" tool "\",\"arguments\":{}}}\n"
+
+/*
+ * A call with a person when it is withdrawn, or when the client goes, is
+ * not made however they decide; nor does the server hear of a cancellation
+ * of what it never saw.
+ */
+static void
+test_a_call_left_at_the_gate_is_not_made(void)
+{
+    gint gone;
+
+    for (gone = 0; gone < 2; gone++) {
+        g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+        g_autofree gchar *dir = make_dir();
+        g_autofree gchar *heard = g_build_filename(dir, "heard", NULL);
+        g_autofree gchar *open = g_build_filename(dir, "open", NULL);
+        g_autofree gchar *script = g_strdup_printf("exec tee %s >/dev/null",
+                                                   heard);
+        g_autofree gchar *text = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autoptr(GSubprocess) relay = g_subprocess_new(
+            G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE,
+            &error, self, "--gated-relay", script, dir, NULL);
+        GOutputStream *say;
+
+        g_assert_no_error(error);
+        say = g_subprocess_get_stdin_pipe(relay);
+        g_assert_true(g_output_stream_write_all(
+            say, GATED_CALL("5", "slow") GATED_CALL("6", "queued"),
+            strlen(GATED_CALL("5", "slow") GATED_CALL("6", "queued")), NULL,
+            NULL, NULL));
+        (void)read_pid(dir, "asked");
+
+        if (gone == 0) {
+            static const gchar cancel[] =
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\","
+                "\"params\":{\"requestId\":5}}\n"
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\","
+                "\"params\":{\"requestId\":6}}\n" GATED_CALL("7", "after");
+
+            g_assert_true(g_output_stream_write_all(
+                say, cancel, sizeof(cancel) - 1, NULL, NULL, NULL));
+            g_usleep(300 * G_TIME_SPAN_MILLISECOND);
+            g_assert_true(g_file_set_contents(open, "1", 1, NULL));
+        }
+
+        g_assert_true(g_output_stream_close(say, NULL, NULL));
+
+        if (gone == 1) {
+            g_usleep(3600 * G_TIME_SPAN_MILLISECOND);
+            g_assert_true(g_file_set_contents(open, "1", 1, NULL));
+        }
+
+        wait_for_relay(relay);
+        g_assert_true(g_file_get_contents(heard, &text, NULL, NULL));
+        g_assert_null(strstr(text, "slow"));
+        g_assert_null(strstr(text, "queued"));
+        g_assert_null(strstr(text, "cancelled"));
+        g_assert_true((strstr(text, "after") != NULL) == (gone == 0));
+        clawt_test_remove_tree(dir);
+    }
+}
+
+/*
  * A server that behaves is not hurried: it sees its stdin close, and what
  * it does on the way out is done.  Asked by a signal, the same.
  */
@@ -822,6 +1047,13 @@ main(int argc, char *argv[])
         return clawt_mcp_relay_run_unfiltered(server, NULL);
     }
 
+    if (argc == 4 && g_strcmp0(argv[1], "--gated-relay") == 0) {
+        gchar *server[] = { (gchar *)"sh", (gchar *)"-c", argv[2], NULL };
+
+        return clawt_mcp_relay_run_unfiltered_gated(server, NULL, file_gate,
+                                                    argv[3]);
+    }
+
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/desktop-relay/a-dead-server-answers-what-it-owed",
@@ -834,6 +1066,12 @@ main(int argc, char *argv[])
                     test_a_deaf_server_goes_with_its_client);
     g_test_add_func("/desktop-relay/a-stopped-relay-takes-its-server",
                     test_a_stopped_relay_takes_its_server);
+    g_test_add_func("/desktop-relay/a-batch-is-judged-by-its-members",
+                    test_a_batch_is_judged_by_its_members);
+    g_test_add_func("/desktop-relay/a-call-left-at-the-gate-is-not-made",
+                    test_a_call_left_at_the_gate_is_not_made);
+    g_test_add_func("/desktop-relay/a-session-of-its-own-is-no-way-out",
+                    test_a_session_of_its_own_is_no_way_out);
     g_test_add_func("/desktop-relay/a-good-server-finishes",
                     test_a_good_server_finishes);
 
