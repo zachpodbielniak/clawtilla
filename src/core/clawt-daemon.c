@@ -16831,6 +16831,25 @@ clawt_daemon_task_object_fields(void)
 void
 clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task)
 {
+    g_autoptr(JsonBuilder) own = NULL;
+    JsonNode *node;
+
+    if (clawt_task_get_remote_peer(task) == NULL ||
+        !clawt_daemon_agent_is_asking()) {
+        clawt_daemon_add_task_object_raw(builder, task);
+        return;
+    }
+
+    own = json_builder_new();
+    clawt_daemon_add_task_object_raw(own, task);
+    node = json_builder_get_root(own);
+    clawt_daemon_fence_task(json_node_get_object(node), task);
+    json_builder_add_value(builder, node);
+}
+
+void
+clawt_daemon_add_task_object_raw(JsonBuilder *builder, ClawtTask *task)
+{
     json_builder_begin_object(builder);
 
     json_builder_set_member_name(builder, "id");

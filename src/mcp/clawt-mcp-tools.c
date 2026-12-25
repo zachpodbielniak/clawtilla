@@ -13505,13 +13505,15 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                                clawt_task_get_assignee(task), note);
     }
 
-    if (clawt_task_get_waiting_on(task) != NULL)
+    if (clawt_task_get_waiting_on(task) != NULL) {
+        g_autofree gchar *question = clawt_fed_task_words(
+            task, clawt_task_get_question(task));
+
         g_string_append_printf(out, "\nWaiting on %s%s%s",
                                clawt_task_get_waiting_on(task),
-                               clawt_task_get_question(task) != NULL
-                                   ? ": " : "",
-                               clawt_task_get_question(task) != NULL
-                                   ? clawt_task_get_question(task) : "");
+                               question != NULL ? ": " : "",
+                               question != NULL ? question : "");
+    }
 
     /*
      * And whether anybody actually said it was done.  "They reported a

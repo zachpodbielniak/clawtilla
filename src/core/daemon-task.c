@@ -1715,7 +1715,7 @@ add_task_fields(JsonBuilder *builder, ClawtTask *task, GPtrArray *fields)
     JsonObject *object;
     guint i;
 
-    clawt_daemon_add_task_object(whole, task);
+    clawt_daemon_add_task_object_raw(whole, task);
     node = json_builder_get_root(whole);
     object = json_node_get_object(node);
 
@@ -1746,7 +1746,7 @@ task_list_node(ClawtTask *task, GPtrArray *fields)
     if (fields != NULL)
         add_task_fields(builder, task, fields);
     else
-        clawt_daemon_add_task_object(builder, task);
+        clawt_daemon_add_task_object_raw(builder, task);
 
     return json_builder_get_root(builder);
 }
@@ -1797,14 +1797,16 @@ task_list_fitting(ClawtTaskPage *page, GPtrArray *fields, guint *cut)
     *cut = 0;
 
     for (i = 0; i < page->tasks->len; i++) {
-        g_autoptr(JsonNode) node = task_list_node(
-            g_ptr_array_index(page->tasks, i), fields);
-        gsize one = clawt_ipc_json_size(node) + 1;
+        ClawtTask *task = g_ptr_array_index(page->tasks, i);
+        g_autoptr(JsonNode) node = task_list_node(task, fields);
+        gsize one;
 
-        if (one > CLAWT_IPC_LIST_BYTES) {
+        if (clawt_ipc_json_size(node) + 1 > CLAWT_IPC_LIST_BYTES)
             shorten_task_texts(node);
-            one = clawt_ipc_json_size(node) + 1;
-        }
+
+        /* After the cut, which would take a fence's end with it. */
+        clawt_daemon_fence_task(json_node_get_object(node), task);
+        one = clawt_ipc_json_size(node) + 1;
 
         if (i > 0 && size + one > CLAWT_IPC_LIST_BYTES) {
             *cut = page->tasks->len - i;
@@ -2535,8 +2537,8 @@ clawt_daemon_handle_task(
          * opening a task wants to read; absent without a store.
          */
         {
-            JsonNode *notes = clawt_task_manager_notes(self->tasks, task_id,
-                                                       NULL);
+            JsonNode *notes = clawt_daemon_fence_notes(
+                clawt_task_manager_notes(self->tasks, task_id, NULL), task);
 
             if (notes != NULL) {
                 json_builder_set_member_name(builder, "notes");
@@ -2565,8 +2567,8 @@ clawt_daemon_handle_task(
          * error -- the task itself is still worth answering with.
          */
         if (clawt_ipc_payload_boolean(payload, "journal", FALSE)) {
-            JsonNode *journal = clawt_task_manager_journal(
-                self->tasks, task_id, NULL);
+            JsonNode *journal = clawt_daemon_fence_journal(
+                clawt_task_manager_journal(self->tasks, task_id, NULL), task);
 
             if (journal != NULL) {
                 json_builder_set_member_name(builder, "journal");
@@ -3203,7 +3205,15 @@ clawt_daemon_handle_task(
             if (!all && clawt_incident_is_resolved(incident))
                 continue;
 
-            add_incident_object(self, builder, incident);
+            {
+                g_autoptr(JsonBuilder) own = json_builder_new();
+                JsonNode *node;
+
+                add_incident_object(self, own, incident);
+                node = json_builder_get_root(own);
+                clawt_daemon_fence_incident(self, json_node_get_object(node));
+                json_builder_add_value(builder, node);
+            }
         }
 
         json_builder_end_array(builder);

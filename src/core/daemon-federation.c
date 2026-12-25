@@ -2939,15 +2939,25 @@ clawt_daemon_federation_fleets(
                 for (l = members; l != NULL; l = l->next)
                     json_object_set_member(copy, l->data,
                                            json_node_copy(json_object_get_member(a, l->data)));
-                json_object_unref(a);
                 json_object_set_string_member(copy, "ref", ref);
                 json_object_set_string_member(copy, "fleet", peer->alias);
+                if (obj_str(a, "description") != NULL) {
+                    g_autofree gchar *line = clawt_daemon_fed_line(
+                        peer->alias, obj_str(a, "description"), ROSTER_DESCRIPTION_MAX);
+                    json_object_set_string_member(copy, "description", line);
+                }
+                if (obj_str(a, "model") != NULL && clawt_daemon_agent_is_asking()) {
+                    g_autofree gchar *plain = clawt_fed_plain_name(obj_str(a, "model"),
+                                                                   ROSTER_MODEL_MAX);
+                    json_object_set_string_member(copy, "model", plain != NULL ? plain : "");
+                }
                 /* An offline fleet's people are unknown, never frozen as last seen. */
                 if (!known) {
                     json_object_set_string_member(copy, "state", "unknown");
                     json_object_set_boolean_member(copy, "busy", FALSE);
                 }
                 json_array_add_object_element(agents, copy);
+                json_object_unref(a);
             }
             for (j = 0; tl != NULL && j < json_array_get_length(tl); j++)
                 json_array_add_object_element(teams,
@@ -6985,6 +6995,21 @@ receive_message(
         clawt_daemon_publish_decision_asked(self, decision);
         settle_inbound(self, peer, answer, id, "held", NULL);
     }
+}
+
+gchar *
+clawt_daemon_federation_hold_alias(
+    ClawtDaemon *self,
+    const gchar *id
+){
+    JsonObject *held;
+
+    if (id == NULL || !g_str_has_prefix(id, FED_HOLD_PREFIX))
+        return NULL;
+    held = self->fed_holds != NULL ? g_hash_table_lookup(self->fed_holds, id) : NULL;
+    /* Answered: whose it was is in the question alone. */
+    return g_strdup(held != NULL && obj_str(held, "alias") != NULL ? obj_str(held, "alias")
+                                                                   : "another-fleet");
 }
 
 gboolean

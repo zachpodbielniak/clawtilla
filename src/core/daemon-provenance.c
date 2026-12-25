@@ -919,6 +919,21 @@ find_message(ClawtDaemon *self, const gchar *room_id, const gchar *message_id)
     return clawt_message_copy(g_ptr_array_index(history, index));
 }
 
+/* Whether what is said goes to an agent: by its tool, or its CLI. */
+static gboolean
+agent_reads(const gchar *viewer)
+{
+    return viewer != NULL || clawt_daemon_agent_is_asking();
+}
+
+/* (transfer full) (nullable): @task's title, said to be another fleet's if it is. */
+static gchar *
+task_title(ClawtTask *task, const gchar *viewer)
+{
+    return agent_reads(viewer) && clawt_task_get_remote_peer(task) != NULL
+        ? clawt_fed_task_title(task) : g_strdup(clawt_task_get_title(task));
+}
+
 /*
  * The delegation chain from @task up, as `asked_by` hops (depth 1 is the
  * direct delegator), then the request that started the root.  @viewer,
@@ -940,6 +955,7 @@ add_chain_hops(ClawtDaemon *self, JsonBuilder *builder, ClawtTask *task,
         const gchar *origin = clawt_task_get_origin(current);
         const gchar *room = clawt_task_get_room(current);
         gboolean sees_parent;
+        g_autofree gchar *parent_title = NULL;
 
         /*
          * VENTURE #177: a hop names what the viewer may see.  The room a
@@ -951,6 +967,8 @@ add_chain_hops(ClawtDaemon *self, JsonBuilder *builder, ClawtTask *task,
         if (!viewer_sees_task(self, viewer, current))
             room = NULL;
         sees_parent = parent != NULL && viewer_sees_task(self, viewer, parent);
+        if (sees_parent)
+            parent_title = task_title(parent, viewer);
 
         if (parent != NULL)
             text = g_strdup_printf("%s in %s -> parent %s %s%s%s",
@@ -963,8 +981,8 @@ add_chain_hops(ClawtDaemon *self, JsonBuilder *builder, ClawtTask *task,
                                    clawt_task_get_id(parent),
                                    sees_parent ? "\"" : "(",
                                    sees_parent
-                                       ? (clawt_task_get_title(parent) != NULL
-                                          ? clawt_task_get_title(parent) : "")
+                                       ? (parent_title != NULL
+                                          ? parent_title : "")
                                        : "title withheld: a task you are "
                                          "not part of",
                                    sees_parent ? "\"" : ")");
@@ -1017,6 +1035,7 @@ add_chain_hops(ClawtDaemon *self, JsonBuilder *builder, ClawtTask *task,
         g_autofree gchar *text = NULL;
         g_autofree gchar *when = NULL;
         g_autofree gchar *quoted = NULL;
+        gboolean fenced = FALSE;
 
         if (message == NULL) {
             text = g_strdup_printf("message %s in %s, which this daemon no "
@@ -1035,8 +1054,20 @@ add_chain_hops(ClawtDaemon *self, JsonBuilder *builder, ClawtTask *task,
                 WHY_REQUEST_CHARS, TRUE);
 
             when = format_time(clawt_message_get_timestamp(message));
-            quoted = g_strdup(clipped);
-            text = g_strdup_printf("%s in %s, %s:\n\"%s\"",
+            /* Another fleet's words, to an agent, are fenced as such. */
+            if (agent_reads(viewer) &&
+                clawt_sender_kind_of(clawt_message_get_sender_id(message)) ==
+                    CLAWT_SENDER_REMOTE) {
+                g_autofree gchar *who = clawt_fed_sender_label(
+                    clawt_message_get_sender_id(message));
+
+                quoted = clawt_fed_fence(who, clipped);
+                fenced = TRUE;
+            } else {
+                quoted = g_strdup(clipped);
+            }
+            text = g_strdup_printf(fenced ? "%s in %s, %s:\n%s"
+                                          : "%s in %s, %s:\n\"%s\"",
                                    clawt_message_get_sender_id(message),
                                    room_id, when, quoted);
         }
@@ -1292,16 +1323,16 @@ add_answer(ClawtDaemon *self, JsonBuilder *builder, const WhyLedger *ledger,
         const gchar *state = clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
                                                 clawt_task_get_state(task));
         const gchar *reviewer = clawt_task_get_reviewer(task);
+        g_autofree gchar *title = task_title(task, viewer);
 
         text = g_strdup_printf("%s  \"%s\"   (%s%s%s)", clawt_task_get_id(task),
-                               clawt_task_get_title(task) != NULL
-                                   ? clawt_task_get_title(task) : "",
+                               title != NULL ? title : "",
                                state,
                                reviewer != NULL ? ", reviewed by " : "",
                                reviewer != NULL ? reviewer : "");
         begin_hop(builder, "task", "task", text);
         add_string(builder, "task", clawt_task_get_id(task));
-        add_string(builder, "title", clawt_task_get_title(task));
+        add_string(builder, "title", title);
         add_string(builder, "state", state);
         add_string(builder, "reviewer", reviewer);
         add_string(builder, "agent", clawt_task_get_assignee(task));
@@ -1459,6 +1490,8 @@ typedef struct {
     guint            first;
     guint            last;
     gchar           *viewer;    /* the asking agent, or NULL */
+    gchar           *actor;     /* who made the request, and from where */
+    gchar           *via;
     GStrv            roots;     /* where the viewer may read; NULL: anywhere */
     GStrv            git_roots; /* where its history may be; NULL: roots */
     GStrv            read_roots; /* roots and git_roots: what git may read */
@@ -1532,6 +1565,8 @@ why_job_free(WhyJob *job)
     g_free(job->repo);
     g_free(job->rev);
     g_free(job->viewer);
+    g_free(job->actor);
+    g_free(job->via);
     g_strfreev(job->roots);
     g_strfreev(job->git_roots);
     g_strfreev(job->read_roots);
@@ -1615,10 +1650,17 @@ why_finish(WhyJob *job, JsonNode *answer, const GError *error)
 static void
 why_join(WhyJob *job)
 {
-    g_autoptr(JsonNode) answer = build_answer(
+    g_autoptr(JsonNode) answer = NULL;
+
+    /* Whoever asked is asking still: what an agent reads is fenced. */
+    if (job->actor != NULL)
+        clawt_change_actor_push(job->actor, job->via);
+    answer = build_answer(
         job->daemon, json_node_get_object(job->blame),
         job->provenance != NULL ? &job->ledger : NULL, job->costs,
         job->viewer);
+    if (job->actor != NULL)
+        clawt_change_actor_pop();
 
     why_finish(job, answer, NULL);
     why_job_free(job);
@@ -2645,6 +2687,8 @@ clawt_daemon_handle_provenance(
         WhyJob *job = g_new0(WhyJob, 1);
 
         job->daemon = g_object_ref(self);
+        job->actor = g_strdup(clawt_change_actor_get());
+        job->via = g_strdup(clawt_change_actor_get_via());
 
         if (payload == NULL ||
             !why_resolve(self, job, payload, NULL, &error)) {

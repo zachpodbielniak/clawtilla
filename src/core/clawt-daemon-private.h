@@ -1412,8 +1412,34 @@ void
 clawt_daemon_add_string_member(JsonBuilder *builder, const gchar *name,
                                const gchar *value);
 
+/* For an agent that asks, another fleet's words in it are fenced. */
 void
 clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task);
+
+/* As it is written, whoever asks: for a caller that cuts it to size first. */
+void
+clawt_daemon_add_task_object_raw(JsonBuilder *builder, ClawtTask *task);
+
+/* daemon-fed-words.c: each does nothing unless an agent made the request. */
+
+/* Whether the request being answered is an agent's: its socket's, or its CLI's. */
+gboolean clawt_daemon_agent_is_asking(void);
+
+/* A task object, whole or some of its members. */
+void clawt_daemon_fence_task(JsonObject *object, ClawtTask *task);
+
+/* The notes or the journal of @task, changed in place and returned. */
+JsonNode *clawt_daemon_fence_notes(JsonNode *notes, ClawtTask *task);
+JsonNode *clawt_daemon_fence_journal(JsonNode *journal, ClawtTask *task);
+
+void clawt_daemon_fence_incident(ClawtDaemon *self, JsonObject *object);
+void clawt_daemon_fence_decision(ClawtDaemon *self, JsonObject *object);
+
+/* (transfer full): @text, on one line under @alias's name for an agent. */
+gchar *clawt_daemon_fed_line(const gchar *alias, const gchar *text, guint max);
+
+/* (transfer full) (nullable): the fleet whose words the question @id holds. */
+gchar *clawt_daemon_federation_hold_alias(ClawtDaemon *self, const gchar *id);
 
 /*
  * Every member clawt_daemon_add_task_object() can write, NULL-terminated:
