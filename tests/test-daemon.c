@@ -2818,6 +2818,75 @@ test_a_request_from_an_event_handler_completes(void)
     fixture_teardown(&fixture);
 }
 
+typedef struct {
+    ClawtClient *client;
+    gchar       *listed;   /* agent.list, asked from inside the handler */
+} ReloadProbe;
+
+static void
+on_event_list_again(ClawtClient *client, ClawtEvent *event, gpointer user_data)
+{
+    ReloadProbe *probe = user_data;
+    g_autoptr(JsonNode) reply = NULL;
+
+    if (g_strcmp0(clawt_event_get_kind(event), "daemon.reloaded") != 0 ||
+        probe->listed != NULL)
+        return;
+
+    reply = clawt_client_request(client, "agent.list", NULL, NULL);
+    g_assert_nonnull(reply);
+    probe->listed = json_to_string(reply, FALSE);
+}
+
+/*
+ * What a window needs from a reload of a file edited by hand: one event,
+ * after everything is in force, so asking for the lists on hearing it
+ * answers with the new fleet.  It carries nothing, and need not.
+ */
+static void
+test_a_reload_is_heard_when_the_fleet_is_new(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(ClawtClient) client = NULL;
+    g_autofree gchar *socket_path = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *edited = NULL;
+    g_autoptr(GError) error = NULL;
+    ReloadProbe probe = { 0 };
+    gint64 deadline;
+
+    fixture_setup(&fixture, "agents:\n  - id: chief\n");
+    g_main_context_push_thread_default(fixture.context);
+    g_assert_true(clawt_daemon_start(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    socket_path = g_build_filename(fixture.dir, "daemon.sock", NULL);
+    client = clawt_client_new(socket_path);
+    g_assert_true(clawt_client_connect(client, &error));
+    g_signal_connect(client, "event", G_CALLBACK(on_event_list_again),
+                     &probe);
+    g_assert_true(clawt_client_subscribe(client, 0, NULL, &error));
+
+    g_assert_true(g_file_get_contents(fixture.config_path, &yaml, NULL,
+                                      NULL));
+    edited = g_strconcat(yaml, "    name: Renamed\n  - id: newcomer\n", NULL);
+    g_assert_true(g_file_set_contents(fixture.config_path, edited, -1, NULL));
+    g_assert_true(clawt_daemon_reload(fixture.daemon, &error));
+    g_assert_no_error(error);
+
+    deadline = g_get_monotonic_time() + (20 * G_USEC_PER_SEC);
+    while (probe.listed == NULL && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture.context, FALSE);
+
+    g_assert_nonnull(probe.listed);
+    g_assert_nonnull(strstr(probe.listed, "newcomer"));
+    g_assert_nonnull(strstr(probe.listed, "Renamed"));
+
+    g_free(probe.listed);
+    g_main_context_pop_thread_default(fixture.context);
+    fixture_teardown(&fixture);
+}
+
 /* A chat with an agent is a room, and asking for it by agent id works. */
 static void
 test_history_by_agent_id(void)
@@ -22298,6 +22367,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/daemon/request-from-event-handler",
                     test_a_request_from_an_event_handler_completes);
+    g_test_add_func("/daemon/a-reload-is-heard-when-the-fleet-is-new",
+                    test_a_reload_is_heard_when_the_fleet_is_new);
     g_test_add_func("/daemon/history-by-agent-id", test_history_by_agent_id);
     g_test_add_func("/daemon/tool-rpc-needs-a-token",
                     test_tool_rpc_needs_the_agents_token);

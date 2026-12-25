@@ -3277,6 +3277,8 @@ Subscribers receive:
 
 Every kind published, by subject.  ~agent.removed~ goes out once for every way an agent leaves the fleet, a reload of a hand-edited config included -- which is how an agent is renamed -- and the agent's open notices are dismissed with it (VENTURE #440); ~agent.state~ carries =repeat: true= for a degraded entry inside =notices.degraded_cooldown_seconds=.
 
+~daemon.reloaded~ carries nothing and says that everything may differ: it goes out once, after the whole reload is in force, and an agent the file added or renamed has no event of its own.  A client treats it as a resync, asking again for every list it draws; what it is then told is the new fleet.
+
 | Subject | Kinds |
 |---------+-------|
 | the daemon | ~daemon.started~, ~daemon.stopped~, ~daemon.reloaded~, ~config.changed~, ~hold.changed~, ~daemon.draining~ (a stop began waiting for turns, since 0.86.0), ~daemon.drain_timeout~ (it stopped at the cap; a notice, with ~message~ and ~agents~) |
