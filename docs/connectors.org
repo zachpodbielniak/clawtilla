@@ -249,7 +249,9 @@ Signs in at https://auth.notion.example (protected-resource); clawtilla can regi
 Run `clawtilla connector connect notion` to sign in.
 #+end_example
 
-A server that publishes no sign-in is not an error: most MCP servers take a key, and the answer says so -- paste one with ~clawtilla connector key~.
+A server that publishes no sign-in is not an error: most MCP servers take a key, and the answer says so -- paste one with ~clawtilla connector key~.  A server that did not answer at all is told apart from it: the reply carries ~reached: false~ with the ~reason~, and every client says the server could not be asked and to check its URL, rather than asking for a token (~clawt_connector_no_sign_in_note()~).
+
+The ~url~ itself has to be a whole ~http~ or ~https~ address.  Anything else -- a name on its own, another scheme -- is refused where it is typed, by ~integration.add~ and ~integration.update~ (so by the CLI and every form alike) and by ~agent.set~; one already in =clawtilla.yaml= is a warning when it is loaded, and nothing else changes for it.
 
 **** What it refuses
 

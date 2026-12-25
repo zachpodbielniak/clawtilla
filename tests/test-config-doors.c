@@ -783,7 +783,12 @@ test_an_integration_choice_is_one_of_its_own(void)
 		  "23:00-07:00" },
 		{ "{\"name\":\"mx\",\"backend\":\"ntfy\"}", "matrix-glib" },
 		{ "{\"name\":\"mx\",\"encryption_share\":\"everyone\"}",
-		  "cross_signed" }
+		  "cross_signed" },
+		{ "{\"name\":\"tools\",\"url\":\"mcp.example.com/mcp\"}",
+		  "https://" },
+		{ "{\"name\":\"tools\",\"url\":\"ftp://mcp.example.com/\"}",
+		  "https://" },
+		{ "{\"name\":\"tools\",\"url\":\"https:///mcp\"}", "https://" }
 	};
 	Fixture fixture = { 0 };
 	GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
@@ -800,7 +805,9 @@ test_an_integration_choice_is_one_of_its_own(void)
 		"  - name: old\n    type: notify\n    backend: desktop\n"
 		"    enabled: false\n    priority: loud\n"
 		"    events: [question, eror]\n    quiet_hours: late\n"
-		"  - name: mx\n    type: matrix\n    enabled: false\n");
+		"  - name: mx\n    type: matrix\n    enabled: false\n"
+		"  - name: tools\n    type: connector\n    provider: remote\n"
+		"    url: https://mcp.example.com/mcp\n    enabled: false\n");
 
 	for (i = 0; i < G_N_ELEMENTS(bad); i++)
 		assert_refused(&fixture, "integration.update", bad[i].payload,
@@ -812,6 +819,18 @@ test_an_integration_choice_is_one_of_its_own(void)
 	               "urgent");
 	g_assert_null(clawt_config_get_integration(
 		clawt_daemon_get_config(fixture.daemon), "p2"));
+
+	/* a tool server's address: it was kept, and could never work */
+	assert_refused(&fixture, "integration.add",
+	               "{\"name\":\"p3\",\"type\":\"connector\","
+	               "\"url\":\"not a url\"}", "https://");
+	assert_refused(&fixture, "integration.add",
+	               "{\"name\":\"p3\",\"type\":\"mcp\","
+	               "\"url\":\"not a url\"}", "https://");
+	g_assert_null(clawt_config_get_integration(
+		clawt_daemon_get_config(fixture.daemon), "p3"));
+	assert_done(&fixture, "integration.update",
+	            "{\"name\":\"tools\",\"url\":\"http://[::1]:8080/mcp\"}");
 
 	assert_done(&fixture, "integration.update",
 	            "{\"name\":\"pager\",\"events\":[\"question\",\"done\"],"

@@ -1534,10 +1534,12 @@ on_create_connector(GtkButton *button, gpointer user_data)
             json_object_get_boolean_member_with_default(
                 json_node_get_object(found), "sign_in", FALSE))
             connector_run_flow(add->window, chosen);
-        else
-            clawt_window_toast(add->window,
-                               "Added. It publishes no sign-in; open it to "
-                               "paste a token.");
+        else {
+            g_autofree gchar *note = clawt_connector_no_sign_in_note(found);
+            g_autofree gchar *said = g_strconcat("Added. ", note, NULL);
+
+            clawt_window_toast(add->window, said);
+        }
     } else
         clawt_window_toast(add->window,
                            "Added. Open it to paste a token, or set a "

@@ -152,7 +152,7 @@ static void sign_in_continue(SignIn *sign_in);
  * red toast for something that is not wrong.
  */
 static void
-discover_answer(SignIn *sign_in, const gchar *reason)
+discover_answer(SignIn *sign_in, const GError *why)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
     ClawtMcpAuthMetadata *m = sign_in->metadata;
@@ -169,8 +169,14 @@ discover_answer(SignIn *sign_in, const gchar *reason)
                                        m->registration_endpoint != NULL);
     }
 
-    if (reason != NULL)
-        clawt_daemon_add_string_member(builder, "reason", reason);
+    if (why != NULL)
+        clawt_daemon_add_string_member(builder, "reason", why->message);
+
+    /* Whether its server answered at all, so "none" can be told from "?". */
+    json_builder_set_member_name(builder, "reached");
+    json_builder_add_boolean_value(
+        builder,
+        !g_error_matches(why, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED));
 
     json_builder_end_object(builder);
 
@@ -209,7 +215,7 @@ on_sign_in_discovered(GObject *source, GAsyncResult *result,
 
     if (found == NULL) {
         if (sign_in->discover_only) {
-            discover_answer(sign_in, error->message);
+            discover_answer(sign_in, error);
             return;
         }
 

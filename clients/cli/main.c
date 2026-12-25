@@ -14567,6 +14567,20 @@ cmd_connector(int argc, char *argv[])
                                   "?"));
                 return connector_connect(client, name);
             }
+
+            if (have_url) {
+                g_autofree gchar *note =
+                    clawt_connector_no_sign_in_note(found);
+
+                g_print("%s\n", note);
+
+                /* A token is no help to an address that is wrong. */
+                if (found != NULL &&
+                    !json_object_get_boolean_member_with_default(
+                        json_node_get_object(found), "reached", TRUE))
+                    g_print("To correct it: clawtilla integration set %s "
+                            "url=URL\n", name);
+            }
         }
 
         g_print("\nNow give it a credential, either:\n"
@@ -14593,6 +14607,15 @@ cmd_connector(int argc, char *argv[])
 
         if (!json_object_get_boolean_member_with_default(root, "sign_in",
                                                          FALSE)) {
+            if (!json_object_get_boolean_member_with_default(root, "reached",
+                                                             TRUE)) {
+                g_autofree gchar *note =
+                    clawt_connector_no_sign_in_note(reply);
+
+                g_print("%s\n", note);
+                return EXIT_SUCCESS;
+            }
+
             g_print("No sign-in found: %s\n",
                     member_or(root, "reason", "the server publishes none"));
             return EXIT_SUCCESS;

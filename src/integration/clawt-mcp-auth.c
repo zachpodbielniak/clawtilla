@@ -1353,6 +1353,7 @@ typedef struct {
 	gchar       *issuer;
 	gchar       *scopes;
 	gboolean     named;
+	gboolean     reached;       /* some candidate got an answer */
 	SoupMessage *message;
 	GError      *last_error;
 } Discovery;
@@ -1436,6 +1437,10 @@ on_discovery_fetched(
 	guint status;
 
 	body = fetch_finish(result, &error);
+
+	/* An answer that is refused -- a redirect, a huge one -- is one too. */
+	if (soup_message_get_status(discovery->message) != SOUP_STATUS_NONE)
+		discovery->reached = TRUE;
 
 	if (body == NULL) {
 		discovery_note(discovery, error);
@@ -1526,9 +1531,22 @@ discovery_next(
 		return;
 	}
 
-	/* Out of candidates. */
+	/*
+	 * Out of candidates.  Nobody answering is not "it publishes none":
+	 * the address is the first thing to look at then, not a token.
+	 */
 	if (discovery->resource_stage) {
 		discovery_begin_server_stage(task, discovery);
+		return;
+	}
+
+	if (!discovery->reached) {
+		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
+		                        "%s did not answer (%s)", discovery->mcp_url,
+		                        discovery->last_error != NULL
+		                        ? discovery->last_error->message
+		                        : "nothing to ask");
+		g_object_unref(task);
 		return;
 	}
 

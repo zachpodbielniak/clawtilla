@@ -753,6 +753,8 @@ on_discovered(ClawtLrgApp *app, JsonNode *reply, const GError *error,
               gpointer user_data)
 {
     JsonObject *root = clawt_ipc_reply_object(reply);
+    g_autofree gchar *note = NULL;
+    g_autofree gchar *said = NULL;
 
     refresh(app);
 
@@ -761,8 +763,9 @@ on_discovered(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
     }
 
-    clawt_lrg_toast(app, "Added. It publishes no sign-in; open it to paste "
-                         "a token.");
+    note = clawt_connector_no_sign_in_note(reply);
+    said = g_strconcat("Added. ", note, NULL);
+    clawt_lrg_toast(app, said);
 }
 
 static void

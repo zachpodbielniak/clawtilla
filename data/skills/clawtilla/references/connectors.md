@@ -32,7 +32,7 @@ What that buys depends on where the agent runs: container/VM agent -- a real bou
 | `rm <name>` | remove the connector entirely |
 | `registry-refresh` | import the open MCP registry now (needs `connectors.registry_enabled: true`) |
 
-`add` options: `--provider`, `--account LABEL`, `--client-id`, `--instance URL`, `--scopes "a b"`, `--scope all|selected|none` (default **none**), `--agents a,b`, `--command CMD`, `--url URL`, `--tools a,b`, `--apply-writes off|all` (VENTURE). Any other `--some-key V` passes through as the schema key `some_key` (e.g. `--credential-name OPENWEATHER_KEY`). A `--url` with no `--provider` is the built-in `remote` entry.
+`add` options: `--provider`, `--account LABEL`, `--client-id`, `--instance URL`, `--scopes "a b"`, `--scope all|selected|none` (default **none**), `--agents a,b`, `--command CMD`, `--url URL`, `--tools a,b`, `--apply-writes off|all` (VENTURE). Any other `--some-key V` passes through as the schema key `some_key` (e.g. `--credential-name OPENWEATHER_KEY`). A `--url` with no `--provider` is the built-in `remote` entry. A `url` that is not a whole http(s) address is refused by add, set and update; `connector discover` answers `reached: false` when the server could not be asked at all (check the URL, a token will not help).
 
 ```bash
 clawtilla connector add gh --provider github --account work --command github-mcp-server --scope all

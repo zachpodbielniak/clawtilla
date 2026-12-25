@@ -5411,8 +5411,9 @@ on_connector_add(HtmxRequest *request, GHashTable *params, gpointer user_data)
 
             done = g_strdup_printf("Added. %s to finish.", where);
         } else {
-            done = g_strdup("Added. It publishes no sign-in; paste a token "
-                            "for it.");
+            g_autofree gchar *note = clawt_connector_no_sign_in_note(found);
+
+            done = g_strconcat("Added. ", note, NULL);
         }
     }
 

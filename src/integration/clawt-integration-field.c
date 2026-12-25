@@ -926,6 +926,28 @@ clawt_integration_check_value(const gchar  *type,
         return FALSE;
     }
 
+    /*
+     * The address of a tool server.  Text that is not one was kept, and
+     * the connector could never work: the first thing to say so was a
+     * refusal in an agent's tool call, after the form had asked for a
+     * token.
+     */
+    if ((g_strcmp0(type, "connector") == 0 || g_strcmp0(type, "mcp") == 0) &&
+        g_str_equal(key, "url")) {
+        g_autoptr(GUri) uri = g_uri_parse(value, G_URI_FLAGS_NONE, NULL);
+        const gchar *scheme = (uri != NULL) ? g_uri_get_scheme(uri) : NULL;
+        const gchar *host = (uri != NULL) ? g_uri_get_host(uri) : NULL;
+
+        if ((g_strcmp0(scheme, "https") == 0 ||
+             g_strcmp0(scheme, "http") == 0) && host != NULL && *host != '\0')
+            return TRUE;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "url: '%s' is not a server's address: it is a whole one, "
+                    "such as https://mcp.example.com/mcp", value);
+        return FALSE;
+    }
+
     list = clawt_integration_fields(type, &n);
 
     for (i = 0; type != NULL && i < n; i++) {

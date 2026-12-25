@@ -1323,6 +1323,30 @@ clawt_connector_row_subtitle(const gchar *provider, const gchar *account)
 }
 
 gchar *
+clawt_connector_no_sign_in_note(JsonNode *reply)
+{
+    JsonObject *root = (reply != NULL && JSON_NODE_HOLDS_OBJECT(reply))
+        ? json_node_get_object(reply) : NULL;
+    const gchar *reason = NULL;
+
+    if (root != NULL) {
+        /* A daemon that does not say whether it was reached means it was. */
+        if (json_object_get_boolean_member_with_default(root, "reached", TRUE))
+            return g_strdup("It publishes no sign-in; paste a token for it.");
+
+        reason = json_object_get_string_member_with_default(root, "reason",
+                                                            NULL);
+    }
+
+    if (reason == NULL)
+        return g_strdup("Its server could not be asked how to sign in. Check "
+                        "its URL.");
+
+    return g_strdup_printf("Its server could not be asked how to sign in: "
+                           "%s. Check its URL.", reason);
+}
+
+gchar *
 clawt_connector_sign_in_label(const gchar *auth_server)
 {
     g_autoptr(GUri) uri = NULL;
