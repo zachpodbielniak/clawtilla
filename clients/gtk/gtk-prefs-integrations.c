@@ -1471,6 +1471,8 @@ build_type_rows(IntegrationDialog *dialog, GtkWidget *group,
                 g_autofree gchar *key = g_strdup_printf(
                     "%s.%s", field->key, field->choices[c]);
 
+                adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(one),
+                                                   FALSE);
                 adw_preferences_row_set_title(ADW_PREFERENCES_ROW(one),
                                               field->choice_labels[c]);
 
@@ -1613,11 +1615,9 @@ open_integration_editor(ClawtWindow *self, const gchar *name,
     adw_dialog_set_content_width(window, 560);
     adw_dialog_set_content_height(window, 680);
 
-    adw_preferences_group_set_title(
-        ADW_PREFERENCES_GROUP(group),
+    clawt_gtk_group_set_title(group,
         clawt_integration_type_label(dialog->type_id));
-    adw_preferences_group_set_description(
-        ADW_PREFERENCES_GROUP(group),
+    clawt_gtk_group_set_description(group,
         integration != NULL ? clawt_json_string(integration, "summary", "")
                             : "");
 

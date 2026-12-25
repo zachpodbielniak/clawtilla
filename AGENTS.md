@@ -609,6 +609,15 @@ happened at least three times. They generalise; the API notes below do not.
   AdwExpanderRow is not an AdwActionRow, ten lines above two casts of it to
   one. `make adw-row-cast` checks it now, per function, because `row` is
   reused for both kinds within a file.
+- **libadwaita reads a row's, group's and banner's text as markup.** A
+  message holding `<` or `&` then draws an *empty* row, with nothing
+  logged that names it. Text that is not fixed goes through
+  `clawt_gtk_set_row_text()` and the helpers beside it; `make gtk-markup`
+  checks, as part of `docs-check`.
+- **A synchronous request from inside `notify::active` takes the switch
+  away while GTK is still setting it**, and putting the switch back from
+  there recurses. Do the work from an idle, as
+  `on_agent_integration_toggled()` does.
 - **A limit applied after the read is not a limit.**
   `g_data_input_stream_read_line_async()` *grows its buffer* until it finds a
   newline -- doubling past whatever `g_buffered_input_stream_set_buffer_size()`

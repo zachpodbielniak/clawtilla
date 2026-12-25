@@ -160,6 +160,7 @@ turn_row(ClawtWindow *self, JsonObject *turn, gint64 now)
     g_string_append_printf(subtitle, " · %" G_GINT64_FORMAT " step(s)",
                            clawt_json_int(turn, "step_count", 0));
 
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
     adw_expander_row_set_subtitle(ADW_EXPANDER_ROW(row), subtitle->str);
 

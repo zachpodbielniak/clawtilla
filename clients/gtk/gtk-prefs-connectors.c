@@ -531,6 +531,7 @@ build_budget_field(ClawtWindow *self, const gchar *name, gint64 own,
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
     gtk_widget_add_css_class(list, "boxed-list");
 
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                   "Largest result shown (bytes)");
     adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
@@ -1313,6 +1314,7 @@ clawt_gtk_refresh_settings_connectors(ClawtWindow *self)
                 subtitle = more;
             }
 
+            adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
             adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), name);
             adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
 
@@ -1745,6 +1747,7 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
         adw_action_row_add_suffix(ADW_ACTION_ROW(row),
                                   self->settings_broker_restart);
 
+        /* plain-row: self->settings_broker_row */
         self->settings_broker_row = row;
         gtk_list_box_append(GTK_LIST_BOX(list), row);
 
@@ -1805,6 +1808,7 @@ clawt_gtk_build_connectors_page(ClawtWindow *self)
                                   self->settings_mailserver_stop);
         adw_action_row_add_suffix(ADW_ACTION_ROW(row),
                                   self->settings_mailserver_restart);
+        /* plain-row: self->settings_mailserver_row */
         self->settings_mailserver_row = row;
         gtk_list_box_append(GTK_LIST_BOX(list), row);
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(mail), list);

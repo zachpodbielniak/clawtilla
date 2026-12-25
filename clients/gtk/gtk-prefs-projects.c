@@ -230,8 +230,7 @@ on_project_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
 
     dialog = ADW_DIALOG(adw_preferences_dialog_new());
     adw_dialog_set_title(dialog, editor->project_id);
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group),
-                                    editor->project_id);
+    clawt_gtk_group_set_title(group, editor->project_id);
 
     for (i = 0; i < G_N_ELEMENTS(project_fields); i++) {
         g_autofree gchar *value = field_text(project, project_fields[i].key);

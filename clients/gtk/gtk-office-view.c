@@ -1933,7 +1933,7 @@ clawt_gtk_office_view_attach(ClawtWindow *self)
     box = self->office_view_slot;
     gtk_box_set_spacing(GTK_BOX(box), 6);
 
-    view->banner = adw_banner_new("");
+    view->banner = clawt_gtk_banner_new("");
     adw_banner_set_button_label(ADW_BANNER(view->banner), "Restart");
     g_signal_connect(view->banner, "button-clicked", G_CALLBACK(on_restart), self);
     gtk_box_append(GTK_BOX(box), view->banner);

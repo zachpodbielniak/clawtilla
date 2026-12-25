@@ -612,6 +612,9 @@ clawt_gtk_combo_row_new(void)
     g_autoptr(GtkListItemFactory) factory =
         gtk_signal_list_item_factory_new();
 
+    /* a title or a subtitle here is often somebody's own text */
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+
     /*
      * The row is not reffed by its own factory's handlers: the row owns
      * the factory, so the handlers cannot outlive it.

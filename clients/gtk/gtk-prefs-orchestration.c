@@ -207,6 +207,8 @@ rebuild_round_rows(
 			? g_strdup_printf("%s \xe2\x80\x94 replies per thread (round %"
 			                  G_GINT64_FORMAT " now)", name, round)
 			: g_strdup_printf("%s \xe2\x80\x94 replies per thread", name);
+		adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(entry),
+		                                   FALSE);
 		adw_preferences_row_set_title(ADW_PREFERENCES_ROW(entry), title);
 		gtk_editable_set_text(GTK_EDITABLE(entry), value);
 		adw_entry_row_set_show_apply_button(ADW_ENTRY_ROW(entry), TRUE);

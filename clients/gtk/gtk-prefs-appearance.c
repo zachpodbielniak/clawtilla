@@ -792,6 +792,7 @@ update_font_row(ClawtWindow *self, GtkWidget *row, gboolean monospace)
         monospace ? clawt_appearance_get_monospace_font(self->appearance)
                   : clawt_appearance_get_font(self->appearance);
 
+    /* plain-row: row (build_font_group() makes it one) */
     if (chosen != NULL) {
         adw_action_row_set_subtitle(ADW_ACTION_ROW(row), chosen);
         return;
@@ -948,9 +949,8 @@ build_font_group(ClawtWindow *self, const gchar *title,
      */
     GtkWidget *spin = gtk_spin_button_new_with_range(0, 48, 0.5);
 
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), title);
-    adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group),
-                                          description);
+    clawt_gtk_group_set_title(group, title);
+    clawt_gtk_group_set_description(group, description);
 
     adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Font");

@@ -1446,6 +1446,7 @@ config-files: $(GENCONFIG_BIN)
 
 .PHONY: docs-check  ## Fail on undocumented public API or stale doc references
 .PHONY: adw-row-cast  ## Fail on a libadwaita row cast that does nothing
+.PHONY: gtk-markup  ## Fail on GTK text that would be read as markup
 .PHONY: parity  ## Fail when the GTK and web clients have drifted apart
 .PHONY: web-smoke  ## Ask a running clawtilla-web for every page it serves
 
@@ -1481,6 +1482,13 @@ parity:
 adw-row-cast:
 	@bash $(TOOLSDIR)/clawt-adw-row-cast.sh
 
+#
+# Rows, groups, banners and status pages read their text as markup, so a
+# message holding "<" or "&" draws an empty row and nothing says why.
+#
+gtk-markup:
+	@bash $(TOOLSDIR)/clawt-gtk-markup.sh
+
 # The VENTURE answers the task mirror reads, as VENTURE records them
 # (its tests/fixtures/api-contract/) against our copy in
 # tests/fixtures/venture/.  Optional: needs a VENTURE checkout beside
@@ -1501,6 +1509,7 @@ docs-check: $(GENCONFIG_BIN)
 		sh $(TOOLSDIR)/clawt-docs-check.sh
 	@bash $(TOOLSDIR)/clawt-client-parity.sh
 	@bash $(TOOLSDIR)/clawt-adw-row-cast.sh
+	@bash $(TOOLSDIR)/clawt-gtk-markup.sh
 
 # ============================================================
 # pkg-config

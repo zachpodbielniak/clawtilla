@@ -127,6 +127,7 @@ typedef enum {
 
 /* What the Agent page was drawn from; gtk-inspector.c's own. */
 typedef struct _InspectorPage InspectorPage;
+typedef struct _InspectorEdits InspectorEdits;
 
 struct _ClawtWindow {
     AdwApplicationWindow parent_instance;
@@ -542,6 +543,7 @@ struct _ClawtWindow {
      * daemon: what Save compares with (gtk-inspector.c).
      */
     InspectorPage     *inspector_page;
+    InspectorEdits    *inspector_edits;   /* while it is drawn again */
 
     /*
      * model.fallbacks: the expander holding the editor (weak), its
@@ -626,6 +628,7 @@ struct _ClawtWindow {
      * The Screen view's saved steps (gtk-steps.c): the last turn's line,
      * the name field and Save, and the saved lists.
      */
+    gchar             *steps_agent;       /* whose steps are shown */
     GtkWidget         *steps_last;
     GtkWidget         *steps_name;
     GtkWidget         *steps_save;
@@ -658,6 +661,7 @@ struct _ClawtWindow {
     GtkWidget         *mount_relabel_row;
 
     /* Mailbox */
+    gchar             *mailbox_agent;     /* whose items are listed */
     GtkListBox        *mailbox_list;
     GtkLabel          *mailbox_summary;
 
@@ -779,6 +783,7 @@ struct _ClawtWindow {
     GtkWidget         *recall_entry;
     GtkListBox        *recall_list;
     GtkWidget         *operator_view;
+    gchar             *operator_shown;    /* the text as the daemon gave it */
     GtkWidget         *operator_banner;
     GtkListBox        *operator_learned;
 
@@ -856,6 +861,7 @@ struct _ClawtWindow {
     gchar             *menu_agent;
     JsonNode          *teams_seen;
 
+    guint              reload_timer;      /* a daemon.reloaded to act on */
     gboolean           refreshing[CLAWT_N_REFRESH];
     gboolean           refresh_again[CLAWT_N_REFRESH];
 
@@ -1419,6 +1425,12 @@ clawt_gtk_forget_room_members(ClawtWindow *self);
 
 void
 clawt_gtk_set_row_text(GtkWidget *row, const gchar *title, const gchar *subtitle);
+void
+clawt_gtk_group_set_title(GtkWidget *group, const gchar *title);
+void
+clawt_gtk_group_set_description(GtkWidget *group, const gchar *description);
+GtkWidget *
+clawt_gtk_banner_new(const gchar *text);
 
 /* ── Defined in gtk-chat.c: the chat page ────────────────────────── */
 
@@ -1785,6 +1797,10 @@ clawt_gtk_refresh_recall(ClawtWindow *self);
 void
 clawt_gtk_refresh_operator(ClawtWindow *self);
 
+/* Empties the profile's editor, with whatever was typed in it. */
+void
+clawt_gtk_operator_forget(ClawtWindow *self);
+
 void
 clawt_gtk_refresh_decisions(ClawtWindow *self);
 
@@ -2012,8 +2028,17 @@ clawt_window_get_active(GtkApplication *app);
 
 /* ── Defined in gtk-inspector.c: the inspector page ──────────────── */
 
+/*
+ * The agent the Agent page on screen was drawn for, which its controls
+ * act on; NULL when nothing is drawn.  Belongs to the page: copy it
+ * before a request.
+ */
+const gchar *
+clawt_gtk_inspector_agent(ClawtWindow *self);
+
+/* Empties the Agent page: what it showed has gone, or is not known. */
 void
-clawt_gtk_agent_action(ClawtWindow *self, const gchar *kind);
+clawt_gtk_inspector_forget(ClawtWindow *self);
 
 void
 clawt_gtk_agent_action_for(ClawtWindow *self, const gchar *agent_id,
@@ -2102,7 +2127,7 @@ const gchar *const *
 clawt_gtk_computer_type_nicks(void);
 
 void
-clawt_gtk_delete_agent(ClawtWindow *self);
+clawt_gtk_delete_agent(ClawtWindow *self, const gchar *agent_id);
 
 /*
  * The inspector's fallback editor, freed: from dispose, and before the
@@ -2141,6 +2166,10 @@ clawt_gtk_build_mailbox_page(ClawtWindow *self);
 
 void
 clawt_gtk_refresh_mailbox(ClawtWindow *self);
+
+/* Empties the mailbox page: nobody's is on it. */
+void
+clawt_gtk_mailbox_forget(ClawtWindow *self);
 
 /* ── Defined in gtk-prefs-appearance.c: appearance ───────────────── */
 

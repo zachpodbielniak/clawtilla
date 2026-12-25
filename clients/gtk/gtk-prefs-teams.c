@@ -180,7 +180,7 @@ on_team_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
     dialog = ADW_DIALOG(adw_preferences_dialog_new());
     adw_dialog_set_title(dialog, team_id);
 
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), team_id);
+    clawt_gtk_group_set_title(group, team_id);
 
     editor->name_entry = adw_entry_row_new();
     adw_preferences_row_set_use_markup(

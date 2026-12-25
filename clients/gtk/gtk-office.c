@@ -122,6 +122,7 @@ fill_custodians(ClawtWindow *self)
     generator = clawt_json_string(root, "generator", NULL);
 
     row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Custodial team");
     if (team != NULL) {
         subtitle = g_strdup_printf("%s keeps the office; characters are made with %s",

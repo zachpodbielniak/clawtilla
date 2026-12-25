@@ -21,6 +21,7 @@ make test-integration   # needs real podman / libvirt / gowl
 make matrix-peer        # the live Matrix test's second client (make builds it with MATRIX_GLIB=1)
 make config-files       # regenerate data/*.yaml and the docs table
 make docs-check         # undocumented public API, stale doc references
+make gtk-markup         # GTK text that would be read as markup (docs-check runs it)
 make parity             # the two graphical clients cover the same daemon
 make gate               # the release gate: every step above, fail-fast
 make help               # every target, with a line each
@@ -47,6 +48,8 @@ needs more than a line: ~install~, ~uninstall~, ~clean~, ~clean-deps~,
 ~clean-all~, ~distclean~, ~version~ and the per-artefact targets
 (~shared~, ~static~, ~daemon~, ~cli~, ~gtk~, ~web~, ~mcp-server~,
 ~plugins~, ~pod-modules~, ~gir~) do what their names say.
+
+~make gtk-markup~ (part of ~make docs-check~) reads the GTK client for a title, subtitle, description or banner set from anything but fixed text without escaping it or turning markup off.  libadwaita reads those as Pango markup by default, and text holding ~<~ or ~&~ then draws nothing at all.  Set them with =clawt_gtk_set_row_text()=, =clawt_gtk_group_set_title()=, =clawt_gtk_group_set_description()= or =clawt_gtk_banner_new()=.  It reads the calls, not what reaches them through a helper of your own.
 
 ~make parity~ compares ~clawtilla-gtk~ and ~clawtilla-web~ across *five*
 layers, not one: the IPC frame kinds each sends, the slash commands each

@@ -1083,6 +1083,7 @@ switch_row(const gchar *title, const gchar *subtitle, gboolean active)
 {
 	GtkWidget *row = adw_switch_row_new();
 
+	adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
 	adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
 
 	if (subtitle != NULL)

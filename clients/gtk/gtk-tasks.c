@@ -507,7 +507,6 @@ show_why(ClawtWindow *window, const gchar *task_id, const gchar *path,
             ? json_object_get_array_member(answer, "checks") : NULL;
         GtkWidget *group = adw_preferences_group_new();
         g_autofree gchar *heading = NULL;
-        g_autofree gchar *escaped = NULL;
         guint j;
 
         heading = commit != NULL
@@ -515,15 +514,10 @@ show_why(ClawtWindow *window, const gchar *task_id, const gchar *path,
                               clawt_json_string(commit, "short", ""),
                               clawt_json_string(commit, "summary", ""))
             : g_strdup("Not committed");
-        escaped = g_markup_escape_text(heading, -1);
-        adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), escaped);
-        if (clawt_json_string(answer, "said", NULL) != NULL) {
-            g_autofree gchar *said = g_markup_escape_text(
-                clawt_json_string(answer, "said", ""), -1);
-
-            adw_preferences_group_set_description(
-                ADW_PREFERENCES_GROUP(group), said);
-        }
+        clawt_gtk_group_set_title(group, heading);
+        if (clawt_json_string(answer, "said", NULL) != NULL)
+            clawt_gtk_group_set_description(
+                group, clawt_json_string(answer, "said", ""));
 
         for (j = 0; hops != NULL && j < json_array_get_length(hops); j++) {
             JsonObject *hop = json_array_get_object_element(hops, j);
@@ -1051,9 +1045,8 @@ clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
                           clawt_json_string(task, "assignee", "?"))
         : g_strdup_printf("%s · on the backlog",
                           clawt_json_string(task, "origin", "?"));
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(about),
-                                    clawt_json_string(task, "state", "?"));
-    adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(about), who);
+    clawt_gtk_group_set_title(about, clawt_json_string(task, "state", "?"));
+    clawt_gtk_group_set_description(about, who);
 
     prompt = gtk_label_new(clawt_json_string(task, "prompt", ""));
     gtk_label_set_wrap(GTK_LABEL(prompt), TRUE);
@@ -1189,8 +1182,7 @@ clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
 
         adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(changes),
                                         "Changes");
-        adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(changes),
-                                              where);
+        clawt_gtk_group_set_description(changes, where);
         g_signal_connect(show, "clicked", G_CALLBACK(on_show_changes),
                          dialog);
         gtk_box_append(GTK_BOX(line), show);
@@ -1238,8 +1230,7 @@ clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
 
         adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group),
                                         "VENTURE");
-        adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group),
-                                              said);
+        clawt_gtk_group_set_description(group, said);
 
         if (clawt_json_string(venture, "url", NULL) != NULL) {
             GtkWidget *open = gtk_button_new_with_label("Open in VENTURE");
@@ -1280,8 +1271,7 @@ clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
 
         adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(review),
                                         "Review");
-        adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(review),
-                                              who_reviews);
+        clawt_gtk_group_set_description(review, who_reviews);
 
         if (g_strcmp0(clawt_json_string(task, "state", ""), "review") == 0) {
             GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -1354,8 +1344,7 @@ clawt_gtk_show_task(ClawtWindow *self, const gchar *task_id)
             (stored_pick != NULL && *stored_pick != '\0') ? stored_pick : "");
         adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(best),
                                         "best-of candidates");
-        adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(best),
-                                              blurb);
+        clawt_gtk_group_set_description(best, blurb);
 
         for (c = 0; cands != NULL && c < json_array_get_length(cands); c++) {
             JsonObject *cand = json_array_get_object_element(cands, c);
