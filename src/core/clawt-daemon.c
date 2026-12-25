@@ -3499,6 +3499,7 @@ typedef struct {
 	gchar *task_id;
 	gchar *model;
 	gchar *turn;
+	gint64 began_at;           /* unix seconds, 0 when not known */
 } TurnSnapshot;
 
 /* The origin of one turn in @room, from a description of it. */
@@ -3581,6 +3582,8 @@ turn_snapshot_take(
 	out->task_id = g_strdup(task_id);
 	out->model = g_strdup(model);
 	out->turn = g_strdup(clawt_agent_get_turn_id_in(agent, room));
+	out->began_at = clawt_agent_get_turn_began_in(agent, room) /
+	                G_USEC_PER_SEC;
 }
 
 static void
@@ -3619,6 +3622,7 @@ typedef struct {
 	gchar        *room_id;
 	gchar        *task_id;
 	TurnSnapshot  turn;        /* the turn, as it was at the reply */
+	gint64        began_at;    /* unix seconds, 0 when not known */
 	gint64        replied_at;  /* unix seconds, as libreclaw's rows are */
 	gboolean      paid;        /* a row has been found for it */
 } RepliedTurn;
@@ -3677,6 +3681,14 @@ turn_replies_of(
 		? g_hash_table_lookup(self->turn_replies, agent_id) : NULL;
 }
 
+/* Now, in the seconds libreclaw dates a row in; a test may move it. */
+static gint64
+usage_now(
+	ClawtDaemon *self
+){
+	return g_get_real_time() / G_USEC_PER_SEC + self->usage_clock_skew;
+}
+
 /*
  * Remembers the turn that has just replied.  A turn that speaks in parts
  * is one turn, dated from its last part.
@@ -3692,6 +3704,7 @@ turn_replies_note(
 	const gchar *room_id
 ){
 	TurnReplies *replies = turn_replies_of(self, agent_id);
+	gint64 now = usage_now(self);
 	RepliedTurn *turn = NULL;
 	GList *l;
 
@@ -3718,18 +3731,30 @@ turn_replies_note(
 		}
 	}
 
+	/*
+	 * The clock has been set back, so the turns before say they are yet
+	 * to come and any row from now on would fit them.  Forgotten: a row
+	 * one of them is still owed goes to this turn, as it once did.
+	 */
+	if (!g_queue_is_empty(&replies->turns) &&
+	    ((RepliedTurn *)replies->turns.tail->data)->replied_at > now)
+		g_queue_clear_full(&replies->turns, replied_turn_unref);
+
 	if (turn == NULL) {
 		turn = g_rc_box_new0(RepliedTurn);
 		turn->room_id = g_strdup(room_id);
 		turn_snapshot_take(self, agent_id, room_id, &turn->turn);
 		if (turn->turn.turn == NULL)
 			turn->turn.turn = g_strdup(turn_id);
+		turn->began_at = turn->turn.began_at;
 	}
 	if (task_id != NULL) {
 		g_free(turn->task_id);
 		turn->task_id = g_strdup(task_id);
 	}
-	turn->replied_at = g_get_real_time() / G_USEC_PER_SEC;
+	turn->replied_at = now;
+	if (turn->began_at > now)
+		turn->began_at = 0;
 	g_queue_push_tail(&replies->turns, turn);
 
 	while (g_queue_get_length(&replies->turns) > REPLIED_TURNS_MAX)
@@ -3788,6 +3813,11 @@ turn_charge_free(
  * now, whose reply is still to come.  A row whose room says nothing (a
  * subagent's) is the replying turn's, as every row once was.
  *
+ * And never a turn that began after it was recorded: a turn may write more
+ * than one row, and the second, late, is the turn's before.  In the very
+ * second a turn began it is the one before's too, if that one had not
+ * replied earlier: a room has one turn at a time, and none is that short.
+ *
  * Returns: (transfer full): the turn
  */
 static RepliedTurn *
@@ -3813,6 +3843,10 @@ turn_of_row(
 
 		if (g_strcmp0(known->room_id, room) != 0)
 			continue;
+		if (latest != NULL && known->began_at != 0 &&
+		    (known->began_at > recorded_at ||
+		     (known->began_at == recorded_at && paid != NULL)))
+			return g_rc_box_acquire(paid != NULL ? paid : latest);
 		latest = known;
 		if (known->replied_at < recorded_at)
 			continue;
@@ -3830,6 +3864,8 @@ turn_of_row(
 	turn->task_id = g_strdup(turn->turn.task_id);
 
 	if (turn->turn.turn == NULL ||
+	    (latest != NULL && turn->turn.began_at > recorded_at &&
+	     turn->turn.began_at <= usage_now(self)) ||
 	    (latest != NULL &&
 	     g_strcmp0(latest->turn.turn, turn->turn.turn) == 0)) {
 		replied_turn_unref(turn);

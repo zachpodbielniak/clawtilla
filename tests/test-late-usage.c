@@ -283,6 +283,78 @@ test_a_row_of_no_known_room(void)
 	fixture_teardown(&fixture);
 }
 
+/* worker starts a turn in @room about @task, a while after the last one. */
+static void
+turn_begins(Fixture *fixture, const gchar *room, const gchar *task)
+{
+	ClawtAgent *worker = clawt_agent_manager_get(fixture->daemon->agents,
+	                                             "worker");
+
+	g_usleep(2 * G_USEC_PER_SEC + G_USEC_PER_SEC / 10);
+	clawt_agent_deliver_turn(worker, room, 0, TRUE, "user", task);
+	clawt_agent_note_typing(worker, room, TRUE);
+}
+
+/*
+ * A turn's second row, written once the next turn is under way: it was
+ * recorded before that turn began, so it is not that turn's.
+ */
+static void
+test_a_late_second_row(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	ClawtAgent *worker;
+
+	fixture_setup(&fixture);
+	first = started(&fixture, "the dear one");
+	second = started(&fixture, "the cheap one");
+	worker = clawt_agent_manager_get(fixture.daemon->agents, "worker");
+
+	row(&fixture, "dm:user:worker", 125000, 0);
+	reply(&fixture, "dm:user:worker", first);
+
+	/* Found while the next runs, by a reply in another room... */
+	turn_begins(&fixture, "dm:user:worker", second);
+	row(&fixture, "dm:user:worker", 250000, 2);
+	reply(&fixture, "dm:chief:worker", NULL);
+	g_assert_cmpfloat(spent(&fixture, first), ==, 0.375);
+
+	/* ...and once that one has replied. */
+	row(&fixture, "dm:user:worker", 500000, 2);
+	row(&fixture, "dm:user:worker", 625000, 0);
+	clawt_agent_note_typing(worker, "dm:user:worker", FALSE);
+	reply(&fixture, "dm:user:worker", second);
+	g_assert_cmpfloat(spent(&fixture, first), ==, 0.875);
+	g_assert_cmpfloat(spent(&fixture, second), ==, 0.625);
+
+	fixture_teardown(&fixture);
+}
+
+/* The clock goes back a minute; the turn before it wrote no row. */
+static void
+test_the_clock_goes_back(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+
+	fixture_setup(&fixture);
+	first = started(&fixture, "the one refused");
+	second = started(&fixture, "the one after");
+
+	reply(&fixture, "dm:user:worker", first);
+	fixture.daemon->usage_clock_skew = -60;
+	row(&fixture, "dm:user:worker", 750000, 60);
+	reply(&fixture, "dm:user:worker", second);
+
+	g_assert_cmpfloat(spent(&fixture, first), ==, 0.0);
+	g_assert_cmpfloat(spent(&fixture, second), ==, 0.75);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -296,6 +368,9 @@ main(int argc, char *argv[])
 	g_test_add_func("/late-usage/ahead", test_a_row_ahead_of_its_reply);
 	g_test_add_func("/late-usage/unknown-room",
 	                test_a_row_of_no_known_room);
+
+	g_test_add_func("/late-usage/second-row", test_a_late_second_row);
+	g_test_add_func("/late-usage/clock-back", test_the_clock_goes_back);
 
 	return g_test_run();
 }

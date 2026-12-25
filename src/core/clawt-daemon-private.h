@@ -821,6 +821,9 @@ struct _ClawtDaemon {
     gulong             notices_bus_handler;
     GSource           *notices_lapse;
     gint64             notices_clock;
+
+    /* Seconds a test puts the clock turns are charged by off by. */
+    gint64             usage_clock_skew;
     GHashTable        *notices_mutes;
 
     /*

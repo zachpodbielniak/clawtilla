@@ -245,6 +245,9 @@ typedef struct {
 	 * and has no typing entry.
 	 */
 	gboolean  running;
+
+	/* wall-clock usec its turn began, 0 for one not begun (#1034) */
+	gint64 began_at;
 } TurnSetup;
 
 
@@ -2650,6 +2653,17 @@ clawt_agent_dup_running_rooms(ClawtAgent *self)
 }
 
 gint64
+clawt_agent_get_turn_began_in(ClawtAgent *self, const gchar *room_id)
+{
+    TurnSetup *setup;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), 0);
+
+    setup = turn_in(self, room_id);
+    return setup != NULL ? setup->began_at : 0;
+}
+
+gint64
 clawt_agent_get_turn_started_in(ClawtAgent *self, const gchar *room_id)
 {
     const gint64 *started;
@@ -2913,6 +2927,7 @@ clawt_agent_begin_turn(ClawtAgent *self, const gchar *room_id)
 
     /* Running until its falling edge (VENTURE #459). */
     setup->running = TRUE;
+    setup->began_at = g_get_real_time();
 
     g_hash_table_replace(self->turns, g_strdup(key), setup);
     trim_turn_history(self);
