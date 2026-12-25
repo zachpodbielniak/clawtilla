@@ -2878,6 +2878,67 @@ flag_is_of(RedactPass *pass, const gchar *text, gsize at,
     return word_is_one_of(name, length, list);
 }
 
+/* Whether @value names a file: `@x`, `:=@x`, `==@x`, `file:x`, `~/x`. */
+static gboolean
+is_a_file(const gchar *value)
+{
+    const gchar *at = value + strspn(value, "=:");
+
+    return *at == '@' || starts_with(value, "~/") ||
+           starts_with(value, "file:") || starts_with(value, "fileb:");
+}
+
+/*
+ * Whether the value at @value, of the assignment at @at, is a file whose
+ * contents are read, and so what is sent: `curl -F password=@id_rsa`,
+ * httpie's `password=@x` and `password:=@x`, `--from-file=token=id_rsa`.
+ * Which file is what the reader is asked about, and its name no secret
+ * (#1034).  curl's --form-string takes an @ as it stands, and so does an
+ * assignment before the program; in what is no command only a path is one.
+ */
+static gboolean
+value_is_a_file(RedactPass *pass, const gchar *text, gsize at,
+                const gchar *value)
+{
+    static const gchar *const literal[] = { "--form-string", NULL };
+    static const gchar *const files[] = {
+        "--from-file", "--from-env-file", NULL
+    };
+    const gchar *word = text + at;
+    const gchar *end;
+    const gchar *option;
+
+    if (pass->approval->prose)
+        return is_a_file(value) &&
+               strchr("/~.", value[strspn(value, "=:@")]) != NULL;
+
+    while (g_ascii_isspace(*word))
+        word++;
+    while (word > text && !g_ascii_isspace(word[-1]))
+        word--;
+
+    /* `--flag=name=value`, or the word before this one */
+    end = word + strcspn(word, "= \t\n");
+    if (*word != '-' || *end != '=' || end >= value) {
+        for (end = word; end > text && g_ascii_isspace(end[-1]); end--)
+            ;
+        word = end;
+        while (word > text && !g_ascii_isspace(word[-1]))
+            word--;
+    }
+    option = word + strspn(word, "\"'");
+    if (option < end && word_is_one_of(option, (gsize)(end - option), files))
+        return TRUE;
+    if (!is_a_file(value) ||
+        (option < end &&
+         word_is_one_of(option, (gsize)(end - option), literal)))
+        return FALSE;
+
+    read_command(&pass->read, text, at);
+    return pass->read.lost || pass->read.unsure || pass->read.program ||
+           pass->read.quote != '\0';
+}
+
 /*
  * Whether every word between a command's program and the flag at @at is
  * dashes and letters of @flags, none of which takes the next word: after
@@ -3206,10 +3267,11 @@ mask_match(const GMatchInfo *info, GString *out, gpointer data)
 
         while (g_ascii_isspace(*flag))
             flag++;
-        if (flag_has_a_value(text, flag) && text[value] != '/' &&
+        if (flag_has_a_value(text, flag) && !is_a_file(text + value) &&
+            text[value] != '/' &&
             text[value] != '.' && text[value] != '$')
             hidden = inert_length(text + value, (gsize)(value_end - value));
-    } else {
+    } else if (!value_is_a_file(pass, text, (gsize)start, text + value)) {
         hidden = approval_hides(text, (gsize)start, (gsize)value,
                                 (gsize)value_end, approval);
     }

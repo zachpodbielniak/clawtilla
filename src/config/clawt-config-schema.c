@@ -555,7 +555,7 @@ static const ClawtSchemaEntry schema[] = {
   "removed for the afternoon should not stop the fleet starting.",
   "0.1.0" },
 
-{ "defaults.mounts.teams", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "defaults.mounts.teams", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_TEAM_REF,
   NULL, NULL,
   "Team ids that get this folder, when `scope: selected`.\n"
   "\n"
@@ -2128,7 +2128,7 @@ static const ClawtSchemaEntry schema[] = {
   "when a room is dragged or moved, numbered from one in steps of ten so\n"
   "there is room to hand-place something between two.", "0.2.0" },
 
-{ "rooms.team", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "rooms.team", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_TEAM_REF, NULL, NULL,
   "Which team's group this room appears under in the sidebar.\n"
   "\n"
   "Presentation and nothing else: it does not change who is in the room\n"
@@ -2555,7 +2555,7 @@ static const ClawtSchemaEntry schema[] = {
   "grows. `selected` uses the `agents:` list below. `none` keeps the\n"
   "instance and its credentials without handing it to anybody.", "0.2.0" },
 
-{ "integrations.teams", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "integrations.teams", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_TEAM_REF,
   NULL, NULL,
   "Team ids, when `scope: selected`.\n"
   "\n"
@@ -4879,7 +4879,7 @@ static const ClawtSchemaEntry schema[] = {
   "this. The reviewer is never the agent itself: a setting that would\n"
   "make it so means no review.", "0.38.0" },
 
-{ "agents.team", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.team", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_TEAM_REF, NULL, NULL,
   "Which team this agent belongs to, by teams.id.\n"
   "\n"
   "Unset means no team: the agent still messages and is messaged, it is\n"

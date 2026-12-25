@@ -46,6 +46,15 @@ guint clawt_config_rename_references(YamlNode *root, const gchar *from,
                                      const gchar *to);
 
 /*
+ * Whether anything in @config names the agent @id, or with @team the team
+ * @id, one that is not there included: an integration's list, a mount's, a
+ * room, a routine's condition, a federation rule.  An item that comes in
+ * under that name gets what was meant for it.
+ */
+gboolean clawt_config_names(ClawtConfig *config, const gchar *id,
+                            gboolean team);
+
+/*
  * Whether @routine is one the daemon could run as it says, judged as a
  * whole: `when` with `conditional`, durations, dates, limits, the tree.
  * The error names the routine and the key.

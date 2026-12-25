@@ -454,3 +454,49 @@ clawt_fed_rule_rename_agent(
 
     return changed ? g_string_free(g_steal_pointer(&out), FALSE) : NULL;
 }
+
+gboolean
+clawt_fed_rule_names(
+    const gchar *rule,
+    const gchar *id,
+    gboolean     team
+){
+    g_auto(GStrv) fields = NULL;
+    const gchar *split;
+    guint i;
+    guint t;
+
+    g_return_val_if_fail(id != NULL, FALSE);
+
+    split = rule != NULL ? strstr(rule, ": ") : NULL;
+    if (split == NULL)
+        return FALSE;
+
+    fields = g_strsplit(split + 2, ";", -1);
+    for (i = 0; fields[i] != NULL; i++) {
+        const gchar *value = strchr(fields[i], '=');
+        g_autofree gchar *name = NULL;
+        g_auto(GStrv) terms = NULL;
+
+        if (value == NULL)
+            continue;
+        name = g_strstrip(g_strndup(fields[i], value - fields[i]));
+        if (g_ascii_strcasecmp(name, "agents") != 0)
+            continue;
+
+        terms = g_strsplit_set(value + 1, ",+! \t", -1);
+        for (t = 0; terms[t] != NULL; t++) {
+            const gchar *term = terms[t];
+
+            if (team && g_ascii_strncasecmp(term, "team:", 5) == 0)
+                term += 5;
+            else if (team || strchr(term, ':') != NULL)
+                continue;
+            if (*term != '\0' && strcmp(term, "*") != 0 &&
+                glob_matches(term, id))
+                return TRUE;
+        }
+    }
+
+    return FALSE;
+}

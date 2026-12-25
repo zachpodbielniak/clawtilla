@@ -79,23 +79,54 @@ inside(const gchar *path)
 	return dot != NULL ? dot + 1 : path;
 }
 
+/*
+ * The texts of the list @node, as the config reads one: a word on its own is
+ * a list of one, whatever commas are in it, and an empty one is none.  Each
+ * place here that looked only at a sequence let the other spelling by
+ * (#1034), so they all ask this.  The texts are @node's.
+ */
+static GPtrArray *
+list_texts(YamlNode *node)
+{
+	GPtrArray *texts = g_ptr_array_new();
+	const gchar *text;
+	guint i;
+
+	if (node == NULL)
+		return texts;
+
+	if (yaml_node_get_node_type(node) == YAML_NODE_SCALAR) {
+		text = yaml_node_get_string(node);
+		if (text != NULL && *text != '\0')
+			g_ptr_array_add(texts, (gpointer)text);
+	} else if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+		YamlSequence *list = yaml_node_get_sequence(node);
+
+		for (i = 0; i < yaml_sequence_get_length(list); i++) {
+			YamlNode *one = yaml_sequence_get_element(list, i);
+
+			text = (one != NULL &&
+			        yaml_node_get_node_type(one) == YAML_NODE_SCALAR)
+				? yaml_node_get_string(one) : NULL;
+			if (text != NULL)
+				g_ptr_array_add(texts, (gpointer)text);
+		}
+	}
+
+	return texts;
+}
+
 /* Whether the list @node names a file outside the directory it is about. */
 static gboolean
 reaches_out(YamlNode *node)
 {
-	YamlSequence *list = (node != NULL && yaml_node_get_node_type(node) ==
-	                                      YAML_NODE_SEQUENCE)
-		? yaml_node_get_sequence(node) : NULL;
+	g_autoptr(GPtrArray) names = list_texts(node);
 	guint i;
 
-	for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
-		YamlNode *one = yaml_sequence_get_element(list, i);
-		const gchar *name = (one != NULL && yaml_node_get_node_type(one) ==
-		                                    YAML_NODE_SCALAR)
-			? yaml_node_get_string(one) : NULL;
+	for (i = 0; i < names->len; i++) {
+		const gchar *name = g_ptr_array_index(names, i);
 
-		if (name != NULL && (*name == '/' || *name == '~' ||
-		                     strstr(name, "..") != NULL))
+		if (*name == '/' || *name == '~' || strstr(name, "..") != NULL)
 			return TRUE;
 	}
 
@@ -254,7 +285,9 @@ strip_item(YamlMapping *mapping,
 			           to_fill);
 			break;
 		case YAML_NODE_SCALAR:
-			if (strip_scalar(node, label, inner, to_fill))
+			/* One rule on its own is kept as a list of them is. */
+			if (!g_str_has_suffix(child, "policy.rules") &&
+			    strip_scalar(node, label, inner, to_fill))
 				yaml_mapping_remove_member(mapping, key);
 			break;
 		case YAML_NODE_NULL:
@@ -461,26 +494,23 @@ find_references(YamlMapping *mapping, const gchar *path, GPtrArray *found)
 static gchar *
 joined_member(YamlMapping *mapping, const gchar *member, const gchar *none)
 {
-	YamlNode *node = yaml_mapping_get_member(mapping, member);
-	YamlSequence *list = (node != NULL && yaml_node_get_node_type(node) ==
-	                                      YAML_NODE_SEQUENCE)
-		? yaml_node_get_sequence(node) : NULL;
+	g_autoptr(GPtrArray) texts = list_texts(
+		yaml_mapping_get_member(mapping, member));
 	g_autoptr(GString) named = g_string_new(NULL);
 	guint i;
 
-	for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
-		YamlNode *one = yaml_sequence_get_element(list, i);
-
-		if (one != NULL && yaml_node_get_node_type(one) == YAML_NODE_SCALAR)
-			g_string_append_printf(named, "%s%s", named->len > 0 ? ", " : "",
-			                       yaml_node_get_string(one));
-	}
+	for (i = 0; i < texts->len; i++)
+		g_string_append_printf(named, "%s%s", named->len > 0 ? ", " : "",
+		                       (const gchar *)g_ptr_array_index(texts, i));
 
 	return named->len > 0 ? plain_line(named->str) : g_strdup(none);
 }
 
 static const gchar *
 item_id(YamlNode *item);
+
+static const gchar *
+scalar_member(YamlMapping *mapping, const gchar *name);
 
 /* ── What a setting would change here (#1034) ────────────────────── */
 
@@ -501,8 +531,13 @@ item_id(YamlNode *item);
 /*
  * The values that take something away, tightest first; "<" is a number of
  * which less is, 0 being no limit at all, ">" one of which more is, and
- * "+" a list that only has to hold everything the one here does.  A value
- * that is not named is one to ask about.
+ * "+" a list that only has to hold everything the one here does, "-" one that
+ * may hold nothing else (none at all is every one), and "=" a word that only
+ * one who has none may be given.  A value that is not named is one to ask
+ * about.
+ *
+ * One the schema marks harmless in a pack is here for what a replace loses:
+ * a new trigger may watch any branch, and yours was held to one.
  */
 static const struct {
 	const gchar *path;
@@ -559,8 +594,31 @@ static const struct {
 	{ "agents.daily_agent_budget_micros", "<" },
 	{ "routines.read_only", "true false" },
 	{ "routines.proactive", "false true" },
+	{ "routines.max_runs_per_day", "<" },
+	{ "routines.once", "true false" },
+	{ "routines.expires", "=" },
+	{ "triggers.events", "-" },
+	{ "triggers.repo", "=" },
+	{ "triggers.branch", "=" },
+	{ "triggers.ignore_actors", "+" },
+	{ "triggers.max_pending", "<" },
 	{ "projects.review_by", "operator" },
+	{ "projects.monthly_budget_usd", "<" },
+	{ "projects.budget_hard_stop", "true false" },
 };
+
+/* The order of @path's values in TIGHTER, or %NULL. */
+static const gchar *
+order_of(const gchar *path)
+{
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(TIGHTER); i++)
+		if (g_strcmp0(TIGHTER[i].path, path) == 0)
+			return TIGHTER[i].order;
+
+	return NULL;
+}
 
 /* The fleet's own key for @path, or %NULL when it has none. */
 static gchar *
@@ -733,12 +791,8 @@ value_text(const gchar *value)
 static gboolean
 only_tightens(const gchar *path, const gchar *value, const gchar *here)
 {
-	const gchar *order = NULL;
+	const gchar *order = order_of(path);
 	guint i;
-
-	for (i = 0; order == NULL && i < G_N_ELEMENTS(TIGHTER); i++)
-		if (g_strcmp0(TIGHTER[i].path, path) == 0)
-			order = TIGHTER[i].order;
 
 	/* A container has no limit until somebody sets one; cpuset 0 is one. */
 	if (order == NULL)
@@ -753,21 +807,29 @@ only_tightens(const gchar *path, const gchar *value, const gchar *here)
 		        g_str_has_suffix(path, ".pids_limit"));
 
 	if (*order == '<' || *order == '>') {
-		gint64 wanted = g_ascii_strtoll(value, NULL, 10);
-		gint64 limit = here != NULL ? g_ascii_strtoll(here, NULL, 10) : 0;
+		/* a budget has a fraction, and none of these is past 2^53 */
+		gdouble wanted = g_ascii_strtod(value, NULL);
+		gdouble limit = here != NULL ? g_ascii_strtod(here, NULL) : 0;
 
 		return *order == '<' ? wanted > 0 && (limit <= 0 || wanted <= limit)
 		                     : wanted >= limit;
 	}
 
-	if (*order == '+') {
+	if (*order == '=')
+		return here == NULL || *here == '\0';
+
+	if (*order == '+' || *order == '-') {
+		const gchar *more = (*order == '+') ? value : here;
+		const gchar *less = (*order == '+') ? here : value;
 		g_auto(GStrv) has = NULL;
 		g_auto(GStrv) needs = NULL;
 
 		if (here == NULL || g_strcmp0(here, LIST_EMPTY) == 0)
 			return TRUE;
-		has = g_strsplit(value, LIST_MARK, -1);
-		needs = g_strsplit(here, LIST_MARK, -1);
+		if (*order == '-' && g_strcmp0(value, LIST_EMPTY) == 0)
+			return FALSE;
+		has = g_strsplit(more, LIST_MARK, -1);
+		needs = g_strsplit(less, LIST_MARK, -1);
 		for (i = 0; needs[i] != NULL; i++)
 			if (!g_strv_contains((const gchar *const *)has, needs[i]))
 				return FALSE;
@@ -790,29 +852,41 @@ only_tightens(const gchar *path, const gchar *value, const gchar *here)
 
 /*
  * Whether @value at @path names nothing this fleet has: an agent whose team
- * or reviewer came with it joins nobody.
+ * or reviewer came with it joins nobody.  One that something here names is
+ * had, though nobody is called that yet: an integration kept for the team
+ * `ghost` would be the pack's agent's as it lands.
  */
 static gboolean
 is_new_here(ClawtConfig *config, const gchar *path, const gchar *value)
 {
-	GPtrArray *agents = clawt_config_get_agents(config);
-	guint i;
-
 	if (g_strcmp0(path, "agents.team") == 0) {
 		g_autoptr(ClawtTeamSpec) team = clawt_config_get_team(config, value);
 
-		for (i = 0; agents != NULL && i < agents->len; i++)
-			if (g_strcmp0(clawt_agent_config_get_string(
-			                  g_ptr_array_index(agents, i), "team"),
-			              value) == 0)
-				return FALSE;
-		return team == NULL;
+		return team == NULL && !clawt_config_names(config, value, TRUE);
 	}
 
 	return (g_strcmp0(path, "agents.review_by") == 0 ||
 	        g_strcmp0(path, "projects.review_by") == 0) &&
 	       clawt_is_valid_id(value) &&
-	       clawt_config_get_agent(config, value) == NULL;
+	       clawt_config_get_agent(config, value) == NULL &&
+	       !clawt_config_names(config, value, FALSE);
+}
+
+/* An agent that comes in as @id, a name something here has a use for. */
+static void
+find_awaited(ClawtConfig *config, const gchar *section, const gchar *id,
+             GPtrArray *found)
+{
+	g_autofree gchar *name = NULL;
+
+	if (g_strcmp0(section, "agents") != 0 ||
+	    clawt_config_get_agent(config, id) != NULL ||
+	    !clawt_config_names(config, id, FALSE))
+		return;
+
+	name = plain_line(id);
+	g_ptr_array_add(found, g_strdup_printf(
+		"id: %s (something here names it already)", name));
 }
 
 /* Any @node as one line, its lists and mappings in brackets. */
@@ -1003,6 +1077,33 @@ find_asking(ClawtConfig *config, YamlMapping *mapping, const gchar *path,
 }
 
 /*
+ * Takes out of @asking, find_asking()'s of @item, the team and the reviewer
+ * that @mine, which @item takes the place of, has as well: it names nobody
+ * that yours did not.
+ */
+static void
+drop_same_names(YamlMapping *mine, YamlMapping *item, const gchar *section,
+                GPtrArray *asking)
+{
+	static const gchar *const names[] = { "team", "review_by", NULL };
+	guint n;
+	guint i;
+
+	for (n = 0; names[n] != NULL; n++) {
+		g_autofree gchar *path = g_strconcat(section, ".", names[n], NULL);
+		g_autofree gchar *said = g_strconcat(names[n], ": ", NULL);
+		const gchar *has = scalar_member(mine, names[n]);
+
+		if (has == NULL || row_of(path) == NULL ||
+		    g_strcmp0(has, scalar_member(item, names[n])) != 0)
+			continue;
+		for (i = asking->len; i > 0; i--)
+			if (g_str_has_prefix(g_ptr_array_index(asking, i - 1), said))
+				g_ptr_array_remove_index(asking, i - 1);
+	}
+}
+
+/*
  * What the item @old of this fleet has that @new, put in its place, would
  * not hold it to, each as `<key>: <new> (yours has <old>)`: a pack that says
  * nothing of confinement takes away the one that was set here.  @new is
@@ -1040,7 +1141,8 @@ find_lost(ClawtConfig *config, YamlMapping *old, YamlMapping *new,
 
 		/* Neither gives a new one any more than the pack does. */
 		if (credential(child, key) || names_a_place(child) ||
-		    (row != NULL && (row->flags & CLAWT_SCHEMA_FLAG_PACK_OK)))
+		    (row != NULL && (row->flags & CLAWT_SCHEMA_FLAG_PACK_OK) &&
+		     order_of(child) == NULL))
 			continue;
 
 		if (holds_settings(row)) {
@@ -1071,6 +1173,10 @@ find_lost(ClawtConfig *config, YamlMapping *old, YamlMapping *new,
 			after = value_here(config, child, row);
 		/* Out of its team, it has nothing it did not have in it. */
 		if (g_strcmp0(before, after) == 0 ||
+		    /* and an empty filter held it to nothing */
+		    ((row->flags & CLAWT_SCHEMA_FLAG_PACK_OK) &&
+		     (before == NULL || *before == '\0' ||
+		      g_strcmp0(before, LIST_EMPTY) == 0)) ||
 		    (after == NULL && g_strcmp0(child, "agents.team") == 0) ||
 		    (after != NULL && only_tightens(child, after, before)))
 			continue;
@@ -1145,30 +1251,16 @@ project_reaches(ClawtConfig *config, YamlMapping *mapping)
 {
 	GPtrArray *reached = g_ptr_array_new_with_free_func(g_free);
 	GPtrArray *agents = clawt_config_get_agents(config);
-	YamlNode *node = yaml_mapping_get_member(mapping, "agents");
-	YamlSequence *list = (node != NULL && yaml_node_get_node_type(node) ==
-	                                      YAML_NODE_SEQUENCE)
-		? yaml_node_get_sequence(node) : NULL;
-	const gchar *one = scalar_member(mapping, "agents");
-	gboolean everybody = one == NULL &&
-		(list == NULL || yaml_sequence_get_length(list) == 0);
+	g_autoptr(GPtrArray) named = list_texts(
+		yaml_mapping_get_member(mapping, "agents"));
 	guint a;
-	guint i;
 
 	for (a = 0; agents != NULL && a < agents->len; a++) {
 		const gchar *id = clawt_agent_config_get_id(
 			g_ptr_array_index(agents, a));
-		gboolean named = everybody || g_strcmp0(one, id) == 0;
 
-		for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
-			YamlNode *member = yaml_sequence_get_element(list, i);
-
-			named = named ||
-				(member != NULL &&
-				 yaml_node_get_node_type(member) == YAML_NODE_SCALAR &&
-				 g_strcmp0(yaml_node_get_string(member), id) == 0);
-		}
-		if (named)
+		if (named->len == 0 ||
+		    g_ptr_array_find_with_equal_func(named, id, g_str_equal, NULL))
 			g_ptr_array_add(reached, g_strdup(id));
 	}
 
@@ -1186,27 +1278,17 @@ item_about(const gchar *section, YamlMapping *mapping)
 	static const gchar *const when[] = {
 		"every", "schedule", "at", "weekday", "cron", NULL
 	};
-	YamlNode *others = yaml_mapping_get_member(mapping, "agents");
+	g_autoptr(GPtrArray) others = list_texts(
+		yaml_mapping_get_member(mapping, "agents"));
 	g_autoptr(GString) named = g_string_new(scalar_member(mapping, "agent"));
 	g_autofree gchar *agent = NULL;
 	GString *about;
 	guint i;
 
 	/* A trigger may spread its deliveries over several. */
-	if (others != NULL &&
-	    yaml_node_get_node_type(others) == YAML_NODE_SEQUENCE) {
-		YamlSequence *list = yaml_node_get_sequence(others);
-
-		for (i = 0; i < yaml_sequence_get_length(list); i++) {
-			YamlNode *one = yaml_sequence_get_element(list, i);
-
-			if (one != NULL &&
-			    yaml_node_get_node_type(one) == YAML_NODE_SCALAR)
-				g_string_append_printf(named, "%s%s",
-				                       named->len > 0 ? ", " : "",
-				                       yaml_node_get_string(one));
-		}
-	}
+	for (i = 0; i < others->len; i++)
+		g_string_append_printf(named, "%s%s", named->len > 0 ? ", " : "",
+		                       (const gchar *)g_ptr_array_index(others, i));
 	agent = plain_line(named->len > 0 ? named->str : "(no agent)");
 
 	if (g_strcmp0(section, "triggers") == 0) {
@@ -1390,22 +1472,15 @@ rules_hold_no_secret(YamlMapping *mapping, const gchar *label, GError **error)
 	                                     YAML_NODE_MAPPING)
 		? yaml_mapping_get_member(yaml_node_get_mapping(policy), "rules")
 		: NULL;
-	YamlSequence *list = (rules != NULL && yaml_node_get_node_type(rules) ==
-	                                       YAML_NODE_SEQUENCE)
-		? yaml_node_get_sequence(rules) : NULL;
+	g_autoptr(GPtrArray) list = list_texts(rules);
 	guint i;
 
-	for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
-		YamlNode *one = yaml_sequence_get_element(list, i);
-		const gchar *text = (one != NULL && yaml_node_get_node_type(one) ==
-		                                    YAML_NODE_SCALAR)
-			? yaml_node_get_string(one) : NULL;
-		const gchar *mode = (text != NULL) ? strrchr(text, '=') : NULL;
+	for (i = 0; i < list->len; i++) {
+		const gchar *text = g_ptr_array_index(list, i);
+		const gchar *mode = strrchr(text, '=');
 		g_autofree gchar *pattern = NULL;
 		g_autofree gchar *clean = NULL;
 
-		if (text == NULL)
-			continue;
 		pattern = (mode != NULL) ? g_strndup(text, (gsize)(mode - text))
 		                         : g_strdup(text);
 		clean = clawt_redact_secrets(pattern);
@@ -1738,8 +1813,12 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 			dangerous = g_ptr_array_new_with_free_func(g_free);
 			find_asking(config, yaml_node_get_mapping(item), SECTIONS[s], "",
 			            dangerous);
+			find_awaited(config, SECTIONS[s], id, dangerous);
 			replacing = g_ptr_array_new_with_free_func(g_free);
 			mine = item_called(section_of(current, SECTIONS[s]), id);
+			if (mine != NULL)
+				drop_same_names(mine, yaml_node_get_mapping(item),
+				                SECTIONS[s], dangerous);
 			if (mine != NULL)
 				find_lost(config, mine, yaml_node_get_mapping(item),
 				          SECTIONS[s], replacing);
@@ -2336,10 +2415,16 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 			dangerous = g_ptr_array_new_with_free_func(g_free);
 			find_asking(config, yaml_node_get_mapping(item), SECTIONS[s], "",
 			            dangerous);
+			find_awaited(config, SECTIONS[s],
+			             g_str_has_prefix(what, "rename:")
+			                 ? what + strlen("rename:") : id, dangerous);
 			if (g_strcmp0(what, "replace") == 0) {
 				YamlMapping *mine =
 					item_called(section_of(merged, SECTIONS[s]), id);
 
+				if (mine != NULL)
+					drop_same_names(mine, yaml_node_get_mapping(item),
+					                SECTIONS[s], dangerous);
 				if (mine != NULL)
 					find_lost(config, mine, yaml_node_get_mapping(item),
 					          SECTIONS[s], dangerous);

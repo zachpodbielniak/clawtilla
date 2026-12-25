@@ -1349,18 +1349,44 @@ test_ask_dismissed_after_restart(void)
     Reply reply = { FALSE, FALSE, NULL };
     g_autofree gchar *id = NULL;
     g_autofree gchar *path = NULL;
+    g_autoptr(ClawtDecision) stopped = NULL;
     g_autoptr(ClawtDecision) after = NULL;
 
     daemon_setup(&fixture);
     clawt_daemon_policy_request(fixture.daemon, "worker", "Bash", CLAWT_ACTION_EXEC,
-                                CLAWT_POLICY_ASK, "exec=ask", "Bash", on_reply, &reply);
+                                CLAWT_POLICY_ASK, "exec=ask",
+                                "Bash: export API_TOKEN=hunter2hunter2; x",
+                                on_reply, &reply);
     id = open_decision_id(fixture.daemon);
+    g_assert_true(tree_holds(fixture.dir, "hunter2hunter2"));
 
-    /* The same state directory, a new daemon. */
+    /*
+     * Settled by the daemon that stops, and out of its files while the
+     * store is still open: the next start may be long in coming (#1034).
+     */
     clawt_daemon_stop(fixture.daemon);
     clawt_test_daemon_stopped();
-    g_clear_object(&fixture.daemon);
     g_assert_true(reply.replied);
+    stopped = clawt_decision_store_get(fixture.daemon->decisions, id);
+    g_assert_cmpint(clawt_decision_get_state(stopped), ==,
+                    CLAWT_DECISION_DISMISSED);
+    g_assert_false(tree_holds(fixture.dir, "hunter2hunter2"));
+    g_clear_object(&fixture.daemon);
+
+    /* The same state directory, a new daemon, and one ask left by a kill. */
+    {
+        g_autofree gchar *db = g_build_filename(fixture.dir, "state",
+                                                "decisions.db", NULL);
+        g_autoptr(ClawtDecisionStore) store = clawt_decision_store_new(db,
+                                                                       NULL);
+        g_autoptr(ClawtDecision) left = clawt_decision_new(id, "worker",
+            "Bash: export API_TOKEN=hunter2hunter2; x");
+        g_autofree gchar *posted = clawt_decision_store_post(store, left,
+                                                             NULL);
+
+        g_assert_nonnull(posted);
+    }
+    g_assert_true(tree_holds(fixture.dir, "hunter2hunter2"));
     path = g_build_filename(fixture.dir, "config.yaml", NULL);
     fixture.daemon = clawt_daemon_new(path, fixture.context);
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
@@ -1368,6 +1394,7 @@ test_ask_dismissed_after_restart(void)
     after = clawt_decision_store_get(fixture.daemon->decisions, id);
     g_assert_nonnull(after);
     g_assert_cmpint(clawt_decision_get_state(after), ==, CLAWT_DECISION_DISMISSED);
+    g_assert_false(tree_holds(fixture.dir, "hunter2hunter2"));
 
     g_free(reply.refusal);
     daemon_teardown(&fixture);
