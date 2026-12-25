@@ -2,7 +2,7 @@
 # clawtilla's own code.  Each entry names the upstream bug; remove it in
 # the change that pins the dependency release that fixes it.
 
-# podomation v1.3.0 never frees the matrix homeserver, access_token and
+# podomation v1.3.0 and v1.4.0 never free the matrix homeserver, access_token and
 # user_id of a PodConfig: one copy of each per config_from_file() of a
 # matrix account.  test-automation loads such a pod.
 leak:pod_config_read_module_string
