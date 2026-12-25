@@ -346,9 +346,14 @@ clawt_daemon_teardown_computer_done(ClawtDaemon *self, const gchar *agent_id,
 }
 
 void
-clawt_daemon_teardown_files_done(ClawtDaemon *self, const gchar *agent_id)
+clawt_daemon_teardown_files_done(ClawtDaemon *self, const gchar *agent_id,
+                                 const GError *error)
 {
     g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    /* Not waited for to the end: the record is what finishes it. */
+    if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT))
+        return;
 
     record_strike(self, agent_id, "files");
 }
@@ -531,7 +536,7 @@ on_resumed_files(gboolean ok, gboolean was_linked, const GError *error,
                   error != NULL ? error->message : "?", resume->workspace,
                   resume->daemon->state_dir, resume->agent_id);
 
-    clawt_daemon_teardown_files_done(resume->daemon, resume->agent_id);
+    clawt_daemon_teardown_files_done(resume->daemon, resume->agent_id, error);
     g_hash_table_remove(resume->daemon->removing, resume->agent_id);
 }
 

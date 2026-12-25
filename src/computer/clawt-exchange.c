@@ -87,8 +87,8 @@ enforce_cap(ClawtExchange *self)
 }
 
 gboolean
-clawt_exchange_prepare(ClawtExchange *self, const gchar *agent_id,
-                       GError **error)
+clawt_exchange_make(ClawtExchange *self, const gchar *agent_id,
+                    GError **error)
 {
     g_autofree gchar *shared = NULL;
     g_autofree gchar *own = NULL;
@@ -108,6 +108,16 @@ clawt_exchange_prepare(ClawtExchange *self, const gchar *agent_id,
         if (!clawt_ensure_dir(own, 0700, error))
             return FALSE;
     }
+
+    return TRUE;
+}
+
+gboolean
+clawt_exchange_prepare(ClawtExchange *self, const gchar *agent_id,
+                       GError **error)
+{
+    if (!clawt_exchange_make(self, agent_id, error))
+        return FALSE;
 
     enforce_cap(self);
 
@@ -279,13 +289,30 @@ clawt_exchange_list(ClawtExchange *self, const gchar *relative)
     return out;
 }
 
+/*
+ * How many entries the directory of one agent, or shared/, may hold: a
+ * directory costs no bytes, so the size limit alone let the walk that
+ * applies it take as long as an agent liked.
+ */
+#define BOX_ENTRIES (500000)
+
+static gint box_entries = BOX_ENTRIES;
+
+void
+clawt_exchange_set_box_entries(guint entries)
+{
+    g_atomic_int_set(&box_entries, entries > 0 ? (gint)entries : BOX_ENTRIES);
+}
+
 typedef struct {
     gchar    *path;     /* below the exchange's root */
     gboolean  tree;     /* a directory taken as one entry, all of it */
+    gboolean  deep;     /* as far down as the walk goes: not measured */
     dev_t     device;
     ino_t     inode;
-    gint64    mtime;    /* of a tree, the newest in it */
+    gint64    mtime;
     gint64    size;
+    guint     entries;  /* of a box's item, how many are in it */
 } FileEntry;
 
 static void
@@ -306,12 +333,73 @@ clawt_exchange_set_walk_delay(guint microseconds)
     g_atomic_int_set(&collect_delay_us, (gint)microseconds);
 }
 
+/*
+ * TRUE the first time it is asked about @entry.  The sweep comes round
+ * every few minutes, and something it cannot remove is there each time.
+ */
+static gboolean
+say_once(const FileEntry *entry)
+{
+    static GMutex lock;
+    static GHashTable *said = NULL;
+    gchar *key = g_strdup_printf("%" G_GUINT64_FORMAT ":%" G_GUINT64_FORMAT,
+                                 (guint64)entry->device,
+                                 (guint64)entry->inode);
+    gboolean first;
+
+    g_mutex_lock(&lock);
+    if (said == NULL)
+        said = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    /* The agents choose how many there are. */
+    if (g_hash_table_size(said) >= 1000)
+        g_hash_table_remove_all(said);
+    first = g_hash_table_add(said, key);
+    g_mutex_unlock(&lock);
+
+    return first;
+}
+
 typedef struct {
-    GPtrArray *out;
-    FileEntry *tree;    /* the one the walk is in, owned by @out */
-    guint      trees;
-    guint      lost;
+    GPtrArray *out;     /* FileEntry: files, and directories too deep */
+    GPtrArray *items;   /* FileEntry: what is in the box now walked */
+    GPtrArray *full;    /* FileEntry: the items of the boxes over the limit */
+    guint      limit;
+    guint      entries; /* in the box now walked */
 } CollectWalk;
+
+static FileEntry *
+file_entry_new(ClawtWalk *walk, const gchar *name, const struct stat *info)
+{
+    const gchar *where = clawt_walk_get_where(walk);
+    FileEntry *entry = g_new0(FileEntry, 1);
+
+    entry->path = (*where != '\0') ? g_strconcat(where, "/", name, NULL)
+                                   : g_strdup(name);
+    entry->tree = S_ISDIR(info->st_mode);
+    entry->device = info->st_dev;
+    entry->inode = info->st_ino;
+    entry->mtime = (gint64)info->st_mtime;
+
+    return entry;
+}
+
+/* The box now walked is done with: its items matter if it was too full. */
+static void
+box_done(CollectWalk *collect)
+{
+    if (collect->entries > collect->limit) {
+        guint i;
+
+        for (i = 0; i < collect->items->len; i++)
+            g_ptr_array_add(collect->full,
+                            g_ptr_array_index(collect->items, i));
+        g_ptr_array_set_free_func(collect->items, NULL);
+        g_ptr_array_set_size(collect->items, 0);
+        g_ptr_array_set_free_func(collect->items, file_entry_free);
+    }
+    g_ptr_array_set_size(collect->items, 0);
+    collect->entries = 0;
+}
 
 /*
  * The files under the exchange, with paths from its root.
@@ -321,10 +409,8 @@ typedef struct {
  * asked about and then opened again from the top could be a link to the
  * operator's own files by then, and the sweep would delete those.
  *
- * A directory CLAWT_WALK_KEPT_LEVELS down is one entry, with the size of
- * everything in it and the newest time: a path for each file below it
- * would be as long as the tree is deep, and leaving them out would keep
- * them from the size limit.
+ * A directory as deep as the walk goes is one entry that nothing is known
+ * about but that it is there.
  */
 static ClawtWalkAnswer
 on_collect_walk(ClawtWalk *walk, ClawtWalkEvent event, gint dir,
@@ -333,78 +419,67 @@ on_collect_walk(ClawtWalk *walk, ClawtWalkEvent event, gint dir,
 {
     CollectWalk *collect = user_data;
     gint delay = g_atomic_int_get(&collect_delay_us);
-    const gchar *where = clawt_walk_get_where(walk);
     guint depth = clawt_walk_get_depth(walk);
     FileEntry *entry;
 
     (void)dir;
     (void)errnum;
 
-    if (event == CLAWT_WALK_LOST)
-        collect->lost++;
+    if (event == CLAWT_WALK_LEFT && depth == 0)
+        box_done(collect);
+
+    if (event == CLAWT_WALK_DEEP) {
+        entry = file_entry_new(walk, name, info);
+        entry->deep = TRUE;
+        g_ptr_array_add(collect->out, entry);
+        return CLAWT_WALK_NEXT;
+    }
 
     if (event != CLAWT_WALK_FOUND)
-        return CLAWT_WALK_NEXT;
+        return depth > 0 && collect->entries > collect->limit
+            ? CLAWT_WALK_UP : CLAWT_WALK_NEXT;
 
     if (delay > 0)
         g_usleep((gulong)delay);
 
+    if (depth > 0) {
+        if (depth == 1)
+            g_ptr_array_add(collect->items, file_entry_new(walk, name, info));
+        ((FileEntry *)g_ptr_array_index(collect->items,
+                                        collect->items->len - 1))->entries++;
+        if (++collect->entries > collect->limit)
+            return CLAWT_WALK_UP;
+    }
+
     if (S_ISLNK(info->st_mode))
         return CLAWT_WALK_NEXT;
-
-    if (depth > CLAWT_WALK_KEPT_LEVELS - 1 && collect->tree != NULL) {
-        collect->tree->mtime = MAX(collect->tree->mtime,
-                                   (gint64)info->st_mtime);
-        if (S_ISDIR(info->st_mode))
-            return CLAWT_WALK_ENTER;
-        collect->tree->size += (gint64)info->st_size;
-        return CLAWT_WALK_NEXT;
-    }
-
-    collect->tree = NULL;
-    if (S_ISDIR(info->st_mode) && depth < CLAWT_WALK_KEPT_LEVELS - 1)
+    if (S_ISDIR(info->st_mode))
         return CLAWT_WALK_ENTER;
 
-    entry = g_new0(FileEntry, 1);
-    entry->path = (*where != '\0') ? g_strconcat(where, "/", name, NULL)
-                                   : g_strdup(name);
-    entry->device = info->st_dev;
-    entry->inode = info->st_ino;
-    entry->mtime = (gint64)info->st_mtime;
+    entry = file_entry_new(walk, name, info);
+    entry->size = (gint64)info->st_size;
     g_ptr_array_add(collect->out, entry);
 
-    if (!S_ISDIR(info->st_mode)) {
-        entry->size = (gint64)info->st_size;
-        return CLAWT_WALK_NEXT;
-    }
-
-    entry->tree = TRUE;
-    collect->tree = entry;
-    collect->trees++;
-
-    return CLAWT_WALK_ENTER;
+    return CLAWT_WALK_NEXT;
 }
 
+/* @full: (nullable): the items of the directories that hold too much */
 static void
-collect(const gchar *root, GPtrArray *out)
+collect(const gchar *root, GPtrArray *out, GPtrArray *full)
 {
-    CollectWalk walk = { NULL, NULL, 0, 0 };
+    g_autoptr(GPtrArray) items =
+        g_ptr_array_new_with_free_func(file_entry_free);
+    g_autoptr(GPtrArray) unwanted =
+        g_ptr_array_new_with_free_func(file_entry_free);
+    CollectWalk walk = { NULL, NULL, NULL, 0, 0 };
     gint fd = clawt_beneath_open_dir(root, NULL, FALSE, NULL);
 
     walk.out = out;
+    walk.items = items;
+    walk.full = full != NULL ? full : unwanted;
+    walk.limit = (guint)g_atomic_int_get(&box_entries);
     if (fd >= 0)
         clawt_walk(fd, on_collect_walk, &walk);
-
-    /* Counted, not named one by one: the agents choose how many. */
-    if (walk.trees > 0)
-        g_message("exchange: %u director%s in %s %s %d levels down; each is "
-                  "kept or removed as a whole", walk.trees,
-                  walk.trees == 1 ? "y" : "ies", root,
-                  walk.trees == 1 ? "is" : "are", CLAWT_WALK_KEPT_LEVELS);
-    if (walk.lost > 0)
-        g_message("exchange: %u director%s in %s moved while they were "
-                  "measured; the next sweep looks again", walk.lost,
-                  walk.lost == 1 ? "y" : "ies", root);
 }
 
 /*
@@ -434,7 +509,7 @@ remove_entry(const gchar *root, const FileEntry *entry)
                 : unlinkat(dir, name, 0) == 0);
     close(dir);
 
-    if (error != NULL)
+    if (error != NULL && say_once(entry))
         g_message("exchange: %s", error->message);
 
     return gone;
@@ -450,7 +525,7 @@ clawt_exchange_get_size(ClawtExchange *self)
     g_return_val_if_fail(CLAWT_IS_EXCHANGE(self), 0);
 
     files = g_ptr_array_new_with_free_func(file_entry_free);
-    collect(self->root, files);
+    collect(self->root, files, NULL);
 
     for (i = 0; i < files->len; i++)
         total += ((FileEntry *)g_ptr_array_index(files, i))->size;
@@ -472,6 +547,81 @@ by_mtime(gconstpointer a, gconstpointer b)
     return 0;
 }
 
+/* The fullest first, and of two as full the older. */
+static gint
+by_entries(gconstpointer a, gconstpointer b)
+{
+    const FileEntry *left = *(FileEntry * const *)a;
+    const FileEntry *right = *(FileEntry * const *)b;
+
+    if (left->entries != right->entries)
+        return left->entries > right->entries ? -1 : 1;
+
+    return by_mtime(a, b);
+}
+
+/* How many entries @box, the first name of a path, still has in @items. */
+static void
+box_change(GHashTable *boxes, const gchar *path, gint by)
+{
+    const gchar *end = strchr(path, '/');
+    gchar *box = end != NULL ? g_strndup(path, (gsize)(end - path))
+                             : g_strdup(path);
+    gint now = GPOINTER_TO_INT(g_hash_table_lookup(boxes, box));
+
+    g_hash_table_replace(boxes, box, GINT_TO_POINTER(now + by));
+}
+
+static gint
+box_count(GHashTable *boxes, const gchar *path)
+{
+    const gchar *end = strchr(path, '/');
+    g_autofree gchar *box = end != NULL
+        ? g_strndup(path, (gsize)(end - path)) : g_strdup(path);
+
+    return GPOINTER_TO_INT(g_hash_table_lookup(boxes, box));
+}
+
+/*
+ * Takes the fullest items of each directory that holds too much until
+ * half of the limit is left of what was counted.  Returns how many went.
+ */
+static guint
+thin_out(const gchar *root, GPtrArray *full)
+{
+    g_autoptr(GHashTable) boxes = g_hash_table_new_full(g_str_hash,
+                                                        g_str_equal,
+                                                        g_free, NULL);
+    const gint limit = g_atomic_int_get(&box_entries);
+    guint removed = 0;
+    guint i;
+
+    for (i = 0; i < full->len; i++) {
+        FileEntry *item = g_ptr_array_index(full, i);
+
+        box_change(boxes, item->path, (gint)item->entries);
+    }
+
+    g_ptr_array_sort(full, by_entries);
+
+    for (i = 0; i < full->len; i++) {
+        FileEntry *item = g_ptr_array_index(full, i);
+
+        if (box_count(boxes, item->path) <= limit / 2 ||
+            !remove_entry(root, item))
+            continue;
+        box_change(boxes, item->path, -(gint)item->entries);
+        removed++;
+    }
+
+    if (removed > 0)
+        g_message("exchange: removed %u of the fullest entries of director"
+                  "ies in %s that held more than %d files and directories",
+                  removed, root, limit);
+
+    return removed;
+}
+
 /*
  * The walk and the removals, from a root and a cap: no member of the
  * object is read, so it runs on a worker as well as on the caller's
@@ -484,10 +634,31 @@ sweep_root(const gchar *root, gint64 max_bytes, gint max_age_days)
     gint64 now;
     gint64 total = 0;
     guint removed = 0;
+    guint deep = 0;
+    guint rounds;
     guint i;
 
-    files = g_ptr_array_new_with_free_func(file_entry_free);
-    collect(root, files);
+    /*
+     * Again after a directory was thinned out, since the walk had left it
+     * where the limit was reached; bounded, because it may be filled as
+     * fast as it is emptied.
+     */
+    for (rounds = 0; ; rounds++) {
+        g_autoptr(GPtrArray) full =
+            g_ptr_array_new_with_free_func(file_entry_free);
+        guint thinned;
+
+        g_clear_pointer(&files, g_ptr_array_unref);
+        files = g_ptr_array_new_with_free_func(file_entry_free);
+        collect(root, files, full);
+
+        if (max_bytes <= 0 || full->len == 0 || rounds >= 20)
+            break;
+        thinned = thin_out(root, full);
+        if (thinned == 0)
+            break;
+        removed += thinned;
+    }
 
     now = g_get_real_time() / G_USEC_PER_SEC;
 
@@ -501,7 +672,8 @@ sweep_root(const gchar *root, gint64 max_bytes, gint max_age_days)
         gboolean too_old = (max_age_days > 0) &&
                            (now - entry->mtime >
                             (gint64)max_age_days * 24 * 60 * 60);
-        gboolean over_cap = (max_bytes > 0) && (total > max_bytes);
+        gboolean over_cap = (max_bytes > 0) &&
+                            (total > max_bytes || entry->deep);
 
         if (!too_old && !over_cap)
             continue;
@@ -511,7 +683,15 @@ sweep_root(const gchar *root, gint64 max_bytes, gint max_age_days)
 
         total -= entry->size;
         removed++;
+        if (entry->deep)
+            deep++;
     }
+
+    /* Counted, not named one by one: the agents choose how many. */
+    if (deep > 0)
+        g_message("exchange: removed %u director%s in %s nested more than "
+                  "%d levels deep", deep, deep == 1 ? "y" : "ies", root,
+                  CLAWT_WALK_LEVELS);
 
     return removed;
 }

@@ -53,6 +53,22 @@ void clawt_store_writer_push(ClawtStoreJobFunc run,
                              GDestroyNotify    destroy);
 
 /*
+ * clawt_store_writer_push_removal:
+ * @run: what to do on the remover thread
+ * @data: (transfer full): passed to @run
+ * @destroy: (nullable): frees @data after @run, on the remover thread
+ *
+ * As clawt_store_writer_push(), on a thread of its own that runs one job
+ * at a time in the order they came, and that the stores do not wait for.
+ * For removing directories, whose size an agent decides.  What has to
+ * come after the writes already queued is pushed from a job of the
+ * writer, and what the stores are to do afterwards from this one.
+ */
+void clawt_store_writer_push_removal(ClawtStoreJobFunc run,
+                                     gpointer          data,
+                                     GDestroyNotify    destroy);
+
+/*
  * clawt_store_writer_return:
  * @context: (nullable): where @func is to run; %NULL for the global default
  * @func: what to run there
@@ -75,12 +91,28 @@ void clawt_store_writer_return(GMainContext   *context,
 /*
  * clawt_store_writer_flush:
  *
- * Waits until every job pushed before the call has run.  A blocking
+ * Waits until every job pushed before the call has run, but not for the
+ * removals.  A blocking
  * wait: for teardown (clawt_daemon_stop(), a mailbox closing its file)
  * and tests, never for a main context that is still serving.  Calling
  * it from the writer thread is refused rather than deadlocking.
  */
 void clawt_store_writer_flush(void);
+
+/*
+ * clawt_store_writer_flush_removals:
+ *
+ * clawt_store_writer_flush(), and for the removals too, with everything
+ * one thread hands to the other.  For a stop and for tests.
+ */
+void clawt_store_writer_flush_removals(void);
+
+/*
+ * clawt_store_writer_get_flush_limit:
+ *
+ * Returns: what clawt_store_writer_set_flush_limit() set
+ */
+guint clawt_store_writer_get_flush_limit(void);
 
 /*
  * clawt_store_writer_set_flush_limit:
@@ -125,8 +157,8 @@ void clawt_store_writer_set_delay(guint milliseconds);
  * @root: the directory it must be inside
  * @what: (nullable): named in the log when it cannot be removed
  *
- * clawt_remove_tree() on the writer thread, behind everything pushed
- * before it (VENTURE #416): a scratch agent's or a rehearsal copy's
+ * clawt_remove_tree() on the remover thread, behind everything pushed to
+ * the writer before it (VENTURE #416): a scratch agent's or a rehearsal copy's
  * workspace and state went synchronously, on the daemon's context, when
  * the test or the rehearsal ended.  Never blocks; a failure is logged
  * with g_message() there.

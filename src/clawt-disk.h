@@ -37,7 +37,9 @@ G_BEGIN_DECLS
  * following a symlink and never crossing into another file system.  An
  * entry that cannot be read (permissions, a vanished file) is skipped,
  * counted in @out_skipped and logged at debug level with its name
- * escaped.
+ * escaped.  Since 0.106.0 a tree is measured 64 levels down and for the
+ * first million entries; what is below or beyond that is not counted, and
+ * @out_skipped says so.
  *
  * Blocking.
  *
@@ -56,7 +58,8 @@ guint64 clawt_disk_usage(const gchar *path, guint *out_skipped);
  * The newest modification time of anything at or beneath @path, in
  * seconds since the epoch, without following symlinks.  Entries that
  * cannot be read are skipped, so the answer is a lower bound.  The walk
- * stops early at the first entry newer than @stop_after.
+ * stops early at the first entry newer than @stop_after, and since
+ * 0.106.0 goes no further than 64 levels down and a million entries.
  *
  * Blocking.
  *

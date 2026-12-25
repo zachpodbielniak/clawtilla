@@ -642,6 +642,87 @@ test_a_confined_agents_workspace(void)
     alarm(0);
 }
 
+/* What the library said, in order. */
+static void
+on_message(const gchar *domain, GLogLevelFlags level, const gchar *text,
+           gpointer data)
+{
+    (void)domain;
+    (void)level;
+    g_ptr_array_add(data, g_strdup(text));
+}
+
+static guint
+said(GPtrArray *messages, const gchar *what)
+{
+    guint count = 0;
+    guint i;
+
+    for (i = 0; i < messages->len; i++)
+        if (strstr(g_ptr_array_index(messages, i), what) != NULL)
+            count++;
+    return count;
+}
+
+/*
+ * One limit for everything in the agent's directories together, and a
+ * directory is only made where a command is.  What is left out is said,
+ * and once: the commands are asked for at every slash somebody types.
+ */
+static void
+test_how_much_is_read(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GPtrArray) messages = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *link = NULL;
+    guint handler;
+    guint i;
+    guint n;
+
+    alarm(100);
+    fixture_setup_for(&fixture, "claude-code\n"
+                                "    computer:\n"
+                                "      type: container\n"
+                                "      confine_tools: true");
+    workspace = clawt_agent_config_get_workspace(builder(&fixture));
+    write_command(&fixture, "ship.md", "Ship $ARGUMENTS.");
+    link = g_build_filename(workspace, ".claude/commands", "leak.md", NULL);
+    g_assert_cmpint(symlink("/etc/hostname", link), ==, 0);
+
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_MESSAGE, on_message,
+                                messages);
+    for (i = 0; i < 3; i++) {
+        g_autoptr(GPtrArray) commands =
+            clawt_skill_commands_list(builder(&fixture));
+
+        g_assert_nonnull(command_named(commands, "ship"));
+    }
+    g_assert_cmpuint(said(messages, "leak.md is a link"), ==, 1);
+    g_assert_cmpuint(said(messages, "left out: they"), ==, 0);
+
+    /* Each directory below any limit of its own, all of them not. */
+    for (i = 0; i < 6; i++) {
+        for (n = 0; n < 4000; n++) {
+            g_autofree gchar *dir = g_strdup_printf(
+                "%s/.claude/commands/%u/%u", workspace, i, n);
+
+            g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+        }
+    }
+    for (i = 0; i < 2; i++) {
+        g_autoptr(GPtrArray) commands =
+            clawt_skill_commands_list(builder(&fixture));
+
+        g_assert_nonnull(commands);
+    }
+    g_assert_cmpuint(said(messages, "left out: they"), ==, 1);
+    g_log_remove_handler("Clawtilla", handler);
+
+    fixture_teardown(&fixture);
+    alarm(0);
+}
+
 static void
 test_a_command_line_is_recognised(void)
 {
@@ -657,6 +738,8 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/skill-commands/how-much-is-read",
+                    test_how_much_is_read);
     g_test_add_func("/skill-commands/listed",
                     test_a_linked_skill_becomes_a_command);
     g_test_add_func("/skill-commands/argument-hint",

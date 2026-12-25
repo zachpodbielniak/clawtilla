@@ -530,7 +530,7 @@ test_spawn_records_and_lists(void)
 
     /* the store holds it; clawtilla.yaml never does */
     store = g_build_filename(fixture.dir, "state", "ephemeral.yaml", NULL);
-    clawt_store_writer_flush();   /* written there (VENTURE #416) */
+    clawt_store_writer_flush_removals();   /* written there (VENTURE #416) */
     g_assert_true(g_file_get_contents(store, &saved, NULL, NULL));
     g_assert_nonnull(strstr(saved, "wobbly-yak"));
     g_assert_true(g_file_get_contents(fixture.config_path, &file, NULL, NULL));
@@ -579,7 +579,7 @@ test_spawn_writes_off_the_loop(void)
 
     daemon_setup(&fixture, 5);
     store = g_build_filename(fixture.dir, "state", "ephemeral.yaml", NULL);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     clawt_store_writer_set_delay(200);
     start = g_get_monotonic_time();
@@ -595,7 +595,7 @@ test_spawn_writes_off_the_loop(void)
     g_clear_pointer(&saved, g_free);
 
     clawt_store_writer_set_delay(0);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_true(g_file_get_contents(store, &saved, NULL, NULL));
     g_assert_nonnull(strstr(saved, "patient-yak"));
 
@@ -782,7 +782,7 @@ test_reload_before_the_store_lands(void)
     g_assert_true(clawt_agent_config_is_ephemeral(agent(&fixture, child)));
 
     clawt_store_writer_set_delay(0);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     daemon_teardown(&fixture);
 }
 

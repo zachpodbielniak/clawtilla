@@ -104,7 +104,7 @@ old_mailbox(const gchar *state, guint n)
 			g_assert_no_error(error);
 		}
 	}
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 
 	/* As a killed daemon leaves it: the last messages are in the -wal. */
 	for (i = 0; i < G_N_ELEMENTS(beside); i++) {
@@ -285,7 +285,7 @@ test_an_old_agent_is_moved(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_cmpint(clawt_mailbox_depth(box), ==, 3);
 	g_clear_object(&box);
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	assert_moved(f);
 
 	/* Again, and again with nothing to do. */
@@ -679,7 +679,7 @@ test_a_fleet_is_moved(Fixture *f, gconstpointer data)
 	                        "memory.db"));
 
 	g_clear_object(&manager);
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	assert_moved(f);
 }
 

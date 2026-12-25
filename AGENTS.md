@@ -1216,6 +1216,13 @@ are checked by each caller before it. A server binary is chosen by running it
   or files; `_computer_done()` and `_files_done()` strike off what went, and
   the next start finishes the rest. It refuses on anything a current agent
   has, and a failure to ask keeps the record (VENTURE #1014).
+- **A tree an agent filled is walked on nobody's time.** How deep and how
+  full it is is the agent's choice, so a removal goes to the remover's
+  thread (`clawt_store_writer_push_removal()`), never the store writer's
+  or the loop's, and a walk goes through `clawt_walk()`, which stops at 64
+  levels instead of climbing back, with a count of entries of its own. A
+  test that needs a removal finished calls
+  `clawt_store_writer_flush_removals()` (VENTURE #1030).
 - **A machine has one user at a time.** `clawt_daemon_computer_down_then()`
   is how anything on the loop takes a machine down, and it takes the
   machine in `machines_busy` until it is: a start is refused or kept

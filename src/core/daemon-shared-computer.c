@@ -211,7 +211,7 @@ clawt_daemon_shared_computer_get(ClawtDaemon *self, ClawtAgent *agent, GError **
             guint m;
 
             if (!clawt_agent_config_get_boolean(config, "computer.exchange") ||
-                !clawt_exchange_prepare(self->exchange, user, &local))
+                !clawt_exchange_make(self->exchange, user, &local))
                 continue;
             mounts = clawt_exchange_get_mounts(self->exchange, user);
             for (m = 0; m < mounts->len; m++)

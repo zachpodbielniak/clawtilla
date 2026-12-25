@@ -1854,7 +1854,8 @@ on_removal_purged(gboolean ok, gboolean was_linked, const GError *error,
 {
     AgentRemoval *removal = data;
 
-    clawt_daemon_teardown_files_done(removal->daemon, removal->agent_id);
+    clawt_daemon_teardown_files_done(removal->daemon, removal->agent_id,
+                                     error);
     agent_removal_note_files(removal, ok, was_linked, error);
     agent_removal_answer(removal);
 }

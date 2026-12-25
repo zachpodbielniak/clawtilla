@@ -112,6 +112,21 @@ gboolean clawt_matrix_state_forget(const gchar  *libreclaw,
                                    GError      **error);
 
 /**
+ * clawt_matrix_state_tidy:
+ * @state_root: the daemon's state directory
+ *
+ * Queues the removal of what clawt_matrix_state_forget() keeps its
+ * configuration in while it runs, where a daemon that ended during one
+ * left it.  Only before anything of this process runs one.  Never blocks
+ * on the removal (clawt_store_writer_remove_tree()).
+ *
+ * Returns: how many directories there were
+ *
+ * Since: 0.106.0
+ */
+guint clawt_matrix_state_tidy(const gchar *state_root);
+
+/**
  * clawt_libreclaw_has_matrix_glib:
  * @libreclaw: the libreclaw executable an agent would run
  * @out_has: (out): whether it has the matrix-glib channel, when this

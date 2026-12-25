@@ -9,6 +9,10 @@
  * See clawt-store-writer.h.  The shape is the usage ledger's writer
  * (VENTURE #212): a GThreadPool of one exclusive thread, whose queue
  * order is the run order, and a pending count a flush waits on.
+ *
+ * Trees are removed on a second thread like it.  How long one takes is up
+ * to whoever filled it, and an agent's messages waited behind the files of
+ * another that had been removed (VENTURE #1030).
  */
 
 #include "clawtilla.h"
@@ -18,12 +22,15 @@ typedef struct {
 	ClawtStoreJobFunc run;
 	gpointer          data;
 	GDestroyNotify    destroy;
+	gboolean          removal;   /* on the remover, not the writer */
 } StoreJob;
 
 static GThreadPool *store_writer = NULL;
 static GMutex       store_lock;
 static GCond        store_idle;
 static guint        store_pending = 0;
+static GThreadPool *store_remover = NULL;  /* trees being removed */
+static guint        removals_pending = 0;
 static guint        store_delay_ms = 0;
 static GThread     *store_thread = NULL;   /* set by the writer itself */
 static guint        store_flush_limit_s = 0;   /* 0: a flush waits for ever */
@@ -36,10 +43,14 @@ static guint64      store_gave_up_at = 0;      /* ...with this many run */
  * last: a bounded flush (VENTURE #719) needs to see the writer moving.
  */
 static void
-store_done(void)
-{
+store_done(
+	gboolean removal
+){
 	g_mutex_lock(&store_lock);
-	store_pending--;
+	if (removal)
+		removals_pending--;
+	else
+		store_pending--;
 	store_completed++;
 	g_cond_broadcast(&store_idle);
 	g_mutex_unlock(&store_lock);
@@ -52,12 +63,14 @@ store_run(
 	gpointer user_data
 ){
 	StoreJob *job = data;
+	gboolean removal = job->removal;
 	guint delay;
 
 	(void)user_data;
 
 	g_mutex_lock(&store_lock);
-	store_thread = g_thread_self();
+	if (!removal)
+		store_thread = g_thread_self();
 	delay = store_delay_ms;
 	g_mutex_unlock(&store_lock);
 
@@ -71,7 +84,7 @@ store_run(
 		job->destroy(job->data);
 	g_free(job);
 
-	store_done();
+	store_done(removal);
 }
 
 static gpointer
@@ -84,33 +97,41 @@ make_writer(
 	return g_thread_pool_new(store_run, NULL, 1, TRUE, NULL);
 }
 
-void
-clawt_store_writer_push(
+static void
+store_push(
 	ClawtStoreJobFunc run,
 	gpointer          data,
-	GDestroyNotify    destroy
+	GDestroyNotify    destroy,
+	gboolean          removal
 ){
 	static GOnce once = G_ONCE_INIT;
+	static GOnce removals_once = G_ONCE_INIT;
+	GThreadPool *pool;
 	StoreJob *job;
 
-	g_return_if_fail(run != NULL);
-
-	store_writer = g_once(&once, make_writer, NULL);
+	if (removal)
+		pool = store_remover = g_once(&removals_once, make_writer, NULL);
+	else
+		pool = store_writer = g_once(&once, make_writer, NULL);
 
 	job = g_new0(StoreJob, 1);
 	job->run = run;
 	job->data = data;
 	job->destroy = destroy;
+	job->removal = removal;
 
 	/*
 	 * Counted before the pool can run it: a decrement that won the race
 	 * would turn the count over, and a flush would never return.
 	 */
 	g_mutex_lock(&store_lock);
-	store_pending++;
+	if (removal)
+		removals_pending++;
+	else
+		store_pending++;
 	g_mutex_unlock(&store_lock);
 
-	if (store_writer == NULL || !g_thread_pool_push(store_writer, job, NULL)) {
+	if (pool == NULL || !g_thread_pool_push(pool, job, NULL)) {
 		/*
 		 * No thread to run it on.  Run here rather than drop it: a
 		 * mailbox write lost silently is a message delivered twice or
@@ -122,8 +143,30 @@ clawt_store_writer_push(
 		if (job->destroy != NULL)
 			job->destroy(job->data);
 		g_free(job);
-		store_done();
+		store_done(removal);
 	}
+}
+
+void
+clawt_store_writer_push(
+	ClawtStoreJobFunc run,
+	gpointer          data,
+	GDestroyNotify    destroy
+){
+	g_return_if_fail(run != NULL);
+
+	store_push(run, data, destroy, FALSE);
+}
+
+void
+clawt_store_writer_push_removal(
+	ClawtStoreJobFunc run,
+	gpointer          data,
+	GDestroyNotify    destroy
+){
+	g_return_if_fail(run != NULL);
+
+	store_push(run, data, destroy, TRUE);
 }
 
 /* A job's answer on its way back, and where it is going. */
@@ -210,16 +253,25 @@ clawt_store_writer_is_current(void)
 	return current;
 }
 
-void
-clawt_store_writer_flush(void)
-{
+/* What a flush has still to wait for; with store_lock held. */
+static guint
+store_left(
+	gboolean removals
+){
+	return store_pending + (removals ? removals_pending : 0);
+}
+
+static void
+store_flush(
+	gboolean removals
+){
 	/* the writer waiting for itself would wait for ever */
 	g_return_if_fail(!clawt_store_writer_is_current());
 
 	g_mutex_lock(&store_lock);
 
 	if (store_flush_limit_s == 0) {
-		while (store_pending > 0)
+		while (store_left(removals) > 0)
 			g_cond_wait(&store_idle, &store_lock);
 		g_mutex_unlock(&store_lock);
 		return;
@@ -229,7 +281,7 @@ clawt_store_writer_flush(void)
 	 * Bounded (VENTURE #719).  Still stuck on the job an earlier flush
 	 * gave up on: no second wait for the same job.
 	 */
-	if (store_pending > 0 && store_gave_up &&
+	if (store_left(removals) > 0 && store_gave_up &&
 	    store_completed == store_gave_up_at) {
 		g_mutex_unlock(&store_lock);
 		return;
@@ -239,30 +291,64 @@ clawt_store_writer_flush(void)
 		gint64 deadline = g_get_monotonic_time() +
 		                  (gint64)store_flush_limit_s * G_USEC_PER_SEC;
 		guint pending;
+		guint removing;
 
-		while (store_pending > 0) {
+		while (store_left(removals) > 0) {
 			if (!g_cond_wait_until(&store_idle, &store_lock, deadline))
 				break;
 		}
 
-		if (store_pending == 0) {
+		if (store_left(removals) == 0) {
 			store_gave_up = FALSE;
 			g_mutex_unlock(&store_lock);
 			return;
 		}
 
-		store_gave_up = TRUE;
-		store_gave_up_at = store_completed;
 		pending = store_pending;
+		removing = removals ? removals_pending : 0;
+		/* Only the writer's own: a long removal says nothing of it. */
+		store_gave_up = pending > 0;
+		store_gave_up_at = store_completed;
 		g_mutex_unlock(&store_lock);
 
 		/* through the log queue in clawtillad, so this cannot block too */
-		g_warning("store: %u write%s still queued after %u s; not waiting "
-		          "any longer -- what %s not written is lost, as in a "
-		          "crash", pending, pending == 1 ? "" : "s",
-		          store_flush_limit_s, pending == 1 ? "it held is" :
-		          "they held are");
+		if (pending > 0)
+			g_warning("store: %u write%s still queued after %u s; not "
+			          "waiting any longer -- what %s not written is lost, "
+			          "as in a crash", pending, pending == 1 ? "" : "s",
+			          store_flush_limit_s, pending == 1 ? "it held is" :
+			          "they held are");
+		if (removing > 0)
+			g_message("%u director%s still being removed after %u s; not "
+			          "waiting any longer -- the next start goes on with "
+			          "a removed agent's", removing,
+			          removing == 1 ? "y is" : "ies are",
+			          store_flush_limit_s);
 	}
+}
+
+void
+clawt_store_writer_flush(void)
+{
+	store_flush(FALSE);
+}
+
+void
+clawt_store_writer_flush_removals(void)
+{
+	store_flush(TRUE);
+}
+
+guint
+clawt_store_writer_get_flush_limit(void)
+{
+	guint seconds;
+
+	g_mutex_lock(&store_lock);
+	seconds = store_flush_limit_s;
+	g_mutex_unlock(&store_lock);
+
+	return seconds;
 }
 
 void
@@ -317,6 +403,14 @@ remove_tree_run(
 		          error->message);
 }
 
+/* The writer's turn has come; the tree itself is the remover's. */
+static void
+remove_tree_queue(
+	gpointer data
+){
+	clawt_store_writer_push_removal(remove_tree_run, data, remove_tree_free);
+}
+
 void
 clawt_store_writer_remove_tree(
 	const gchar *path,
@@ -332,5 +426,5 @@ clawt_store_writer_remove_tree(
 	job->path = g_strdup(path);
 	job->root = g_strdup(root);
 	job->what = g_strdup(what);
-	clawt_store_writer_push(remove_tree_run, job, remove_tree_free);
+	clawt_store_writer_push(remove_tree_queue, job, NULL);
 }

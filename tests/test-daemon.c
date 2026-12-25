@@ -4138,7 +4138,7 @@ test_a_routed_message_can_be_recalled(void)
     fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     /* whatever start queued lands first, so the delay is the send's */
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     clawt_store_writer_set_delay(300);
 
     router = clawt_daemon_get_router(fixture.daemon);
@@ -6410,7 +6410,7 @@ test_removing_an_agent_can_take_its_files(void)
                     ==, "removed");
     g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     for (i = 0; i < G_N_ELEMENTS(kept); i++) {
         g_autofree gchar *name = g_strconcat(kept[i].before, "throwaway",
                                              kept[i].after, NULL);
@@ -6499,7 +6499,7 @@ test_a_start_that_loses_to_removal_is_refused(void)
     state = g_build_filename(fixture.dir, "state", "agents", "racer", NULL);
     g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
     store = g_build_filename(fixture.dir, "state", "stores", "racer", NULL);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_true(g_file_test(store, G_FILE_TEST_IS_DIR));
 
     handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_INFO,
@@ -6597,7 +6597,7 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     removed = request(&fixture, "agent.remove",
                       "{\"agent\":\"sealed\",\"remove_files\":true}");
     g_assert_false(clawt_ipc_frame_is_error(removed));
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
     expected = g_strdup("matrix-forget -c --yes\n1\nours\n");
@@ -6611,7 +6611,7 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     removed_plain = request(&fixture, "agent.remove",
                             "{\"agent\":\"plain\",\"remove_files\":true}");
     g_assert_false(clawt_ipc_frame_is_error(removed_plain));
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     g_clear_pointer(&said, g_free);
     g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
@@ -11679,7 +11679,7 @@ test_notice_writes_keep_the_loop(void)
     handler = g_signal_connect(fixture.daemon->bus, "event",
                                G_CALLBACK(on_notice_changed), &seen);
 
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     clawt_notice_store_set_write_delay(1200);
 
     /*
@@ -12273,7 +12273,7 @@ test_no_render_lands_while_an_agent_is_renamed(void)
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     /* Renders, and the skill links start queued on the store writer. */
     clawt_daemon_render_flush(fixture.daemon);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     workspace = clawt_agent_config_get_workspace(
         clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
@@ -12288,7 +12288,7 @@ test_no_render_lands_while_an_agent_is_renamed(void)
     clawt_daemon_render_plan_agent(fixture.daemon, "kudu", NULL, NULL, NULL,
                                    NULL);
     clawt_daemon_render_flush(fixture.daemon);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 
     g_hash_table_remove(fixture.daemon->renaming, "kudu");
@@ -18791,7 +18791,7 @@ test_a_failed_trigger_add_leaves_no_secret(void)
      * inside the window and the warning is fatal -- only when the writer
      * is slow, which the parallel gate made it.
      */
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
     added = request(&fixture, "trigger.add",
                     "{\"id\": \"ci\", \"agent\": \"builder\","
@@ -19015,7 +19015,7 @@ test_a_failed_rotation_changes_nothing(void)
     g_assert_false(clawt_ipc_frame_is_error(enabled));
     assert_not_rotated(&fixture, path, secret, endpoint);
 
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
     unwritable = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
     g_assert_cmpint(g_chmod(fixture.dir, 0700), ==, 0);
@@ -20529,7 +20529,7 @@ test_first_turn_usage_is_charged(gconstpointer data)
 	 * that; the row written below does not, and a baseline that already
 	 * held it would charge nothing.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "worker",
 		"budgeted task", NULL, &error);
 	g_assert_no_error(error);

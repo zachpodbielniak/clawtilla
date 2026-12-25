@@ -53,10 +53,18 @@ inode_equal(
 	return x->dev == y->dev && x->ino == y->ino;
 }
 
+/*
+ * How many entries are looked at to measure one tree or to tell its age.
+ * What is measured is an agent's to fill, a directory costs nothing, and
+ * the answer is wanted some time (VENTURE #1030).
+ */
+#define MEASURE_ENTRIES (1000000)
+
 typedef struct {
 	dev_t        device;
 	GHashTable  *seen;
 	guint        skipped;
+	guint        entries;
 	guint64      total;
 	const gchar *top;
 } UsageWalk;
@@ -88,10 +96,16 @@ on_usage_walk(
 		g_autofree gchar *shown = printable(name != NULL ? name : "");
 
 		g_debug("disk usage: skipped %s/%s/%s: %s", usage->top, where, shown,
-		        event == CLAWT_WALK_LOST ? "it was moved"
+		        event == CLAWT_WALK_DEEP ? "it is too deep"
 		                                 : g_strerror(errnum));
 		usage->skipped++;
 		return CLAWT_WALK_NEXT;
+	}
+
+	if (++usage->entries > MEASURE_ENTRIES) {
+		g_debug("disk usage: %s has more than %d entries; the rest is not "
+		        "counted", usage->top, MEASURE_ENTRIES);
+		return CLAWT_WALK_STOP;
 	}
 
 	if (info->st_dev != usage->device)
@@ -150,6 +164,7 @@ usage_from(
 	usage.device = st.st_dev;
 	usage.seen = seen;
 	usage.skipped = 0;
+	usage.entries = 0;
 	usage.total = (guint64)st.st_blocks * 512;
 	usage.top = path;
 
@@ -178,6 +193,7 @@ clawt_disk_usage(
 typedef struct {
 	gint64 newest;
 	gint64 stop_after;
+	guint  entries;
 } NewestWalk;
 
 /* The newest mtime of what is found, stopping once past @stop_after. */
@@ -200,6 +216,9 @@ on_newest_walk(
 
 	if (event != CLAWT_WALK_FOUND)
 		return CLAWT_WALK_NEXT;
+
+	if (++newest->entries > MEASURE_ENTRIES)
+		return CLAWT_WALK_STOP;
 
 	if ((gint64)info->st_mtime > newest->newest)
 		newest->newest = (gint64)info->st_mtime;
@@ -234,6 +253,7 @@ newest_from(
 
 	newest.newest = (gint64)st.st_mtime;
 	newest.stop_after = stop_after;
+	newest.entries = 0;
 	clawt_walk(fd, on_newest_walk, &newest);
 
 	return newest.newest;

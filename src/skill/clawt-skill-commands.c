@@ -21,6 +21,7 @@
 
 /* What one agent's commands and skills may come to when they are copied. */
 #define STAGE_LEVELS     (4)
+#define STAGE_ENTRIES    (20000)
 #define STAGE_FILES_MAX  (2000)
 #define STAGE_FILE_BYTES (1024 * 1024)
 #define STAGE_BYTES_MAX  (16 * 1024 * 1024)
@@ -40,24 +41,25 @@ clawt_skill_command_free(ClawtSkillCommand *self)
     g_free(self);
 }
 
-/*
- * A command set over one agent's workspace.
- *
- * The shell policy is pinned to NEVER, and the reason is two rules at
- * once.  ai-glib's default is opt-in: a resource declaring `shell: true`
- * has its `` !`cmd` `` backticks executed at resolve time.  Here that
- * would be a subprocess run on the daemon's main context from inside an
- * IPC handler, which is the thing this codebase has fixed five separate
- * times -- and it would let a file in a skills directory decide to run
- * code on the daemon's host, which is a permission nobody granted by
- * assigning a skill.  Expansion here produces text and nothing else.
- */
 /* ── What a sandboxed agent's workspace holds ────────────────────── */
 
+/*
+ * Where an agent's commands are read from, taken off its configuration on
+ * the daemon's thread so that the reading can be done on another.
+ */
 typedef struct {
-    GStrv  roots;     /* the skill library's directories, which it links to */
-    guint  files;
-    gsize  bytes;
+    gchar    *agent_id;
+    gchar    *workspace;
+    gboolean  follows_links;
+    GStrv     roots;  /* the skill library's directories, which it links to */
+} Source;
+
+typedef struct {
+    const Source *source;
+    guint         entries;   /* looked at, in all of its directories */
+    guint         files;
+    gsize         bytes;
+    gboolean      cut;       /* one of the limits left something out */
 } Stage;
 
 /*
@@ -100,7 +102,7 @@ skill_roots(ClawtConfig *config)
  * operator's affair.
  */
 static gchar *
-library_target(const Stage *stage, gint dir, const gchar *name)
+library_target(const Source *source, gint dir, const gchar *name)
 {
     gchar target[PATH_MAX];
     gssize length = readlinkat(dir, name, target, sizeof target - 1);
@@ -114,8 +116,8 @@ library_target(const Stage *stage, gint dir, const gchar *name)
         return NULL;
 
     plain = g_canonicalize_filename(target, NULL);
-    for (i = 0; stage->roots[i] != NULL; i++) {
-        g_autofree gchar *root = g_canonicalize_filename(stage->roots[i],
+    for (i = 0; source->roots[i] != NULL; i++) {
+        g_autofree gchar *root = g_canonicalize_filename(source->roots[i],
                                                          NULL);
 
         if (g_str_has_prefix(plain, root) && plain[strlen(root)] == '/')
@@ -123,6 +125,44 @@ library_target(const Stage *stage, gint dir, const gchar *name)
     }
 
     return NULL;
+}
+
+/*
+ * TRUE the first time it is asked about @what of the agent: a popup asks
+ * for the commands at every slash somebody types.
+ */
+static gboolean
+say_once(const Source *source, const gchar *what)
+{
+    static GMutex lock;
+    static GHashTable *said = NULL;
+    gchar *key = g_strconcat(source->agent_id != NULL ? source->agent_id : "",
+                             "\n", what, NULL);
+    gboolean first;
+
+    g_mutex_lock(&lock);
+    if (said == NULL)
+        said = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    /* The names are the agent's to make up. */
+    if (g_hash_table_size(said) >= 1000)
+        g_hash_table_remove_all(said);
+    first = g_hash_table_add(said, key);
+    g_mutex_unlock(&lock);
+
+    return first;
+}
+
+static void
+say_left_out(const Source *source, const gchar *path)
+{
+    g_autofree gchar *shown = NULL;
+
+    if (!say_once(source, path))
+        return;
+    shown = g_strescape(path, NULL);
+    g_message("agent %s: the slash command %s is a link, and not one to the "
+              "skill library; it is left out, because the agent's sandbox "
+              "can write the directory it is in", source->agent_id, shown);
 }
 
 /* The regular file @fd, which is taken over, as @to. */
@@ -136,6 +176,8 @@ stage_file(Stage *stage, gint fd, const gchar *to)
     if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
         info.st_size <= STAGE_FILE_BYTES && stage->files < STAGE_FILES_MAX &&
         stage->bytes + (gsize)info.st_size <= STAGE_BYTES_MAX) {
+        g_autofree gchar *parent = g_path_get_dirname(to);
+
         text = g_malloc((gsize)info.st_size + 1);
         while (length < (gsize)info.st_size) {
             gssize got = read(fd, text + length,
@@ -149,9 +191,11 @@ stage_file(Stage *stage, gint fd, const gchar *to)
         }
         stage->files++;
         stage->bytes += length;
+        /* Only now: a directory with nothing in it is not copied. */
+        g_mkdir_with_parents(parent, 0700);
         g_file_set_contents(to, text, (gssize)length, NULL);
     } else {
-        g_debug("skill commands: left out %s", to);
+        stage->cut = TRUE;
     }
     close(fd);
 }
@@ -161,48 +205,63 @@ stage_file(Stage *stage, gint fd, const gchar *to)
  * is in the skill library, where links are the operator's and followed.
  */
 static void
-stage_dir(Stage *stage, gint fd, const gchar *to, gboolean trusted,
-          guint depth)
+stage_dir(Stage *stage, gint fd, const gchar *to, const gchar *shown,
+          gboolean trusted, guint depth)
 {
     DIR *listing = fdopendir(fd);
     struct dirent *entry;
-    guint seen = 0;
 
     if (listing == NULL) {
         close(fd);
         return;
     }
 
-    g_mkdir_with_parents(to, 0700);
-    while (depth < STAGE_LEVELS && seen < STAGE_FILES_MAX &&
-           (entry = readdir(listing)) != NULL) {
+    while ((entry = readdir(listing)) != NULL) {
         const gchar *name = entry->d_name;
         g_autofree gchar *target = NULL;
         g_autofree gchar *path = NULL;
+        g_autofree gchar *from = NULL;
         struct stat info;
         gint below;
 
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
             continue;
-        seen++;
+
+        /* One count for all of it: directories cost an agent nothing. */
+        if (stage->entries >= STAGE_ENTRIES) {
+            stage->cut = TRUE;
+            break;
+        }
+        stage->entries++;
+
+        from = g_build_filename(shown, name, NULL);
 
         /* Not blocking: what is a file now can be a FIFO when it is opened. */
         below = openat(fd, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC |
                                  (trusted ? 0 : O_NOFOLLOW));
-        if (below < 0 && errno == ELOOP && !trusted &&
-            (target = library_target(stage, fd, name)) != NULL)
+        if (below < 0 && errno == ELOOP && !trusted) {
+            target = library_target(stage->source, fd, name);
+            if (target == NULL) {
+                say_left_out(stage->source, from);
+                continue;
+            }
             below = open(target, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        }
         if (below < 0)
             continue;
 
         path = g_build_filename(to, name, NULL);
-        if (fstat(below, &info) == 0 && S_ISDIR(info.st_mode))
-            stage_dir(stage, below, path, trusted || target != NULL,
-                      depth + 1);
-        else if (g_str_has_suffix(name, ".md"))
+        if (fstat(below, &info) == 0 && S_ISDIR(info.st_mode)) {
+            if (depth + 1 < STAGE_LEVELS)
+                stage_dir(stage, below, path, from,
+                          trusted || target != NULL, depth + 1);
+            else
+                close(below);
+        } else if (g_str_has_suffix(name, ".md")) {
             stage_file(stage, below, path);
-        else
+        } else {
             close(below);
+        }
     }
     closedir(listing);
 }
@@ -210,21 +269,24 @@ stage_dir(Stage *stage, gint fd, const gchar *to, gboolean trusted,
 /*
  * The registry of an agent whose sandbox can write its workspace.
  *
- * ai-glib opens what it finds by name, on the daemon's loop: a link there
- * would show the agent a file of the operator's as a command of its own,
- * and a FIFO would stop the daemon.  So what is a file and small enough is
- * copied to a directory of ours, and that is what is scanned.
+ * ai-glib opens what it finds by name: a link there would show the agent a
+ * file of the operator's as a command of its own, and a FIFO would never
+ * return.  So what is a file and small enough is copied to a directory of
+ * ours, and that is what is scanned.
  */
 static AiResourceRegistry *
-registry_from_copy(ClawtAgentConfig *agent, const gchar *workspace)
+registry_from_copy(const Source *source)
 {
     static const AiResourceKind kinds[] = {
         AI_RESOURCE_COMMAND, AI_RESOURCE_SKILL, AI_RESOURCE_AGENT
     };
     AiResourceRegistry *registry;
     g_autofree gchar *copy = g_dir_make_tmp("clawt-commands-XXXXXX", NULL);
+    g_autoptr(GHashTable) done = g_hash_table_new_full(g_str_hash,
+                                                       g_str_equal,
+                                                       g_free, NULL);
     g_autoptr(GError) error = NULL;
-    Stage stage = { NULL, 0, 0 };
+    Stage stage = { NULL, 0, 0, 0, FALSE };
     guint i;
 
     if (copy == NULL)
@@ -234,28 +296,43 @@ registry_from_copy(ClawtAgentConfig *agent, const gchar *workspace)
     registry = ai_resource_registry_new();
     ai_resource_registry_set_working_directory(registry, copy);
 
-    stage.roots = skill_roots(clawt_agent_config_get_config(agent));
+    stage.source = source;
     for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
         g_auto(GStrv) paths =
             ai_resource_registry_get_search_paths(registry, kinds[i]);
         guint n;
 
         for (n = 0; paths[n] != NULL; n++) {
+            g_autofree gchar *there = NULL;
             const gchar *below;
+            struct stat info;
             gint fd;
 
             if (!g_str_has_prefix(paths[n], copy) ||
                 paths[n][strlen(copy)] != '/' ||
-                g_file_test(paths[n], G_FILE_TEST_EXISTS))
+                !g_hash_table_add(done, g_strdup(paths[n])))
                 continue;
             below = paths[n] + strlen(copy) + 1;
 
-            fd = clawt_beneath_open_dir(workspace, below, FALSE, NULL);
-            if (fd >= 0)
-                stage_dir(&stage, fd, paths[n], FALSE, 0);
+            fd = clawt_beneath_open_dir(source->workspace, below, FALSE,
+                                        NULL);
+            if (fd >= 0) {
+                stage_dir(&stage, fd, paths[n], below, FALSE, 0);
+                continue;
+            }
+
+            /* There, and yet not openable without following a link. */
+            there = g_build_filename(source->workspace, below, NULL);
+            if (stat(there, &info) == 0 && S_ISDIR(info.st_mode))
+                say_left_out(source, below);
         }
     }
-    g_strfreev(stage.roots);
+
+    if (stage.cut && say_once(source, ""))
+        g_message("agent %s: some of its slash commands are left out: they "
+                  "are read from at most %d files and %d directory entries, "
+                  "with %d KiB in each file", source->agent_id,
+                  STAGE_FILES_MAX, STAGE_ENTRIES, STAGE_FILE_BYTES / 1024);
 
     ai_resource_registry_scan(registry);
 
@@ -265,29 +342,63 @@ registry_from_copy(ClawtAgentConfig *agent, const gchar *workspace)
     return registry;
 }
 
+static void
+source_free(gpointer data)
+{
+    Source *source = data;
+
+    g_free(source->agent_id);
+    g_free(source->workspace);
+    g_strfreev(source->roots);
+    g_free(source);
+}
+
+static Source *
+source_new(ClawtAgentConfig *agent)
+{
+    Source *source = g_new0(Source, 1);
+
+    source->agent_id = g_strdup(clawt_agent_config_get_id(agent));
+    source->workspace = clawt_agent_config_get_workspace(agent);
+    source->follows_links = clawt_agent_config_follows_links(agent);
+    if (!source->follows_links)
+        source->roots = skill_roots(clawt_agent_config_get_config(agent));
+
+    return source;
+}
+
 /* Every command, skill and agent the agent's workspace holds. */
 static AiResourceRegistry *
-registry_for(ClawtAgentConfig *agent)
+registry_for(const Source *source)
 {
-    g_autofree gchar *workspace = clawt_agent_config_get_workspace(agent);
     AiResourceRegistry *registry;
 
-    if (workspace == NULL)
+    if (source->workspace == NULL)
         return NULL;
 
-    if (!clawt_agent_config_follows_links(agent))
-        return registry_from_copy(agent, workspace);
+    if (!source->follows_links)
+        return registry_from_copy(source);
 
     registry = ai_resource_registry_new();
-    ai_resource_registry_set_working_directory(registry, workspace);
+    ai_resource_registry_set_working_directory(registry, source->workspace);
     ai_resource_registry_scan(registry);
     return registry;
 }
 
+/*
+ * A command set over one agent's workspace.
+ *
+ * The shell policy is pinned to NEVER, and the reason is two rules at
+ * once.  ai-glib's default is opt-in: a resource declaring `shell: true`
+ * has its `` !`cmd` `` backticks executed at resolve time.  Here that
+ * would be a subprocess of the daemon's, and it would let a file in a
+ * skills directory decide to run code on the daemon's host, which is a
+ * permission nobody granted by assigning a skill.  Expansion here produces
+ * text and nothing else.
+ */
 static AiCommandSet *
-command_set_for(ClawtAgentConfig *agent)
+command_set_for(AiResourceRegistry *registry)
 {
-    g_autoptr(AiResourceRegistry) registry = registry_for(agent);
     AiCommandSet *set;
 
     if (registry == NULL)
@@ -308,20 +419,19 @@ compare_commands(gconstpointer a, gconstpointer b)
     return g_strcmp0((*x)->name, (*y)->name);
 }
 
-GPtrArray *
-clawt_skill_commands_list(ClawtAgentConfig *agent)
+static GPtrArray *
+list_source(const Source *source)
 {
+    g_autoptr(AiResourceRegistry) registry = registry_for(source);
     g_autoptr(AiCommandSet) set = NULL;
     GPtrArray *out;
     GList *commands;
     GList *l;
 
-    g_return_val_if_fail(agent != NULL, NULL);
-
     out = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_skill_command_free);
 
-    set = command_set_for(agent);
+    set = command_set_for(registry);
 
     if (set == NULL)
         return out;
@@ -361,19 +471,16 @@ clawt_skill_commands_list(ClawtAgentConfig *agent)
     return out;
 }
 
-gchar *
-clawt_skill_commands_expand(ClawtAgentConfig  *agent,
-                            const gchar       *name,
-                            const gchar       *arguments,
-                            GError           **error)
+static gchar *
+expand_source(const Source *source, const gchar *name,
+              const gchar *arguments, GError **error)
 {
+    g_autoptr(AiResourceRegistry) registry = NULL;
     g_autoptr(AiCommandSet) set = NULL;
     g_autoptr(AiCommandResult) result = NULL;
     g_autoptr(GError) local_error = NULL;
     g_autofree gchar *line = NULL;
     const gchar *bare;
-
-    g_return_val_if_fail(agent != NULL, NULL);
 
     if (name == NULL || *name == '\0') {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -392,16 +499,13 @@ clawt_skill_commands_expand(ClawtAgentConfig  *agent,
      * looks for skills (that is what assigning one does), so a line
      * naming it is enough, and the harness loads it whole.
      */
-    {
-        g_autoptr(AiResourceRegistry) registry = registry_for(agent);
+    registry = registry_for(source);
+    if (registry != NULL &&
+        ai_resource_registry_lookup(registry, AI_RESOURCE_SKILL, bare) !=
+            NULL)
+        return clawt_skill_commands_invocation(bare, arguments);
 
-        if (registry != NULL &&
-            ai_resource_registry_lookup(registry, AI_RESOURCE_SKILL, bare) !=
-                NULL)
-            return clawt_skill_commands_invocation(bare, arguments);
-    }
-
-    set = command_set_for(agent);
+    set = command_set_for(registry);
 
     if (set == NULL) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
@@ -454,6 +558,147 @@ clawt_skill_commands_expand(ClawtAgentConfig  *agent,
                     "'/%s' is not a command this agent has", bare);
         return NULL;
     }
+}
+
+GPtrArray *
+clawt_skill_commands_list(ClawtAgentConfig *agent)
+{
+    Source *source;
+    GPtrArray *out;
+
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    source = source_new(agent);
+    out = list_source(source);
+    source_free(source);
+
+    return out;
+}
+
+gchar *
+clawt_skill_commands_expand(ClawtAgentConfig  *agent,
+                            const gchar       *name,
+                            const gchar       *arguments,
+                            GError           **error)
+{
+    Source *source;
+    gchar *prompt;
+
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    source = source_new(agent);
+    prompt = expand_source(source, name, arguments, error);
+    source_free(source);
+
+    return prompt;
+}
+
+/* ── Off the daemon's loop ───────────────────────────────────────── */
+
+typedef struct {
+    Source *source;
+    gchar  *name;        /* of the one to expand; NULL for the list */
+    gchar  *arguments;
+} CommandsJob;
+
+static void
+commands_job_free(gpointer data)
+{
+    CommandsJob *job = data;
+
+    source_free(job->source);
+    g_free(job->name);
+    g_free(job->arguments);
+    g_free(job);
+}
+
+static void
+list_thread(GTask *task, gpointer object, gpointer data,
+            GCancellable *cancellable)
+{
+    CommandsJob *job = data;
+
+    (void)object;
+    (void)cancellable;
+
+    g_task_return_pointer(task, list_source(job->source),
+                          (GDestroyNotify)g_ptr_array_unref);
+}
+
+static void
+expand_thread(GTask *task, gpointer object, gpointer data,
+              GCancellable *cancellable)
+{
+    CommandsJob *job = data;
+    GError *error = NULL;
+    gchar *prompt;
+
+    (void)object;
+    (void)cancellable;
+
+    prompt = expand_source(job->source, job->name, job->arguments, &error);
+    if (prompt == NULL)
+        g_task_return_error(task, error);
+    else
+        g_task_return_pointer(task, prompt, g_free);
+}
+
+void
+clawt_skill_commands_list_async(ClawtAgentConfig    *agent,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    CommandsJob *job;
+
+    g_return_if_fail(agent != NULL);
+
+    job = g_new0(CommandsJob, 1);
+    job->source = source_new(agent);
+
+    task = g_task_new(NULL, NULL, callback, user_data);
+    g_task_set_source_tag(task, clawt_skill_commands_list_async);
+    g_task_set_task_data(task, job, commands_job_free);
+    g_task_run_in_thread(task, list_thread);
+}
+
+GPtrArray *
+clawt_skill_commands_list_finish(GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
+clawt_skill_commands_expand_async(ClawtAgentConfig    *agent,
+                                  const gchar         *name,
+                                  const gchar         *arguments,
+                                  GAsyncReadyCallback  callback,
+                                  gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+    CommandsJob *job;
+
+    g_return_if_fail(agent != NULL);
+
+    job = g_new0(CommandsJob, 1);
+    job->source = source_new(agent);
+    job->name = g_strdup(name);
+    job->arguments = g_strdup(arguments);
+
+    task = g_task_new(NULL, NULL, callback, user_data);
+    g_task_set_source_tag(task, clawt_skill_commands_expand_async);
+    g_task_set_task_data(task, job, commands_job_free);
+    g_task_run_in_thread(task, expand_thread);
+}
+
+gchar *
+clawt_skill_commands_expand_finish(GAsyncResult *result, GError **error)
+{
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 gboolean

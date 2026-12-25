@@ -5321,7 +5321,7 @@ clawt_daemon_mount_from_payload(ClawtConfig  *config,
  * render of this agent has finished.
  */
 struct _ClawtAgentPurge {
-    ClawtDaemon        *daemon;          /* not owned */
+    ClawtDaemon        *daemon;          /* owned from purge_arm() on */
     gchar              *agent_id;
     gchar              *workspace;
     gchar              *workspace_root;
@@ -5345,6 +5345,10 @@ struct _ClawtAgentPurge {
     gboolean            ok;
     gboolean            was_linked;
     gchar              *error;
+    gboolean            stopped;          /* a failure: the transcripts stay */
+    gboolean            waited;           /* clawt_daemon_agent_purge_finish() */
+    gboolean            finished;         /* these two under purge_lock */
+    gboolean            abandoned;        /* it did not wait to the end */
     GMainContext       *context;          /* owned, where the unskip runs */
     ClawtAgentPurgeDone done;
     gpointer            done_data;
@@ -5355,6 +5359,10 @@ typedef struct {
     ClawtDaemon *daemon;     /* owned */
     gchar       *agent_id;
 } PurgeUnskip;
+
+/* For the one caller that waits: `finished` and `abandoned`. */
+static GMutex purge_lock;
+static GCond  purge_cond;
 
 static void
 clawt_agent_purge_free(gpointer data)
@@ -5537,8 +5545,8 @@ purge_done_idle(gpointer data)
  * forget, so deleting an agent that never had an encrypted room runs
  * nothing.
  *
- * On the store writer, like everything else here: a directory read, a
- * spawn and a wait, none of it on the daemon's loop.  Bounded by
+ * On the remover's thread: a directory read, a spawn and a wait, none of
+ * it for the daemon's loop or for its stores.  Bounded by
  * CLAWT_MATRIX_FORGET_TIMEOUT_SECONDS.  A failure is logged and the
  * removal goes on: the files still go, only without the key overwrite.
  */
@@ -5633,29 +5641,66 @@ clawt_daemon_dup_agent_kept_path(ClawtDaemon *self,
                             NULL);
 }
 
-/* On the store writer.  The mailbox close was queued before this job. */
+/*
+ * The last of it, on the store writer again: the transcripts and their
+ * index are the stores' own.  Nothing says the removal is done before
+ * this has, so its teardown record stays until everything has gone.
+ */
 static void
-purge_job(gpointer data)
+purge_end_job(gpointer data)
 {
     ClawtAgentPurge *purge = data;
     PurgeUnskip *later;
+    gboolean mine;
+
+    if (!purge->stopped)
+        purge_transcripts(purge);
+
+    /*
+     * The skip stays until this idle.  It is queued after the render
+     * worker's delivery idle, so a callback of a plan we skipped still
+     * sees the skip and cannot write the directories back.
+     */
+    later = g_new0(PurgeUnskip, 1);
+    later->daemon = g_steal_pointer(&purge->daemon);
+    later->agent_id = g_strdup(purge->agent_id);
+    clawt_store_writer_return(purge->context, purge_unskip_idle, later,
+                             purge_unskip_free);
+
+    if (purge->done != NULL) {
+        clawt_store_writer_return(purge->context, purge_done_idle, purge,
+                                 clawt_agent_purge_free);
+        return;
+    }
+
+    g_mutex_lock(&purge_lock);
+    purge->finished = TRUE;
+    mine = !purge->waited || purge->abandoned;
+    g_cond_broadcast(&purge_cond);
+    g_mutex_unlock(&purge_lock);
+
+    if (mine)
+        clawt_agent_purge_free(purge);
+}
+
+/*
+ * The trees, on the remover's thread: they are as large and as deep as
+ * the agent made them, and the stores of every other agent are written on
+ * the writer's (VENTURE #1030).  Nothing of the daemon is used here but
+ * the paths and the browser taken for it.
+ */
+static void
+purge_trees_job(gpointer data)
+{
+    ClawtAgentPurge *purge = data;
     guint i;
 
-    clawt_daemon_render_quiesce_agent(purge->daemon, purge->agent_id);
-
-    purge->ok = TRUE;
-
-    purge_keep_spent(purge);
     purge_matrix_forget(purge);
 
     /*
      * Its own login first, whatever becomes of the rest: a credential is
-     * the one thing not to leave behind.  Let go of by the thread that
-     * carries tokens, or the next refresh would write it back.
+     * the one thing not to leave behind.
      */
-    if (purge->daemon->login_sync != NULL)
-        clawt_login_sync_unwatch(purge->daemon->login_sync,
-                                 purge->agent_id);
     if (!purge_one_tree(purge, purge->login_dir, purge->login_root, NULL))
         purge->ok = FALSE;
 
@@ -5683,8 +5728,8 @@ purge_job(gpointer data)
     }
 
     /*
-     * A linked workspace loses the link only.  Asked here, on the
-     * writer, before the link is removed: the caller reports it.
+     * A linked workspace loses the link only.  Asked here, before the
+     * link is removed: the caller reports it.
      */
     if (purge->workspace != NULL)
         purge->was_linked = g_file_test(purge->workspace,
@@ -5704,29 +5749,51 @@ purge_job(gpointer data)
             if (!purge_one_tree(purge, purge->store_dir, purge->store_root,
                                 purge->what_state))
                 purge->ok = FALSE;
-            purge_transcripts(purge);
+            purge->stopped = FALSE;
         }
     }
 
-    /*
-     * The skip stays until this idle.  It is queued after the render
-     * worker's delivery idle, so a callback of a plan we skipped still
-     * sees the skip and cannot write the directories back.
-     */
-    later = g_new0(PurgeUnskip, 1);
-    later->daemon = g_object_ref(purge->daemon);
-    later->agent_id = g_strdup(purge->agent_id);
-    clawt_store_writer_return(purge->context, purge_unskip_idle, later,
-                             purge_unskip_free);
+    clawt_store_writer_push(purge_end_job, purge, NULL);
+}
 
-    if (purge->done != NULL)
-        clawt_store_writer_return(purge->context, purge_done_idle, purge,
-                                 clawt_agent_purge_free);
+/*
+ * On the store writer, where the mailbox close was queued before this
+ * job.  Whichever way the purge was asked for, purge_end_job() lets go of
+ * it.
+ */
+static void
+purge_job(gpointer data)
+{
+    ClawtAgentPurge *purge = data;
+
+    clawt_daemon_render_quiesce_agent(purge->daemon, purge->agent_id);
+
+    purge->ok = TRUE;
+    purge->stopped = TRUE;
+
+    purge_keep_spent(purge);
+
+    /*
+     * Let go of by the thread that carries tokens, or the next refresh
+     * would write its login back.
+     */
+    if (purge->daemon->login_sync != NULL)
+        clawt_login_sync_unwatch(purge->daemon->login_sync,
+                                 purge->agent_id);
+
+    clawt_store_writer_push_removal(purge_trees_job, purge, NULL);
 }
 
 static void
 purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
 {
+    /*
+     * Its own, because a stop that does not wait to the end leaves the
+     * jobs running.  Handed to the last idle, which lets go of it on the
+     * daemon's context: never on a thread of the store's.
+     */
+    purge->daemon = g_object_ref(self);
+
     clawt_daemon_forget_agent_token(self, purge->agent_id);
 
     /*
@@ -5854,7 +5921,6 @@ clawt_daemon_agent_purge_begin_at(ClawtDaemon  *self,
     }
 
     purge = g_new0(ClawtAgentPurge, 1);
-    purge->daemon = self;
     purge->agent_id = g_strdup(agent_id);
     purge->workspace = g_strdup(workspace);
     purge->workspace_root = clawt_config_get_path_value(
@@ -5893,20 +5959,42 @@ clawt_daemon_agent_purge_finish(ClawtDaemon      *self,
                                 gboolean         *was_linked,
                                 GError          **error)
 {
+    const guint limit = clawt_store_writer_get_flush_limit();
+    const gint64 deadline = g_get_monotonic_time() +
+                            (gint64)limit * G_USEC_PER_SEC;
     gboolean ok;
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
     g_return_val_if_fail(purge != NULL, FALSE);
 
     /*
-     * Blocks until the job has removed the trees.  Forbidden on a
-     * serving context: that caller defers and uses finish_then().
+     * Blocks until the jobs have removed the trees.  Forbidden on a
+     * serving context: that caller defers and uses finish_then().  A
+     * daemon on its way out waits no longer than for its other writes;
+     * the purge then belongs to its jobs, and the teardown record to the
+     * next start.
      */
     purge->done = NULL;
+    purge->waited = TRUE;
     purge->log_failures = FALSE;
     purge_arm(self, purge);
     clawt_store_writer_push(purge_job, purge, NULL);
-    clawt_store_writer_flush();
+
+    g_mutex_lock(&purge_lock);
+    while (!purge->finished) {
+        if (limit == 0) {
+            g_cond_wait(&purge_cond, &purge_lock);
+        } else if (!g_cond_wait_until(&purge_cond, &purge_lock, deadline) &&
+                   !purge->finished) {
+            purge->abandoned = TRUE;
+            g_mutex_unlock(&purge_lock);
+            g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
+                                "still being removed; the next start of the "
+                                "daemon goes on with it");
+            return FALSE;
+        }
+    }
+    g_mutex_unlock(&purge_lock);
 
     if (was_linked != NULL)
         *was_linked = purge->was_linked;
@@ -5955,7 +6043,7 @@ clawt_daemon_agent_purge_detach(ClawtDaemon     *self,
     purge->done_destroy = NULL;
     purge->log_failures = TRUE;
     purge_arm(self, purge);
-    clawt_store_writer_push(purge_job, purge, clawt_agent_purge_free);
+    clawt_store_writer_push(purge_job, purge, NULL);
 }
 
 void
@@ -5974,7 +6062,6 @@ clawt_daemon_purge_two_dirs(ClawtDaemon *self,
     g_return_if_fail(agent_id != NULL);
 
     purge = g_new0(ClawtAgentPurge, 1);
-    purge->daemon = self;
     purge->agent_id = g_strdup(agent_id);
     purge->workspace = g_strdup(workspace);
     purge->workspace_root = g_strdup(workspace_root);
@@ -5988,8 +6075,8 @@ clawt_daemon_purge_two_dirs(ClawtDaemon *self,
     purge->ok = TRUE;
     purge_arm(self, purge);
 
-    /* Freed on the writer, after the job.  No callback reads it. */
-    clawt_store_writer_push(purge_job, purge, clawt_agent_purge_free);
+    /* Freed by its last job.  No callback reads it. */
+    clawt_store_writer_push(purge_job, purge, NULL);
 }
 
 /*
@@ -11781,9 +11868,9 @@ on_exchange_swept(GObject *source, GAsyncResult *result, gpointer user_data)
      * nobody triggered is how a cap gets reported as data loss.
      */
     if (removed > 0)
-        g_message("exchange: removed %u file%s on the periodic sweep to "
+        g_message("exchange: removed %u entr%s on the periodic sweep to "
                   "stay under defaults.exchange_max_bytes",
-                  removed, (removed == 1) ? "" : "s");
+                  removed, (removed == 1) ? "y" : "ies");
 
     g_object_unref(self);
 }
@@ -14971,6 +15058,10 @@ daemon_start(ClawtDaemon *self, GError **error)
     /* Scratch agents a previous daemon made for skill tests: their files. */
     clawt_daemon_skill_tests_sweep(self);
 
+    /* What one of those removals was in the middle of. */
+    if (self->state_dir != NULL)
+        (void)clawt_matrix_state_tidy(self->state_dir);
+
     /* Agents removed as the last daemon stopped: their machines and files. */
     clawt_daemon_teardowns_resume(self);
 
@@ -15049,7 +15140,7 @@ clawt_daemon_start(ClawtDaemon *self, GError **error)
      * first: until it lets go, this daemon is the one writing there.
      */
     if (!self->running && self->state_lock_fd >= 0) {
-        clawt_store_writer_flush();
+        clawt_store_writer_flush_removals();
         release_state_lock(self);
     }
 
@@ -15285,7 +15376,7 @@ clawt_daemon_stop(ClawtDaemon *self)
      */
     if (self->rooms != NULL)
         clawt_room_manager_flush(self->rooms);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     if (self->usage != NULL)
         clawt_usage_land_pending(self->usage);
 
@@ -20148,7 +20239,7 @@ clawt_daemon_dispose(GObject *object)
      * writer cannot wait for itself, and nothing on it drops a daemon.
      */
     if (!clawt_store_writer_is_current())
-        clawt_store_writer_flush();
+        clawt_store_writer_flush_removals();
 
     G_OBJECT_CLASS(clawt_daemon_parent_class)->dispose(object);
 }

@@ -291,7 +291,10 @@ gboolean clawt_beneath_rename(const gchar  *root,
  * Removes @name and everything in it.  Each directory is entered from the
  * descriptor of the one above and never through a link, so an entry that
  * is exchanged for a link meanwhile is unlinked, and what it leads to is
- * not touched.  Stops at the first entry that will not go.
+ * not touched.  A directory more than 64 levels down is first moved up to
+ * the top of @name and removed from there, so the time it takes follows
+ * the number of entries and not their depth, and one that is interrupted
+ * leaves nothing outside @name.  Stops at the first entry that will not go.
  *
  * Returns: %TRUE if nothing has the name now
  *

@@ -6585,7 +6585,7 @@ test_skill_history_and_tests(void)
 		                                    G_USEC_PER_SEC);
 		clawt_daemon_skill_tests_sweep(fixture.daemon);
 		/* the tree is removed on the store writer (VENTURE #416) */
-		clawt_store_writer_flush();
+		clawt_store_writer_flush_removals();
 		g_assert_false(g_file_test(dead, G_FILE_TEST_EXISTS));
 		g_assert_false(g_file_test(dead_state, G_FILE_TEST_EXISTS));
 		/* and what it spent is still counted (VENTURE #1023) */
@@ -6622,7 +6622,7 @@ test_skill_history_and_tests(void)
 			 * Removed on the store writer, which the scratch agent's
 			 * mailbox close no longer flushes (VENTURE #416).
 			 */
-			clawt_store_writer_flush();
+			clawt_store_writer_flush_removals();
 			g_assert_false(g_file_test(ws, G_FILE_TEST_EXISTS));
 		}
 	}

@@ -16,6 +16,7 @@
  */
 
 #include "clawtilla.h"
+#include "clawt-store-writer.h"
 #include "agent/clawt-matrix-state.h"
 
 #include <dirent.h>
@@ -326,6 +327,36 @@ write_forget_config(const gchar  *path,
 	       clawt_write_file_atomic(path, text, -1, 0600, FALSE, error);
 }
 
+/* No agent is called this: an id does not start with a stop. */
+#define FORGET_PREFIX ".forget-"
+
+guint
+clawt_matrix_state_tidy(
+	const gchar *state_root
+){
+	g_autofree gchar *launch = NULL;
+	g_autoptr(GDir) dir = NULL;
+	const gchar *name;
+	guint found = 0;
+
+	g_return_val_if_fail(state_root != NULL, 0);
+
+	launch = clawt_agent_launch_root(state_root);
+	dir = g_dir_open(launch, 0, NULL);
+	while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+		g_autofree gchar *path = NULL;
+
+		if (!g_str_has_prefix(name, FORGET_PREFIX))
+			continue;
+		path = g_build_filename(launch, name, NULL);
+		clawt_store_writer_remove_tree(path, launch, "a leftover of "
+		                                             "matrix-forget");
+		found++;
+	}
+
+	return found;
+}
+
 gboolean
 clawt_matrix_state_forget(const gchar  *libreclaw,
                           const gchar  *agent_state_dir,
@@ -384,7 +415,7 @@ clawt_matrix_state_forget(const gchar  *libreclaw,
 
 	top = g_path_get_dirname(agents);
 	launch = clawt_agent_launch_root(top);
-	dir = g_build_filename(launch, ".forget-XXXXXX", NULL);
+	dir = g_build_filename(launch, FORGET_PREFIX "XXXXXX", NULL);
 	if (!clawt_ensure_dir(launch, 0700, error)) {
 		close(sessions);
 		return FALSE;

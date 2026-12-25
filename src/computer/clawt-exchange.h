@@ -41,12 +41,30 @@ G_DECLARE_FINAL_TYPE(ClawtExchange, clawt_exchange, CLAWT, EXCHANGE, GObject)
 ClawtExchange *clawt_exchange_new(const gchar *root, gint64 max_bytes);
 
 /**
+ * clawt_exchange_make:
+ * @self: a #ClawtExchange
+ * @agent_id: (nullable): the agent
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The directories of clawt_exchange_prepare() without its size limit,
+ * for the daemon's loop: applying the limit reads the whole exchange.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_exchange_make(ClawtExchange  *self,
+                             const gchar    *agent_id,
+                             GError        **error);
+
+/**
  * clawt_exchange_prepare:
  * @self: a #ClawtExchange
  * @agent_id: the agent
  * @error: (out) (optional): return location for a #GError
  *
- * Creates the shared area and this agent's own drop-box.
+ * Creates the shared area and this agent's own drop-box, and applies the
+ * size limit.  Blocking: it reads the whole exchange.
  *
  * Returns: %TRUE on success
  */
@@ -128,7 +146,13 @@ gint64 clawt_exchange_get_size(ClawtExchange *self);
  *
  * Removes old files, then oldest-first until the size cap is met.
  *
- * Returns: how many files were removed
+ * With a size cap, a directory more than 64 levels down counts as over it
+ * and is removed whole, empty or not, and so are the fullest entries of an
+ * agent's directory (or of `shared/`) that holds more than half a million
+ * files and directories, until half of that is left: what is not measured
+ * must not be a way round the cap (since 0.106.0).
+ *
+ * Returns: how many files, or directories taken whole, were removed
  */
 guint clawt_exchange_sweep(ClawtExchange *self, gint max_age_days);
 
@@ -161,6 +185,17 @@ void clawt_exchange_sweep_async(ClawtExchange       *self,
 guint clawt_exchange_sweep_finish(ClawtExchange  *self,
                                   GAsyncResult   *result,
                                   GError        **error);
+
+/**
+ * clawt_exchange_set_box_entries:
+ * @entries: how many entries one agent's directory may hold; 0 for the
+ *   default
+ *
+ * For tests only.
+ *
+ * Since: 0.106.0
+ */
+void clawt_exchange_set_box_entries(guint entries);
 
 /**
  * clawt_exchange_set_walk_delay:
