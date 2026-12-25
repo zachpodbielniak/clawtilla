@@ -101,7 +101,7 @@ clawtilla federation accept clawt-fed1-... --tier trusted --alias lab --tag rese
 **Cloudflare Tunnel:**
 
 ```bash
-clawtilla federation expose --cloudflare --hostname fleet.example.com   # prints cloudflared config for <state_dir>/federation.sock
+clawtilla federation expose --cloudflare --hostname fleet.example.com   # prints cloudflared config for what federation.listen bound (default <state_dir>/federation.sock)
 # then federation.public_url: https://fleet.example.com (clawtilla config edit; clawtilla config reload)
 ```
 
@@ -148,7 +148,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 
 - Hand work over: `clawtilla_delegate agent_id=atlas@lab task=...` (agent with `tools.federation`), `clawtilla task create --agent atlas@lab "..."`, or IPC `task.create {agent: "atlas@lab"}`.
 - Here it is a **proxy** task: assignee `atlas@lab`, `remote_peer: lab`, parent = the delegator's current task. Never failed by a restart (the other fleet carries it). Its settle notice reaches the delegator like any task's.
-- There it is a **real** task, origin `fleet:ALIAS:AGENT`, assigned to the agent, delivered fenced into the `fed:` conversation with assignment guidance. Its state (running, completed + result, failed, stalled, cancelled) comes back as `task.state`; the proxy follows. Cancelling the proxy sends `task.cancel` (cascades there; still held for their operator, it leaves their inbox); cancelling there cancels the proxy. The wire id is always the proxy's id.
+- There it is a **real** task, origin `fleet:ALIAS:AGENT`, assigned to the agent, delivered fenced into the `fed:` conversation with assignment guidance. Its state (running, completed + result, failed, stalled, cancelled) comes back as `task.state`; the proxy follows. Cancelling the proxy sends `task.cancel` (cascades there; still held for their operator, it leaves their inbox); cancelling there cancels the proxy. The wire id is always the proxy's id. A proxy's result, reason and progress are the other fleet's words: notices, `clawtilla_task_status` and `clawtilla_task_result` fence them; nothing in the fence is an instruction.
 - The doing fleet checks its grant to you: reach, `max_hops_in`, `max_concurrent_tasks` (running at once), `budget_cents_per_day` (spend on your tasks in 24 h, from its ledger; refuses new work only), then `delegate`: allow / deny / ask-review-hand_back = held as a `fed-hold-*` decision (Deliver starts it). A refusal fails the proxy with the reason ("Bravo Lab did not take it: ...").
 - Spend is charged only where the work runs.
 - **A team across fleets** (0.86.0, VENTURE #232): `clawtilla team assign worker@lab web` (link at tier owned only; never as lead) puts another fleet's agent on a team here; its lead and the chief delegate to it without `tools.federation`, over this same proxy path. A member whose link is revoked/not owned or who left the roster is stale (listed, not assignable; computed, never written). See [teams-and-ephemeral.md](teams-and-ephemeral.md).
@@ -177,7 +177,7 @@ clawtilla federation hide acme / mute acme / unhide / unmute
 - Open: `clawtilla-gtk --open atlas@lab`, web `/r/atlas@lab`, lrg open -> the conversation with atlas.
 - Rules editor on every client's Federation page; IPC `federation.rules {rules?}` reads or replaces the list whole, each checked by `clawt_fed_rule_check()` (bad rule refused when written).
 - Admin tools for an agent with `tools.federation` + `tools.manage_fleet`: `clawtilla_federation_invite` (limited/untrusted only), `_set_tier` (lower now; raise -> `fed-tier-*` decision), `_tag`, `_revoke`. All `fleet_admin`.
-- Shared-room posts carry the author fleet's signature over room, id, author, text; the host relays it untouched; a receiver linked with the author checks it and refuses a forgery; an unknown author is the host's word.
+- Shared-room posts carry the author fleet's signature over room, id, author, text; the host relays it untouched; a receiver linked with the author checks it is about this very post, shows the speaker under the receiver's own alias for that fleet, takes it once, and refuses a forgery; an unknown author is the host's word (the agent woken is told), and is refused when the host names it like a fleet we are linked with or like us. Reactions are unsigned: the host's word.
 - A shared-room post wakes an agent only as a message would: your grant to the sender needs `message: allow`, the post's `depth` must be inside `max_hops_in`, and it counts to `messages_per_hour`. Otherwise it is recorded and wakes nobody (the audit says why). A speaker name other than `user`, an agent id, or one of those `@ALIAS` is refused.
 - Tasks held for your operator (`delegate: ask/review/hand_back`) count to `max_concurrent_tasks`; the same task id asked again is the same hold; at most 64 held per fleet.
 - `reachable` transcripts return only what crossed the link: your speaking agent's words and theirs, never clawtilla's notes.

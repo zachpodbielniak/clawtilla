@@ -483,6 +483,27 @@ clawt_fed_store_deliveries(
     return out;
 }
 
+gchar *
+clawt_fed_store_delivery_room(
+    ClawtFedStore *self,
+    const gchar   *message
+){
+    gchar *room = NULL;
+    sqlite3_stmt *stmt;
+
+    g_return_val_if_fail(CLAWT_IS_FED_STORE(self), NULL);
+    if (message == NULL)
+        return NULL;
+    stmt = prepare(self, "SELECT room FROM deliveries WHERE message = ?");
+    if (stmt == NULL)
+        return NULL;
+    sqlite3_bind_text(stmt, 1, message, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        room = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
+    sqlite3_finalize(stmt);
+    return room;
+}
+
 JsonObject *
 clawt_fed_store_delivery_get(
     ClawtFedStore *self,

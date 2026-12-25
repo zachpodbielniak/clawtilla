@@ -192,6 +192,19 @@ JsonObject *clawt_fed_store_delivery_get(ClawtFedStore *self,
                                          const gchar   *message);
 
 /**
+ * clawt_fed_store_delivery_room:
+ * @self: a #ClawtFedStore
+ * @message: (nullable): a message's id
+ *
+ * Returns: (transfer full) (nullable): the conversation it was said in,
+ *   or %NULL when there is no word on it
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_store_delivery_room(ClawtFedStore *self,
+                                     const gchar   *message);
+
+/**
  * clawt_fed_store_deliveries_prune:
  * @self: a #ClawtFedStore
  * @before: forget what was last heard before this Unix time

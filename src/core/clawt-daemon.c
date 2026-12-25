@@ -2572,8 +2572,9 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
 
 		clipped = clawt_preamble_escape(prompt);
 	}
-	result = clawt_preamble_escape(clawt_task_get_result(task));
-	reason = clawt_preamble_escape(clawt_task_get_reason(task));
+	/* Another fleet's, for work it carried, comes fenced (VENTURE #1034). */
+	result = clawt_fed_task_words(task, clawt_task_get_result(task));
+	reason = clawt_fed_task_words(task, clawt_task_get_reason(task));
 
     /*
      * Every terminal state spelled out, no default: -Wswitch is what

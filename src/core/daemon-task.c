@@ -6402,7 +6402,7 @@ clawt_daemon_tasks_review_requested(
 	clawt_daemon_tree_settled(self, task);
 	spend_assignee_invite(self, task);
 
-	result = clawt_preamble_escape(clawt_task_get_result(task));
+	result = clawt_fed_task_words(task, clawt_task_get_result(task));
 	title = clawt_preamble_escape(clawt_task_get_title(task));
 
 	/*

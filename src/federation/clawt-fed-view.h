@@ -21,6 +21,8 @@
 #include <glib.h>
 #include <json-glib/json-glib.h>
 
+#include "task/clawt-task.h"
+
 G_BEGIN_DECLS
 
 /**
@@ -214,6 +216,25 @@ gboolean clawt_fed_room_parse(const gchar  *room_id,
                               gchar       **out_remote);
 
 /**
+ * clawt_fed_plain_name:
+ * @name: (nullable): what another fleet calls itself, its owner or an agent
+ * @max: the most characters kept
+ *
+ * @name as something that can only be read as a name: letters, digits,
+ * single spaces and `- _ . , ' & ( ) + # /`, everything else gone.  It is
+ * written beside clawtilla's own words -- a list, a note, TOOLS.org -- and
+ * a bracket, a quote, a colon or a new line there could make it read as
+ * more of them.
+ *
+ * Returns: (transfer full) (nullable): the name, or %NULL when nothing
+ *   of it is left
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_plain_name(const gchar *name,
+                            guint        max);
+
+/**
  * clawt_fed_fence:
  * @who: who wrote @text, for the label (`atlas@lab`)
  * @text: another fleet's words
@@ -226,6 +247,26 @@ gboolean clawt_fed_room_parse(const gchar  *room_id,
  */
 gchar *clawt_fed_fence(const gchar *who,
                        const gchar *text);
+
+/**
+ * clawt_fed_task_words:
+ * @task: a #ClawtTask
+ * @text: (nullable): its result, its reason or its progress note
+ *
+ * What the assignee of @task wrote, ready to be put inside a notice or a
+ * tool's answer for an agent here.  For work one of ours does that is
+ * @text with any forged `[clawtilla]` marker escaped.  For work another
+ * fleet carries (a proxy, whose words came over the link) it is @text in
+ * clawt_fed_fence() under a line saying whose it may be: the same words
+ * said in a conversation are fenced, and a result was not.
+ *
+ * Returns: (transfer full) (nullable): the text to show, or %NULL for
+ *   no @text
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_task_words(ClawtTask   *task,
+                            const gchar *text);
 
 /**
  * clawt_fed_room_title:

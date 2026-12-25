@@ -498,6 +498,17 @@ peer_from_json(
     peer->alias_confirmed = read_bool(o, "alias_confirmed");
     peer->label_confirmed = read_bool(o, "label_confirmed");
     peer->owner_confirmed = read_bool(o, "owner_confirmed");
+    /* What an earlier release took down as the fleet spelled it (VENTURE #1034). */
+    if (!peer->label_confirmed) {
+        g_autofree gchar *said = g_steal_pointer(&peer->label);
+
+        peer->label = clawt_fed_plain_name(said, 64);
+    }
+    if (!peer->owner_confirmed) {
+        g_autofree gchar *said = g_steal_pointer(&peer->owner);
+
+        peer->owner = clawt_fed_plain_name(said, 64);
+    }
     return g_steal_pointer(&peer);
 }
 
