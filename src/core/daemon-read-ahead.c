@@ -225,7 +225,8 @@ dispatch(ClawtDaemonReadAhead *ra)
 
     /*
      * A deferred request is answered with its connection current again,
-     * so a handler that defers in its own right still can.
+     * so a handler that defers in its own right still can.  Not at all
+     * when whoever sent it hung up or was revoked during the read.
      */
     if (ra->pending != NULL)
         reply = clawt_ipc_server_dispatch_pending(self->ipc_server,
