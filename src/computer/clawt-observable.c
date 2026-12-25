@@ -51,6 +51,24 @@ clawt_input_event_free(ClawtInputEvent *self)
     g_free(self);
 }
 
+guint
+clawt_input_event_get_notches(const ClawtInputEvent *event)
+{
+    gdouble amount;
+
+    g_return_val_if_fail(event != NULL, 1);
+
+    amount = MAX(ABS(event->dx), ABS(event->dy)) + 0.5;
+
+    /* This way round, so a NaN is one notch as well. */
+    if (!(amount >= 1.0))
+        return 1;
+    if (amount >= (gdouble)CLAWT_INPUT_SCROLL_NOTCHES_MAX)
+        return CLAWT_INPUT_SCROLL_NOTCHES_MAX;
+
+    return (guint)amount;
+}
+
 void
 clawt_input_event_set_text(ClawtInputEvent *self, const gchar *text)
 {

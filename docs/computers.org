@@ -2609,7 +2609,7 @@ The generated ~gowl.yaml~ turns on exactly two modules -- ~ipc~ (for starting ap
 ~Xvfb -displayfd 1 -screen 0 1280x800x24 -nolisten tcp -fbdir <dir>/fb~.
 
 - The lightest of the three.  Xvfb keeps its screen in a memory-mapped file in XWD format; a picture is a read of that file encoded to PNG by clawtilla itself -- no X round trip, no image library, no extra package.
-- Keys and clicks go through ~xdotool~.  A click moves the pointer first (~mousemove --sync~), so it lands where it was aimed; a combo's modifiers are lower-cased as xdotool wants them (~Ctrl+Shift+t~ is sent as ~ctrl+shift+t~); scrolling is buttons 4-7, one press a notch.
+- Keys and clicks go through ~xdotool~.  A click moves the pointer first (~mousemove --sync~), so it lands where it was aimed; a combo's modifiers are lower-cased as xdotool wants them (~Ctrl+Shift+t~ is sent as ~ctrl+shift+t~); scrolling is buttons 4-7, one press a notch, at least 1 and at most 50 in one call.  Each tool has 15 seconds, and typing a second more for every 20 characters; then it is stopped and the call fails.  Stopping the screen ends one that is still running.
 - X apps get ~DISPLAY=:N~, ~GDK_BACKEND=x11~, ~QT_QPA_PLATFORM=xcb~ and a ~WAYLAND_DISPLAY~ that names nothing, so a toolkit cannot wander onto your Wayland session.
 
 *** How ~auto~ chooses, and why it says so
@@ -2647,7 +2647,7 @@ Served by the daemon over the agent's own link, like the browser tools, and offe
 | ~clawtilla_display_move~ | move the pointer, pressing nothing | ~allow_input~ |
 | ~clawtilla_display_type~ | type text into the focused window | ~allow_input~ |
 | ~clawtilla_display_key~ | one key or combo, as XKB names it (~Return~, ~ctrl+s~) | ~allow_input~ |
-| ~clawtilla_display_scroll~ | scroll at ~x~, ~y~ by ~dy~ (and ~dx~) notches | ~allow_input~ |
+| ~clawtilla_display_scroll~ | scroll at ~x~, ~y~ by ~dy~ (and ~dx~) notches, at most 50 in one call | ~allow_input~ |
 
 ~computer.display.allow_input~ and ~allow_spawn~ are *on* by default, unlike ~computer.desktop.allow_input~: that one is about your own screen, and this is a private one.  An agent with them off is not offered those tools at all, rather than offered them and refused.
 

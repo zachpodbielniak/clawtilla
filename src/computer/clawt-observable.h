@@ -85,6 +85,31 @@ ClawtInputEvent *clawt_input_event_copy(ClawtInputEvent *self);
 void             clawt_input_event_free(ClawtInputEvent *self);
 
 /**
+ * CLAWT_INPUT_SCROLL_NOTCHES_MAX:
+ *
+ * The furthest one scroll goes.  X has no amount: each notch is a button
+ * press of its own, so a number an agent gave without a bound kept the
+ * display busy for as long as it liked.
+ *
+ * Since: 0.106.0
+ */
+#define CLAWT_INPUT_SCROLL_NOTCHES_MAX (50)
+
+/**
+ * clawt_input_event_get_notches:
+ * @event: a scroll
+ *
+ * How many whole notches @event is, along the larger of its axes: at
+ * least one, since a scroll was asked for, and at most
+ * %CLAWT_INPUT_SCROLL_NOTCHES_MAX.
+ *
+ * Returns: the notches
+ *
+ * Since: 0.106.0
+ */
+guint clawt_input_event_get_notches(const ClawtInputEvent *event);
+
+/**
  * clawt_input_event_set_text:
  * @self: a #ClawtInputEvent
  * @text: (nullable): the key name, combo, or string to type
