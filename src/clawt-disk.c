@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "clawtilla.h"
+#include "clawt-walk.h"
 
 /* A name fit for a log line: escaped, whatever bytes it holds. */
 static gchar *
@@ -52,86 +53,69 @@ inode_equal(
 	return x->dev == y->dev && x->ino == y->ino;
 }
 
+typedef struct {
+	dev_t        device;
+	GHashTable  *seen;
+	guint        skipped;
+	guint64      total;
+	const gchar *top;
+} UsageWalk;
+
 /*
- * One directory, by file descriptor: openat()/fstatat() on the raw
- * names readdir() gives, so nothing is ever decoded, and no path is
- * rebuilt that a name with a newline or invalid bytes could confuse.
+ * By file descriptor: openat()/fstatat() on the raw names readdir()
+ * gives, so nothing is ever decoded, and no path is rebuilt that a name
+ * with a newline or invalid bytes could confuse.
  */
-static guint64
-usage_at(
-	gint         dirfd,
-	dev_t        device,
-	GHashTable  *seen,
-	guint       *skipped,
-	const gchar *where
+static ClawtWalkAnswer
+on_usage_walk(
+	ClawtWalk         *walk,
+	ClawtWalkEvent     event,
+	gint               dir,
+	const gchar       *name,
+	const struct stat *info,
+	gint               errnum,
+	gpointer           user_data
 ){
-	DIR *dir;
-	struct dirent *entry;
-	guint64 total = 0;
+	UsageWalk *usage = user_data;
 
-	dir = fdopendir(dirfd);
-	if (dir == NULL) {
-		close(dirfd);
-		(*skipped)++;
-		return 0;
+	(void)dir;
+
+	if (event == CLAWT_WALK_LEFT)
+		return CLAWT_WALK_NEXT;
+
+	if (event != CLAWT_WALK_FOUND) {
+		g_autofree gchar *where = printable(clawt_walk_get_where(walk));
+		g_autofree gchar *shown = printable(name != NULL ? name : "");
+
+		g_debug("disk usage: skipped %s/%s/%s: %s", usage->top, where, shown,
+		        event == CLAWT_WALK_LOST ? "it was moved"
+		                                 : g_strerror(errnum));
+		usage->skipped++;
+		return CLAWT_WALK_NEXT;
 	}
 
-	while ((entry = readdir(dir)) != NULL) {
-		struct stat st;
+	if (info->st_dev != usage->device)
+		return CLAWT_WALK_NEXT;
 
-		if (strcmp(entry->d_name, ".") == 0 ||
-		    strcmp(entry->d_name, "..") == 0)
-			continue;
-
-		if (fstatat(dirfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-			g_autofree gchar *shown = printable(entry->d_name);
-
-			g_debug("disk usage: skipped %s/%s: %s", where, shown,
-			        g_strerror(errno));
-			(*skipped)++;
-			continue;
-		}
-
-		if (st.st_dev != device)
-			continue;
-
-		if (S_ISDIR(st.st_mode)) {
-			gint child = openat(dirfd, entry->d_name,
-			                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-			                    O_CLOEXEC);
-
-			total += (guint64)st.st_blocks * 512;
-
-			if (child < 0) {
-				g_autofree gchar *shown = printable(entry->d_name);
-
-				g_debug("disk usage: could not enter %s/%s: %s", where,
-				        shown, g_strerror(errno));
-				(*skipped)++;
-				continue;
-			}
-
-			total += usage_at(child, device, seen, skipped, where);
-			continue;
-		}
-
-		/* A file with several links is counted once per walk. */
-		if (st.st_nlink > 1) {
-			InodeKey *key = g_new(InodeKey, 1);
-
-			key->dev = st.st_dev;
-			key->ino = st.st_ino;
-
-			if (!g_hash_table_add(seen, key))
-				continue;
-		}
-
-		total += (guint64)st.st_blocks * 512;
+	if (S_ISDIR(info->st_mode)) {
+		usage->total += (guint64)info->st_blocks * 512;
+		return CLAWT_WALK_ENTER;
 	}
 
-	closedir(dir);
+	/* A file with several links is counted once per walk. */
+	if (info->st_nlink > 1) {
+		InodeKey *key = g_new(InodeKey, 1);
 
-	return total;
+		key->dev = info->st_dev;
+		key->ino = info->st_ino;
+
+		if (!g_hash_table_add(usage->seen, key))
+			return CLAWT_WALK_NEXT;
+	}
+
+	usage->total += (guint64)info->st_blocks * 512;
+
+	return CLAWT_WALK_NEXT;
 }
 
 /* clawt_disk_usage() of @path from @at: a name in a directory held open. */
@@ -142,9 +126,8 @@ usage_from(
 	guint       *out_skipped
 ){
 	g_autoptr(GHashTable) seen = NULL;
+	UsageWalk usage;
 	struct stat st;
-	guint skipped = 0;
-	guint64 total;
 	gint fd;
 
 	if (out_skipped != NULL)
@@ -164,13 +147,19 @@ usage_from(
 	}
 
 	seen = g_hash_table_new_full(inode_hash, inode_equal, g_free, NULL);
-	total = (guint64)st.st_blocks * 512 +
-	        usage_at(fd, st.st_dev, seen, &skipped, path);
+	usage.device = st.st_dev;
+	usage.seen = seen;
+	usage.skipped = 0;
+	usage.total = (guint64)st.st_blocks * 512;
+	usage.top = path;
+
+	if (!clawt_walk(fd, on_usage_walk, &usage))
+		usage.skipped++;
 
 	if (out_skipped != NULL)
-		*out_skipped = skipped;
+		*out_skipped = usage.skipped;
 
-	return total;
+	return usage.total;
 }
 
 guint64
@@ -186,54 +175,39 @@ clawt_disk_usage(
 	return usage_from(AT_FDCWD, path, out_skipped);
 }
 
-/* The newest mtime under one directory, stopping once past @stop_after. */
-static gint64
-newest_at(
-	gint   dirfd,
-	gint64 newest,
-	gint64 stop_after
+typedef struct {
+	gint64 newest;
+	gint64 stop_after;
+} NewestWalk;
+
+/* The newest mtime of what is found, stopping once past @stop_after. */
+static ClawtWalkAnswer
+on_newest_walk(
+	ClawtWalk         *walk,
+	ClawtWalkEvent     event,
+	gint               dir,
+	const gchar       *name,
+	const struct stat *info,
+	gint               errnum,
+	gpointer           user_data
 ){
-	DIR *dir;
-	struct dirent *entry;
+	NewestWalk *newest = user_data;
 
-	dir = fdopendir(dirfd);
-	if (dir == NULL) {
-		close(dirfd);
-		return newest;
-	}
+	(void)walk;
+	(void)dir;
+	(void)name;
+	(void)errnum;
 
-	while ((entry = readdir(dir)) != NULL) {
-		struct stat st;
+	if (event != CLAWT_WALK_FOUND)
+		return CLAWT_WALK_NEXT;
 
-		if (strcmp(entry->d_name, ".") == 0 ||
-		    strcmp(entry->d_name, "..") == 0)
-			continue;
+	if ((gint64)info->st_mtime > newest->newest)
+		newest->newest = (gint64)info->st_mtime;
 
-		if (fstatat(dirfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
-			continue;
+	if (newest->stop_after > 0 && newest->newest > newest->stop_after)
+		return CLAWT_WALK_STOP;
 
-		if ((gint64)st.st_mtime > newest)
-			newest = (gint64)st.st_mtime;
-
-		if (stop_after > 0 && newest > stop_after)
-			break;
-
-		if (S_ISDIR(st.st_mode)) {
-			gint child = openat(dirfd, entry->d_name,
-			                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-			                    O_CLOEXEC);
-
-			if (child >= 0)
-				newest = newest_at(child, newest, stop_after);
-
-			if (stop_after > 0 && newest > stop_after)
-				break;
-		}
-	}
-
-	closedir(dir);
-
-	return newest;
+	return S_ISDIR(info->st_mode) ? CLAWT_WALK_ENTER : CLAWT_WALK_NEXT;
 }
 
 /* clawt_disk_newest_mtime() of @path from @at. */
@@ -243,6 +217,7 @@ newest_from(
 	const gchar *path,
 	gint64       stop_after
 ){
+	NewestWalk newest;
 	struct stat st;
 	gint fd;
 
@@ -257,7 +232,11 @@ newest_from(
 	if (fd < 0)
 		return (gint64)st.st_mtime;
 
-	return newest_at(fd, (gint64)st.st_mtime, stop_after);
+	newest.newest = (gint64)st.st_mtime;
+	newest.stop_after = stop_after;
+	clawt_walk(fd, on_newest_walk, &newest);
+
+	return newest.newest;
 }
 
 gint64

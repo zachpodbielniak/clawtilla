@@ -1840,15 +1840,22 @@ clawt_agent_id_is_reserved(const gchar *id)
     return FALSE;
 }
 
-gboolean
-clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
-                guint *copied, GError **error)
+/* Each level holds a directory open; nothing anybody keeps is this deep. */
+#define COPY_TREE_LEVELS (64)
+
+static gboolean
+copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
+          guint depth, guint *copied, GError **error)
 {
     g_autoptr(GDir) dir = NULL;
     const gchar *name;
 
-    g_return_val_if_fail(source != NULL, FALSE);
-    g_return_val_if_fail(target != NULL, FALSE);
+    if (depth > COPY_TREE_LEVELS) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is more than %d directories deep, which is not "
+                    "copied", source, COPY_TREE_LEVELS);
+        return FALSE;
+    }
 
     if (!clawt_ensure_dir(target, 0700, error))
         return FALSE;
@@ -1875,7 +1882,7 @@ clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
 
         if (g_file_test(from, G_FILE_TEST_IS_DIR) &&
             !g_file_test(from, G_FILE_TEST_IS_SYMLINK)) {
-            if (!clawt_copy_tree(from, to, keep_git, copied, error))
+            if (!copy_tree(from, to, keep_git, depth + 1, copied, error))
                 return FALSE;
 
             continue;
@@ -1902,6 +1909,16 @@ clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
+                guint *copied, GError **error)
+{
+    g_return_val_if_fail(source != NULL, FALSE);
+    g_return_val_if_fail(target != NULL, FALSE);
+
+    return copy_tree(source, target, keep_git, 0, copied, error);
 }
 
 /* ── Removing what an agent owns ─────────────────────────────────── */

@@ -803,9 +803,16 @@ copy_id_for(const gchar *rid, const gchar *live)
 	return g_steal_pointer(&id);
 }
 
+/*
+ * As deep as a manifest looks: each level holds a directory open, and the
+ * workspace is the agent's to fill.
+ */
+#define MANIFEST_LEVELS (64)
+
 /* Each regular file under @dir, relative path -> "size:mtime". */
 static void
-manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel)
+manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel,
+              guint depth)
 {
 	g_autofree gchar *dir = (rel != NULL) ? g_build_filename(root, rel, NULL)
 	                                      : g_strdup(root);
@@ -822,8 +829,12 @@ manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel)
 			continue;
 
 		if (S_ISDIR(st.st_mode)) {
-			if (g_strcmp0(name, ".git") != 0)
-				manifest_walk(manifest, root, child_rel);
+			if (g_strcmp0(name, ".git") == 0)
+				continue;
+			if (depth < MANIFEST_LEVELS)
+				manifest_walk(manifest, root, child_rel, depth + 1);
+			else
+				g_debug("rehearsal: %s is too deep to compare", path);
 		} else if (S_ISREG(st.st_mode)) {
 			g_hash_table_insert(manifest, g_steal_pointer(&child_rel),
 			                    g_strdup_printf("%" G_GINT64_FORMAT ":%"
@@ -1246,7 +1257,7 @@ copy_clone_run(CopyMaking *making)
 	if (!clone_workspace(copy->live_workspace, copy->workspace,
 	                     &making->error))
 		return;
-	manifest_walk(copy->manifest, copy->workspace, NULL);
+	manifest_walk(copy->manifest, copy->workspace, NULL, 0);
 
 	/* Its memories, into its own state directory, and its own login. */
 	if (making->copy_state != NULL &&
@@ -2064,7 +2075,7 @@ collect_diffs(GPtrArray *copies, GPtrArray *secrets)
 		gpointer value;
 		guint listed = 0;
 
-		manifest_walk(now, copy->workspace, NULL);
+		manifest_walk(now, copy->workspace, NULL, 0);
 
 		g_hash_table_iter_init(&iter, now);
 		while (g_hash_table_iter_next(&iter, &key, &value) &&

@@ -358,6 +358,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-util.c \
 	$(SRCDIR)/clawt-disk.c \
 	$(SRCDIR)/clawt-beneath.c \
+	$(SRCDIR)/clawt-walk.c \
 	$(SRCDIR)/clawt-git-remote.c \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \

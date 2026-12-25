@@ -3512,6 +3512,11 @@ turns it off.  Every agent's computer writes a directory in here, so the
 sweep opens each directory from the one above it, never through a link, and
 removes a file only while it is still the one it measured.
 
+A directory more than 64 levels down counts as one entry, as big as
+everything in it and as old as the newest thing in it, and is removed
+whole: files put deep are still inside the limit.  The daemon's log says
+how many there were.
+
 ** Desktop control
 
 An add-on rather than a separate type, so it works alongside whichever

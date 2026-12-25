@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "clawt-walk.h"
 #include "computer/clawt-exchange.h"
 
 #include <dirent.h>
@@ -279,11 +280,12 @@ clawt_exchange_list(ClawtExchange *self, const gchar *relative)
 }
 
 typedef struct {
-    gchar  *path;       /* below the exchange's root */
-    dev_t   device;
-    ino_t   inode;
-    gint64  mtime;
-    gint64  size;
+    gchar    *path;     /* below the exchange's root */
+    gboolean  tree;     /* a directory taken as one entry, all of it */
+    dev_t     device;
+    ino_t     inode;
+    gint64    mtime;    /* of a tree, the newest in it */
+    gint64    size;
 } FileEntry;
 
 static void
@@ -304,76 +306,105 @@ clawt_exchange_set_walk_delay(guint microseconds)
     g_atomic_int_set(&collect_delay_us, (gint)microseconds);
 }
 
+typedef struct {
+    GPtrArray *out;
+    FileEntry *tree;    /* the one the walk is in, owned by @out */
+    guint      trees;
+    guint      lost;
+} CollectWalk;
+
 /*
- * The files under @fd, which is taken over, with paths from @where.
+ * The files under the exchange, with paths from its root.
  *
  * Every agent's computer has a directory in here that it can write, so
  * each one is entered from the one above and never through a link: a name
  * asked about and then opened again from the top could be a link to the
  * operator's own files by then, and the sweep would delete those.
+ *
+ * A directory CLAWT_WALK_KEPT_LEVELS down is one entry, with the size of
+ * everything in it and the newest time: a path for each file below it
+ * would be as long as the tree is deep, and leaving them out would keep
+ * them from the size limit.
  */
-static void
-collect_at(gint fd, const gchar *where, GPtrArray *out)
+static ClawtWalkAnswer
+on_collect_walk(ClawtWalk *walk, ClawtWalkEvent event, gint dir,
+                const gchar *name, const struct stat *info, gint errnum,
+                gpointer user_data)
 {
-    DIR *dir = fdopendir(fd);
-    struct dirent *item;
+    CollectWalk *collect = user_data;
+    gint delay = g_atomic_int_get(&collect_delay_us);
+    const gchar *where = clawt_walk_get_where(walk);
+    guint depth = clawt_walk_get_depth(walk);
+    FileEntry *entry;
 
-    if (dir == NULL) {
-        close(fd);
-        return;
+    (void)dir;
+    (void)errnum;
+
+    if (event == CLAWT_WALK_LOST)
+        collect->lost++;
+
+    if (event != CLAWT_WALK_FOUND)
+        return CLAWT_WALK_NEXT;
+
+    if (delay > 0)
+        g_usleep((gulong)delay);
+
+    if (S_ISLNK(info->st_mode))
+        return CLAWT_WALK_NEXT;
+
+    if (depth > CLAWT_WALK_KEPT_LEVELS - 1 && collect->tree != NULL) {
+        collect->tree->mtime = MAX(collect->tree->mtime,
+                                   (gint64)info->st_mtime);
+        if (S_ISDIR(info->st_mode))
+            return CLAWT_WALK_ENTER;
+        collect->tree->size += (gint64)info->st_size;
+        return CLAWT_WALK_NEXT;
     }
 
-    while ((item = readdir(dir)) != NULL) {
-        g_autofree gchar *child = NULL;
-        struct stat info;
-        gint delay = g_atomic_int_get(&collect_delay_us);
+    collect->tree = NULL;
+    if (S_ISDIR(info->st_mode) && depth < CLAWT_WALK_KEPT_LEVELS - 1)
+        return CLAWT_WALK_ENTER;
 
-        if (strcmp(item->d_name, ".") == 0 ||
-            strcmp(item->d_name, "..") == 0)
-            continue;
+    entry = g_new0(FileEntry, 1);
+    entry->path = (*where != '\0') ? g_strconcat(where, "/", name, NULL)
+                                   : g_strdup(name);
+    entry->device = info->st_dev;
+    entry->inode = info->st_ino;
+    entry->mtime = (gint64)info->st_mtime;
+    g_ptr_array_add(collect->out, entry);
 
-        if (delay > 0)
-            g_usleep((gulong)delay);
-
-        if (fstatat(fd, item->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0)
-            continue;
-
-        if (S_ISLNK(info.st_mode))
-            continue;
-
-        child = (*where != '\0')
-                ? g_strconcat(where, "/", item->d_name, NULL)
-                : g_strdup(item->d_name);
-
-        if (S_ISDIR(info.st_mode)) {
-            gint below = openat(fd, item->d_name,
-                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                O_CLOEXEC);
-
-            if (below >= 0)
-                collect_at(below, child, out);
-        } else {
-            FileEntry *entry = g_new0(FileEntry, 1);
-
-            entry->path = g_steal_pointer(&child);
-            entry->device = info.st_dev;
-            entry->inode = info.st_ino;
-            entry->mtime = (gint64)info.st_mtime;
-            entry->size = (gint64)info.st_size;
-            g_ptr_array_add(out, entry);
-        }
+    if (!S_ISDIR(info->st_mode)) {
+        entry->size = (gint64)info->st_size;
+        return CLAWT_WALK_NEXT;
     }
 
-    closedir(dir);
+    entry->tree = TRUE;
+    collect->tree = entry;
+    collect->trees++;
+
+    return CLAWT_WALK_ENTER;
 }
 
 static void
 collect(const gchar *root, GPtrArray *out)
 {
+    CollectWalk walk = { NULL, NULL, 0, 0 };
     gint fd = clawt_beneath_open_dir(root, NULL, FALSE, NULL);
 
+    walk.out = out;
     if (fd >= 0)
-        collect_at(fd, "", out);
+        clawt_walk(fd, on_collect_walk, &walk);
+
+    /* Counted, not named one by one: the agents choose how many. */
+    if (walk.trees > 0)
+        g_message("exchange: %u director%s in %s %s %d levels down; each is "
+                  "kept or removed as a whole", walk.trees,
+                  walk.trees == 1 ? "y" : "ies", root,
+                  walk.trees == 1 ? "is" : "are", CLAWT_WALK_KEPT_LEVELS);
+    if (walk.lost > 0)
+        g_message("exchange: %u director%s in %s moved while they were "
+                  "measured; the next sweep looks again", walk.lost,
+                  walk.lost == 1 ? "y" : "ies", root);
 }
 
 /*
@@ -387,6 +418,7 @@ remove_entry(const gchar *root, const FileEntry *entry)
 {
     g_autofree gchar *parent = g_path_get_dirname(entry->path);
     g_autofree gchar *name = g_path_get_basename(entry->path);
+    g_autoptr(GError) error = NULL;
     struct stat info;
     gboolean gone;
     gint dir;
@@ -397,8 +429,13 @@ remove_entry(const gchar *root, const FileEntry *entry)
 
     gone = fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
            info.st_dev == entry->device && info.st_ino == entry->inode &&
-           unlinkat(dir, name, 0) == 0;
+           (entry->tree
+                ? clawt_beneath_remove_at(dir, name, entry->path, &error)
+                : unlinkat(dir, name, 0) == 0);
     close(dir);
+
+    if (error != NULL)
+        g_message("exchange: %s", error->message);
 
     return gone;
 }
