@@ -11476,6 +11476,9 @@ release_components(ClawtDaemon *self)
         g_clear_pointer(&self->connector_refresh, g_source_unref);
     }
 
+    /* No import is under way now, so the next start looks for a cut one. */
+    self->packs_recovered = FALSE;
+
     clawt_daemon_tasks_stop(self);
 
     autostart_cancel(self);

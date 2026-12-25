@@ -395,6 +395,18 @@ clawt_daemon_ephemeral_refusal(ClawtDaemon *self, const gchar *agent_id,
     return TRUE;
 }
 
+/* Nothing waits for it: the parent was told as the stop began. */
+static void
+on_refused_helper_stopped(ClawtDaemon *self, const gchar *agent_id,
+                          gboolean was_running, gpointer data)
+{
+    (void)self;
+    (void)data;
+
+    g_debug("ephemeral agent %s: %s", agent_id,
+            was_running ? "stopped, as refused" : "was not running");
+}
+
 void
 clawt_daemon_ephemeral_judge(ClawtDaemon *self)
 {
@@ -431,8 +443,9 @@ clawt_daemon_ephemeral_judge(ClawtDaemon *self)
         tell_parent(self,
                     clawt_agent_config_get_ephemeral_string(helper, "parent"),
                     body);
-        clawt_daemon_stop_agent_for_good_then(self, id, refusal->message, NULL,
-                                              NULL, NULL);
+        clawt_daemon_stop_agent_for_good_then(self, id, refusal->message,
+                                              on_refused_helper_stopped, NULL,
+                                              NULL);
     }
 }
 

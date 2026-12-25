@@ -843,8 +843,9 @@ test_no_more_than_its_parent_later(void)
         clawt_daemon_ephemeral_judge(fixture.daemon);
         g_assert_true(is_up(helper));
 
-        /* It says so as a warning, which here is wanted. */
-        fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+        /* It says so as a warning, which here is wanted; no worse is. */
+        fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK |
+                                       G_LOG_LEVEL_CRITICAL);
         request = clawt_ipc_request_new("agent.set", "1");
         json_object_set_member(json_node_get_object(request), "payload",
             clawt_ipc_payload_new("agent", "free", "key", "policy.rules",
