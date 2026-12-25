@@ -169,14 +169,97 @@ publish_handoff(ClawtDaemon *self, const gchar *kind, ClawtHandoff *handoff)
     clawt_event_bus_publish(self->bus, event);
 }
 
+/* Whether another handoff of @handoff's task to the same agent still waits. */
+static gboolean
+is_asked_again(ClawtDaemon *self, ClawtHandoff *handoff)
+{
+	g_autoptr(GPtrArray) queued = NULL;
+	guint i;
+
+	if (self->handoffs == NULL)
+		return FALSE;
+
+	queued = clawt_handoff_store_queued_from(self->handoffs, NULL);
+	for (i = 0; queued != NULL && i < queued->len; i++) {
+		ClawtHandoff *other = g_ptr_array_index(queued, i);
+
+		if (g_strcmp0(clawt_handoff_get_id(other),
+		              clawt_handoff_get_id(handoff)) != 0 &&
+		    g_strcmp0(clawt_handoff_get_task_id(other),
+		              clawt_handoff_get_task_id(handoff)) == 0 &&
+		    g_strcmp0(clawt_handoff_get_to_agent(other),
+		              clawt_handoff_get_to_agent(handoff)) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * Tells @to, which has read in @room_id that @task is its own, that it is
+ * not.  Said where it read that, when it is still a member there.
+ *
+ * It names no task to the router: mail about a task goes to its owner.
+ * And it does not quote the verdict, which is written to the giver.
+ */
+static void
+tell_not_yours(ClawtDaemon *self, ClawtHandoff *handoff, ClawtTask *task,
+               const gchar *to, const gchar *room_id)
+{
+	ClawtRoom *room = (self->rooms != NULL && room_id != NULL)
+		? clawt_room_manager_get(self->rooms, room_id) : NULL;
+	const gchar *owner = clawt_task_get_assignee(task);
+	g_autofree gchar *title = clawt_preamble_escape(
+		clawt_task_get_title(task));
+	g_autofree gchar *now = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(ClawtMessage) message = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (self->router == NULL)
+		return;
+
+	if (clawt_task_is_finished(task))
+		now = g_strdup_printf("it has ended as %s",
+			clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+			                   clawt_task_get_state(task)));
+	else
+		now = g_strdup_printf("it is %s's",
+		                      owner != NULL ? owner : "nobody");
+
+	body = g_strdup_printf(
+		"[clawtilla] Task %s (%s) is not yours after all: you were told it "
+		"was handed to you, and that handoff did not go through; %s. Do not "
+		"work on it, and if you have started, stop there.",
+		clawt_task_get_id(task), title, now);
+
+	message = clawt_message_new(
+		room != NULL && clawt_room_has_member(room, to) ? room_id : to,
+		CLAWT_SYSTEM_SENDER, body);
+	clawt_message_set_only_for(message, to);
+	clawt_message_set_composed(message, TRUE);
+	clawt_message_set_invites_reply(message, FALSE);
+	clawt_message_set_depth(message, clawt_handoff_get_depth(handoff));
+	/* Not for the digest: it may be at work on it. */
+	clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
+
+	if (clawt_mailbox_router_send(self->router, message, &error) < 0)
+		g_warning("handoff: %s could not be told that task %s is not its "
+		          "own: %s", to, clawt_task_get_id(task),
+		          error != NULL ? error->message : "nobody took it");
+}
+
 /*
  * A handoff that came to nothing after its notice had gone out -- a stop
  * came between the two, and by now it is refused -- leaves an agent told
- * that a task is its own which is not.
+ * that a task is its own which is not.  A notice still waiting is
+ * withdrawn; one that has been read is answered, and is no longer the
+ * notice of the next round, so the next handoff is told like any other.
  */
 static void
 take_back_notice(ClawtDaemon *self, ClawtHandoff *handoff, const gchar *why)
 {
+	ClawtMailboxFilter everything = { -1, 0, TRUE };
 	const gchar *task_id = clawt_handoff_get_task_id(handoff);
 	const gchar *to = clawt_handoff_get_to_agent(handoff);
 	ClawtTask *task = (self->tasks != NULL && task_id != NULL)
@@ -186,26 +269,48 @@ take_back_notice(ClawtDaemon *self, ClawtHandoff *handoff, const gchar *why)
 	ClawtMailbox *mailbox = (taker != NULL)
 		? clawt_agent_get_mailbox(taker) : NULL;
 	g_autoptr(GPtrArray) items = NULL;
+	g_autofree gchar *read_in = NULL;
+	guint round;
 	guint i;
 
 	if (task == NULL || mailbox == NULL)
 		return;
 
-	items = clawt_mailbox_list(mailbox, NULL);
+	round = clawt_task_get_owner_round(task);
+	items = clawt_mailbox_list(mailbox, &everything);
 	for (i = 0; items != NULL && i < items->len; i++) {
 		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+		ClawtMailboxState state = clawt_mailbox_item_get_state(item);
+		const gchar *id = clawt_mailbox_item_get_id(item);
 		g_autoptr(GError) error = NULL;
+		gboolean done;
 
-		if (clawt_mailbox_item_get_brief(item) <=
-		        clawt_task_get_owner_round(task) ||
+		if (state == CLAWT_MAILBOX_DEAD ||
+		    clawt_mailbox_item_get_brief(item) <= round ||
 		    g_strcmp0(clawt_mailbox_item_get_task_id(item), task_id) != 0)
 			continue;
 
-		if (!clawt_mailbox_drop(mailbox, clawt_mailbox_item_get_id(item),
-		                        why, &error))
+		if (state == CLAWT_MAILBOX_PENDING ||
+		    state == CLAWT_MAILBOX_LEASED) {
+			done = clawt_mailbox_drop(mailbox, id, why, &error);
+		} else if (is_asked_again(self, handoff)) {
+			/* It is about to be true: the next one settles it. */
+			continue;
+		} else {
+			done = clawt_mailbox_set_item_brief(mailbox, id, round, &error);
+			if (read_in == NULL)
+				read_in = g_strdup(clawt_mailbox_item_get_room(item));
+		}
+
+		if (!done)
 			g_warning("handoff: %s keeps the notice about task %s: %s", to,
 			          task_id, error->message);
 	}
+
+	/* Whoever has the task anyway has nothing to be told. */
+	if (read_in != NULL && (clawt_task_is_finished(task) ||
+	    g_strcmp0(clawt_task_get_assignee(task), to) != 0))
+		tell_not_yours(self, handoff, task, to, read_in);
 }
 
 /*
@@ -498,6 +603,9 @@ hand_on_held(ClawtDaemon *self, ClawtHandoff *handoff, ClawtTask *task)
  * Whether @taker's mailbox has had the notice that begins @round of
  * @task_id: a stop came between sending it and moving the task.  Sent
  * again when the daemon was back, it was the same work twice.
+ *
+ * One in the dead letters was withdrawn or never arrived: counted, the
+ * next handoff moved the task and told nobody.
  */
 static gboolean
 was_told(ClawtAgent *taker, const gchar *task_id, guint round)
@@ -514,7 +622,8 @@ was_told(ClawtAgent *taker, const gchar *task_id, guint round)
 	for (i = 0; items != NULL && i < items->len; i++) {
 		ClawtMailboxItem *item = g_ptr_array_index(items, i);
 
-		if (clawt_mailbox_item_get_brief(item) == round &&
+		if (clawt_mailbox_item_get_state(item) != CLAWT_MAILBOX_DEAD &&
+		    clawt_mailbox_item_get_brief(item) == round &&
 		    g_strcmp0(clawt_mailbox_item_get_task_id(item), task_id) == 0)
 			return TRUE;
 	}

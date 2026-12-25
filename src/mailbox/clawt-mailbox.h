@@ -255,6 +255,26 @@ gboolean clawt_mailbox_keep_to_forward(ClawtMailbox  *self,
                                        GError       **error);
 
 /**
+ * clawt_mailbox_set_item_brief:
+ * @self: a #ClawtMailbox
+ * @id: the item's id
+ * @brief: the round of its task's ownership it is the brief of, or 0
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Changes which round an item is the brief of, whatever state it is in: a
+ * notice its agent has read, of a handoff that then came to nothing, must
+ * not be taken for the notice of the next one.
+ *
+ * Returns: %TRUE if the item is there and says so now
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_mailbox_set_item_brief(ClawtMailbox  *self,
+                                      const gchar   *id,
+                                      guint          brief,
+                                      GError       **error);
+
+/**
  * clawt_mailbox_move_item:
  * @self: a #ClawtMailbox
  * @id: the item's id

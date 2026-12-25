@@ -1723,6 +1723,132 @@ test_a_notice_for_nothing_is_taken_back(gconstpointer data)
 	fixture_teardown(&fixture);
 }
 
+/* What takes the first notice back before the task is handed over again. */
+typedef enum {
+	AGAIN_STOPPED,   /* a stop dropped the queued handoff */
+	AGAIN_RETRIED,   /* the task failed, and was retried */
+	AGAIN_ASKED      /* nothing but the giver, handing it over again */
+} AgainAfter;
+
+/*
+ * A notice that was taken back is not one that was given: the next handoff
+ * to the same agent tells it, once.
+ */
+static void
+test_taken_back_and_handed_over_again(gconstpointer data)
+{
+	AgainAfter after = GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link helper = { 0 };
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) in = NULL;
+	g_autofree gchar *id = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	task = chief_queues(&fixture, "Build the parser.");
+	id = g_strdup(clawt_task_get_id(task));
+	handoff = half_handed(&fixture, task);
+	g_assert_cmpuint(count_briefs(&fixture, "helper", task), ==, 1);
+
+	if (after == AGAIN_STOPPED) {
+		clawt_daemon_handoff_drop_queued(fixture.daemon, "chief",
+			"the daemon stopped");
+		g_assert_cmpuint(count_briefs(&fixture, "helper", task), ==, 0);
+	} else if (after == AGAIN_RETRIED) {
+		g_assert_true(clawt_task_manager_fail(fixture.daemon->tasks, id,
+			"Broke."));
+		/* helper comes for its mail while the task is over. */
+		link_open(&fixture, &helper, "helper");
+		link_flush(&fixture, &helper);
+		link_close(&helper);
+		g_assert_cmpuint(count_briefs(&fixture, "helper", task), ==, 0);
+		g_assert_true(clawt_task_manager_retry(fixture.daemon->tasks, id,
+			"user", &error));
+		g_assert_no_error(error);
+		task = clawt_task_manager_get(fixture.daemon->tasks, id);
+	}
+
+	chief_moves(&fixture, &chief, task);
+	g_assert_cmpuint(count_briefs(&fixture, "helper", task), ==, 1);
+
+	/* And it is one helper is given. */
+	link_open(&fixture, &helper, "helper");
+	in = link_expect_message(&fixture, &helper, "in your files");
+	g_assert_nonnull(in);
+
+	link_close(&chief);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * helper has read that the task is its own, and the handoff is dropped: it
+ * is told that it is not, once, and a later handoff tells it again.
+ */
+static void
+test_one_that_read_it_is_told_otherwise(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link helper = { 0 };
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	g_autoptr(GPtrArray) told = NULL;
+	g_autoptr(GPtrArray) again = NULL;
+	g_autoptr(JsonObject) read = NULL;
+	g_autoptr(JsonObject) in = NULL;
+	g_autoptr(JsonObject) anew = NULL;
+	const gchar *room;
+	ClawtTask *task;
+	guint i;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &helper, "helper");
+	task = chief_queues(&fixture, "Build the parser.");
+	/* chief is at work, so the handoff waits where the stop left it. */
+	turn(&fixture, &chief, room_of(&fixture, "chief", "user"), TRUE);
+	handoff = half_handed(&fixture, task);
+	read = link_expect_message(&fixture, &helper, "handed you the parser");
+	g_assert_nonnull(read);
+	link_flush(&fixture, &helper);
+
+	clawt_daemon_handoff_drop_queued(fixture.daemon, "chief",
+		"the daemon stopped");
+	in = link_expect_message(&fixture, &helper, "is not yours after all");
+	g_assert_nonnull(in);
+	g_assert_nonnull(strstr(json_object_get_string_member(in, "body"),
+		"it is worker's"));
+	told = handed_to(&fixture, "helper", "is not yours after all");
+	g_assert_cmpuint(told->len, ==, 1);
+	g_assert_false(clawt_mailbox_item_get_invites_reply(
+		g_ptr_array_index(told, 0)));
+	g_assert_null(clawt_mailbox_item_get_task_id(
+		g_ptr_array_index(told, 0)));
+
+	/* In the conversation it was told the other in; both have their turn. */
+	room = clawt_mailbox_item_get_room(g_ptr_array_index(told, 0));
+	g_assert_cmpstr(room, ==, room_of(&fixture, "chief", "helper"));
+	for (i = 0; i < 2; i++) {
+		turn(&fixture, &helper, room, TRUE);
+		turn(&fixture, &helper, room, FALSE);
+	}
+
+	/* The one it read before is the brief of nothing now. */
+	chief_moves(&fixture, &chief, task);
+	anew = link_expect_message(&fixture, &helper, "in your files");
+	g_assert_nonnull(anew);
+	again = handed_to(&fixture, "helper", "is not yours after all");
+	g_assert_cmpuint(again->len, ==, 1);
+
+	link_close(&chief);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
 /*
  * It has the notice and is busy, with that very work perhaps: the task is
  * its own now, not once it is done.
@@ -2317,6 +2443,17 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/task-room/notice-for-nothing/over",
 	                     GINT_TO_POINTER(FALSE),
 	                     test_a_notice_for_nothing_is_taken_back);
+	g_test_add_data_func("/task-room/handed-over-again/stopped",
+		GINT_TO_POINTER(AGAIN_STOPPED),
+		test_taken_back_and_handed_over_again);
+	g_test_add_data_func("/task-room/handed-over-again/retried",
+		GINT_TO_POINTER(AGAIN_RETRIED),
+		test_taken_back_and_handed_over_again);
+	g_test_add_data_func("/task-room/handed-over-again/asked",
+		GINT_TO_POINTER(AGAIN_ASKED),
+		test_taken_back_and_handed_over_again);
+	g_test_add_func("/task-room/told-otherwise",
+		test_one_that_read_it_is_told_otherwise);
 	g_test_add_func("/task-room/told-and-busy",
 	                test_one_that_was_told_is_not_waited_for);
 	g_test_add_func("/task-room/stop-inside-a-handoff",

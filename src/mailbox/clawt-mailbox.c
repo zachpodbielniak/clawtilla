@@ -3047,6 +3047,39 @@ clawt_mailbox_keep_to_forward(ClawtMailbox  *self,
 }
 
 gboolean
+clawt_mailbox_set_item_brief(ClawtMailbox  *self,
+                             const gchar   *id,
+                             guint          brief,
+                             GError       **error)
+{
+	sqlite3_stmt *stmt = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+	g_return_val_if_fail(id != NULL, FALSE);
+
+	if (sqlite3_prepare_v2(self->db,
+			"UPDATE items SET brief = ? WHERE id = ?",
+			-1, &stmt, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, self->db, "changing a message's brief");
+		return FALSE;
+	}
+
+	sqlite3_bind_int(stmt, 1, (gint)brief);
+	sqlite3_bind_text(stmt, 2, id, -1, SQLITE_TRANSIENT);
+
+	if (!step_write(self, stmt, "changing a message's brief", error))
+		return FALSE;
+
+	if (sqlite3_changes(self->db) == 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+		            "there is no message %s", id);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+gboolean
 clawt_mailbox_move_item(ClawtMailbox  *self,
                         const gchar   *id,
                         const gchar   *room,
