@@ -483,6 +483,8 @@ test_a_stop_keeps_session_work(void)
 
 	fixture_setup(&fixture, LEAD_FLEET("60") "  - id: other\n");
 	fixture_start_daemon(&fixture);
+	/* The start's render makes the agents' directories. */
+	clawt_daemon_render_flush(fixture.daemon);
 	lead = clawt_config_agent_state_dir(fixture.daemon->config, "lead");
 	other = clawt_config_agent_state_dir(fixture.daemon->config, "other");
 	g_assert_cmpint(clawt_session_started_keep(other, 1000, &error), ==, 1000);
