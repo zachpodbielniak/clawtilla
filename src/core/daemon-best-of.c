@@ -1448,18 +1448,14 @@ resume_one(
 	}
 
 	if (state == CLAWT_TASK_RUNNING) {
-		if (children_settled(self, group, &live)) {
-			clawt_task_manager_best_of_set(
-				self->tasks, clawt_task_get_id(group),
-				CLAWT_TASK_RANKING, NULL, NULL);
-			return;
-		}
-
-		if (live == 0 && clawt_task_get_best_of_count(group) == 0) {
-			clawt_task_manager_best_of_set(
-				self->tasks, clawt_task_get_id(group),
-				CLAWT_TASK_FAILED, NULL,
-				"best-of group has no candidates");
+		/*
+		 * The live path's own decision, not a copy of half of it: this
+		 * went straight to ranking, and a group whose attempts had all
+		 * failed asked the operator to pick among none (#1035).
+		 */
+		if (children_settled(self, group, &live) ||
+		    (live == 0 && clawt_task_get_best_of_count(group) == 0)) {
+			maybe_rank(self, group);
 			return;
 		}
 

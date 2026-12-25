@@ -3379,6 +3379,42 @@ test_a_group_outlives_its_delegators_stop(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * #1035.  A crash between the last attempt's failure and the group's own
+ * leaves a running group of failed attempts.  Resumed, it fails as it
+ * would have, rather than ask the operator to pick from nothing.
+ */
+static void
+test_resume_with_none_completed_fails(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *decision_id = NULL;
+	g_autoptr(ClawtDecision) card = NULL;
+	ClawtTask *group;
+	guint i;
+
+	daemon_setup(&fixture);
+	group_id = operators_group(&fixture);
+
+	/* set_state does not emit, so nothing tells the group. */
+	for (i = 0; i < 2; i++)
+		clawt_task_set_state(child_at(&fixture, group_id, i),
+		                     CLAWT_TASK_FAILED);
+	clawt_daemon_best_of_resume(fixture.daemon);
+
+	group = group_of(&fixture, group_id);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_FAILED);
+	g_assert_nonnull(strstr(clawt_task_get_reason(group),
+	                        "no candidate completed"));
+	decision_id = g_strconcat("best-of-", group_id, NULL);
+	card = clawt_decision_store_get(
+		clawt_daemon_get_decisions(fixture.daemon), decision_id);
+	g_assert_null(card);
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3468,6 +3504,8 @@ main(int argc, char *argv[])
 	                test_retryable_without_the_daemons_word);
 	g_test_add_func("/best-of/delegator-stopped",
 	                test_a_group_outlives_its_delegators_stop);
+	g_test_add_func("/best-of/resume-none-completed",
+	                test_resume_with_none_completed_fails);
 
 	return g_test_run();
 }
