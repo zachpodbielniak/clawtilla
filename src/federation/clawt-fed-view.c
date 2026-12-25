@@ -109,6 +109,75 @@ clawt_fed_health_glyph(
     return "\342\227\214";
 }
 
+guint
+clawt_fed_rules_occurrence(
+    JsonArray *rules,
+    guint      index
+){
+    const gchar *rule;
+    guint before = 0;
+    guint i;
+
+    g_return_val_if_fail(rules != NULL, 0);
+    g_return_val_if_fail(index < json_array_get_length(rules), 0);
+
+    rule = json_array_get_string_element(rules, index);
+    for (i = 0; i < index; i++)
+        if (g_strcmp0(json_array_get_string_element(rules, i), rule) == 0)
+            before++;
+    return before;
+}
+
+JsonNode *
+clawt_fed_rules_change(
+    JsonNode     *reply,
+    const gchar  *drop,
+    guint         occurrence,
+    const gchar  *added,
+    GError      **error
+){
+    JsonObject *o = clawt_ipc_reply_object(reply);
+    JsonNode *member = o != NULL ? json_object_get_member(o, "rules") : NULL;
+    JsonArray *list = member != NULL && JSON_NODE_HOLDS_ARRAY(member) ? json_node_get_array(member) : NULL;
+    g_autoptr(JsonBuilder) b = NULL;
+    gboolean dropped = FALSE;
+    guint i;
+
+    /* an empty list here would be written over every rule there is */
+    if (list == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "The rules could not be read, so nothing was changed.");
+        return NULL;
+    }
+
+    b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "rules");
+    json_builder_begin_array(b);
+    for (i = 0; i < json_array_get_length(list); i++) {
+        const gchar *rule = json_array_get_string_element(list, i);
+
+        if (drop != NULL && !dropped && g_strcmp0(rule, drop) == 0 &&
+            occurrence-- == 0)
+            dropped = TRUE;
+        else
+            json_builder_add_string_value(b, rule);
+    }
+    if (added != NULL && *added != '\0')
+        json_builder_add_string_value(b, added);
+    json_builder_end_array(b);
+    json_builder_end_object(b);
+
+    if (drop != NULL && !dropped) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                            "That rule was changed or removed somewhere else, so "
+                            "nothing was removed. These are the rules now.");
+        return NULL;
+    }
+
+    return json_builder_get_root(b);
+}
+
 gchar *
 clawt_fed_audit_line(
     JsonObject *entry,

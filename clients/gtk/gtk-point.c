@@ -1918,6 +1918,7 @@ on_gnome_confirmed(AdwAlertDialog *dialog, const gchar *response,
     (void)dialog;
     if (g_strcmp0(response, "add") != 0)
         return;
+    /* plain-row: row (see where it is built) */
     if (add_gnome_shortcut(&error))
         adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
                                     "Added: Super+Ctrl+period runs "
@@ -1974,6 +1975,7 @@ clawt_gtk_point_add_prefs(ClawtWindow *window, AdwPreferencesPage *page)
         "fleet's.");
 
     /* The key: bound through the portal, or the desktop-shortcut way */
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(key_row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(key_row), "Key");
     if (pa != NULL && pa->trigger != NULL) {
         g_autofree gchar *sub = g_strdup_printf("%s, through the desktop's "

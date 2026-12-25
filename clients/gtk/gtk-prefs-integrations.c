@@ -804,7 +804,7 @@ on_matrix_begun(GObject *source, GAsyncResult *result, gpointer user_data)
     if (sign_in == NULL)
         return;
 
-    if (reply == NULL || call->window->client == NULL) {
+    if (reply == NULL || call->window->client != CLAWT_CLIENT(source)) {
         matrix_sign_in_release(sign_in);
         return;
     }
@@ -1012,6 +1012,9 @@ on_matrix_flows(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
 
     editor->matrix_busy = FALSE;
+
+    if (call->window->client != CLAWT_CLIENT(source))
+        return;
 
     if (reply != NULL) {
         root = clawt_payload_of(reply);
@@ -1410,6 +1413,8 @@ build_type_rows(IntegrationDialog *dialog, GtkWidget *group,
         switch (field->kind) {
         case CLAWT_FIELD_BOOLEAN:
             row = adw_switch_row_new();
+            adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row),
+                                               FALSE);
             adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                           field->label);
             /* An unset flag is drawn at the schema's default. */
@@ -1472,6 +1477,8 @@ build_type_rows(IntegrationDialog *dialog, GtkWidget *group,
                 g_autofree gchar *key = g_strdup_printf(
                     "%s.%s", field->key, field->choices[c]);
 
+                adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(one),
+                                                   FALSE);
                 adw_preferences_row_set_title(ADW_PREFERENCES_ROW(one),
                                               field->choice_labels[c]);
 
@@ -1614,11 +1621,9 @@ open_integration_editor(ClawtWindow *self, const gchar *name,
     adw_dialog_set_content_width(window, 560);
     adw_dialog_set_content_height(window, 680);
 
-    adw_preferences_group_set_title(
-        ADW_PREFERENCES_GROUP(group),
+    clawt_gtk_group_set_title(group,
         clawt_integration_type_label(dialog->type_id));
-    adw_preferences_group_set_description(
-        ADW_PREFERENCES_GROUP(group),
+    clawt_gtk_group_set_description(group,
         integration != NULL ? clawt_json_string(integration, "summary", "")
                             : "");
 

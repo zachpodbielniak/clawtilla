@@ -810,6 +810,23 @@ test_changes_are_all_that_is_sent(void)
     without = json_to_string(kept, FALSE);
     g_assert_null(strstr(without, "until"));
 
+    /* a number, a switch, a list and a condition are emptied like a text */
+    {
+        g_autoptr(JsonNode) held = json_from_string(
+            "{\"id\":\"a\",\"limit\":3,\"rate\":1.5,\"on\":true,"
+            "\"list\":[\"x\"],\"when\":{\"var\":\"y\"}}", NULL);
+        g_autoptr(JsonNode) bare = json_from_string("{\"id\":\"a\"}", NULL);
+        g_autoptr(JsonNode) all = json_from_string(
+            "{\"id\":\"a\",\"limit\":null,\"rate\":null,\"on\":null,"
+            "\"list\":null,\"when\":null}", NULL);
+        g_autoptr(JsonNode) cleared =
+            clawt_ipc_payload_changes(bare, held, "id", TRUE);
+
+        g_assert_nonnull(cleared);
+        g_assert_true(json_node_equal(cleared, all));
+        g_assert_null(clawt_ipc_payload_changes(bare, held, "id", FALSE));
+    }
+
     /* a new thing has nothing before it: all of it goes */
     whole = clawt_ipc_payload_changes(now, NULL, "id", TRUE);
     g_assert_true(json_node_equal(whole, now));

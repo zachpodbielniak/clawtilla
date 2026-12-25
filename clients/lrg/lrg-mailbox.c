@@ -35,6 +35,7 @@ typedef struct {
     JsonNode  *dead;
     guint      pending;
     guint      ticket;
+    ClawtLrgSubject drawn;      /* whose mailbox the list is */
 } MailboxPage;
 
 static MailboxPage mb;
@@ -217,6 +218,16 @@ refresh(ClawtLrgApp *app)
     mb.ticket++;
 
     lrg_widget_set_enabled(mb.purge, app->agent_id != NULL);
+
+    /*
+     * Cleared before it is asked for: until both halves of this one have
+     * come, the last agent's messages were on screen with an Ack and a
+     * Requeue that would be sent to this one's mailbox (#1034).
+     */
+    if (clawt_lrg_subject_moved(app, &mb.drawn)) {
+        clawt_lrg_clear(mb.list);
+        lrg_label_set_text(LRG_LABEL(mb.summary), "Reading\xe2\x80\xa6");
+    }
 
     if (app->agent_id == NULL) {
         clawt_lrg_clear(mb.list);

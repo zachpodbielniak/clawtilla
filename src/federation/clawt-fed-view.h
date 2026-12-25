@@ -63,6 +63,52 @@ gchar *clawt_fed_audit_line(JsonObject *entry,
                             gint64      now);
 
 /**
+ * clawt_fed_rules_occurrence:
+ * @rules: the rules as a page draws them
+ * @index: a rule's place in @rules
+ *
+ * Which of the rules that read exactly the same the one at @index is.  A
+ * row keeps this beside its text: two that match differ in what they
+ * decide, since the last rule to match a fleet has the final word.
+ *
+ * Returns: 0 for the first of them
+ *
+ * Since: 0.106.0
+ */
+guint clawt_fed_rules_occurrence(JsonArray *rules,
+                                 guint      index);
+
+/**
+ * clawt_fed_rules_change:
+ * @reply: (nullable): the answer to `federation.rules` sent with nothing,
+ *   read for this change
+ * @drop: (nullable): the rule to take out, as its row showed it
+ * @occurrence: which of the rules that read like @drop, from
+ *   clawt_fed_rules_occurrence()
+ * @added: (nullable): the rule to put at the end
+ * @error: return location for a #GError
+ *
+ * The list a client sends to change one rule.  The daemon replaces the
+ * rules whole, so a change is made to the ones it holds now -- and a rule
+ * is named by its text, never by its place: another client or an edit of
+ * clawtilla.yaml moves the places, and Remove then took out the rule that
+ * had moved into the one on screen.  Only among rules that read alike is
+ * its place asked, counted among those; with fewer of them left than
+ * @occurrence says, somebody else has removed one and nothing is written.
+ *
+ * Returns: (transfer full) (nullable): the `federation.rules` payload, or
+ *   %NULL with @error set when @reply has no rules to change or @drop is
+ *   not among them, and then nothing is to be sent
+ *
+ * Since: 0.106.0
+ */
+JsonNode *clawt_fed_rules_change(JsonNode     *reply,
+                                 const gchar  *drop,
+                                 guint         occurrence,
+                                 const gchar  *added,
+                                 GError      **error);
+
+/**
  * ClawtFedChip:
  * @kind: `tier`, `owner`, `tag` or `online`
  * @label: what the chip says

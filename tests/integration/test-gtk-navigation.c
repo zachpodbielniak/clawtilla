@@ -14,6 +14,27 @@ drain_events(void)
 		g_main_context_iteration(NULL, FALSE);
 }
 
+/*
+ * Resizes the window as a person does, and waits until both sidebars are
+ * folded away or not as they should be at that width.
+ */
+static void
+resize_window(ClawtWindow *window, gint width, gboolean list_folded,
+              gboolean alerts_folded)
+{
+	gint64 until = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+
+	gtk_window_set_default_size(GTK_WINDOW(window), width, 760);
+
+	while (adw_overlay_split_view_get_collapsed(window->split) != list_folded ||
+	       adw_overlay_split_view_get_collapsed(window->alerts_split) !=
+	       alerts_folded) {
+		g_assert_cmpint(g_get_monotonic_time(), <, until);
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+}
+
 /* Reopen through the registered action, exactly as the button does. */
 static Navigation *
 open_picker(ClawtWindow *window)
@@ -40,6 +61,7 @@ test_navigation(void)
 	Navigation *nav;
 	GtkListBoxRow *selected;
 	GtkWidget *row;
+	GLogLevelFlags fatal;
 	guint visible = 0;
 	const gchar *socket = g_getenv("CLAWT_UI_TEST_SOCKET");
 
@@ -106,18 +128,18 @@ test_navigation(void)
 	g_assert_cmpint(clawt_gtk_current_page(window), ==, CLAWT_PAGE_TASKS);
 	drain_events();
 
-	/* Exercise breakpoint allocation after the interaction checks. These
-	 * explicit allocations do not resize the native surface, so they must
-	 * not be interleaved with dialogs and frame-clock snapshots. */
-	gtk_widget_allocate(GTK_WIDGET(window), 600, 760, -1, NULL);
-	g_assert_true(adw_overlay_split_view_get_collapsed(window->split));
-	g_assert_true(adw_overlay_split_view_get_collapsed(window->alerts_split));
-	gtk_widget_allocate(GTK_WIDGET(window), 1000, 760, -1, NULL);
-	g_assert_false(adw_overlay_split_view_get_collapsed(window->split));
-	g_assert_true(adw_overlay_split_view_get_collapsed(window->alerts_split));
-	gtk_widget_allocate(GTK_WIDGET(window), 1280, 720, -1, NULL);
-	g_assert_false(adw_overlay_split_view_get_collapsed(window->split));
-	g_assert_false(adw_overlay_split_view_get_collapsed(window->alerts_split));
+	/*
+	 * The sidebars fold away as the window narrows.  libadwaita lays out
+	 * one frame at the new size before a breakpoint applies, with no room
+	 * for what is about to fold, and GTK warns about that frame -- here,
+	 * and for a real window that is tiled.  g_test_init() makes a warning
+	 * end the test, so only for this part it does not.
+	 */
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+	resize_window(window, 1000, FALSE, TRUE);
+	resize_window(window, 600, TRUE, TRUE);
+	resize_window(window, 1280, FALSE, FALSE);
+	g_log_set_always_fatal(fatal);
 	gtk_window_destroy(GTK_WINDOW(window));
 	drain_events();
 }

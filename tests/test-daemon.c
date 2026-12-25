@@ -4313,6 +4313,34 @@ test_the_operator_profile_reaches_every_agent(void)
                                       "text"),
         ==, "* Vitals\n- Timezone: UTC-5");
 
+    /* begun from something older than that: refused, and nothing written */
+    {
+        g_autoptr(JsonNode) stale = request(
+            &fixture, "operator.set",
+            "{\"text\": \"mine\", \"base\": \"* Vitals\"}");
+        g_autoptr(JsonNode) still = request(&fixture, "operator.get", NULL);
+        g_autoptr(JsonNode) current = NULL;
+        g_autoptr(JsonNode) back = NULL;
+        g_autoptr(GError) why = NULL;
+
+        g_assert_true(clawt_ipc_frame_is_error(stale));
+        why = clawt_ipc_frame_to_error(stale);
+        g_assert_error(why, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT);
+        g_assert_cmpstr(
+            json_object_get_string_member(clawt_ipc_frame_get_payload(still),
+                                          "text"),
+            ==, "* Vitals\n- Timezone: UTC-5");
+
+        /* and from what is there: written */
+        current = request(&fixture, "operator.set",
+                          "{\"text\": \"* Vitals\", \"base\": "
+                          "\"* Vitals\\n- Timezone: UTC-5\"}");
+        g_assert_false(clawt_ipc_frame_is_error(current));
+        back = request(&fixture, "operator.set",
+                       "{\"text\": \"* Vitals\\n- Timezone: UTC-5\"}");
+        g_assert_false(clawt_ipc_frame_is_error(back));
+    }
+
     clawt_daemon_render_flush(fixture.daemon);  /* the worker's writes (#358) */
     user_org = g_build_filename(fixture.dir, "agents", "alpha", "USER.org",
                                 NULL);

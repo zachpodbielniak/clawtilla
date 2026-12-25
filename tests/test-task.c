@@ -731,11 +731,59 @@ test_a_missing_parent_ends_the_walk(void)
                          tasks, "task-that-went-away"), ==, 1);
 }
 
+/* The caption for one task object, as text. */
+static gchar *
+waits_of(const gchar *text)
+{
+    g_autoptr(JsonNode) node = json_from_string(text, NULL);
+
+    g_assert_nonnull(node);
+    return clawt_task_waits_caption(json_node_get_object(node));
+}
+
+/* `waiting_on` is a list of tasks, or the one name an assignee gave. */
+static void
+test_task_waits_caption(void)
+{
+    static const struct {
+        const gchar *task;
+        const gchar *caption;
+    } cases[] = {
+        { "{}", "" },
+        { "{\"waiting_on\":null}", "" },
+        { "{\"waiting_on\":[]}", "" },
+        { "{\"waiting_on\":\"\"}", "" },
+        { "{\"waiting_on\":3}", "" },
+        { "{\"waiting_on\":[\"a\",\"b\",\"c\",\"d\"]}",
+          "waiting for a, b, c and 1 more to complete" },
+        { "{\"waiting_on\":\"bob\"}", "waiting on bob" },
+        { "{\"waiting_on\":\"operator\",\"question\":\"red\\nor blue?\"}",
+          "waiting on operator: red or blue?" }
+    };
+    g_autofree gchar *many = g_strnfill(400, 'x');
+    g_autofree gchar *task = g_strdup_printf(
+        "{\"waiting_on\":\"bob\",\"question\":\"%s\"}", many);
+    g_autofree gchar *cut = waits_of(task);
+    g_autofree gchar *none = clawt_task_waits_caption(NULL);
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *said = waits_of(cases[i].task);
+
+        g_assert_cmpstr(said, ==, cases[i].caption);
+    }
+
+    g_assert_cmpstr(none, ==, "");
+    g_assert_cmpint(g_utf8_strlen(cut, -1), <, 200);
+    g_assert_true(g_str_has_suffix(cut, "\xe2\x80\xa6"));
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/task/waits-caption", test_task_waits_caption);
     g_test_add_func("/task/every-state-has-a-tone",
                     test_every_state_has_a_tone);
     g_test_add_func("/task/every-state-is-classified",

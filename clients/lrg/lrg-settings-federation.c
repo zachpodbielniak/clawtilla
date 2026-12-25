@@ -572,6 +572,7 @@ on_rules_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer 
 /* One change to the rules: the rule to take out, or the one to add. */
 typedef struct {
     gchar *drop;
+    guint  occurrence;      /* which of the rules that read like @drop */
     gchar *added;
 } RuleChange;
 
@@ -615,50 +616,30 @@ static void
 on_rules_to_change(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_data)
 {
     RuleChange *change = user_data;
-    JsonArray *list = rules_in(reply);
-    g_autoptr(JsonBuilder) b = NULL;
-    gboolean dropped = FALSE;
-    guint i;
+    g_autoptr(GError) why = NULL;
+    JsonNode *payload;
 
+    /* no answer at all is the request's own toast */
     (void)error;
-    if (list == NULL) {
-        if (reply != NULL)
-            clawt_lrg_toast(app, "The rules could not be read, so nothing was changed.");
+    if (reply == NULL)
         return;
-    }
 
-    b = json_builder_new();
-    json_builder_begin_object(b);
-    json_builder_set_member_name(b, "rules");
-    json_builder_begin_array(b);
-    for (i = 0; i < json_array_get_length(list); i++) {
-        const gchar *rule = json_array_get_string_element(list, i);
-
-        if (!dropped && g_strcmp0(rule, change->drop) == 0)
-            dropped = TRUE;
-        else
-            json_builder_add_string_value(b, rule);
-    }
-    if (change->added != NULL)
-        json_builder_add_string_value(b, change->added);
-    json_builder_end_array(b);
-    json_builder_end_object(b);
-
-    /* taken out from somewhere else already: the page only has to say so */
-    if (change->drop != NULL && !dropped) {
+    payload = clawt_fed_rules_change(reply, change->drop, change->occurrence, change->added, &why);
+    if (payload == NULL) {
+        clawt_lrg_toast(app, why->message);
         refresh(app);
         return;
     }
 
     fed.changing++;
-    clawt_lrg_request(app, "federation.rules", json_builder_get_root(b), CLAWT_LRG_REQUEST_NONE,
+    clawt_lrg_request(app, "federation.rules", payload, CLAWT_LRG_REQUEST_NONE,
                       on_rules_saved, GINT_TO_POINTER(change->added != NULL),
                       rules_settled);
 }
 
 /* Takes @drop out of the rules or puts @added in; the daemon checks each. */
 static void
-change_rules(ClawtLrgApp *app, const gchar *drop, const gchar *added)
+change_rules(ClawtLrgApp *app, const gchar *drop, guint occurrence, const gchar *added)
 {
     RuleChange *change;
 
@@ -669,6 +650,7 @@ change_rules(ClawtLrgApp *app, const gchar *drop, const gchar *added)
     change = g_new0(RuleChange, 1);
     fed.changing++;
     change->drop = g_strdup(drop);
+    change->occurrence = occurrence;
     change->added = g_strdup(added);
     clawt_lrg_request(app, "federation.rules", NULL, CLAWT_LRG_REQUEST_NONE,
                       on_rules_to_change, change, rule_change_free);
@@ -677,7 +659,9 @@ change_rules(ClawtLrgApp *app, const gchar *drop, const gchar *added)
 static void
 on_rule_remove(LrgButton *button, gpointer user_data)
 {
-    change_rules(user_data, g_object_get_data(G_OBJECT(button), "clawt-rule"), NULL);
+    change_rules(user_data, g_object_get_data(G_OBJECT(button), "clawt-rule"),
+                 GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "clawt-occurrence")),
+                 NULL);
 }
 
 static void
@@ -687,7 +671,7 @@ on_rule_add(LrgButton *button, gpointer user_data)
 
     (void)button;
     if (rule != NULL && *rule != '\0')
-        change_rules(user_data, NULL, rule);
+        change_rules(user_data, NULL, 0, rule);
 }
 
 static void
@@ -714,6 +698,8 @@ on_rules(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_d
         LrgWidget *remove = clawt_lrg_button("Remove", NULL, G_CALLBACK(on_rule_remove), app);
 
         g_object_set_data_full(G_OBJECT(remove), "clawt-rule", g_strdup(rule), g_free);
+        g_object_set_data(G_OBJECT(remove), "clawt-occurrence",
+                          GUINT_TO_POINTER(clawt_fed_rules_occurrence(list, i)));
         lrg_widget_set_fill_weight(text, 1.0f);
         lrg_label_set_ellipsize(LRG_LABEL(text), TRUE);
         clawt_lrg_take(line, text);

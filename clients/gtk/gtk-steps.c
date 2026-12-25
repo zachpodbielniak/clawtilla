@@ -58,13 +58,14 @@ on_save_clicked(
 
 	(void)button;
 
-	if (self->selected_agent == NULL || self->steps_name == NULL)
+	/* the agent whose turn is described above the button */
+	if (self->steps_agent == NULL || self->steps_name == NULL)
 		return;
 
 	name = gtk_editable_get_text(GTK_EDITABLE(self->steps_name));
 
 	reply = clawt_window_request(self, "steps.save",
-		clawt_build_payload("agent", self->selected_agent, "name", name,
+		clawt_build_payload("agent", self->steps_agent, "name", name,
 			NULL));
 
 	if (reply != NULL) {
@@ -82,16 +83,17 @@ on_list_action(
 	gpointer   user_data
 ){
 	ClawtWindow *self = user_data;
+	const gchar *agent = g_object_get_data(G_OBJECT(button), "clawt-agent");
 	const gchar *kind = g_object_get_data(G_OBJECT(button), "clawt-kind");
 	const gchar *name = g_object_get_data(G_OBJECT(button), "clawt-name");
 	const gchar *check = g_object_get_data(G_OBJECT(button), "clawt-check");
 	g_autoptr(JsonNode) reply = NULL;
 
-	if (self->selected_agent == NULL)
+	if (agent == NULL)
 		return;
 
 	reply = clawt_window_request(self, kind,
-		clawt_build_payload("agent", self->selected_agent, "name", name,
+		clawt_build_payload("agent", agent, "name", name,
 			"check", check, NULL));
 
 	if (reply != NULL && g_strcmp0(kind, "steps.replay") == 0)
@@ -114,6 +116,8 @@ list_button(
 	gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
 	gtk_widget_add_css_class(button, "flat");
 	gtk_widget_set_tooltip_text(button, tooltip);
+	g_object_set_data_full(G_OBJECT(button), "clawt-agent",
+		g_strdup(self->steps_agent), g_free);
 	g_object_set_data_full(G_OBJECT(button), "clawt-kind", g_strdup(kind),
 		g_free);
 	g_object_set_data_full(G_OBJECT(button), "clawt-name", g_strdup(name),
@@ -129,21 +133,30 @@ clawt_gtk_refresh_saved_steps(
 ){
 	g_autoptr(JsonNode) last = NULL;
 	g_autoptr(JsonNode) listing = NULL;
+	g_autofree gchar *agent = g_strdup(self->selected_agent);
 	JsonObject *run;
 	JsonArray *saved;
 	guint i;
 
-	if (self->steps_list == NULL || self->selected_agent == NULL)
+	if (self->steps_list == NULL || agent == NULL)
 		return;
 
 	last = clawt_window_request(self, "steps.last",
-		clawt_build_payload("agent", self->selected_agent, NULL));
+		clawt_build_payload("agent", agent, NULL));
 	listing = clawt_window_request(self, "steps.list",
-		clawt_build_payload("agent", self->selected_agent, NULL));
+		clawt_build_payload("agent", agent, NULL));
 
-	/* The requests iterate the loop; the page may have gone. */
-	if (self->steps_list == NULL)
+	/*
+	 * The requests iterate the loop; the page may have gone, or another
+	 * agent been chosen, whose own steps are asked for when its computer
+	 * page is drawn.
+	 */
+	if (self->steps_list == NULL ||
+		g_strcmp0(agent, self->selected_agent) != 0)
 		return;
+
+	g_free(self->steps_agent);
+	self->steps_agent = g_strdup(agent);
 
 	run = (last != NULL) ? clawt_payload_of(last) : NULL;
 

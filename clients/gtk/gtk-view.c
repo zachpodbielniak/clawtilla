@@ -314,7 +314,7 @@ clawt_gtk_view_build_controls(ClawtWindow *self)
 GtkWidget *
 clawt_gtk_view_build_banner(ClawtWindow *self)
 {
-    self->view_banner = adw_banner_new("");
+    self->view_banner = clawt_gtk_banner_new("");
     gtk_widget_set_name(self->view_banner, "clawt-view-banner");
     adw_banner_set_button_label(ADW_BANNER(self->view_banner), "Turn off");
     adw_banner_set_revealed(ADW_BANNER(self->view_banner), FALSE);

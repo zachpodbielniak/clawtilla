@@ -309,6 +309,15 @@ clawt_gtk_verify_prompt_open(
 	clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
 }
 
+void
+clawt_gtk_verify_prompts_forget(
+	ClawtWindow *self
+){
+	g_hash_table_remove_all(self->verify_dialogs);
+	g_clear_pointer(&self->verify_prompts, clawt_verify_prompts_free);
+	self->verify_prompts = clawt_verify_prompts_new();
+}
+
 /* One thing the tracker said to do. */
 static void
 apply_change(ClawtWindow *self, ClawtVerifyChange *change)
@@ -359,8 +368,12 @@ on_verify_listed(GObject *source, GAsyncResult *result, gpointer user_data)
 
 	reply = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
 
-	/* A window closed meanwhile has no prompts to draw. */
-	if (reply == NULL || self->verify_prompts == NULL)
+	/*
+	 * A window closed meanwhile has no prompts to draw, and one that has
+	 * gone to another daemon has none of this one's.
+	 */
+	if (reply == NULL || self->verify_prompts == NULL ||
+	    (gpointer)self->client != (gpointer)source)
 		return;
 
 	root = clawt_payload_of(reply);

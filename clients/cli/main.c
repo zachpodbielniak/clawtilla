@@ -10726,8 +10726,7 @@ cmd_task(int argc, char *argv[])
         /* What it waits for, and which of that still holds it. */
         if (json_object_has_member(task, "after")) {
             JsonArray *after = json_object_get_array_member(task, "after");
-            g_autofree gchar *waiting = clawt_task_waiting_caption(
-                json_object_get_array_member(task, "waiting_on"));
+            g_autofree gchar *waiting = clawt_task_waits_caption(task);
             guint w;
 
             g_print("after:    ");
@@ -10735,6 +10734,10 @@ cmd_task(int argc, char *argv[])
                 g_print("%s%s", w > 0 ? ", " : "",
                         json_array_get_string_element(after, w));
             g_print("%s%s\n", *waiting != '\0' ? "  -- " : "", waiting);
+        } else if (json_object_has_member(task, "waiting_on")) {
+            g_autofree gchar *waiting = clawt_task_waits_caption(task);
+
+            g_print("waits:    %s\n", waiting);
         }
 
         /* The room it runs in, when it has one of its own. */

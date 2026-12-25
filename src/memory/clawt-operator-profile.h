@@ -30,6 +30,21 @@ G_BEGIN_DECLS
  */
 #define CLAWT_OPERATOR_CATEGORY "operator"
 
+/**
+ * CLAWT_OPERATOR_CONFLICT:
+ *
+ * What a client says when the daemon refuses a save of the profile
+ * because it was changed since the client read it
+ * (%CLAWT_ERROR_CONFIG_CONFLICT).  The next save from that editor names
+ * the newer version as the one it replaces.
+ *
+ * Since: 0.106.0
+ */
+#define CLAWT_OPERATOR_CONFLICT \
+    "The profile was changed somewhere else since you opened it, so nothing " \
+    "was saved. Your text is still here. Save again to replace the other " \
+    "version with it."
+
 #define CLAWT_TYPE_OPERATOR_PROFILE (clawt_operator_profile_get_type())
 
 G_DECLARE_FINAL_TYPE(ClawtOperatorProfile, clawt_operator_profile, CLAWT,

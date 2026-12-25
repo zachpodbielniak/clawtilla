@@ -257,9 +257,8 @@ skill_group(ClawtWindow *self, JsonObject *skill)
     SkillAction *action;
     guint i;
 
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), name);
-    adw_preferences_group_set_description(
-        ADW_PREFERENCES_GROUP(group),
+    clawt_gtk_group_set_title(group, name);
+    clawt_gtk_group_set_description(group,
         clawt_json_string(skill, "description", NULL));
 
     if (!enabled) {
@@ -843,7 +842,7 @@ clawt_gtk_refresh_skills(ClawtWindow *self)
         for (i = 0; problems != NULL && i < json_array_get_length(problems);
              i++) {
             GtkWidget *banner =
-                adw_banner_new(json_array_get_string_element(problems, i));
+                clawt_gtk_banner_new(json_array_get_string_element(problems, i));
 
             adw_banner_set_revealed(ADW_BANNER(banner), TRUE);
             gtk_box_append(GTK_BOX(self->skill_box), banner);
@@ -862,11 +861,20 @@ clawt_gtk_refresh_skills(ClawtWindow *self)
             adw_status_page_set_title(
                 ADW_STATUS_PAGE(status),
                 on ? "No skills yet" : "Skills are turned off");
-            adw_status_page_set_description(
-                ADW_STATUS_PAGE(status),
-                on ? clawt_json_string(payload, "directory",
-                                       "Nothing in the skills directory.")
-                   : "Set skills.enabled to scan and link them.");
+            if (on) {
+                g_autofree gchar *escaped = g_markup_escape_text(
+                    clawt_json_string(payload, "directory",
+                                      "Nothing in the skills directory."),
+                    -1);
+
+                /* a path: escaped, since the page reads markup */
+                adw_status_page_set_description(ADW_STATUS_PAGE(status),
+                                                escaped);
+            } else {
+                adw_status_page_set_description(
+                    ADW_STATUS_PAGE(status),
+                    "Set skills.enabled to scan and link them.");
+            }
             gtk_widget_set_vexpand(status, TRUE);
             gtk_box_append(GTK_BOX(self->skill_box), status);
             continue;
@@ -1098,22 +1106,28 @@ JsonNode *
 clawt_gtk_skill_commands(ClawtWindow *self)
 {
     g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(ClawtGtkPlace) place = clawt_gtk_place_new(self);
+    g_autoptr(JsonNode) reply = NULL;
 
     if (self->slash_commands != NULL)
         return self->slash_commands;
 
-    if (self->selected_agent == NULL)
+    if (place->agent == NULL)
         return NULL;
 
     builder = json_builder_new();
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "agent");
-    json_builder_add_string_value(builder, self->selected_agent);
+    json_builder_add_string_value(builder, place->agent);
     json_builder_end_object(builder);
 
-    self->slash_commands = clawt_window_request(self, "skill.commands",
-                                                json_builder_get_root(
-                                                    builder));
+    reply = clawt_window_request(self, "skill.commands",
+                                 json_builder_get_root(builder));
+
+    /* somebody else's by now, or answered already by a keystroke since */
+    if (clawt_gtk_place_agent_holds(place, self) &&
+        self->slash_commands == NULL)
+        self->slash_commands = g_steal_pointer(&reply);
 
     return self->slash_commands;
 }

@@ -22,6 +22,7 @@ static struct {
 	LrgWidget *name;    /* the name entry */
 	LrgWidget *save;
 	LrgWidget *list;
+	ClawtLrgSubject drawn;    /* whose steps those are */
 } steps;
 
 static gchar *
@@ -219,7 +220,17 @@ void
 clawt_lrg_steps_refresh(
 	ClawtLrgApp *app
 ){
-	if (steps.list == NULL || app->agent_id == NULL)
+	if (steps.list == NULL)
+		return;
+
+	/* the last agent's, whose Replay and Save would be this one's */
+	if (clawt_lrg_subject_moved(app, &steps.drawn)) {
+		clawt_lrg_clear(steps.list);
+		clawt_lrg_paragraph_set_text(steps.last, "");
+		lrg_widget_set_enabled(steps.save, FALSE);
+	}
+
+	if (app->agent_id == NULL)
 		return;
 
 	clawt_lrg_request(app, "steps.last",

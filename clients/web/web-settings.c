@@ -3132,12 +3132,20 @@ federation_content(ClawtWebApp *app, JsonObject *invite, JsonObject *preview,
             clawt_web_add(body, clawt_web_text("No rules: each fleet's tier and overrides decide.",
                                                "muted"));
         for (i = 0; rules != NULL && i < json_array_get_length(rules); i++) {
-            g_autofree gchar *url = g_strdup_printf("/settings/federation-rules/remove/%u", i);
-            g_autoptr(HtmxForm) remove = clawt_web_form(url);
+            const gchar *rule = json_array_get_string_element(rules, i);
+            g_autoptr(HtmxForm) remove = clawt_web_form("/settings/federation-rules/remove");
             g_autoptr(HtmxButton) go = clawt_web_button("Remove", NULL);
 
             htmx_element_add_class(HTMX_ELEMENT(remove), "fed-rule");
-            clawt_web_add(remove, clawt_web_text(json_array_get_string_element(rules, i), "mono"));
+            clawt_web_add(remove, clawt_web_text(rule, "mono"));
+            /* by its text: its place in the list may be another rule's by then */
+            clawt_web_add(remove, clawt_web_hidden("rule", rule));
+            {
+                g_autofree gchar *occurrence = g_strdup_printf(
+                    "%u", clawt_fed_rules_occurrence(rules, i));
+
+                clawt_web_add(remove, clawt_web_hidden("occurrence", occurrence));
+            }
             htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
             clawt_web_add(remove, g_steal_pointer(&go));
             htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(remove));
@@ -3275,31 +3283,36 @@ static HtmxResponse *
 on_federation_rules(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
     ClawtWebApp *app = user_data;
-    g_autofree gchar *given = clawt_web_param(params, "verb");
-    g_autofree gchar *verb = given != NULL ? g_strdup(given) : g_strdup("add");
-    g_autofree gchar *index = clawt_web_param(params, "index");
+    g_autofree gchar *verb = clawt_web_param(params, "verb");
     g_autoptr(JsonNode) now = clawt_web_app_call(app, "federation.rules", NULL);
-    JsonArray *rules = clawt_web_member_array(clawt_web_root(now), "rules");
-    g_autoptr(JsonBuilder) b = json_builder_new();
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(HtmxElement) content = NULL;
+    g_autoptr(GError) error = NULL;
     g_autofree gchar *said = NULL;
-    gint64 drop = index != NULL ? g_ascii_strtoll(index, NULL, 10) : -1;
-    const gchar *rule = clawt_web_form_value(request, "rule");
-    guint i;
+    g_autofree gchar *rule = g_strdup(clawt_web_form_value(request, "rule") != NULL
+                                      ? clawt_web_form_value(request, "rule") : "");
+    const gchar *nth = clawt_web_form_value(request, "occurrence");
+    guint occurrence = nth != NULL ? (guint)g_ascii_strtoull(nth, NULL, 10) : 0;
+    gboolean remove = g_strcmp0(verb, "remove") == 0;
+    JsonNode *change = NULL;
 
-    json_builder_begin_object(b);
-    json_builder_set_member_name(b, "rules");
-    json_builder_begin_array(b);
-    for (i = 0; rules != NULL && i < json_array_get_length(rules); i++)
-        if (g_strcmp0(verb, "remove") != 0 || (gint64)i != drop)
-            json_builder_add_string_value(b, json_array_get_string_element(rules, i));
-    if (g_strcmp0(verb, "add") == 0 && rule != NULL && *rule != '\0')
-        json_builder_add_string_value(b, rule);
-    json_builder_end_array(b);
-    json_builder_end_object(b);
-    reply = clawt_web_app_call(app, "federation.rules", json_builder_get_root(b));
-    said = reply == NULL ? g_strdup(clawt_web_app_last_error(app)) : NULL;
+    /* a rule to remove is compared as it is written */
+    if (!remove)
+        g_strstrip(rule);
+
+    if (*rule == '\0')
+        said = g_strdup("Write a rule first.");
+    else
+        change = clawt_fed_rules_change(now, remove ? rule : NULL, occurrence,
+                                        remove ? NULL : rule, &error);
+
+    if (change != NULL) {
+        reply = clawt_web_app_call(app, "federation.rules", change);
+        if (reply == NULL)
+            said = g_strdup(clawt_web_app_last_error(app));
+    } else if (said == NULL) {
+        said = g_strdup(error->message);
+    }
     content = federation_content(app, NULL, NULL, NULL);
     return settings_response(app, request, "federation", content,
                              said != NULL ? said : "Saved.", said != NULL);
@@ -6022,8 +6035,7 @@ clawt_web_register_settings(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_post(router, "/settings/federation/invite", on_federation_invite, app);
     htmx_router_post(router, "/settings/federation/inspect", on_federation_inspect, app);
     htmx_router_post(router, "/settings/federation/accept", on_federation_accept, app);
-    htmx_router_post(router, "/settings/federation-rules/add", on_federation_rules, app);
-    htmx_router_post(router, "/settings/federation-rules/:verb/:index", on_federation_rules, app);
+    htmx_router_post(router, "/settings/federation-rules/:verb", on_federation_rules, app);
     htmx_router_post(router, "/settings/federation/:peer/:verb", on_federation_peer, app);
     htmx_router_post(router, "/settings/connections/:connection/use",
                      on_connection_use, app);

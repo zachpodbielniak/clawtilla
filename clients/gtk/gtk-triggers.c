@@ -277,9 +277,8 @@ on_match_check(GtkButton *button, gpointer user_data)
 	                                    : "It would have been ignored");
 
 	if (json_object_has_member(answer, "reason"))
-		adw_preferences_group_set_description(
-			ADW_PREFERENCES_GROUP(verdict),
-			clawt_json_string(answer, "reason", ""));
+		clawt_gtk_group_set_description(verdict,
+		    clawt_json_string(answer, "reason", ""));
 
 	results = json_object_get_array_member(answer, "results");
 
@@ -400,8 +399,7 @@ show_secret_once(ClawtWindow *self, JsonObject *reply, const gchar *lead)
 
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group),
                                     "The webhook's settings");
-    adw_preferences_group_set_description(
-        ADW_PREFERENCES_GROUP(group), lead);
+    clawt_gtk_group_set_description(group, lead);
 
     if (endpoint != NULL) {
         GtkWidget *row = clawt_gtk_add_entry(group, "URL path", NULL);
@@ -1091,8 +1089,7 @@ open_trigger_editor(ClawtWindow *self, JsonObject *existing)
             clawt_json_string(existing, "match_error", ""));
 
         dialog->match_unreadable = TRUE;
-        adw_preferences_group_set_description(
-            ADW_PREFERENCES_GROUP(dialog->match_group), said);
+        clawt_gtk_group_set_description(dialog->match_group, said);
     }
 
     dialog->replay_connector_row = clawt_gtk_add_entry(
@@ -1532,6 +1529,7 @@ clawt_gtk_refresh_triggers(ClawtWindow *self)
     do {
         clawt_gtk_clear_list(self->trigger_list);
 
+        g_clear_pointer(&reply, json_node_unref);
         reply = clawt_window_request(self, "trigger.list", NULL);
 
         if (reply == NULL)

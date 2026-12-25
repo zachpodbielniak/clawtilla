@@ -540,9 +540,13 @@ clawt_ipc_payload_changes(JsonNode    *payload,
     json_object_iter_init(&iter, then);
 
     while (emptied && json_object_iter_next(&iter, &name, &value)) {
-        if (json_object_has_member(now, name) ||
-            !JSON_NODE_HOLDS_VALUE(value) ||
-            json_node_get_value_type(value) != G_TYPE_STRING)
+        /*
+         * Whatever kind of value it was.  This asked for text only, so a
+         * number somebody emptied -- an error limit, runs per day -- was
+         * neither sent nor said to be missing, and the save reported
+         * nothing had changed (VENTURE #1034).
+         */
+        if (json_object_has_member(now, name))
             continue;
 
         json_object_set_null_member(changes, name);

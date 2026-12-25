@@ -275,8 +275,9 @@ GStrv        clawt_ipc_payload_strv(JsonObject *payload, const gchar *key);
  * @before: (nullable): what the same editor would have sent when it was
  *   opened, or %NULL to send @payload as it is
  * @key: the member that says which thing this is about; always kept
- * @emptied: %TRUE to send a text that @before has and @payload leaves out
- *   as null, which is how an update says "not set"
+ * @emptied: %TRUE to send whatever @before has and @payload leaves out --
+ *   a text, a number, a list -- as null, which is how an update says
+ *   "not set"
  *
  * What somebody changed in an editor, and nothing else.  An editor holds
  * the values it was opened with, so sending all of them puts back every

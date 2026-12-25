@@ -21,6 +21,7 @@
 
 static struct {
 	LrgWidget *box;   /* the cards; hidden when there are none */
+	ClawtLrgSubject drawn;    /* whose offers the box holds */
 } rescue;
 
 static void
@@ -147,11 +148,14 @@ clawt_lrg_rescue_refresh(
 	if (rescue.box == NULL)
 		return;
 
-	if (app->agent_id == NULL) {
+	/* the last agent's Stop, still drawn, would stop this one's turn */
+	if (clawt_lrg_subject_moved(app, &rescue.drawn)) {
 		clawt_lrg_clear(rescue.box);
 		lrg_widget_set_visible(rescue.box, FALSE);
-		return;
 	}
+
+	if (app->agent_id == NULL)
+		return;
 
 	clawt_lrg_request(app, "turn.rescue",
 	                  clawt_ipc_payload_new("action", "list",

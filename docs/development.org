@@ -21,6 +21,8 @@ make test-integration   # needs real podman / libvirt / gowl
 make matrix-peer        # the live Matrix test's second client (make builds it with MATRIX_GLIB=1)
 make config-files       # regenerate data/*.yaml and the docs table
 make docs-check         # undocumented public API, stale doc references
+make gtk-markup         # GTK text that would be read as markup (docs-check runs it)
+make gtk-selection      # GTK handlers that read the selection after a wait (docs-check runs it)
 make parity             # the two graphical clients cover the same daemon
 make gate               # the release gate: every step above, fail-fast
 make help               # every target, with a line each
@@ -47,6 +49,10 @@ needs more than a line: ~install~, ~uninstall~, ~clean~, ~clean-deps~,
 ~clean-all~, ~distclean~, ~version~ and the per-artefact targets
 (~shared~, ~static~, ~daemon~, ~cli~, ~gtk~, ~web~, ~mcp-server~,
 ~plugins~, ~pod-modules~, ~gir~) do what their names say.
+
+~make gtk-markup~ (part of ~make docs-check~) reads the GTK client for a title, subtitle, description or banner set from anything but fixed text without escaping it or turning markup off.  libadwaita reads those as Pango markup by default, and text holding ~<~ or ~&~ then draws nothing at all.  Set them with =clawt_gtk_set_row_text()=, =clawt_gtk_group_set_title()=, =clawt_gtk_group_set_description()=, =clawt_gtk_banner_new()= or =clawt_gtk_toast_new()=.  The same properties given to =g_object_new()=, and markup given to a tooltip or a label, are read too, and a row variable used for a second row starts over: markup turned off on the first says nothing about it.  It reads the calls, not what reaches them through a helper of your own.
+
+~make gtk-selection~ (part of ~make docs-check~, VENTURE #1035) reads the GTK client for a function that uses the chosen agent, room, session or conversation after something that waits.  A request runs the main loop until it is answered, so another one can have been chosen inside it, and the handler then acts on that.  It works out by itself which functions wait, through however many others.  The files queued in the composer and the agent the sidebar's menu is on are held to the same rule.  After a wait the selection may only be compared with what was captured before: take a =ClawtGtkPlace= first, act on what it holds, and ask =clawt_gtk_place_holds()= (or =_agent_holds()=, =_page_holds()=) before drawing the answer.  The use has to be behind the answer: a place that was asked and not listened to makes nothing safe.  A dialog's response handler may not read it at all, so the dialog keeps the place it was opened for.  Where the selection of that moment is meant, a comment with ~selection-now: WHY~ says so.  What it cannot see is said at the top of ~tools/clawt-gtk-selection.sh~: a selection behind a helper, a borrowed pointer to it, a wait at the end of a loop, a wait through a function pointer.
 
 ~make parity~ compares ~clawtilla-gtk~ and ~clawtilla-web~ across *five*
 layers, not one: the IPC frame kinds each sends, the slash commands each
@@ -192,6 +198,8 @@ before it starts and checks it after it passes, so a directory left
 behind is charged to the binary that left it.  A failing test is not
 checked: its directories are the evidence.  ~tools/clawt-test-floor.sh~
 is handed the number of binaries that ran, as before.
+
+~tools/clawt-kill-by-name.sh~ (run by ~tests/test-kill-by-name.sh~, VENTURE #1034) refuses a script under ~tests/~ or ~tools/~, or a makefile, that stops a program by its name -- ~pkill~, ~killall~, ~pidof~, a ~kill~ fed from ~ps~ -- or asks by name whether one is running.  Whoever runs the tests has a client and a daemon of their own open, and two integration scripts closed them.  Keep the pid of what you start and use that.
 
 ~tools/clawt-test-children.sh~ is the same check for processes (VENTURE
 #599): after each test it looks for a process still in the process

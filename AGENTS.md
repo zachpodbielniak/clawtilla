@@ -616,6 +616,15 @@ happened at least three times. They generalise; the API notes below do not.
   AdwExpanderRow is not an AdwActionRow, ten lines above two casts of it to
   one. `make adw-row-cast` checks it now, per function, because `row` is
   reused for both kinds within a file.
+- **libadwaita reads a row's, group's and banner's text as markup.** A
+  message holding `<` or `&` then draws an *empty* row, with nothing
+  logged that names it. Text that is not fixed goes through
+  `clawt_gtk_set_row_text()` and the helpers beside it; `make gtk-markup`
+  checks, as part of `docs-check`.
+- **A synchronous request from inside `notify::active` takes the switch
+  away while GTK is still setting it**, and putting the switch back from
+  there recurses. Do the work from an idle, as
+  `on_agent_integration_toggled()` does.
 - **A limit applied after the read is not a limit.**
   `g_data_input_stream_read_line_async()` *grows its buffer* until it finds a
   newline -- doubling past whatever `g_buffered_input_stream_set_buffer_size()`
@@ -2221,9 +2230,17 @@ versions apart.
   inside it** -- another agent chosen, the window or dialog closed, the
   daemon switched. Ask through `clawt_gtk_request()` (it counts the wait,
   which is what defers a close), present and close dialogs with
-  `clawt_gtk_present_dialog()` / `clawt_gtk_close_dialog()`, copy the agent
-  before the first request and check the selection after each. Save wrote
-  half of one agent's settings onto another (VENTURE #998).
+  `clawt_gtk_present_dialog()` / `clawt_gtk_close_dialog()`, and take a
+  `ClawtGtkPlace` before the first request: act on what it holds, and ask
+  `clawt_gtk_place_holds()` before drawing the answer. Save wrote half of
+  one agent's settings onto another (VENTURE #998), and `/session new`
+  opened on whoever had been clicked meanwhile (#1035). `make
+  gtk-selection` refuses a function that reads the selection after a wait;
+  `selection-now: WHY` in a comment answers it. A daemon switch waits for
+  the last wait *on that window's client* to end, so `self->client` is the
+  same one after a request, and closes the dialogs open on the old daemon.
+  The composer's files are part of the selection: `send_composer()` takes
+  them before its first request, and what else a send reads goes there too.
 - A popover parented to a leaf widget is one of that widget's children: to a
   `GtkListBox` it makes a remove-loop spin for ever; to a `GtkEntry` the window
   **never maps at all** -- no window, no log line, nothing to attach to.

@@ -58,7 +58,8 @@ typedef enum {
     REFRESH_DECISIONS = 1 << 3,
     REFRESH_USAGE     = 1 << 4,
     REFRESH_GROK      = 1 << 5,
-    REFRESH_NOTICES   = 1 << 6
+    REFRESH_NOTICES   = 1 << 6,
+    REFRESH_RELOADED  = 1 << 7
 } RefreshKind;
 
 typedef struct {
@@ -854,6 +855,21 @@ clawt_lrg_select_room(ClawtLrgApp *app, const gchar *room_id)
     clawt_lrg_show_page(app, CLAWT_PAGE_CHAT);
 }
 
+gboolean
+clawt_lrg_subject_moved(ClawtLrgApp *app, ClawtLrgSubject *subject)
+{
+    if (subject->fleet == app->fleet + 1 &&
+        g_strcmp0(subject->agent_id, app->agent_id) == 0)
+        return FALSE;
+
+    g_free(subject->agent_id);
+    subject->agent_id = g_strdup(app->agent_id);
+
+    /* one up, so that a subject nobody has set is nobody's */
+    subject->fleet = app->fleet + 1;
+    return TRUE;
+}
+
 /* ── Fleet ────────────────────────────────────────────────────────── */
 
 /*
@@ -1252,6 +1268,19 @@ on_refresh_due(gpointer user_data)
     if (due & REFRESH_NOTICES)
         clawt_lrg_alerts_refresh(app);
 
+    /*
+     * The daemon read its configuration again: any page may be drawn from
+     * what it said before.  The chat is not -- a conversation is not
+     * configuration, and reading it again would move what somebody is
+     * reading; its header follows the fleet.
+     */
+    if (due & REFRESH_RELOADED) {
+        clawt_lrg_refresh_fleet(app);
+
+        if (app->page != CLAWT_PAGE_CHAT)
+            clawt_lrg_show_page(app, app->page);
+    }
+
     return G_SOURCE_REMOVE;
 }
 
@@ -1343,6 +1372,13 @@ clawt_lrg_window_event(ClawtLrgApp *app, ClawtEvent *event)
 
     if (g_strcmp0(kind, "message") == 0)
         refresh_soon(app, REFRESH_USAGE);
+
+    /*
+     * An agent added to the file by hand, or a `config reload` in a
+     * terminal, says this and nothing else (#1035).
+     */
+    if (g_strcmp0(kind, "daemon.reloaded") == 0)
+        refresh_soon(app, REFRESH_RELOADED);
 }
 
 /* ── Window actions ───────────────────────────────────────────────── */

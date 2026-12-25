@@ -41,6 +41,7 @@ typedef struct {
 	GHashTable        *asked;       /* kind -> its last payload JSON */
 	GHashTable        *held;        /* kind -> its frame; "" until asked */
 	GPtrArray         *log;         /* every kind asked, in order */
+	GPtrArray         *bodies;      /* "KIND {payload}", the same way */
 	gchar             *freed_by;    /* asking this ... */
 	gchar             *frees;       /* ... answers that one */
 	GSocketConnection *connection;  /* the client talking now */
@@ -118,6 +119,8 @@ answer(FakeDaemon *daemon, GSocketConnection *connection, const gchar *line)
 		g_hash_table_replace(daemon->asked, g_strdup(kind),
 		                     g_strdup("{}"));
 	}
+	g_ptr_array_add(daemon->bodies, g_strdup_printf("%s %s", kind,
+		(const gchar *)g_hash_table_lookup(daemon->asked, kind)));
 
 	if (g_hash_table_contains(daemon->held, kind))
 		g_hash_table_replace(daemon->held, g_strdup(kind),
@@ -179,6 +182,7 @@ fake_daemon_new(const gchar *path)
 	daemon->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                     g_free);
 	daemon->log = g_ptr_array_new_with_free_func(g_free);
+	daemon->bodies = g_ptr_array_new_with_free_func(g_free);
 	daemon->stop = g_cancellable_new();
 	daemon->listener = g_socket_listener_new();
 	g_socket_listener_add_address(daemon->listener, address,
@@ -219,6 +223,7 @@ fake_daemon_free(FakeDaemon *daemon)
 	g_hash_table_unref(daemon->asked);
 	g_hash_table_unref(daemon->held);
 	g_ptr_array_unref(daemon->log);
+	g_ptr_array_unref(daemon->bodies);
 	g_free(daemon->freed_by);
 	g_free(daemon->frees);
 	g_mutex_clear(&daemon->lock);
@@ -885,6 +890,30 @@ test_a_refused_action_says_why(void)
 	/* every one of them, not only the first */
 	g_assert_cmpstr(silent->str, ==, "");
 
+	fixture_teardown(&fixture);
+}
+
+/* What a task is held for, and whom one waits on: a list, and a name. */
+static void
+test_a_task_says_what_it_waits_for(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(HtmxElement) body = NULL;
+	g_autofree gchar *page = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "task.list",
+	     "{\"tasks\":["
+	     "{\"id\":\"t1\",\"title\":\"One\",\"state\":\"pending\","
+	     "\"assignee\":\"beta\",\"after\":[\"t0\"],\"waiting_on\":[\"t0\"]},"
+	     "{\"id\":\"t2\",\"title\":\"Two\",\"state\":\"blocked\","
+	     "\"assignee\":\"beta\",\"waiting_on\":\"operator\","
+	     "\"question\":\"red <or> blue?\"}]}");
+	body = clawt_web_tasks_body(fixture.app, "beta");
+	page = htmx_element_render(body);
+	g_assert_nonnull(strstr(page, "waiting for t0 to complete"));
+	g_assert_nonnull(strstr(page,
+	                        "waiting on operator: red &lt;or&gt; blue?"));
 	fixture_teardown(&fixture);
 }
 
@@ -2860,6 +2889,116 @@ test_a_health_check_is_asked_and_told(void)
 	fixture_teardown(&fixture);
 }
 
+/* The rules written since this last asked, or NULL.  Asking empties it. */
+static JsonNode *
+rules_sent(FakeDaemon *daemon)
+{
+	JsonNode *found = NULL;
+	guint i;
+
+	g_mutex_lock(&daemon->lock);
+	for (i = 0; i < daemon->bodies->len; i++) {
+		const gchar *body = g_ptr_array_index(daemon->bodies, i);
+
+		/* a read of them has no payload */
+		if (g_str_has_prefix(body, "federation.rules {\"rules\"")) {
+			g_clear_pointer(&found, json_node_unref);
+			found = json_from_string(
+				body + strlen("federation.rules "), NULL);
+		}
+	}
+	g_ptr_array_set_size(daemon->bodies, 0);
+	g_mutex_unlock(&daemon->lock);
+
+	return found;
+}
+
+/*
+ * Remove takes out the rule its row shows.  It named the rule by its place
+ * in the list, so a rule put in front of it meanwhile was removed instead.
+ */
+static void
+test_a_rule_is_removed_by_its_text(void)
+{
+	Fixture fixture = { 0 };
+	PageForm *form;
+	g_autoptr(GPtrArray) hold = g_ptr_array_new_with_free_func(
+		page_form_free);
+	g_autoptr(JsonNode) sent = NULL;
+	g_autoptr(JsonNode) none = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *gone = NULL;
+	g_autofree gchar *blind = NULL;
+	JsonArray *rules;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "federation.status",
+	     "{\"enabled\":true,\"fleets\":[]}");
+	says(fixture.daemon, "federation.rules",
+	     "{\"rules\":[\"tag:a: reach=listed\",\"tag:b: reach=all\"]}");
+
+	form = form_at(&fixture, "/settings/federation",
+	               "/settings/federation-rules/remove", "rule");
+	g_ptr_array_add(hold, form);
+
+	/* somebody puts another in front of it, and then it is pressed */
+	says(fixture.daemon, "federation.rules",
+	     "{\"rules\":[\"*: reach=none\",\"tag:a: reach=listed\","
+	     "\"tag:b: reach=all\"]}");
+	said = submit(&fixture, form);
+	g_assert_nonnull(strstr(said, "Saved."));
+	sent = rules_sent(fixture.daemon);
+	g_assert_nonnull(sent);
+	rules = json_object_get_array_member(json_node_get_object(sent),
+	                                     "rules");
+	g_assert_cmpuint(json_array_get_length(rules), ==, 2);
+	g_assert_cmpstr(json_array_get_string_element(rules, 0), ==,
+	                "*: reach=none");
+	g_assert_cmpstr(json_array_get_string_element(rules, 1), ==,
+	                "tag:b: reach=all");
+
+	/* of two that read alike, the one whose button it was */
+	{
+		g_autofree gchar *drawn = NULL;
+		g_autofree gchar *second = NULL;
+		g_autoptr(JsonNode) kept = NULL;
+
+		says(fixture.daemon, "federation.rules",
+		     "{\"rules\":[\"tag:a: reach=listed\",\"tag:b: reach=all\","
+		     "\"tag:a: reach=listed\"]}");
+		drawn = get(&fixture, "/settings/federation");
+		g_assert_nonnull(strstr(drawn, "name=\"occurrence\""));
+		second = post(&fixture, "/settings/federation-rules/remove",
+		              "rule=tag%3Aa%3A+reach%3Dlisted&occurrence=1");
+		g_assert_nonnull(strstr(second, "Saved."));
+		kept = rules_sent(fixture.daemon);
+		g_assert_nonnull(kept);
+		rules = json_object_get_array_member(
+			json_node_get_object(kept), "rules");
+		g_assert_cmpuint(json_array_get_length(rules), ==, 2);
+		g_assert_cmpstr(json_array_get_string_element(rules, 0), ==,
+		                "tag:a: reach=listed");
+	}
+
+	/* gone already: said, and nothing written */
+	says(fixture.daemon, "federation.rules",
+	     "{\"rules\":[\"tag:b: reach=all\"]}");
+	gone = submit(&fixture, form);
+	none = rules_sent(fixture.daemon);
+	g_assert_null(none);
+	g_assert_nonnull(strstr(gone, "changed or removed somewhere else"));
+
+	/* a list that could not be read is not one to add to */
+	refuses(fixture.daemon, "federation.rules", "busy");
+	blind = post(&fixture, "/settings/federation-rules/add",
+	             "rule=tag%3Ac%3A+reach%3Dall");
+	none = rules_sent(fixture.daemon);
+	g_assert_null(none);
+	g_assert_nonnull(strstr(blind, "could not be read"));
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2882,6 +3021,8 @@ main(int argc, char *argv[])
 	                test_a_refused_action_says_why);
 	g_test_add_func("/web-pages/new-routine-shows-its-time",
 	                test_a_new_routine_shows_its_time);
+	g_test_add_func("/web-pages/a-task-says-what-it-waits-for",
+	                test_a_task_says_what_it_waits_for);
 	g_test_add_func("/web-pages/said/routine-in-part",
 	                test_a_routine_saved_in_part_says_so);
 	g_test_add_func("/web-pages/said/sidebar",
@@ -2929,6 +3070,8 @@ main(int argc, char *argv[])
 	                test_a_long_wait_holds_no_other_page);
 	g_test_add_func("/web-pages/wait/check",
 	                test_a_check_holds_no_other_page);
+	g_test_add_func("/web-pages/federation/rule-removed-by-its-text",
+	                test_a_rule_is_removed_by_its_text);
 	g_test_add_func("/web-pages/forms/untouched",
 	                test_an_untouched_form_changes_nothing);
 	g_test_add_func("/web-pages/forms/one-edit",

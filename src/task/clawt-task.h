@@ -1001,6 +1001,20 @@ JsonNode *clawt_task_build_held_delivery(const gchar *via,
 gchar *clawt_task_waiting_caption(JsonArray *waiting_on);
 
 /**
+ * clawt_task_waits_caption:
+ * @task: (nullable): a task object as the daemon sends it
+ *
+ * The line saying what @task waits for, whichever of the two `waiting_on`
+ * holds: an array of the tasks it is held for
+ * (clawt_task_waiting_caption()), or the one name its assignee said it
+ * waits on, drawn with the question asked: "waiting on operator: which
+ * colour?".  A reader of one form got nothing from the other.
+ *
+ * Returns: (transfer full): the caption, empty when it waits for nothing
+ */
+gchar *clawt_task_waits_caption(JsonObject *task);
+
+/**
  * clawt_task_get_reviewer:
  * @self: a #ClawtTask
  *

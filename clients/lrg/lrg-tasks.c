@@ -1590,6 +1590,7 @@ task_card(JsonObject *task, guint depth)
         title);
     LrgWidget *card;
     LrgInsets indent = { TASK_INDENT * (gfloat)depth, 0.0f, 0.0f, 0.0f };
+    g_autofree gchar *waits = NULL;
     g_autofree gchar *note_room = NULL;
 
     if (depth > 0)
@@ -1681,15 +1682,11 @@ task_card(JsonObject *task, guint depth)
         clawt_lrg_take(body, clawt_lrg_paragraph(
             clawt_ipc_payload_string(task, "missing_note"), "caption"));
 
-    /* A held task says what it is waiting for. */
-    if (json_object_has_member(task, "waiting_on") &&
-        json_array_get_length(json_object_get_array_member(task,
-                                                           "waiting_on")) > 0) {
-        g_autofree gchar *waits = clawt_task_waiting_caption(
-            json_object_get_array_member(task, "waiting_on"));
+    /* A held task says what, or whom, it is waiting for. */
+    waits = clawt_task_waits_caption(task);
 
+    if (*waits != '\0')
         clawt_lrg_take(body, clawt_lrg_paragraph(waits, "caption"));
-    }
 
     if (note != NULL)
         clawt_lrg_take(body, clawt_lrg_paragraph(note, "caption"));

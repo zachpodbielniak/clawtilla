@@ -224,6 +224,23 @@ clear_report(Rehearsals *reh, const gchar *text)
 	sync_buttons(reh);
 }
 
+void
+clawt_gtk_rehearsals_forget(ClawtWindow *self)
+{
+	Rehearsals *reh = reh_of(self);
+
+	g_clear_pointer(&reh->selected, g_free);
+
+	if (reh->list == NULL)
+		return;
+
+	reh->filling = TRUE;
+	clawt_gtk_clear_list(GTK_LIST_BOX(reh->list));
+	reh->filling = FALSE;
+	set_banner(reh, NULL);
+	clear_report(reh, "Choose a rehearsal to read its report.");
+}
+
 /* One report, as libclawt writes it, with its held lines marked. */
 static void
 show_report(Rehearsals *reh, JsonObject *report)
@@ -612,6 +629,11 @@ on_form_start(GtkButton *button, gpointer user_data)
 void
 clawt_gtk_open_rehearse_form(ClawtWindow *self, const gchar *agent_id)
 {
+	/*
+	 * Whoever asked owns the name -- the sidebar's menu, a button on the
+	 * Agent page -- and may let it go while the list below is fetched.
+	 */
+	g_autofree gchar *chosen = g_strdup(agent_id);
 	RehearseForm *form = g_new0(RehearseForm, 1);
 	AdwDialog *dialog = adw_dialog_new();
 	GtkWidget *page = adw_preferences_page_new();
@@ -668,8 +690,8 @@ clawt_gtk_open_rehearse_form(ClawtWindow *self, const gchar *agent_id)
 				G_LIST_MODEL(labels));
 	g_object_unref(labels);
 
-	for (i = 0; agent_id != NULL && form->agent_ids[i] != NULL; i++) {
-		if (g_strcmp0(form->agent_ids[i], agent_id) == 0)
+	for (i = 0; chosen != NULL && form->agent_ids[i] != NULL; i++) {
+		if (g_strcmp0(form->agent_ids[i], chosen) == 0)
 			adw_combo_row_set_selected(
 				ADW_COMBO_ROW(form->agent_row), i);
 	}

@@ -45,11 +45,34 @@ typedef struct {
     LrgWidget          *note;       /* a line under a chooser, or NULL */
     gchar              *drawn_id;   /* what a chooser was drawn holding ... */
     gchar              *drawn_other;    /* ... so a choice since then shows */
+    gchar              *drawn_text;     /* the same of a box or a switch */
 } FieldView;
+
+/* One setting somebody changed and has not saved. */
+typedef struct {
+    gchar *id;      /* a chooser's choice, or NULL */
+    gchar *text;    /* what is typed: a box's, or a chooser's "Other" */
+} KeptEdit;
+
+/*
+ * What a redraw must not take: the page is read again after a save, a
+ * new picture, a reconnection or a reload of the configuration, and none
+ * of those is the person giving up what they have typed (#1034).
+ */
+typedef struct {
+    GHashTable *fields;     /* setting -> KeptEdit */
+    GPtrArray  *fallbacks;  /* ClawtModelFallback, or NULL: as saved */
+    gchar      *mount[4];   /* source, target, mode, relabel; NULL: as drawn */
+    gchar      *focus;      /* the setting the keyboard was in, or NULL */
+    gboolean    focus_other;    /* ... in its "Other" box */
+    guint       focus_line;     /* where in it */
+    guint       focus_column;
+} KeptEdits;
 
 typedef struct {
     LrgWidget  *page;
     LrgWidget  *body;
+    LrgWidget    *place;            /* the page's own box, holding body */
     LrgWidget  *glance;
     LrgWidget  *integrations;
     LrgWidget  *mounts;
@@ -73,6 +96,11 @@ typedef struct {
     JsonNode   *disks;       /* image.vm_list */
     gboolean    toggling;    /* an integration switch is being put back */
 
+    ClawtLrgSubject drawn;   /* whose page this is */
+    KeptEdits  *kept;        /* only while the page is drawn again */
+    gboolean    again;       /* drawn again: nothing flies in twice */
+    gchar      *saving;      /* the agent a save is running for, or NULL */
+
     /*
      * model.fallbacks: the editor's box, its entries' controls, the
      * account.list it offers logins from, an edit waiting to be drawn,
@@ -88,10 +116,23 @@ typedef struct {
 
 static Inspector ins;
 
+static gchar     *view_text(FieldView *view);
+static gchar     *view_value(FieldView *view);
+static void       view_set_text(FieldView *view, const gchar *text);
+static KeptEdit  *kept_field(const gchar *key);
+static void       empty_page(void);
 static void refresh(ClawtLrgApp *app);
 static void redraw_fallbacks(ClawtLrgApp *app);
 
 /* ── Small pieces ─────────────────────────────────────────────────── */
+
+/* A card's entrance, unless the page was there already. */
+static void
+enter(ClawtLrgApp *app, LrgWidget *widget, guint index)
+{
+    if (!ins.again)
+        clawt_lrg_appear(app, widget, index);
+}
 
 static JsonObject *
 shown_root(void)
@@ -129,7 +170,7 @@ section_card(ClawtLrgApp *app, LrgWidget *parent, const gchar *title,
         clawt_lrg_take(box, clawt_lrg_paragraph(summary, "muted"));
 
     card = clawt_lrg_card(box);
-    clawt_lrg_appear(app, card, index);
+    enter(app, card, index);
     clawt_lrg_take(parent, card);
 
     return box;
@@ -785,30 +826,31 @@ fill_chooser(FieldView *view, ClawtLrgAgentChoices *choices)
                      G_CALLBACK(on_chooser_changed), view);
 }
 
+/* Whether a chooser holds something other than what it was drawn with. */
+static gboolean
+chooser_changed(FieldView *view)
+{
+    const gchar *id = clawt_lrg_combo_id(view->control);
+    const gchar *other = view->other != NULL
+        ? clawt_lrg_entry_text(view->other) : NULL;
+
+    return id != NULL &&
+           (g_strcmp0(id, view->drawn_id) != 0 ||
+            g_strcmp0(other != NULL ? other : "",
+                      view->drawn_other != NULL ? view->drawn_other
+                                                : "") != 0);
+}
+
 /*
- * The daemon's list for a chooser already on screen.  @choices is built
- * from the saved value, and somebody may have chosen another while the
- * list was on its way: that one is kept, and is what Save sends.
+ * A chooser of @choices, which select what is saved, holding @id and
+ * @other instead: a choice somebody has made and not saved.
  */
 static void
-refill_chooser(FieldView *view, ClawtLrgAgentChoices *choices)
+fill_chooser_with(FieldView *view, ClawtLrgAgentChoices *choices,
+                  const gchar *id, const gchar *other)
 {
-    g_autofree gchar *id = g_strdup(clawt_lrg_combo_id(view->control));
-    g_autofree gchar *other = view->other != NULL
-        ? g_strdup(clawt_lrg_entry_text(view->other)) : NULL;
-    g_autofree gchar *saved_id = NULL;
-    g_autofree gchar *saved_other = NULL;
-
-    if (id == NULL ||
-        (g_strcmp0(id, view->drawn_id) == 0 &&
-         g_strcmp0(other != NULL ? other : "",
-                   view->drawn_other != NULL ? view->drawn_other : "") == 0)) {
-        fill_chooser(view, choices);
-        return;
-    }
-
-    saved_id = g_steal_pointer(&choices->selected);
-    saved_other = g_steal_pointer(&choices->other);
+    g_autofree gchar *saved_id = g_steal_pointer(&choices->selected);
+    g_autofree gchar *saved_other = g_steal_pointer(&choices->other);
 
     if (!clawt_lrg_agent_choices_has(choices, id))
         clawt_lrg_agent_choices_add(choices, id, id);
@@ -822,6 +864,26 @@ refill_chooser(FieldView *view, ClawtLrgAgentChoices *choices)
     view->drawn_id = g_steal_pointer(&saved_id);
     g_free(view->drawn_other);
     view->drawn_other = g_steal_pointer(&saved_other);
+}
+
+/*
+ * The daemon's list for a chooser already on screen.  @choices is built
+ * from the saved value, and somebody may have chosen another while the
+ * list was on its way: that one is kept, and is what Save sends.
+ */
+static void
+refill_chooser(FieldView *view, ClawtLrgAgentChoices *choices)
+{
+    g_autofree gchar *id = g_strdup(clawt_lrg_combo_id(view->control));
+    g_autofree gchar *other = view->other != NULL
+        ? g_strdup(clawt_lrg_entry_text(view->other)) : NULL;
+
+    if (!chooser_changed(view)) {
+        fill_chooser(view, choices);
+        return;
+    }
+
+    fill_chooser_with(view, choices, id, other);
 }
 
 /*
@@ -1334,7 +1396,8 @@ build_fallbacks(ClawtLrgApp *app, guint index)
     clawt_lrg_take(box, fallback_button(app, "Add a fallback", NULL, "add", 0,
                                         TRUE));
 
-    draw_fallbacks(app, list);
+    draw_fallbacks(app, ins.kept != NULL && ins.kept->fallbacks != NULL
+                        ? ins.kept->fallbacks : list);
 
     clawt_lrg_request(app, "account.list", NULL,
                       CLAWT_LRG_GUARDED | CLAWT_LRG_QUIET,
@@ -1403,6 +1466,190 @@ annotate_limit(ClawtLrgAgentField *field, JsonObject *agent)
         g_free(field->hint);
         field->hint = hint;
     }
+}
+
+/* ── What somebody has not saved ──────────────────────────────────── */
+
+/* A box's or a switch's contents as they are, or NULL for a chooser. */
+static gchar *
+view_text(FieldView *view)
+{
+    if (LRG_IS_TEXT_INPUT(view->control))
+        return g_strdup(clawt_lrg_entry_text(view->control));
+
+    if (LRG_IS_TEXT_EDITOR(view->control))
+        return clawt_lrg_editor_text(view->control);
+
+    if (LRG_IS_CHECKBOX(view->control))
+        return g_strdup(clawt_lrg_switch_active(view->control) ? "true"
+                                                               : "false");
+
+    return NULL;
+}
+
+static void
+view_set_text(FieldView *view, const gchar *text)
+{
+    if (LRG_IS_TEXT_INPUT(view->control))
+        lrg_text_input_set_text(LRG_TEXT_INPUT(view->control), text);
+    else if (LRG_IS_TEXT_EDITOR(view->control))
+        lrg_text_editor_set_text(LRG_TEXT_EDITOR(view->control), text);
+    else if (LRG_IS_CHECKBOX(view->control))
+        lrg_checkbox_set_checked(LRG_CHECKBOX(view->control),
+                                 g_strcmp0(text, "true") == 0);
+}
+
+static void
+kept_edit_free(gpointer data)
+{
+    KeptEdit *edit = data;
+
+    g_free(edit->id);
+    g_free(edit->text);
+    g_free(edit);
+}
+
+static void
+kept_edits_free(KeptEdits *kept)
+{
+    guint i;
+
+    g_hash_table_unref(kept->fields);
+    g_clear_pointer(&kept->fallbacks, g_ptr_array_unref);
+    for (i = 0; i < G_N_ELEMENTS(kept->mount); i++)
+        g_free(kept->mount[i]);
+    g_free(kept->focus);
+    g_free(kept);
+}
+
+/* What was changed of @key when the page is being drawn again, or NULL. */
+static KeptEdit *
+kept_field(const gchar *key)
+{
+    return ins.kept != NULL ? g_hash_table_lookup(ins.kept->fields, key)
+                            : NULL;
+}
+
+/* The box the keyboard is in, and where in it, when it is one of ours. */
+static void
+keep_focus(ClawtLrgApp *app, KeptEdits *kept)
+{
+    LrgWidget *focused = lrg_canvas_get_focused_widget(app->canvas);
+    guint i;
+
+    for (i = 0; focused != NULL && i < ins.views->len; i++) {
+        FieldView *view = g_ptr_array_index(ins.views, i);
+
+        if (view->control != focused && view->other != focused)
+            continue;
+
+        kept->focus = g_strdup(view->field->key);
+        kept->focus_other = view->other == focused;
+
+        if (LRG_IS_TEXT_INPUT(focused))
+            kept->focus_column = (guint)lrg_text_input_get_cursor_position(
+                LRG_TEXT_INPUT(focused));
+        else if (LRG_IS_TEXT_EDITOR(focused))
+            lrg_text_editor_get_cursor(LRG_TEXT_EDITOR(focused),
+                                       &kept->focus_line,
+                                       &kept->focus_column);
+        return;
+    }
+}
+
+static void
+restore_focus(ClawtLrgApp *app, KeptEdits *kept)
+{
+    guint i;
+
+    for (i = 0; kept->focus != NULL && i < ins.views->len; i++) {
+        FieldView *view = g_ptr_array_index(ins.views, i);
+        LrgWidget *box = kept->focus_other ? view->other : view->control;
+
+        if (box == NULL || g_strcmp0(view->field->key, kept->focus) != 0)
+            continue;
+
+        lrg_canvas_set_focused_widget(app->canvas, box);
+
+        if (LRG_IS_TEXT_INPUT(box))
+            lrg_text_input_set_cursor_position(LRG_TEXT_INPUT(box),
+                                               (gint)kept->focus_column);
+        else if (LRG_IS_TEXT_EDITOR(box))
+            lrg_text_editor_set_cursor(LRG_TEXT_EDITOR(box),
+                                       kept->focus_line,
+                                       kept->focus_column);
+        return;
+    }
+}
+
+/*
+ * Every control that is not as it was drawn.  The model goes with a
+ * changed provider even when nobody touched it: it was filled in from
+ * the new provider's list, and drawn from the saved one it would be a
+ * model the chosen provider does not have.
+ *
+ * Returns: (transfer full): the edits
+ */
+static KeptEdits *
+keep_edits(ClawtLrgApp *app)
+{
+    KeptEdits *kept = g_new0(KeptEdits, 1);
+    FieldView *provider = find_view(CLAWT_LRG_AGENT_FIELD_PROVIDER);
+    gboolean moved = provider != NULL && chooser_changed(provider);
+    guint i;
+
+    kept->fields = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                         kept_edit_free);
+
+    for (i = 0; i < ins.views->len; i++) {
+        FieldView *view = g_ptr_array_index(ins.views, i);
+        g_autofree gchar *text = view_text(view);
+        KeptEdit *edit;
+
+        if (LRG_IS_COMBO_BOX(view->control)) {
+            const gchar *id = clawt_lrg_combo_id(view->control);
+
+            if (id == NULL ||
+                (!chooser_changed(view) &&
+                 !(moved &&
+                   view->field->kind == CLAWT_LRG_AGENT_FIELD_MODEL)))
+                continue;
+
+            edit = g_new0(KeptEdit, 1);
+            edit->id = g_strdup(id);
+            edit->text = view->other != NULL
+                ? g_strdup(clawt_lrg_entry_text(view->other)) : NULL;
+        } else {
+            if (text == NULL || g_strcmp0(text, view->drawn_text) == 0)
+                continue;
+
+            edit = g_new0(KeptEdit, 1);
+            edit->text = g_steal_pointer(&text);
+        }
+
+        g_hash_table_insert(kept->fields, g_strdup(view->field->key), edit);
+    }
+
+    if (ins.fallbacks != NULL && ins.fallbacks_saved != NULL) {
+        g_autoptr(GPtrArray) list = ins.fallback_pending != NULL
+            ? g_ptr_array_ref(ins.fallback_pending) : read_fallbacks();
+        g_autofree gchar *spelled = clawt_lrg_agent_fallback_spell(list,
+                                                                   NULL);
+
+        /* no spelling is an entry with no model yet: half an edit */
+        if (g_strcmp0(spelled, ins.fallbacks_saved) != 0)
+            kept->fallbacks = g_steal_pointer(&list);
+    }
+
+    if (ins.mounts != NULL && ins.mount_source != NULL) {
+        kept->mount[0] = g_strdup(clawt_lrg_entry_text(ins.mount_source));
+        kept->mount[1] = g_strdup(clawt_lrg_entry_text(ins.mount_target));
+        kept->mount[2] = g_strdup(clawt_lrg_combo_id(ins.mount_mode));
+        kept->mount[3] = g_strdup(clawt_lrg_combo_id(ins.mount_relabel));
+    }
+
+    keep_focus(app, kept);
+    return kept;
 }
 
 /* The control for one field, drawn before any chooser's reply lands. */
@@ -1497,12 +1744,26 @@ build_control(FieldView *view)
     }
 
     if (choices != NULL) {
-        fill_chooser(view, choices);
+        KeptEdit *edit = kept_field(field->key);
+
+        if (edit != NULL && edit->id != NULL)
+            fill_chooser_with(view, choices, edit->id, edit->text);
+        else
+            fill_chooser(view, choices);
         return;
     }
 
     clawt_lrg_add(view->slot, view->control);
     g_object_unref(view->control);
+
+    view->drawn_text = view_text(view);
+
+    {
+        KeptEdit *edit = kept_field(field->key);
+
+        if (edit != NULL && edit->id == NULL)
+            view_set_text(view, edit->text);
+    }
 }
 
 /* What one control holds, as agent.set takes it; NULL leaves it. */
@@ -1593,6 +1854,71 @@ save_job_free(SaveJob *job)
     g_free(job);
 }
 
+/* The save is over, one way or another: the button is live again. */
+static void
+save_ended(SaveJob *job)
+{
+    if (g_strcmp0(ins.saving, job->agent_id) == 0)
+        g_clear_pointer(&ins.saving, g_free);
+
+    if (ins.save != NULL)
+        lrg_widget_set_enabled(ins.save, TRUE);
+
+    save_job_free(job);
+}
+
+/*
+ * What was sent is saved, so it is no longer an edit, and the redraw
+ * that follows shows the daemon's own spelling of it.  Only while the box
+ * still says what was sent: typed into since, it is an edit again.
+ */
+static void
+settle_saved(ClawtLrgApp *app, SaveJob *job)
+{
+    guint i;
+    guint v;
+
+    if (ins.views == NULL || ins.drawn.fleet != app->fleet + 1 ||
+        g_strcmp0(ins.drawn.agent_id, job->agent_id) != 0)
+        return;
+
+    for (i = 0; i < job->plan->len; i++) {
+        ClawtLrgAgentSetting *sent = g_ptr_array_index(job->plan, i);
+
+        if (g_strcmp0(sent->key, "model.fallbacks") == 0 &&
+            ins.fallbacks_saved != NULL) {
+            g_free(ins.fallbacks_saved);
+            ins.fallbacks_saved = g_strdup(sent->value != NULL ? sent->value
+                                                               : "");
+        }
+
+        for (v = 0; v < ins.views->len; v++) {
+            FieldView *view = g_ptr_array_index(ins.views, v);
+            g_autofree gchar *now = NULL;
+
+            if (g_strcmp0(view->field->key, sent->key) != 0)
+                continue;
+
+            now = view_value(view);
+
+            if (g_strcmp0(now != NULL ? now : "",
+                          sent->value != NULL ? sent->value : "") != 0)
+                continue;
+
+            g_free(view->drawn_text);
+            view->drawn_text = view_text(view);
+
+            if (LRG_IS_COMBO_BOX(view->control)) {
+                g_free(view->drawn_id);
+                view->drawn_id = g_strdup(clawt_lrg_combo_id(view->control));
+                g_free(view->drawn_other);
+                view->drawn_other = view->other != NULL
+                    ? g_strdup(clawt_lrg_entry_text(view->other)) : NULL;
+            }
+        }
+    }
+}
+
 /* Replaces the job's plan with a recovery plan and starts it. */
 static void
 save_switch_phase(SaveJob *job, SavePhase phase)
@@ -1668,15 +1994,11 @@ on_saved_one(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                 clawt_lrg_refresh_fleet(app);
             }
 
-            if (ins.save != NULL)
-                lrg_widget_set_enabled(ins.save, TRUE);
-            save_job_free(job);
+            save_ended(job);
             return;
         }
 
-        if (ins.save != NULL)
-            lrg_widget_set_enabled(ins.save, TRUE);
-        save_job_free(job);
+        save_ended(job);
         refresh(app);
         return;
     }
@@ -1707,9 +2029,7 @@ save_next(ClawtLrgApp *app, SaveJob *job)
             : "The fallback list was not saved, and the list the agent had "
               "does not fit the new provider -- so the provider and account "
               "are back as they were, with that list.");
-        if (ins.save != NULL)
-            lrg_widget_set_enabled(ins.save, TRUE);
-        save_job_free(job);
+        save_ended(job);
         clawt_lrg_refresh_fleet(app);
         refresh(app);
         return;
@@ -1724,6 +2044,7 @@ save_next(ClawtLrgApp *app, SaveJob *job)
          * a reload does not restart running agents on purpose.
          */
         clawt_lrg_toast(app, said);
+        settle_saved(app, job);
 
         /*
          * Confined tools changed on a running agent: its CLI's flags and
@@ -1733,10 +2054,9 @@ save_next(ClawtLrgApp *app, SaveJob *job)
         if (job->confine_reset)
             clawt_lrg_confirm(app, "Reset the agent?",
                               clawt_agent_confine_tools_reset_note(),
-                              "Reset", FALSE, on_reset_confirmed, NULL, NULL);
-        if (ins.save != NULL)
-            lrg_widget_set_enabled(ins.save, TRUE);
-        save_job_free(job);
+                              "Reset", FALSE, on_reset_confirmed,
+                              g_strdup(job->agent_id), g_free);
+        save_ended(job);
         clawt_lrg_refresh_fleet(app);
         refresh(app);
         return;
@@ -1800,6 +2120,8 @@ on_save(LrgButton *button, gpointer user_data)
     if (shown_object("settings") != NULL)
         job->settings = json_object_ref(shown_object("settings"));
 
+    g_free(ins.saving);
+    ins.saving = g_strdup(app->agent_id);
     lrg_widget_set_enabled(ins.save, FALSE);
     save_next(app, job);
 }
@@ -1811,6 +2133,7 @@ field_view_free(gpointer data)
 
     g_free(view->drawn_id);
     g_free(view->drawn_other);
+    g_free(view->drawn_text);
     g_free(view);
 }
 
@@ -1980,6 +2303,10 @@ build_form(ClawtLrgApp *app, guint index)
                                     G_CALLBACK(on_save), app);
         clawt_lrg_add(box, ins.save);
         g_object_unref(ins.save);
+
+        /* drawn again under a save that is still running */
+        if (g_strcmp0(ins.saving, app->agent_id) == 0)
+            lrg_widget_set_enabled(ins.save, FALSE);
         {
             LrgWidget *note = clawt_lrg_paragraph(
                 "Only what you changed is sent. The model and the computer "
@@ -1991,7 +2318,7 @@ build_form(ClawtLrgApp *app, guint index)
         }
 
         card = clawt_lrg_card(box);
-        clawt_lrg_appear(app, card, index++);
+        enter(app, card, index++);
         clawt_lrg_take(ins.body, card);
     }
 
@@ -2278,7 +2605,7 @@ on_integrations(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                                                            "neutral"));
         }
 
-        clawt_lrg_appear(app, line, i);
+        enter(app, line, i);
         clawt_lrg_take(ins.integrations, line);
     }
 
@@ -2411,7 +2738,7 @@ on_mounts(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         g_object_set_data_full(G_OBJECT(remove), "clawt-target",
                                g_strdup(target), g_free);
         clawt_lrg_row_add_suffix(row, remove);
-        clawt_lrg_appear(app, row, i);
+        enter(app, row, i);
         clawt_lrg_take(ins.mounts, row);
     }
 
@@ -2477,19 +2804,32 @@ build_mounts(ClawtLrgApp *app, JsonObject *agent, guint index)
     modes = clawt_lrg_agent_mount_mode_choices();
     ins.mount_mode = clawt_lrg_combo(clawt_lrg_agent_choices_ids(modes),
                                      clawt_lrg_agent_choices_labels(modes),
-                                     modes->selected);
+                                     ins.kept != NULL &&
+                                     ins.kept->mount[2] != NULL
+                                         ? ins.kept->mount[2]
+                                         : modes->selected);
     clawt_lrg_form_add(form, "Access", g_object_ref(ins.mount_mode), NULL);
     g_object_unref(ins.mount_mode);
 
     relabels = clawt_lrg_agent_relabel_choices();
     ins.mount_relabel = clawt_lrg_combo(clawt_lrg_agent_choices_ids(relabels),
                                         clawt_lrg_agent_choices_labels(relabels),
-                                        relabels->selected);
+                                        ins.kept != NULL &&
+                                        ins.kept->mount[3] != NULL
+                                            ? ins.kept->mount[3]
+                                            : relabels->selected);
     clawt_lrg_form_add(form, "SELinux relabel",
                        g_object_ref(ins.mount_relabel),
                        "Relabelling walks every file under the folder at each "
                        "start. Pick none for a folder you do not own.");
     g_object_unref(ins.mount_relabel);
+
+    if (ins.kept != NULL && ins.kept->mount[0] != NULL) {
+        lrg_text_input_set_text(LRG_TEXT_INPUT(ins.mount_source),
+                                ins.kept->mount[0]);
+        lrg_text_input_set_text(LRG_TEXT_INPUT(ins.mount_target),
+                                ins.kept->mount[1]);
+    }
 
     clawt_lrg_take(form, clawt_lrg_button("Share this folder", "primary",
                                           G_CALLBACK(on_mount_add), app));
@@ -2588,7 +2928,7 @@ on_waits(
 		                       g_strdup(clawt_ipc_payload_string(wait, "id")),
 		                       g_free);
 		clawt_lrg_row_add_suffix(row, cancel);
-		clawt_lrg_appear(app, row, i);
+		enter(app, row, i);
 		clawt_lrg_take(ins.waits, row);
 	}
 
@@ -2755,7 +3095,7 @@ on_memory_review(
 				clawt_lrg_paragraph(note, "muted"));
 		}
 
-		clawt_lrg_appear(app, row, i);
+		enter(app, row, i);
 		clawt_lrg_take(ins.memory_review, row);
 	}
 
@@ -3041,7 +3381,7 @@ on_memory_proposals(
 		                  GINT_TO_POINTER(TRUE));
 		clawt_lrg_row_add_suffix(row, accept);
 		clawt_lrg_row_add_suffix(row, reject);
-		clawt_lrg_appear(app, row, i);
+		enter(app, row, i);
 		clawt_lrg_take(ins.memory_proposals, row);
 	}
 
@@ -3137,7 +3477,7 @@ on_files(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         g_object_set_data_full(G_OBJECT(open), "clawt-name", g_strdup(name),
                                g_free);
         clawt_lrg_row_add_suffix(row, open);
-        clawt_lrg_appear(app, row, i);
+        enter(app, row, i);
         clawt_lrg_take(ins.files, row);
     }
 
@@ -3186,11 +3526,8 @@ on_reset_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 static void
 on_reset_confirmed(ClawtLrgApp *app, gpointer user_data)
 {
-    if (app->agent_id == NULL)
-        return;
-
     clawt_lrg_request(app, "agent.reset",
-                      clawt_ipc_payload_new("agent", app->agent_id, NULL),
+                      clawt_ipc_payload_new("agent", user_data, NULL),
                       CLAWT_LRG_REQUEST_NONE, on_reset_done, NULL, NULL);
 }
 
@@ -3202,12 +3539,18 @@ on_reset_confirmed(ClawtLrgApp *app, gpointer user_data)
 static void
 on_reset(LrgButton *button, gpointer user_data)
 {
+    ClawtLrgApp *app = user_data;
+
+    if (app->agent_id == NULL)
+        return;
+
+    /* the agent asked about, whoever is selected by the answer */
     clawt_lrg_confirm(
-        user_data, "Start a fresh session?",
+        app, "Start a fresh session?",
         "The agent forgets the conversation it is in; the next thing you say "
         "starts a new one. Its stored sessions are moved aside rather than "
         "deleted, and a running agent is restarted.",
-        "Reset", TRUE, on_reset_confirmed, NULL, NULL);
+        "Reset", TRUE, on_reset_confirmed, g_strdup(app->agent_id), g_free);
 }
 
 typedef struct {
@@ -3409,6 +3752,27 @@ build_danger(ClawtLrgApp *app, guint index)
 
 /* ── The page ─────────────────────────────────────────────────────── */
 
+/*
+ * An empty body, not on the page yet: a box lays out every child again
+ * for each one added, so a page of this many cards filled where it stands
+ * cost seconds a draw, and it is drawn again after each save and reload.
+ * As wide as it will be, so its text wraps once.
+ */
+static void
+body_begin(void)
+{
+    clawt_lrg_clear(ins.place);
+    ins.body = clawt_lrg_vbox(
+        lrg_container_get_spacing(LRG_CONTAINER(ins.place)));
+    lrg_widget_set_size(ins.body, lrg_widget_get_width(ins.place), 0.0f);
+}
+
+static void
+body_end(void)
+{
+    clawt_lrg_take(ins.place, ins.body);
+}
+
 static void
 draw_all(ClawtLrgApp *app)
 {
@@ -3418,7 +3782,9 @@ draw_all(ClawtLrgApp *app)
     LrgWidget *glance_card;
 
     clawt_lrg_board_agent_reset();
-    clawt_lrg_clear(ins.body);
+    body_begin();
+    /* their controls went with the body */
+    g_clear_pointer(&ins.views, g_ptr_array_unref);
     ins.integrations = NULL;
     ins.mounts = NULL;
     ins.waits = NULL;
@@ -3439,6 +3805,7 @@ draw_all(ClawtLrgApp *app)
     if (root == NULL || agent == NULL) {
         clawt_lrg_take(ins.body, clawt_lrg_empty_state(
             "No such agent", "It may have been removed from the fleet."));
+        body_end();
         clawt_lrg_app_wake(app);
         return;
     }
@@ -3449,7 +3816,7 @@ draw_all(ClawtLrgApp *app)
     ins.glance = clawt_lrg_vbox(8.0f);
     glance_card = clawt_lrg_card(g_object_ref(ins.glance));
     g_object_unref(ins.glance);
-    clawt_lrg_appear(app, glance_card, index++);
+    enter(app, glance_card, index++);
     clawt_lrg_take(ins.body, glance_card);
     draw_glance(app, ins.shown);
     clawt_lrg_board_mount_agent(app, ins.body, app->agent_id);
@@ -3467,6 +3834,7 @@ draw_all(ClawtLrgApp *app)
     index = build_mounts(app, agent, index);
     index = build_files(app, index);
     build_danger(app, index);
+    body_end();
 
     clawt_lrg_app_wake(app);
 }
@@ -3476,7 +3844,15 @@ on_shown(ClawtLrgApp *app, JsonNode *reply, const GError *error,
          gpointer user_data)
 {
     if (reply == NULL) {
-        clawt_lrg_clear(ins.body);
+        /*
+         * A page that was there stays, edits and all, and the toast says
+         * why -- unless the agent itself is gone.
+         */
+        if (ins.views != NULL &&
+            !g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND))
+            return;
+
+        empty_page();
         clawt_lrg_take(ins.body, clawt_lrg_empty_state(
             "This agent cannot be read",
             error != NULL ? error->message : NULL));
@@ -3484,9 +3860,22 @@ on_shown(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
     }
 
+    /*
+     * Guarded, and the page is emptied when the selection moves, so
+     * controls still here are this agent's: drawn again, with what has
+     * been changed in them put back.
+     */
+    ins.again = ins.views != NULL;
+    ins.kept = ins.views != NULL ? keep_edits(app) : NULL;
+
     g_clear_pointer(&ins.shown, json_node_unref);
     ins.shown = json_node_copy(reply);
     draw_all(app);
+
+    if (ins.kept != NULL && ins.views != NULL)
+        restore_focus(app, ins.kept);
+
+    g_clear_pointer(&ins.kept, kept_edits_free);
 }
 
 /* An event redraws the glance only, never a form being edited. */
@@ -3500,32 +3889,54 @@ on_glance(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     draw_glance(app, reply);
 }
 
+/* Nothing of any agent's is drawn, and nothing is held to be redrawn. */
+static void
+empty_page(void)
+{
+    body_begin();
+    body_end();
+    g_clear_pointer(&ins.shown, json_node_unref);
+    g_clear_pointer(&ins.views, g_ptr_array_unref);
+    g_clear_pointer(&ins.form, g_ptr_array_unref);
+    g_clear_pointer(&ins.fallback_views, g_ptr_array_unref);
+    ins.fallbacks = NULL;
+    ins.glance = NULL;
+    ins.save = NULL;
+    ins.integrations = NULL;
+    ins.mounts = NULL;
+    ins.waits = NULL;
+    ins.memory_review = NULL;
+    ins.memory_proposals = NULL;
+    ins.files = NULL;
+    ins.usage_today = NULL;
+    ins.usage_total = NULL;
+    ins.mount_source = NULL;
+    clawt_lrg_page_set_subtitle(ins.page, NULL);
+    clawt_lrg_board_agent_reset();
+}
+
 static void
 refresh(ClawtLrgApp *app)
 {
     if (ins.page == NULL)
         return;
 
+    /*
+     * Another agent, so the last one's page goes now and not when this
+     * one's arrives: its Delete, its Save and its switches were live on
+     * screen until then, and each acts on the agent selected (#1034).
+     */
+    if (clawt_lrg_subject_moved(app, &ins.drawn)) {
+        empty_page();
+        ins.again = FALSE;
+
+        if (app->agent_id != NULL)
+            clawt_lrg_take(ins.body, clawt_lrg_paragraph(
+                "Reading\xe2\x80\xa6", "muted"));
+    }
+
     if (app->agent_id == NULL) {
-        clawt_lrg_clear(ins.body);
-        g_clear_pointer(&ins.shown, json_node_unref);
-        g_clear_pointer(&ins.views, g_ptr_array_unref);
-        g_clear_pointer(&ins.form, g_ptr_array_unref);
-        g_clear_pointer(&ins.fallback_views, g_ptr_array_unref);
-        ins.fallbacks = NULL;
-        ins.glance = NULL;
-        ins.save = NULL;
-        ins.integrations = NULL;
-        ins.mounts = NULL;
-        ins.waits = NULL;
-        ins.memory_review = NULL;
-        ins.memory_proposals = NULL;
-        ins.files = NULL;
-        ins.usage_today = NULL;
-        ins.usage_total = NULL;
-        ins.mount_source = NULL;
-        clawt_lrg_page_set_subtitle(ins.page, NULL);
-        clawt_lrg_board_agent_reset();
+        empty_page();
         clawt_lrg_take(ins.body, clawt_lrg_empty_state(
             "No agent selected",
             "Pick an agent in the sidebar to see and change everything it "
@@ -3591,7 +4002,9 @@ build(ClawtLrgApp *app)
 
     memset(&ins, 0, sizeof(ins));
     ins.page = page;
-    ins.body = clawt_lrg_page_body(page);
+    ins.place = clawt_lrg_page_body(page);
+    body_begin();
+    body_end();
 
     return page;
 }

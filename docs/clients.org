@@ -890,6 +890,26 @@ Both are switched off by ~stream_steps: false~.  The reasoning, and why
 a step is deliberately not a message, is in
 [[file:orchestration.org::#turn-steps][Watching a turn while it runs]].
 
+*** What is typed and not saved yet
+:PROPERTIES:
+:CUSTOM_ID: unsaved-settings
+:END:
+
+An agent's page is read again for many reasons that are not yours: a turn ends, a picture is saved, somebody else changes the agent, the configuration is reloaded.  In the GTK and libregnum clients the settings you have changed and not saved stay as you left them, with the keyboard where it was, and every setting you have not touched takes the daemon's new value.  The web client redraws only the panels around its form, never the form.  A setting stops being an edit when it is saved, and edits belong to the agent they were typed for: choosing another agent drops them.
+
+Choosing another agent also takes the last one's page away at once, buttons and all, rather than when the next one's answer arrives, and a confirmation already open is about the agent it names.  Switching to another daemon empties every page the same way, the operator profile included: *Save profile* does nothing until that daemon's own profile has been read.
+
+*Save profile* says which text the edit began from (since 0.106.0), and the daemon refuses it when another client or an editor has changed the profile since.  Nothing is written, the text stays in the editor, and pressing *Save profile* again replaces the other version.  Looking at the page again does not hide this: text that has been typed keeps the version it was typed over.
+
+A text setting emptied and saved goes back to its default, a container image or a VM's cores, memory and disk among them.
+
+*** When the configuration is read again
+:PROPERTIES:
+:CUSTOM_ID: configuration-reloaded
+:END:
+
+~clawtilla config reload~, or anything else that has the daemon read ~clawtilla.yaml~ again, publishes ~daemon.reloaded~.  Every graphical client then reads the fleet again, and the GTK and libregnum clients the page in front too, once for a burst of reloads.  A conversation is not configuration and is left alone.
+
 *** Settings that take a fixed set of values
 :PROPERTIES:
 :CUSTOM_ID: fixed-choices
@@ -1330,6 +1350,8 @@ by looking at it.
 
 Each agent's own Integrations group, in the agent inspector, shows which
 of these that agent actually has and whether each is healthy.
+
+Each shared one has a switch there for that agent, in the GTK and libregnum clients.  One whose scope is every agent is drawn on and greyed: turning one agent off it is a decision about the whole fleet, so it is made in Settings, by changing the scope.  A switch the daemon refuses goes back to what is true.
 
 See [[file:integrations.org][integrations.org]].
 
@@ -2004,18 +2026,20 @@ different question from the one the setting was turned off to answer.
 
 *** While the GTK client waits for the daemon
 
-Most of what clawtilla-gtk asks goes through =clawt_window_request()=, which waits for the answer by iterating the main loop.  The window stays alive meanwhile, so anything a person can do can happen inside a function that has not finished.  Four rules keep that safe:
+Most of what clawtilla-gtk asks goes through =clawt_window_request()=, which waits for the answer by iterating the main loop.  The window stays alive meanwhile, so anything a person can do can happen inside a function that has not finished.  These rules keep that safe:
 
-- *Waits are counted.*  Every synchronous request goes through =clawt_gtk_request()=, or sits between =clawt_gtk_wait_begin()= and =clawt_gtk_wait_end()=.  Never call =clawt_client_request()= directly from =clients/gtk/=.
+- *Waits are counted*, for each client and altogether.  Every synchronous request goes through =clawt_gtk_request()=, or sits between =clawt_gtk_wait_begin()= and =clawt_gtk_wait_end()=, which take the client that is waited for; so do connecting, subscribing and sending a file.  Never call =clawt_client_request()= directly from =clients/gtk/=.
 - *Closing during a wait is finished afterwards.*  A window closed then is hidden at once and destroyed when no wait is running; a dialog is kept until then too, including one whose own button closes it and then asks for something.  Dialogs are presented and closed with =clawt_gtk_present_dialog()= and =clawt_gtk_close_dialog()= for that reason.
-- *Read first, send second.*  A handler that sends several requests copies what it needs, the agent above all, before the first one.  After a wait, check that the selection and =self->client= are still the ones you started with.  Drawing a message waits as well, for its sender's picture: =clawt_gtk_append_message_to()= returns ~FALSE~ when another conversation has taken the view, and the caller stops.
+- *Read first, send second.*  A handler that sends several requests copies what it needs, the agent above all, before the first one.  A =ClawtGtkPlace= does it: =clawt_gtk_place_new()= takes the daemon, agent, room, session, conversation and page together, the requests name what it holds, and =clawt_gtk_place_holds()= says afterwards whether it is still what is on screen (=_agent_holds()= for the agent alone, =_page_holds()= for the page too).  What a page does is about the agent it was drawn for, so the Computer page asks its own, not the selection.  The files queued in the composer are part of it: they are taken when Send is pressed, and a message that did not go gives them back to the conversation they came from, not to the one on screen.  A name borrowed from the window, like the agent the sidebar's menu is on, is copied before the first request.  ~make gtk-selection~ refuses a function that reads the selection after a wait (see =docs/development.org=).  Drawing a message waits as well, for its sender's picture: =clawt_gtk_append_message_to()= returns ~FALSE~ when another conversation has taken the view, and the caller stops.
+- *The daemon never changes inside a wait for it* (since 0.106.0).  Choosing another one then connects to it, says that the window goes there once this daemon has answered, and moves when the last wait on this daemon is over.  A wait for another window's daemon does not count.  A daemon that has not answered in three seconds is let go of, which ends the waits.  A Point and Chat bubble that is still on that connection gets it back by reconnecting.  So a handler never finds another daemon behind =self->client=; a callback of =clawt_client_request_async()= still can, and compares its source object with it.
+- *A dialog belongs to its daemon.*  Moving to another one closes every dialog that is open and says that it was not saved, because its Save would write to whatever has the same name there.  Changes on the Agent page, a changed profile and attached files are dropped the same way, and the message names each of them.  One that is about this machine, like Connections, is marked with =clawt_gtk_dialog_outlives_daemon()=.
 - *Page state belongs to its window*, never to a =static=: a process may have several.
 
-*Save changes* on the Agent page follows from the third.  It writes to the agent the page is about, whoever has been chosen since, and only the settings that differ from what the page was drawn with.  A setting that only showed the fleet's value is left following the fleet.  Choosing another daemon stops a save that is still running, and the window says that not everything was saved: the same id there is another agent.
+*Save changes* on the Agent page follows from the third.  It writes to the agent the page is about, whoever has been chosen since, and only the settings that differ from what the page was drawn with.  A setting that only showed the fleet's value is left following the fleet.  Choosing another daemon during a save lets the save finish on its own daemon first.  Only when that daemon stops answering is the rest given up, and the window says that not everything was saved.
 
 *Export* and *Copy conversation* hold the whole conversation, in every client (since 0.103.0, VENTURE #1014).  It is read back a page at a time (~room.history~ with ~before~), in smaller pages where one would not fit in an 8 MiB reply.  ~clawtilla room history ROOM --all~ prints the same from the CLI; without ~--all~ it prints the last 50, or ~--limit N~, and says on stderr how to go on (~--before MESSAGE-ID~).  Only from a daemon older than that does an export still hold just the last 1000 messages, and then it says so.
 
-Each window has its own connection.  A new one opens on the daemon the last used window is on, and choosing another daemon in one window changes nothing in the others.  The text in the composer is kept as a draft for the daemon you are leaving.
+Each window has its own connection.  A new one opens on the daemon the last used window is on, and choosing another daemon in one window changes nothing in the others.  The text in the composer is kept as a draft for the daemon you are leaving.  When a daemon that had stopped answering is left while a message is on its way to it, the window says that the message may have been sent, and keeps its text in that draft: only the daemon knows whether it took it.
 
 *** Window buttons under a tiling window manager
 
@@ -2317,7 +2341,7 @@ A task the VENTURE mirror has looked at has a *VENTURE* section in Details (sinc
 
 A task with a reviewer has a *Review* section in Details naming who reviews it; while it is in ~review~, *Accept* and *Request changes* (the notes are the comment box's text) send ~task.review~.  Since 0.38.0.
 
-A held task's row says what it waits for (=clawt_task_waiting_caption()=); *New task* has *Wait for (task ids)*; and Details has a *Waits for* section -- each blocker with *Stop waiting* (~task.unlink~), and for a backlog or held task an id to add (~task.link~).  Since 0.37.0.
+A held task's row says what it waits for (=clawt_task_waits_caption()=), or whom, with the question, when its assignee waits on somebody; *New task* has *Wait for (task ids)*; and Details has a *Waits for* section -- each blocker with *Stop waiting* (~task.unlink~), and for a backlog or held task an id to add (~task.link~).  Since 0.37.0.
 
 Above the task list, *New task* writes one down: what, an optional title, and who does it, with *Nobody yet (the backlog)* first.  Each row is the task's title, with who it is between underneath; a backlog row has *Assign…*; every row has *Details* -- the prompt, the result, the task's thread (comments, progress, results), a box to comment in, and its history.  GTK opens these as dialogs, the web client as a form folded under *New task*, an inline *Assign to* form on backlog rows and a page per task at =/tasks/<id>=, and lrg as dialogs.  *Cancel* is on every row whose task has not ended (=clawt_task_state_nick_is_cancellable()=), blocked and in review included.  See [[file:tasks.org::*The operator's own tasks, and a task's thread (since 0.36.0)][the operator's own tasks]].
 

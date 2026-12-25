@@ -412,6 +412,19 @@ test_blank_is_not_set(void)
 	                                  NULL));
 	g_assert_null(strstr(file, "expires"));
 
+	/* a number is taken off the same way, by a null */
+	assert_done(&fixture, "routine.update",
+	            "{\"id\":\"gate\",\"max_runs_per_day\":4,"
+	            "\"error_limit\":7}");
+	assert_done(&fixture, "routine.update",
+	            "{\"id\":\"gate\",\"max_runs_per_day\":null,"
+	            "\"error_limit\":null}");
+	g_clear_pointer(&file, g_free);
+	g_assert_true(g_file_get_contents(fixture.config_path, &file, NULL,
+	                                  NULL));
+	g_assert_null(strstr(file, "max_runs_per_day"));
+	g_assert_null(strstr(file, "error_limit"));
+
 	/* and one a client saved blank before still validates */
 	again = clawt_config_load_from_string(
 		"agents:\n  - id: chief\n"
