@@ -385,7 +385,8 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 gboolean
 clawt_backup_create(const gchar *state_dir, const gchar *archive, GError **error)
 {
-	return clawt_backup_create_report(state_dir, archive, NULL, NULL, error);
+	return clawt_backup_create_report(state_dir, archive, NULL, NULL, NULL,
+		error);
 }
 
 gboolean
