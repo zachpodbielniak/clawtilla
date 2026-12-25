@@ -139,7 +139,10 @@ const gchar *clawt_confine_tools_computer_refusal(ClawtComputerType type);
  * @config: an agent's configuration
  *
  * Whether @config can run with `computer.confine_tools` on, whatever it
- * says now: its computer type, its provider's CLI and every fallback's.
+ * says now: its computer type, its provider's CLI and every fallback's,
+ * and that nothing it can write holds, or is in, a CLI's login directory
+ * or what clawtilla starts its CLI from.  Paths are judged with their
+ * links followed.
  * The one answer for the shadow decision, the clients' disabled toggle
  * and agent.set's refusal, so the three cannot disagree.
  *
@@ -147,6 +150,23 @@ const gchar *clawt_confine_tools_computer_refusal(ClawtComputerType type);
  *   %NULL when it can
  */
 gchar *clawt_agent_confine_tools_refusal(ClawtAgentConfig *config);
+
+/**
+ * clawt_agent_confine_tools_mount_refusal:
+ * @config: an agent's configuration
+ * @mount: a shared folder about to be added
+ * @shared: %TRUE for one of `defaults.mounts`, which reaches the agents
+ *   it is scoped to; %FALSE for one of the agent's own
+ *
+ * What clawt_agent_confine_tools_refusal() would say because of @mount, so
+ * that it is refused where it is added.
+ *
+ * Returns: (transfer full) (nullable): the reason, or %NULL when the
+ *   folder is fine, or @config has no `computer.confine_tools`
+ */
+gchar *clawt_agent_confine_tools_mount_refusal(ClawtAgentConfig *config,
+                                               ClawtMount       *mount,
+                                               gboolean          shared);
 
 /**
  * clawt_agent_confine_default_login_paths:

@@ -225,6 +225,7 @@ test_spawn_copy_strips_inherited(void)
     g_autoptr(ClawtConfig) config = NULL;
     g_autoptr(GError) error = NULL;
     ClawtAgentConfig *helper;
+    ClawtAgentConfig *second;
     ClawtAgentConfig *parent;
 
     config = clawt_config_load_from_string(INHERIT_YAML, &error);
@@ -244,6 +245,24 @@ test_spawn_copy_strips_inherited(void)
                     ==, "container");
     g_assert_true(clawt_agent_config_has_key(parent,
                                              "libreclaw.hooks.session_start"));
+
+    /*
+     * Nor what only a helper has, from a parent that is one: each name
+     * is taken out while the members are being listed (VENTURE #1030).
+     */
+    clawt_agent_config_set_ephemeral_string(helper, "parent", "other");
+    clawt_agent_config_set_ephemeral_string(helper, "purpose", "a chore");
+    clawt_agent_config_set_ephemeral_string(helper, "expires", "1");
+    second = clawt_config_add_ephemeral_agent(config, "third-helper",
+                                              "turbo-narwhal", &error);
+    g_assert_no_error(error);
+    g_assert_null(clawt_agent_config_get_ephemeral_string(second, "parent"));
+    g_assert_null(clawt_agent_config_get_ephemeral_string(second, "purpose"));
+    g_assert_null(clawt_agent_config_get_ephemeral_string(second, "expires"));
+    /* Adding one reads the agents again, so it is looked up again. */
+    helper = clawt_config_get_agent(config, "turbo-narwhal");
+    g_assert_cmpstr(clawt_agent_config_get_ephemeral_string(helper, "parent"),
+                    ==, "other");
 
     /* defaults.autostart reaches a copy with no key; false is written. */
     helper = clawt_config_add_ephemeral_agent(config, "feral-kazoo", "quiet",
@@ -511,7 +530,7 @@ test_spawn_records_and_lists(void)
 
     /* the store holds it; clawtilla.yaml never does */
     store = g_build_filename(fixture.dir, "state", "ephemeral.yaml", NULL);
-    clawt_store_writer_flush();   /* written there (VENTURE #416) */
+    clawt_store_writer_flush_removals();   /* written there (VENTURE #416) */
     g_assert_true(g_file_get_contents(store, &saved, NULL, NULL));
     g_assert_nonnull(strstr(saved, "wobbly-yak"));
     g_assert_true(g_file_get_contents(fixture.config_path, &file, NULL, NULL));
@@ -560,7 +579,7 @@ test_spawn_writes_off_the_loop(void)
 
     daemon_setup(&fixture, 5);
     store = g_build_filename(fixture.dir, "state", "ephemeral.yaml", NULL);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     clawt_store_writer_set_delay(200);
     start = g_get_monotonic_time();
@@ -576,7 +595,7 @@ test_spawn_writes_off_the_loop(void)
     g_clear_pointer(&saved, g_free);
 
     clawt_store_writer_set_delay(0);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_true(g_file_get_contents(store, &saved, NULL, NULL));
     g_assert_nonnull(strstr(saved, "patient-yak"));
 
@@ -763,7 +782,7 @@ test_reload_before_the_store_lands(void)
     g_assert_true(clawt_agent_config_is_ephemeral(agent(&fixture, child)));
 
     clawt_store_writer_set_delay(0);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     daemon_teardown(&fixture);
 }
 

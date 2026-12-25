@@ -1840,15 +1840,22 @@ clawt_agent_id_is_reserved(const gchar *id)
     return FALSE;
 }
 
-gboolean
-clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
-                guint *copied, GError **error)
+/* Each level holds a directory open; nothing anybody keeps is this deep. */
+#define COPY_TREE_LEVELS (64)
+
+static gboolean
+copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
+          guint depth, guint *copied, GError **error)
 {
     g_autoptr(GDir) dir = NULL;
     const gchar *name;
 
-    g_return_val_if_fail(source != NULL, FALSE);
-    g_return_val_if_fail(target != NULL, FALSE);
+    if (depth > COPY_TREE_LEVELS) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "%s is more than %d directories deep, which is not "
+                    "copied", source, COPY_TREE_LEVELS);
+        return FALSE;
+    }
 
     if (!clawt_ensure_dir(target, 0700, error))
         return FALSE;
@@ -1875,7 +1882,7 @@ clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
 
         if (g_file_test(from, G_FILE_TEST_IS_DIR) &&
             !g_file_test(from, G_FILE_TEST_IS_SYMLINK)) {
-            if (!clawt_copy_tree(from, to, keep_git, copied, error))
+            if (!copy_tree(from, to, keep_git, depth + 1, copied, error))
                 return FALSE;
 
             continue;
@@ -1904,132 +1911,91 @@ clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
     return TRUE;
 }
 
-/* ── Removing what an agent owns ─────────────────────────────────── */
-
-/*
- * The walk behind clawt_remove_tree(), with @path already expanded: every
- * path below the first is made of names read from a directory, and those
- * are never expanded.  A child called "$HOME" used to be looked for at
- * the home directory, found missing or refused as outside, and left the
- * directory above it not empty.
- */
-static gboolean
-remove_tree_literal(const gchar *path, const gchar *root, GError **error)
+gboolean
+clawt_copy_tree(const gchar *source, const gchar *target, gboolean keep_git,
+                guint *copied, GError **error)
 {
-    g_autoptr(GDir) dir = NULL;
-    g_autofree gchar *resolved = NULL;
-    const gchar *name;
+    g_return_val_if_fail(source != NULL, FALSE);
+    g_return_val_if_fail(target != NULL, FALSE);
 
-    /*
-     * A symlink is unlinked, never followed.
-     *
-     * An imported workspace may *be* a symlink into somebody's own
-     * directory -- that is what `agent import --link` makes -- and
-     * resolving it below would carry this into that directory and then
-     * refuse, because it is outside the root. So the link would neither
-     * be removed nor be safe to remove: `agent rm --purge` failed on
-     * exactly the agents where following the path would have been worst.
-     *
-     * The link's own *location* is what has to be inside the root, so
-     * that is what is checked. Removing the link leaves the directory it
-     * pointed at completely alone, which is the whole reason somebody
-     * chose to link rather than copy.
-     */
-    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
-        g_autofree gchar *parent = g_path_get_dirname(path);
-        g_autofree gchar *parent_resolved = canonicalize_literal(parent);
-        g_autofree gchar *base = g_path_get_basename(path);
-        g_autofree gchar *link_in_place = NULL;
-
-        if (parent_resolved == NULL ||
-            !clawt_path_is_within(parent_resolved, root)) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                        "refusing to remove '%s': it is not inside '%s'",
-                        path, root);
-            return FALSE;
-        }
-
-        link_in_place = g_build_filename(parent_resolved, base, NULL);
-
-        if (g_unlink(link_in_place) != 0) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                        "could not remove the link '%s': %s",
-                        path, g_strerror(errno));
-            return FALSE;
-        }
-
-        return TRUE;
-    }
-
-    /*
-     * Refused before anything is touched, and refused on the
-     * *canonical* path -- a symlink or a `..` inside a configured
-     * workspace root would otherwise carry this somewhere nobody meant.
-     */
-    resolved = canonicalize_literal(path);
-
-    if (resolved == NULL || !clawt_path_is_within(resolved, root)) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "refusing to remove '%s': it is not inside '%s'",
-                    path, root);
-        return FALSE;
-    }
-
-    /* Asked for it gone, and it is gone. */
-    if (!g_file_test(resolved, G_FILE_TEST_EXISTS))
-        return TRUE;
-
-    if (!g_file_test(resolved, G_FILE_TEST_IS_DIR)) {
-        if (g_unlink(resolved) != 0) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                        "could not remove '%s': %s", resolved,
-                        g_strerror(errno));
-            return FALSE;
-        }
-
-        return TRUE;
-    }
-
-    dir = g_dir_open(resolved, 0, error);
-
-    if (dir == NULL)
-        return FALSE;
-
-    while ((name = g_dir_read_name(dir)) != NULL) {
-        g_autofree gchar *child = g_build_filename(resolved, name, NULL);
-
-        /*
-         * The child is checked against the same root rather than against
-         * its parent: a symlink pointing out of the tree is the case
-         * this exists for, and it is only visible from the root.
-         */
-        if (!remove_tree_literal(child, root, error))
-            return FALSE;
-    }
-
-    g_clear_pointer(&dir, g_dir_close);
-
-    if (g_rmdir(resolved) != 0) {
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                    "could not remove '%s': %s", resolved,
-                    g_strerror(errno));
-        return FALSE;
-    }
-
-    return TRUE;
+    return copy_tree(source, target, keep_git, 0, copied, error);
 }
+
+/* ── Removing what an agent owns ─────────────────────────────────── */
 
 gboolean
 clawt_remove_tree(const gchar *path, const gchar *root, GError **error)
 {
     g_autofree gchar *expanded = NULL;
+    g_autofree gchar *place = NULL;
+    g_autofree gchar *parent = NULL;
+    g_autofree gchar *name = NULL;
+    g_autoptr(GError) local = NULL;
+    gsize length;
+    gboolean ok;
+    gint dir;
 
     g_return_val_if_fail(path != NULL, FALSE);
     g_return_val_if_fail(root != NULL, FALSE);
 
     expanded = clawt_expand_path(path);
 
-    return remove_tree_literal(expanded, root, error);
+    /*
+     * Where it is.  A link is removed itself and never followed: an
+     * imported workspace may *be* one into somebody's own directory
+     * (`agent import --link`), so it is the link's own place that has to
+     * be inside the root.  Anything else is resolved first, so a link or
+     * a `..` above it cannot carry this somewhere nobody meant.
+     */
+    length = strlen(expanded);
+    while (length > 1 && expanded[length - 1] == G_DIR_SEPARATOR)
+        expanded[--length] = '\0';
+
+    if (g_file_test(expanded, G_FILE_TEST_IS_SYMLINK)) {
+        g_autofree gchar *above = g_path_get_dirname(expanded);
+        g_autofree gchar *base = g_path_get_basename(expanded);
+        g_autofree gchar *resolved = canonicalize_literal(above);
+
+        if (resolved != NULL && clawt_path_is_within(resolved, root))
+            place = g_build_filename(resolved, base, NULL);
+    } else {
+        place = canonicalize_literal(expanded);
+    }
+
+    if (place == NULL || !clawt_path_is_within(place, root)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "refusing to remove '%s': it is not inside '%s'",
+                    path, root);
+        return FALSE;
+    }
+
+    /*
+     * That answer was about the names as they were.  What is under the
+     * root can be an agent's to rename while this runs, so from here
+     * every directory is entered from the one above it, and a component
+     * that is a link by now stops it.
+     */
+    parent = g_path_get_dirname(place);
+    name = g_path_get_basename(place);
+
+    if (clawt_path_is_within(parent, root))
+        dir = clawt_beneath_open_dir(root, parent, FALSE, &local);
+    else
+        dir = clawt_beneath_open_dir(parent, NULL, FALSE, &local);
+
+    if (dir < 0) {
+        /* Asked for it gone, and it is gone. */
+        if (g_error_matches(local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+            return TRUE;
+
+        g_propagate_error(error, g_steal_pointer(&local));
+        return FALSE;
+    }
+
+    ok = clawt_beneath_remove_at(dir, name, place, error);
+    close(dir);
+
+    return ok;
 }
 
 const gchar *

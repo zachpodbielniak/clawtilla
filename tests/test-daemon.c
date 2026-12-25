@@ -4207,7 +4207,7 @@ test_a_routed_message_can_be_recalled(void)
     fixture_setup(&fixture, "agents:\n  - id: alpha\n  - id: beta\n");
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     /* whatever start queued lands first, so the delay is the send's */
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     clawt_store_writer_set_delay(300);
 
     router = clawt_daemon_get_router(fixture.daemon);
@@ -6419,7 +6419,20 @@ test_the_refusal_reader_survives_an_object_that_is_not_there(void)
 static void
 test_removing_an_agent_can_take_its_files(void)
 {
+    static const struct {
+        const gchar *before;
+        const gchar *after;
+    } kept[] = {
+        { "browsers/agent.", "/profile/cookies" },
+        { "logins/", "/auth.json" },
+        { "stores/", "/memory.db" },
+        { "launch/", "/mcp.json" },
+        { "displays/", "/log" },
+        { "memory-review/", ".json" },
+        { "saved-steps/", ".yaml" }
+    };
     Fixture fixture = { 0 };
+    guint i;
     g_autoptr(JsonNode) created = NULL;
     g_autoptr(JsonNode) removed = NULL;
     g_autofree gchar *workspace = NULL;
@@ -6434,6 +6447,29 @@ test_removing_an_agent_can_take_its_files(void)
     workspace = g_build_filename(fixture.dir, "agents", "throwaway", NULL);
     g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
 
+    /*
+     * What the daemon keeps for it elsewhere goes by the same id, so the
+     * next agent of that name would be signed in as this one
+     * (VENTURE #1034).  A neighbour's is not touched.
+     */
+    for (i = 0; i < G_N_ELEMENTS(kept); i++) {
+        g_autofree gchar *name = g_strconcat(kept[i].before, "throwaway",
+                                             kept[i].after, NULL);
+        g_autofree gchar *near = g_strconcat(kept[i].before, "throwaway2",
+                                             kept[i].after, NULL);
+        g_autofree gchar *mine = g_build_filename(fixture.dir, "state", name,
+                                                  NULL);
+        g_autofree gchar *other = g_build_filename(fixture.dir, "state", near,
+                                                   NULL);
+        g_autofree gchar *dir = g_path_get_dirname(mine);
+        g_autofree gchar *near_dir = g_path_get_dirname(other);
+
+        g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+        g_assert_cmpint(g_mkdir_with_parents(near_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(mine, "FAKE", -1, NULL));
+        g_assert_true(g_file_set_contents(other, "FAKE", -1, NULL));
+    }
+
     removed = request(&fixture, "agent.remove",
                       "{\"agent\":\"throwaway\",\"remove_files\":true}");
     g_assert_false(clawt_ipc_frame_is_error(removed));
@@ -6442,6 +6478,22 @@ test_removing_an_agent_can_take_its_files(void)
                         clawt_ipc_frame_get_payload(removed), "files"),
                     ==, "removed");
     g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+
+    clawt_store_writer_flush_removals();
+    for (i = 0; i < G_N_ELEMENTS(kept); i++) {
+        g_autofree gchar *name = g_strconcat(kept[i].before, "throwaway",
+                                             kept[i].after, NULL);
+        g_autofree gchar *near = g_strconcat(kept[i].before, "throwaway2",
+                                             kept[i].after, NULL);
+        g_autofree gchar *mine = g_build_filename(fixture.dir, "state", name,
+                                                  NULL);
+        g_autofree gchar *other = g_build_filename(fixture.dir, "state", near,
+                                                   NULL);
+
+        if (g_file_test(mine, G_FILE_TEST_EXISTS))
+            g_error("%s outlived its agent", name);
+        g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
+    }
 
     fixture_teardown(&fixture);
 }
@@ -6516,7 +6568,7 @@ test_a_start_that_loses_to_removal_is_refused(void)
     state = g_build_filename(fixture.dir, "state", "agents", "racer", NULL);
     g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
     store = g_build_filename(fixture.dir, "state", "stores", "racer", NULL);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_true(g_file_test(store, G_FILE_TEST_IS_DIR));
 
     handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_INFO,
@@ -6561,8 +6613,8 @@ test_a_start_that_loses_to_removal_is_refused(void)
 /*
  * Deleting an agent with its files runs `libreclaw matrix-forget` first
  * when it has Matrix encryption state (VENTURE #475): with the agent's
- * own rendered config, while that config is still there, and with the
- * libreclaw agents are started with.  An agent without such state runs
+ * own state and a config the daemon made for it, and with the libreclaw
+ * agents are started with.  An agent without such state runs
  * nothing.  The forget itself runs on the store writer, in the purge job
  * (tests/test-matrix-state.c checks it refuses the loop's thread).
  */
@@ -6590,10 +6642,11 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     script = g_build_filename(fixture.dir, "fake-libreclaw", NULL);
     body = g_strdup_printf(
         "#!/bin/sh\n"
-        "echo \"$*\" >> '%s'\n"
-        "if [ -f \"$3\" ]; then echo config-present >> '%s'; fi\n"
+        "echo \"$1 $2 $4\" >> '%s'\n"
+        "grep -c 'name: .*sealed' \"$3\" >> '%s'\n"
+        "case \"$3\" in '%s'/state/launch/*) echo ours >> '%s' ;; esac\n"
         "exit 0\n",
-        log, log);
+        log, log, fixture.dir, log);
     g_assert_true(g_file_set_contents(script, body, -1, NULL));
     g_assert_cmpint(g_chmod(script, 0755), ==, 0);
     clawt_daemon_set_libreclaw_binary(fixture.daemon, script);
@@ -6606,17 +6659,17 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     config = g_build_filename(state, "config.yaml", NULL);
     matrix = clawt_matrix_state_dir(state, "sealed");
     g_assert_cmpint(g_mkdir_with_parents(matrix, 0700), ==, 0);
-    if (!g_file_test(config, G_FILE_TEST_EXISTS))
-        g_assert_true(g_file_set_contents(config, "agent: {}\n", -1, NULL));
+    /* Its workspace, so what this says is the agent's word. */
+    g_assert_true(g_file_set_contents(config, "agent: {name: other}\n", -1,
+                                      NULL));
 
     removed = request(&fixture, "agent.remove",
                       "{\"agent\":\"sealed\",\"remove_files\":true}");
     g_assert_false(clawt_ipc_frame_is_error(removed));
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
-    expected = g_strdup_printf("matrix-forget -c %s --yes\nconfig-present\n",
-                               config);
+    expected = g_strdup("matrix-forget -c --yes\n1\nours\n");
     g_assert_cmpstr(said, ==, expected);
     g_assert_false(g_file_test(state, G_FILE_TEST_EXISTS));
 
@@ -6627,7 +6680,7 @@ test_removing_an_agent_forgets_its_matrix_state(void)
     removed_plain = request(&fixture, "agent.remove",
                             "{\"agent\":\"plain\",\"remove_files\":true}");
     g_assert_false(clawt_ipc_frame_is_error(removed_plain));
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     g_clear_pointer(&said, g_free);
     g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
@@ -6699,6 +6752,29 @@ test_removing_a_tree_refuses_to_leave_its_root(void)
     /* And a path that is already gone is success, not an error. */
     g_assert_true(clawt_remove_tree(inside, root, &error));
     g_assert_no_error(error);
+
+    /*
+     * A root that is a link is somebody's to move: it is given resolved.
+     * What is below one goes, and a link in there is not followed.
+     */
+    {
+        g_autofree gchar *spelled = g_build_filename(outside, "root", NULL);
+        g_autofree gchar *deep = g_build_filename(spelled, "a", "b", NULL);
+        g_autofree gchar *real = g_build_filename(root, "a", "b", NULL);
+        g_autofree gchar *link = g_build_filename(real, "out", NULL);
+
+        g_assert_cmpint(symlink(root, spelled), ==, 0);
+        g_assert_cmpint(g_mkdir_with_parents(real, 0700), ==, 0);
+        g_assert_cmpint(symlink(outside, link), ==, 0);
+        g_assert_false(clawt_remove_tree(deep, spelled, &error));
+        g_clear_error(&error);
+        g_assert_true(g_file_test(real, G_FILE_TEST_EXISTS));
+
+        g_assert_true(clawt_remove_tree(deep, root, &error));
+        g_assert_no_error(error);
+        g_assert_false(g_file_test(real, G_FILE_TEST_EXISTS));
+        g_assert_true(g_file_test(outside, G_FILE_TEST_IS_DIR));
+    }
 
     clawt_test_remove_tree(root);
     clawt_test_remove_tree(outside);
@@ -11672,7 +11748,7 @@ test_notice_writes_keep_the_loop(void)
     handler = g_signal_connect(fixture.daemon->bus, "event",
                                G_CALLBACK(on_notice_changed), &seen);
 
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     clawt_notice_store_set_write_delay(1200);
 
     /*
@@ -12266,7 +12342,7 @@ test_no_render_lands_while_an_agent_is_renamed(void)
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
     /* Renders, and the skill links start queued on the store writer. */
     clawt_daemon_render_flush(fixture.daemon);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     workspace = clawt_agent_config_get_workspace(
         clawt_config_get_agent(clawt_daemon_get_config(fixture.daemon),
@@ -12281,7 +12357,7 @@ test_no_render_lands_while_an_agent_is_renamed(void)
     clawt_daemon_render_plan_agent(fixture.daemon, "kudu", NULL, NULL, NULL,
                                    NULL);
     clawt_daemon_render_flush(fixture.daemon);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 
     g_hash_table_remove(fixture.daemon->renaming, "kudu");
@@ -18784,7 +18860,7 @@ test_a_failed_trigger_add_leaves_no_secret(void)
      * inside the window and the warning is fatal -- only when the writer
      * is slow, which the parallel gate made it.
      */
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
     added = request(&fixture, "trigger.add",
                     "{\"id\": \"ci\", \"agent\": \"builder\","
@@ -19034,7 +19110,7 @@ test_a_failed_rotation_changes_nothing(void)
     g_assert_false(clawt_ipc_frame_is_error(enabled));
     assert_not_rotated(&fixture, path, secret, endpoint);
 
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
     g_assert_cmpint(g_chmod(fixture.dir, 0500), ==, 0);
     unwritable = request(&fixture, "trigger.rotate", "{\"id\": \"ci\"}");
     g_assert_cmpint(g_chmod(fixture.dir, 0700), ==, 0);
@@ -20548,7 +20624,7 @@ test_first_turn_usage_is_charged(gconstpointer data)
 	 * that; the row written below does not, and a baseline that already
 	 * held it would charge nothing.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	task = clawt_task_manager_create(fixture.daemon->tasks, "user", "worker",
 		"budgeted task", NULL, &error);
 	g_assert_no_error(error);

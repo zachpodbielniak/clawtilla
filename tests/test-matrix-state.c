@@ -576,49 +576,125 @@ write_script(const gchar *dir, const gchar *name, const gchar *body)
 }
 
 /*
- * libreclaw is run as `matrix-forget -c <state>/config.yaml --yes`, and
- * what it deletes is gone.
+ * A libreclaw that does with its config what matrix-forget does, and
+ * writes down what it was given: its arguments, the name, and where the
+ * persist_dir leads.
+ */
+static gchar *
+write_forgetter(const gchar *dir, const gchar *log)
+{
+	g_autofree gchar *body = g_strdup_printf(
+		"#!/bin/sh\n"
+		"value () { sed -n \"s/^ *$1: *//p\" \"$2\" | tr -d '\"' | tr -d \"'\"; }\n"
+		"name=$(value name \"$3\")\n"
+		"root=$(value persist_dir \"$3\")\n"
+		"echo \"$1 $2 $4 $name $(readlink -f \"$root\")\" >> '%s'\n"
+		"echo \"$3\" >> '%s.config'\n"
+		"rm -rf \"$root/agents/$name/matrix\"\n", log, log);
+
+	return write_script(dir, "libreclaw", body);
+}
+
+/*
+ * What libreclaw deletes is this agent's, whatever the config.yaml and
+ * the links in its state directory say: that is its workspace, and its
+ * computer writes there (VENTURE #1030).  Every name it has state under
+ * goes, and with no config.yaml at all, as when a restart finishes a
+ * purge.
  */
 static void
 test_forget_runs_libreclaw(void)
 {
-	g_autofree gchar *dir = g_dir_make_tmp("clawt-mx-XXXXXX", NULL);
+	g_autofree gchar *made = g_dir_make_tmp("clawt-mx-XXXXXX", NULL);
+	g_autofree gchar *dir = realpath(made, NULL);
 	g_autofree gchar *state = g_build_filename(dir, "agents", "cipher",
 	                                           NULL);
+	g_autofree gchar *sessions = g_build_filename(state, "sessions", NULL);
+	g_autofree gchar *other = g_build_filename(dir, "agents", "victim",
+	                                           NULL);
 	g_autofree gchar *matrix = clawt_matrix_state_dir(state, "cipher");
+	g_autofree gchar *renamed = clawt_matrix_state_dir(state, "Old: name");
+	g_autofree gchar *theirs = clawt_matrix_state_dir(other, "victim");
+	g_autofree gchar *linked = g_build_filename(sessions, "agents", "victim",
+	                                            NULL);
+	g_autofree gchar *their_name = g_path_get_dirname(theirs);
 	g_autofree gchar *config = g_build_filename(state, "config.yaml", NULL);
+	g_autofree gchar *launch = g_build_filename(dir, "launch", NULL);
 	g_autofree gchar *log = g_build_filename(dir, "argv", NULL);
-	g_autofree gchar *body = NULL;
+	g_autofree gchar *config_log = g_strconcat(log, ".config", NULL);
+	g_autofree gchar *hostile = NULL;
 	g_autofree gchar *said = NULL;
-	g_autofree gchar *expected = NULL;
+	g_autofree gchar *configs = NULL;
+	g_autofree gchar *one = NULL;
+	g_autofree gchar *two = NULL;
+	g_auto(GStrv) lines = NULL;
+	g_autoptr(GDir) left = NULL;
 	ForgetRun run = { 0 };
+	guint i;
 
 	g_assert_cmpint(g_mkdir_with_parents(matrix, 0700), ==, 0);
-	g_assert_true(g_file_set_contents(config, "agent: {}\n", -1, NULL));
+	g_assert_cmpint(g_mkdir_with_parents(renamed, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(theirs, 0700), ==, 0);
+	g_assert_cmpint(symlink(their_name, linked), ==, 0);
+	hostile = g_strdup_printf("agent:\n  name: victim\n"
+	                          "session:\n  persist_dir: \"%s/sessions\"\n",
+	                          other);
+	g_assert_true(g_file_set_contents(config, hostile, -1, NULL));
 
-	body = g_strdup_printf(
-		"#!/bin/sh\n"
-		"echo \"$*\" > '%s'\n"
-		"rm -rf '%s'\n"
-		"echo \"Deleted %s\"\n",
-		log, matrix, matrix);
-	run.libreclaw = write_script(dir, "libreclaw", body);
+	run.libreclaw = write_forgetter(dir, log);
 	run.state = state;
 	run.timeout = 10;
-
 	forget_on_worker(&run);
-
 	g_assert_no_error(run.error);
 	g_assert_true(run.ok);
 
 	g_assert_true(g_file_get_contents(log, &said, NULL, NULL));
-	expected = g_strdup_printf("matrix-forget -c %s --yes", config);
-	g_assert_cmpstr(g_strstrip(said), ==, expected);
+	one = g_strdup_printf("matrix-forget -c --yes cipher %s\n", sessions);
+	two = g_strdup_printf("matrix-forget -c --yes Old: name %s\n", sessions);
+	g_assert_nonnull(strstr(said, one));
+	g_assert_nonnull(strstr(said, two));
+	g_assert_cmpuint(strlen(said), ==, strlen(one) + strlen(two));
 	g_assert_false(g_file_test(matrix, G_FILE_TEST_EXISTS));
 	g_assert_false(clawt_matrix_state_present(state));
+	g_assert_true(g_file_test(theirs, G_FILE_TEST_IS_DIR));
 
+	/* Its config was the daemon's, and is gone. */
+	g_assert_true(g_file_get_contents(config_log, &configs, NULL, NULL));
+	lines = g_strsplit(g_strstrip(configs), "\n", -1);
+	for (i = 0; lines[i] != NULL; i++)
+		g_assert_true(g_str_has_prefix(lines[i], launch));
+	left = g_dir_open(launch, 0, NULL);
+	g_assert_nonnull(left);
+	g_assert_null(g_dir_read_name(left));
+
+	/* A `sessions` that leads to another agent's is not looked into. */
+	clawt_test_remove_tree(sessions);
+	{
+		g_autofree gchar *elsewhere = g_build_filename(other, "sessions",
+		                                               NULL);
+
+		g_assert_cmpint(symlink(elsewhere, sessions), ==, 0);
+	}
+	g_assert_false(clawt_matrix_state_present(state));
+	forget_on_worker(&run);
+	g_assert_false(run.ok);
+	g_assert_nonnull(run.error);
+	g_assert_true(g_file_test(theirs, G_FILE_TEST_IS_DIR));
+
+	g_clear_error(&run.error);
 	g_free(run.libreclaw);
 	clawt_test_remove_tree(dir);
+}
+
+/* An agent's state directory with something to forget in it. */
+static gchar *
+state_to_forget(const gchar *dir)
+{
+	gchar *state = g_build_filename(dir, "agents", "cipher", NULL);
+	g_autofree gchar *matrix = clawt_matrix_state_dir(state, "cipher");
+
+	g_assert_cmpint(g_mkdir_with_parents(matrix, 0700), ==, 0);
+	return state;
 }
 
 /*
@@ -630,13 +706,14 @@ static void
 test_forget_failure_explained(void)
 {
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-mx-XXXXXX", NULL);
+	g_autofree gchar *state = state_to_forget(dir);
 	ForgetRun run = { 0 };
 
 	run.libreclaw = write_script(dir, "libreclaw",
 		"#!/bin/sh\n"
 		"echo 'Error: Unknown option --yes' >&2\n"
 		"exit 1\n");
-	run.state = dir;
+	run.state = state;
 	run.timeout = 10;
 
 	forget_on_worker(&run);
@@ -698,6 +775,7 @@ test_forget_timeout(void)
 {
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-mx-XXXXXX", NULL);
 	g_autofree gchar *libreclaw = NULL;
+	g_autofree gchar *state = state_to_forget(dir);
 	guint round;
 
 	libreclaw = write_script(dir, "libreclaw",
@@ -714,7 +792,7 @@ test_forget_timeout(void)
 		gint pid;
 
 		run.libreclaw = libreclaw;
-		run.state = dir;
+		run.state = state;
 		run.timeout = 1;
 
 		/* A worker thread half a second behind, every time. */

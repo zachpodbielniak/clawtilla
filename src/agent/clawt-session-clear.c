@@ -160,10 +160,14 @@ clawt_session_started_keep(const gchar  *state_dir,
 	if (!clawt_beneath_mkdir(state_dir, dir, FALSE, 0700, &local) ||
 	    !clawt_beneath_write(state_dir, path, FALSE, line, -1, 0600,
 	                         &local)) {
-		/* Or it went between the look above and the write: the same. */
+		/*
+		 * Gone since the look above is the same answer as gone before
+		 * it.  The other spelling of "not there" reached the caller as a
+		 * fault, and a removal that was under way was warned about.
+		 */
 		if (g_error_matches(local, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
-			g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_NOENT,
-			                    local->message);
+			g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_NOENT,
+			            "%s went away", dir);
 		else
 			g_propagate_error(error, g_steal_pointer(&local));
 		return 0;

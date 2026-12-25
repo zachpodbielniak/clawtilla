@@ -3490,6 +3490,22 @@ clawt_account_check(const ClawtAccountSpec *account,
         return FALSE;
     }
 
+    /*
+     * Relative, it would be looked for in the workspace, by whatever the
+     * agent put there; libreclaw refuses every turn on one (VENTURE #1030).
+     */
+    {
+        g_autofree gchar *dir = expand_home(account->config_dir);
+
+        if (dir != NULL && !g_path_is_absolute(dir)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "account '%s': config_dir '%s' is not a whole path; "
+                        "write it from / or with ~/", account->id,
+                        account->config_dir);
+            return FALSE;
+        }
+    }
+
     /* Asked of the client, so a CLI gaining the ability needs no edit here. */
     probe = lc_client_factory_new(account_cli, NULL, NULL, NULL, FALSE);
     if (probe == NULL || !ai_cli_client_supports_config_dir(probe)) {
@@ -8184,9 +8200,13 @@ clawt_config_add_ephemeral_agent(ClawtConfig  *self,
         GList *names = yaml_mapping_get_members(mapping);
         GList *l;
 
+        /* Copied: removing a member frees the name it was listed by. */
         for (l = names; l != NULL; l = l->next)
-            if (g_str_has_prefix(l->data, "ephemeral_"))
-                yaml_mapping_remove_member(mapping, l->data);
+            if (g_str_has_prefix(l->data, "ephemeral_")) {
+                g_autofree gchar *name = g_strdup(l->data);
+
+                yaml_mapping_remove_member(mapping, name);
+            }
         g_list_free(names);
     }
     yaml_mapping_set_string_member(mapping, "id", id);
@@ -11973,4 +11993,190 @@ clawt_config_remove_project(ClawtConfig *self, const gchar *project_id)
     }
 
     return FALSE;
+}
+
+/* ── What a connector's relay is told ────────────────────────────── */
+
+/* The mapping called @name in @root, made when it is not there. */
+static YamlMapping *
+relay_section(YamlMapping *root, const gchar *name)
+{
+    YamlNode *node = yaml_mapping_get_member(root, name);
+
+    if (node == NULL) {
+        g_autoptr(YamlNode) fresh = yaml_node_new_mapping(NULL);
+
+        yaml_mapping_set_member(root, name, fresh);
+        node = yaml_mapping_get_member(root, name);
+    }
+
+    return yaml_node_get_mapping(node);
+}
+
+/*
+ * Takes every key that holds a secret out of @mapping, at any depth.
+ */
+static void
+relay_strip_secrets(YamlMapping *mapping)
+{
+    g_autoptr(GList) members = yaml_mapping_get_members(mapping);
+    g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+    GList *l;
+    guint i;
+
+    /* Copied: removing a member frees the name it was listed by. */
+    for (l = members; l != NULL; l = l->next)
+        g_ptr_array_add(names, g_strdup(l->data));
+
+    for (i = 0; i < names->len; i++) {
+        const gchar *name = g_ptr_array_index(names, i);
+        g_autofree gchar *key = g_strconcat("integrations.", name, NULL);
+        const ClawtSchemaEntry *entry = clawt_config_schema_lookup(key);
+        YamlNode *node;
+
+        if (entry != NULL && entry->type == CLAWT_SCHEMA_SECRET) {
+            yaml_mapping_remove_member(mapping, name);
+            continue;
+        }
+
+        node = yaml_mapping_get_member(mapping, name);
+        if (node == NULL)
+            continue;
+
+        if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
+            relay_strip_secrets(yaml_node_get_mapping(node));
+        } else if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+            YamlSequence *list = yaml_node_get_sequence(node);
+            guint n;
+
+            for (n = 0; n < yaml_sequence_get_length(list); n++) {
+                YamlNode *element = yaml_sequence_get_element(list, n);
+
+                if (element != NULL &&
+                    yaml_node_get_node_type(element) == YAML_NODE_MAPPING)
+                    relay_strip_secrets(yaml_node_get_mapping(element));
+            }
+        }
+    }
+}
+
+/*
+ * One connector for one agent: scoped to it by name, whatever scope it
+ * came by, with nobody else's overrides, and without the keys that hold a
+ * secret.  The relay reads its credential from the connector's own file.
+ */
+static YamlNode *
+relay_connector(ClawtIntegrationConfig *instance, const gchar *agent_id)
+{
+    YamlNode *copy = yaml_node_copy(instance->node);
+    YamlMapping *mapping = yaml_node_get_mapping(copy);
+    g_autoptr(YamlNode) agents = yaml_node_new_sequence(NULL);
+    YamlNode *overrides;
+
+    overrides = yaml_mapping_get_member(mapping, "per_agent");
+    if (overrides != NULL) {
+        YamlNode *mine =
+            yaml_node_get_node_type(overrides) == YAML_NODE_MAPPING
+            ? yaml_mapping_get_member(yaml_node_get_mapping(overrides),
+                                      agent_id) : NULL;
+        g_autoptr(YamlNode) own = (mine != NULL) ? yaml_node_copy(mine)
+                                                 : NULL;
+
+        /* Out before the keys are judged: an agent's id is not one. */
+        yaml_mapping_remove_member(mapping, "per_agent");
+        relay_strip_secrets(mapping);
+        if (own != NULL) {
+            if (yaml_node_get_node_type(own) == YAML_NODE_MAPPING)
+                relay_strip_secrets(yaml_node_get_mapping(own));
+            yaml_mapping_set_member(relay_section(mapping, "per_agent"),
+                                    agent_id, own);
+        }
+    } else {
+        relay_strip_secrets(mapping);
+    }
+
+    /* `env` is an mcp server's; a relay reads none, and one holds keys. */
+    yaml_mapping_remove_member(mapping, "env");
+    yaml_mapping_remove_member(mapping, "teams");
+    yaml_mapping_set_string_member(mapping, "name", instance->name);
+    yaml_mapping_set_string_member(mapping, "scope", "selected");
+    yaml_sequence_add_string_element(yaml_node_get_sequence(agents),
+                                     agent_id);
+    yaml_mapping_set_member(mapping, "agents", agents);
+
+    return copy;
+}
+
+gchar *
+clawt_config_dup_relay_yaml(ClawtConfig *self, ClawtAgentConfig *agent)
+{
+    static const gchar *const paths[] = {
+        "daemon.state_dir", "daemon.socket", "secrets.dir", "connectors.dir"
+    };
+    static const gchar *const numbers[] = {
+        "connectors.max_result_bytes", "connectors.directory_min_tools",
+        "connectors.directory_min_chars"
+    };
+    g_autoptr(YamlNode) root = yaml_node_new_mapping(NULL);
+    g_autoptr(YamlNode) integrations = yaml_node_new_sequence(NULL);
+    g_autoptr(YamlNode) agents = yaml_node_new_sequence(NULL);
+    g_autoptr(YamlNode) one = yaml_node_new_mapping(NULL);
+    g_autoptr(YamlGenerator) generator = yaml_generator_new();
+    g_autoptr(GPtrArray) bindings = NULL;
+    YamlMapping *top = yaml_node_get_mapping(root);
+    const gchar *agent_id;
+    const gchar *provider;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    agent_id = clawt_agent_config_get_id(agent);
+
+    for (i = 0; i < G_N_ELEMENTS(paths); i++) {
+        g_auto(GStrv) parts = g_strsplit(paths[i], ".", 2);
+        g_autofree gchar *value = clawt_config_get_path_value(self, paths[i]);
+
+        if (value != NULL && *value != '\0')
+            yaml_mapping_set_string_member(relay_section(top, parts[0]),
+                                           parts[1], value);
+    }
+
+    for (i = 0; i < G_N_ELEMENTS(numbers); i++) {
+        g_auto(GStrv) parts = g_strsplit(numbers[i], ".", 2);
+
+        yaml_mapping_set_int_member(relay_section(top, parts[0]), parts[1],
+                                    clawt_config_get_int(self, numbers[i]));
+    }
+
+    bindings = clawt_integration_resolve_for_agent(self, agent);
+    for (i = 0; i < bindings->len; i++) {
+        ClawtIntegrationBinding *binding = g_ptr_array_index(bindings, i);
+        ClawtIntegrationConfig *instance = clawt_config_get_integration(
+            self, clawt_integration_binding_get_name(binding));
+        g_autoptr(YamlNode) node = NULL;
+
+        if (instance == NULL ||
+            g_strcmp0(clawt_integration_binding_get_info(binding)->id,
+                      "connector") != 0)
+            continue;
+
+        node = relay_connector(instance, agent_id);
+        yaml_sequence_add_element(yaml_node_get_sequence(integrations),
+                                  node);
+    }
+    yaml_mapping_set_member(top, "integrations", integrations);
+
+    yaml_mapping_set_string_member(yaml_node_get_mapping(one), "id",
+                                   agent_id);
+    provider = clawt_agent_config_get_string(agent, "model.provider");
+    if (provider != NULL)
+        yaml_mapping_set_string_member(
+            relay_section(yaml_node_get_mapping(one), "model"), "provider",
+            provider);
+    yaml_sequence_add_element(yaml_node_get_sequence(agents), one);
+    yaml_mapping_set_member(top, "agents", agents);
+
+    yaml_generator_set_root(generator, root);
+    return yaml_generator_to_data(generator, NULL, NULL);
 }

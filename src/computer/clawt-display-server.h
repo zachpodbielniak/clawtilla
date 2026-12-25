@@ -363,6 +363,8 @@ gboolean clawt_display_server_start(ClawtDisplayServer *self,
  * @self: a #ClawtDisplayServer
  *
  * Stops the apps it started, then the server, and empties its directory.
+ * An input, a picture or a window listing an X tool is running for is
+ * ended first, and refused.
  */
 void clawt_display_server_stop(ClawtDisplayServer *self);
 

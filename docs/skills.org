@@ -327,6 +327,8 @@ skill can be assigned or enabled while an agent is running -- and
 structurally: the only names an agent can reach are the ones resolution
 produced for it, so it cannot read a skill it was not given.
 
+*An agent with ~computer.confine_tools~ has the two tools and nothing else* (since 0.106.0).  Its Claude CLI loads no settings from the workspace, and so no skill or command file that is linked there.  ~Use skill: release~ still works: the agent reads the skill with ~clawtilla_skill_read~.  See [[file:computers.org][computers.org]].
+
 Writing a skill directly is deliberately not a tool.  That route is a
 person reviewing text before it reaches a prompt, and a tool that skipped
 the person would skip the only step the security posture has.  What an

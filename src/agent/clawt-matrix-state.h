@@ -76,19 +76,21 @@ gboolean clawt_matrix_state_present(const gchar *agent_state_dir);
 /**
  * clawt_matrix_state_forget:
  * @libreclaw: the libreclaw executable to run
- * @agent_state_dir: an agent's state directory, holding the `config.yaml`
- *   clawtilla rendered for it
+ * @agent_state_dir: an agent's state directory, `<top>/agents/<id>`
  * @timeout_seconds: how long to let it run before killing it; 0 for
  *   %CLAWT_MATRIX_FORGET_TIMEOUT_SECONDS
  * @error: (nullable): return location for an error
  *
- * Runs `libreclaw matrix-forget -c <agent_state_dir>/config.yaml --yes`,
- * which deletes the agent's Matrix encryption state the way libreclaw
+ * Runs `libreclaw matrix-forget -c CONFIG --yes` for each name the agent
+ * has Matrix encryption state under, which deletes it the way libreclaw
  * wrote it: its root key overwritten with zeros first, nothing followed
- * through a symlink.  clawtillad cannot do that itself -- the crypto
- * state is in the libreclaw executable only, which a `make MATRIX_GLIB=1`
- * build has (decision 0b6f1393) -- so whoever deletes an agent runs this
- * first, with the agent stopped, and removes its directories after.
+ * through a symlink.  CONFIG is written for the call, in a directory of
+ * its own under `<top>/launch`, and removed after it: the `config.yaml` in
+ * the state directory can be the agent's to edit, and what it named was
+ * deleted.  clawtillad cannot delete the state itself -- it is in the
+ * libreclaw executable only, which a `make MATRIX_GLIB=1` build has
+ * (decision 0b6f1393) -- so whoever deletes an agent runs this first,
+ * with the agent stopped, and removes its directories after.
  *
  * A libreclaw built without `MATRIX_GLIB=1` has no such subcommand and
  * fails (its own option parser refuses `--yes`); that is an error here,
@@ -108,6 +110,21 @@ gboolean clawt_matrix_state_forget(const gchar  *libreclaw,
                                    const gchar  *agent_state_dir,
                                    guint         timeout_seconds,
                                    GError      **error);
+
+/**
+ * clawt_matrix_state_tidy:
+ * @state_root: the daemon's state directory
+ *
+ * Queues the removal of what clawt_matrix_state_forget() keeps its
+ * configuration in while it runs, where a daemon that ended during one
+ * left it.  Only before anything of this process runs one.  Never blocks
+ * on the removal (clawt_store_writer_remove_tree()).
+ *
+ * Returns: how many directories there were
+ *
+ * Since: 0.106.0
+ */
+guint clawt_matrix_state_tidy(const gchar *state_root);
 
 /**
  * clawt_libreclaw_has_matrix_glib:

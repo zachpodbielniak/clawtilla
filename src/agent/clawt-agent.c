@@ -3452,6 +3452,22 @@ start_check(ClawtAgent *self, gboolean *done, GError **error)
         return FALSE;
     }
 
+    /*
+     * Asked again, since the answer is about the disk too: a link moved,
+     * or a shared folder added, since the configuration was read.
+     */
+    if (clawt_agent_confine_tools_wanted(self->config)) {
+        g_autofree gchar *why =
+            clawt_agent_confine_tools_refusal(self->config);
+
+        if (why != NULL) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                        "agent '%s' cannot run: %s",
+                        clawt_agent_get_id(self), why);
+            return FALSE;
+        }
+    }
+
     return TRUE;
 }
 

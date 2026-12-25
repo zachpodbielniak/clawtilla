@@ -1519,7 +1519,8 @@ clawt_daemon_forget_agent_token(ClawtDaemon *self, const gchar *agent_id);
  *
  * Paths of one agent's files, copied while its config entry still
  * exists (VENTURE #465).  The trees are removed later, on the store
- * writer, after the mailbox close for that agent is already queued.
+ * writer's remover thread, after the mailbox close for that agent is
+ * already queued.
  */
 typedef struct _ClawtAgentPurge ClawtAgentPurge;
 
@@ -1739,6 +1740,24 @@ JsonNode *clawt_daemon_stop_agent_answering(ClawtDaemon *self,
                                             gboolean     restart);
 
 /*
+ * clawt_daemon_dup_agent_kept_path:
+ * @self: the daemon
+ * @nth: which of them, from 0
+ * @agent_id: the agent
+ *
+ * What is kept under the state directory by an agent's id, outside its
+ * state directory, its workspace and the transcripts.  One list for the
+ * rename, which moves each, and the purge, which removes each: the next
+ * agent given the id would take over whatever either of them missed.
+ *
+ * Returns: (transfer full) (nullable): the path, which need not exist, or
+ *   %NULL past the last
+ */
+gchar *clawt_daemon_dup_agent_kept_path(ClawtDaemon *self,
+                                        guint        nth,
+                                        const gchar *agent_id);
+
+/*
  * clawt_daemon_agent_purge_begin:
  * @self: the daemon
  * @config: the agent, still in the configuration
@@ -1782,8 +1801,10 @@ void clawt_daemon_teardown_adopted(ClawtDaemon *self, const gchar *agent_id);
 void clawt_daemon_teardown_computer_done(ClawtDaemon  *self,
                                          const gchar  *agent_id,
                                          const GError *error);
-void clawt_daemon_teardown_files_done(ClawtDaemon *self,
-                                      const gchar *agent_id);
+/* @error with CLAWT_ERROR_TIMEOUT: they are still going, so it stays. */
+void clawt_daemon_teardown_files_done(ClawtDaemon  *self,
+                                      const gchar  *agent_id,
+                                      const GError *error);
 
 /* Finishes, or reports, every removal an earlier daemon left. */
 void clawt_daemon_teardowns_resume(ClawtDaemon *self);
@@ -1796,8 +1817,10 @@ void clawt_daemon_agent_purge_cancel(ClawtDaemon     *self,
  * clawt_daemon_agent_purge_finish:
  * @was_linked: (out) (optional): set when the workspace was a symlink
  *
- * Removes the snapshotted trees on the store writer and waits until
- * that job has run.  A blocking wait: in-process callers only (a test,
+ * Removes the snapshotted trees on the remover's thread and waits until
+ * that is done, or until the limit of a daemon on its way out
+ * (clawt_store_writer_set_flush_limit()), which is CLAWT_ERROR_TIMEOUT:
+ * the removal goes on, and its teardown record is to stay.  A blocking wait: in-process callers only (a test,
  * anything with no connection to answer later).  A request over a
  * socket uses clawt_daemon_agent_purge_finish_then() instead.
  * Frees @purge.
@@ -1833,9 +1856,9 @@ void clawt_daemon_agent_purge_detach(ClawtDaemon     *self,
  * @workspace: (nullable): removed when @workspace_root is set
  * @state_dir: (nullable): removed when @state_root is set
  *
- * One store-writer job: wait until this agent's render has finished,
- * remove both trees (a failure of one does not skip the other), then
- * clear the skip.  Never blocks.  A failure is logged.  For a scratch
+ * Off this thread: wait until this agent's render has finished, remove
+ * both trees (a failure of one does not skip the other), then clear the
+ * skip.  Never blocks.  A failure is logged.  For a scratch
  * agent and a rehearsal copy, whose caller is an idle on the loop and
  * must not wait.
  */

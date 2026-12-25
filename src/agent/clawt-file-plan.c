@@ -29,7 +29,8 @@ typedef enum {
     OP_MCP,
     OP_MEASURE,
     OP_PROBE,
-    OP_LOGIN
+    OP_LOGIN,
+    OP_PRUNE
 } OpKind;
 
 /* One integration's `env`, resolved by the worker. */
@@ -76,6 +77,7 @@ typedef struct {
     JsonObject          *desktop;
     GHashTable          *wanted;    /* gchar* -> JsonObject*, owned */
     GPtrArray           *envs;      /* McpEnv*, owned */
+    gchar               *own_path;  /* clawtilla's servers alone, or NULL */
     /* measure */
     GStrv                names;
     /* login */
@@ -265,6 +267,7 @@ op_free(gpointer data)
     g_clear_pointer(&op->envs, g_ptr_array_unref);
     g_strfreev(op->names);
     g_clear_pointer(&op->login, clawt_login_plan_unref);
+    g_free(op->own_path);
     g_free(op);
 }
 
@@ -647,6 +650,34 @@ clawt_file_plan_mcp(ClawtFilePlan *self,
 }
 
 void
+clawt_file_plan_mcp_own(ClawtFilePlan *self, const gchar *path)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(path != NULL);
+
+    op = last_op(self, OP_MCP);
+    g_return_if_fail(op != NULL);
+
+    g_free(op->own_path);
+    op->own_path = g_strdup(path);
+}
+
+void
+clawt_file_plan_prune(ClawtFilePlan *self, const gchar *dir,
+                      const gchar * const *keep)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(dir != NULL && keep != NULL);
+
+    op = add_op(self, OP_PRUNE, "prune", dir);
+    op->names = g_strdupv((gchar **)keep);
+}
+
+void
 clawt_file_plan_mcp_env(ClawtFilePlan *self,
                         const gchar   *server,
                         GHashTable    *literals,
@@ -709,6 +740,34 @@ clawt_file_plan_login(ClawtFilePlan *self, ClawtLoginPlan *login)
     op->login = clawt_login_plan_ref(login);
 }
 
+/* The servers of a .mcp.json op that are clawtilla's own. */
+static JsonObject *
+own_servers(Op *op)
+{
+    JsonObject *out = json_object_new();
+    g_autoptr(GList) names = NULL;
+    GList *l;
+
+    if (op->clawtilla != NULL)
+        json_object_set_object_member(out, "clawtilla",
+                                      json_object_ref(op->clawtilla));
+    if (op->desktop != NULL)
+        json_object_set_object_member(out, "clawtilla-desktop",
+                                      json_object_ref(op->desktop));
+    if (op->wanted == NULL)
+        return out;
+
+    /* In a stable order, so the file is the same from render to render. */
+    names = g_list_sort(g_hash_table_get_keys(op->wanted),
+                        (GCompareFunc)g_strcmp0);
+    for (l = names; l != NULL; l = l->next)
+        json_object_set_object_member(
+            out, l->data,
+            json_object_ref(g_hash_table_lookup(op->wanted, l->data)));
+
+    return out;
+}
+
 JsonObject *
 clawt_file_plan_dup_mcp_servers(ClawtFilePlan *self)
 {
@@ -723,29 +782,12 @@ clawt_file_plan_dup_mcp_servers(ClawtFilePlan *self)
 
         for (o = 0; o < group->ops->len; o++) {
             Op *op = g_ptr_array_index(group->ops, o);
-            GHashTableIter iter;
-            gpointer key;
-            gpointer value;
 
             if (op->kind != OP_MCP)
                 continue;
 
             g_clear_pointer(&out, json_object_unref);
-            out = json_object_new();
-
-            if (op->clawtilla != NULL)
-                json_object_set_object_member(
-                    out, "clawtilla", json_object_ref(op->clawtilla));
-            if (op->desktop != NULL)
-                json_object_set_object_member(
-                    out, "clawtilla-desktop", json_object_ref(op->desktop));
-            if (op->wanted == NULL)
-                continue;
-
-            g_hash_table_iter_init(&iter, op->wanted);
-            while (g_hash_table_iter_next(&iter, &key, &value))
-                json_object_set_object_member(out, key,
-                                              json_object_ref(value));
+            out = own_servers(op);
         }
     }
 
@@ -1413,8 +1455,81 @@ resolve_mcp_env(McpEnv *env, JsonObject *entry, GError **error)
     return TRUE;
 }
 
+/*
+ * clawtilla's servers and nothing else, for a CLI that must start no
+ * others (computer.confine_tools).  Before the workspace's file is read,
+ * and whatever is in it: that one is the agent's computer's to write.
+ */
 static gboolean
-apply_mcp(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+write_own_mcp(Op *op, Place *own, ClawtFilePlanOutcome *outcome,
+              GError **error)
+{
+    g_autoptr(JsonObject) out = json_object_new();
+    g_autoptr(JsonNode) root = json_node_new(JSON_NODE_OBJECT);
+    g_autoptr(JsonGenerator) generator = json_generator_new();
+    g_autofree gchar *existing = NULL;
+    g_autofree gchar *text = NULL;
+
+    json_object_set_object_member(out, "mcpServers", own_servers(op));
+    json_node_set_object(root, out);
+    json_generator_set_root(generator, root);
+    json_generator_set_pretty(generator, TRUE);
+    text = json_generator_to_data(generator, NULL);
+
+    if (plan_read(own, op->own_path, &existing, NULL) &&
+        g_strcmp0(existing, text) == 0)
+        return TRUE;
+
+    return plan_write_file(outcome, own, op->own_path, text, 0600, error);
+}
+
+/* What a directory's files were made by: names, one to a line. */
+#define PRUNE_LIST ".clawtilla"
+
+/*
+ * Removes from the directory what an earlier plan put there and this one
+ * no longer does.  Only names on the list the last one left: a file
+ * somebody else keeps there is not clawtilla's to delete.
+ */
+static gboolean
+apply_prune(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+            GError **error)
+{
+    g_autofree gchar *list = g_build_filename(op->path, PRUNE_LIST, NULL);
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *joined = g_strjoinv("\n", op->names);
+    g_autofree gchar *now = g_strconcat(joined, "\n", NULL);
+    g_auto(GStrv) names = NULL;
+    guint i;
+
+    if (plan_read(place, list, &before, NULL) &&
+        g_strcmp0(before, now) == 0)
+        return TRUE;
+
+    names = g_strsplit(before != NULL ? before : "", "\n", -1);
+    for (i = 0; names[i] != NULL; i++) {
+        g_autofree gchar *path = NULL;
+
+        /* The list is where the agent can write: a name, never a path. */
+        if (*names[i] == '\0' || strchr(names[i], '/') != NULL ||
+            g_strcmp0(names[i], "..") == 0 || g_strcmp0(names[i], ".") == 0 ||
+            g_strv_contains((const gchar * const *)op->names, names[i]))
+            continue;
+
+        path = g_build_filename(op->path, names[i], NULL);
+        if (!clawt_beneath_exists(place->root, path, FALSE))
+            continue;
+
+        note_write(outcome, path);
+        if (!clawt_beneath_remove(place->root, path, place->follow, error))
+            return FALSE;
+    }
+
+    return plan_write_file(outcome, place, list, now, 0600, error);
+}
+
+static gboolean
+apply_mcp(Op *op, Place *place, Place *own, ClawtFilePlanOutcome *outcome,
           GError **error)
 {
     g_autoptr(GError) refused = NULL;
@@ -1446,6 +1561,9 @@ apply_mcp(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
         if (entry != NULL && !resolve_mcp_env(env, entry, error))
             return FALSE;
     }
+
+    if (op->own_path != NULL && !write_own_mcp(op, own, outcome, error))
+        return FALSE;
 
     /*
      * Everything else in the file is the user's, and is read back rather
@@ -1635,7 +1753,9 @@ apply_op_at(Op *op, Place *place, Place *source,
     case OP_SECRET:
         return apply_secret(op, place, outcome, error);
     case OP_MCP:
-        return apply_mcp(op, place, outcome, error);
+        return apply_mcp(op, place, source, outcome, error);
+    case OP_PRUNE:
+        return apply_prune(op, place, outcome, error);
     case OP_MEASURE:
         apply_measure(op, place, outcome);
         return TRUE;
@@ -1666,7 +1786,9 @@ apply_op(ClawtFilePlan *self, Op *op, ClawtFilePlanOutcome *outcome,
     gboolean ok;
 
     place_find(&place, self, op->path);
-    place_find(&source, self, op->slot_source);
+    /* The op's other file: a region's source, a .mcp.json's own copy. */
+    place_find(&source, self, op->kind == OP_MCP ? op->own_path
+                                                 : op->slot_source);
     ok = apply_op_at(op, &place, &source, outcome, error);
     g_free(place.parent);
     g_free(source.parent);

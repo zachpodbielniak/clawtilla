@@ -196,6 +196,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/office/clawt-office-camera.h \
 	$(SRCDIR)/office/clawt-office-board.h \
 	$(SRCDIR)/agent/clawt-agent-confine.h \
+	$(SRCDIR)/agent/clawt-agent-launch.h \
 	$(SRCDIR)/agent/clawt-agent-login.h \
 	$(SRCDIR)/agent/clawt-agent-store.h \
 	$(SRCDIR)/computer/clawt-exec-result.h \
@@ -358,6 +359,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/clawt-util.c \
 	$(SRCDIR)/clawt-disk.c \
 	$(SRCDIR)/clawt-beneath.c \
+	$(SRCDIR)/clawt-walk.c \
 	$(SRCDIR)/clawt-git-remote.c \
 	$(SRCDIR)/clawt-http.c \
 	$(SRCDIR)/clawt-net.c \
@@ -560,6 +562,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/office/clawt-office-camera.c \
 	$(SRCDIR)/office/clawt-office-board.c \
 	$(SRCDIR)/agent/clawt-agent-confine.c \
+	$(SRCDIR)/agent/clawt-agent-launch.c \
 	$(SRCDIR)/agent/clawt-agent-login.c \
 	$(SRCDIR)/agent/clawt-agent-store.c \
 	$(SRCDIR)/computer/clawt-exec-result.c \

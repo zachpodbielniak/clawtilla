@@ -1223,6 +1223,13 @@ are checked by each caller before it. A server binary is chosen by running it
   or files; `_computer_done()` and `_files_done()` strike off what went, and
   the next start finishes the rest. It refuses on anything a current agent
   has, and a failure to ask keeps the record (VENTURE #1014).
+- **A tree an agent filled is walked on nobody's time.** How deep and how
+  full it is is the agent's choice, so a removal goes to the remover's
+  thread (`clawt_store_writer_push_removal()`), never the store writer's
+  or the loop's, and a walk goes through `clawt_walk()`, which stops at 64
+  levels instead of climbing back, with a count of entries of its own. A
+  test that needs a removal finished calls
+  `clawt_store_writer_flush_removals()` (VENTURE #1030).
 - **A machine has one user at a time.** `clawt_daemon_computer_down_then()`
   is how anything on the loop takes a machine down, and it takes the
   machine in `machines_busy` until it is: a start is refused or kept
@@ -1523,9 +1530,11 @@ Other VM facts:
   It binds each connector's *directory* (`secrets.dir/connectors/<name>/`),
   never the file: the daemon writes credentials by rename, and a bind of
   the file kept showing the inode the box started with, so the first
-  renewal was invisible inside. A confined relay reads the clawtilla.yaml
-  its box started with, which is a file bind too -- hence
-  `clawt_connector_find_token_file()`. Under `gated` the relay goes out
+  renewal was invisible inside. An agent's relay never reads the
+  fleet's clawtilla.yaml -- every other agent is in it -- but a
+  `relay.yaml` with its own connectors (`clawt_config_dup_relay_yaml()`),
+  as old as the last render, hence `clawt_connector_find_token_file()`. A
+  key a relay starts to read is added there. Under `gated` the relay goes out
   through the gate (`CLAWT_EGRESS_PROXY_ENV`), never around it.
 - **A box never binds the live CLI login, and a file the agent writes adds
   nothing to its box.** Each confined agent has its own login under
@@ -1537,6 +1546,18 @@ Other VM facts:
   only what is granted already. And a path *anybody* named is judged by
   who can move it: `grant_mode()` leaves out one that goes through a link
   the agent can write.
+- **What a CLI is started from is not where the agent's computer writes.**
+  By default an agent's workspace *is* its state directory, so a container
+  has both mounted writable. `<state_dir>/launch/<id>/`
+  (`clawt-agent-launch.c`) is in no computer: a `computer.confine_tools`
+  agent's `config.yaml`, `claude-settings.json` and `mcp.json`
+  (`ai.mcp_config`, clawtilla's servers alone) are there, and every
+  agent's `relay.yaml`. Ask `clawt_agent_launch_*_path()`, never build the
+  path. A libreclaw without `ai.mcp_config` is refused for such an agent
+  (`clawt_agent_launch_check_libreclaw()`), never started.
+- **What the daemon keeps for an agent by its id is one table.**
+  `clawt_daemon_dup_agent_kept_path()`: rename, purge and forget walk it. A
+  new place is a row there, or the next agent of that name inherits it.
 - **A protection with no failing check is not tested.** Adding one to
   `clawt_sandbox_wrap_argv()` means a `ClawtSandboxMutation` flag, a
   probe check, and a row in `tests/test-sandbox-probe.c`'s table.

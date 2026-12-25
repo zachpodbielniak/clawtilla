@@ -1695,6 +1695,71 @@ test_typing_reaches_the_server(void)
     fixture_teardown(&fixture);
 }
 
+static void
+on_turn_session(ClawtLink *link, const gchar *room_id, const gchar *id,
+                gpointer user_data)
+{
+    (void)link;
+    (void)room_id;
+
+    g_ptr_array_add(user_data, g_strdup(id));
+}
+
+/*
+ * The session id comes back on that CLI's command line when the turn is
+ * resumed, and what says it is the agent: one that is an option there, or
+ * is not one word, is not taken.
+ */
+static void
+test_a_session_id_is_no_option(void)
+{
+    static const gchar *const ids[] = {
+        "--dangerously-skip-permissions", "-c", "", "two words", "a\\nb",
+        "caf\303\251", "0f2c9b1e-5a77-4f7e-9d3a-0c6d1b2e3f40", "ses_4fQ.1:2"
+    };
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(GPtrArray) heard = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    guint i;
+
+    fixture_setup(&fixture);
+    g_signal_connect(fixture.server, "link-added",
+                     G_CALLBACK(on_link_added), &capture);
+    g_signal_connect(fixture.server, "typing",
+                     G_CALLBACK(on_server_typing), &capture);
+    g_assert_true(clawt_link_server_start(fixture.server, &error));
+
+    g_assert_true(client_connect(&client, fixture.socket_path));
+    client_send(&client,
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{\"agent_id\":\"chief\"}}");
+    g_assert_true(pump_until(have_added, &capture, 2000));
+    welcome = client_read(&client, NULL);
+    g_signal_connect(clawt_link_server_get_link(fixture.server, "chief"),
+                     "turn-session", G_CALLBACK(on_turn_session), heard);
+
+    for (i = 0; i < G_N_ELEMENTS(ids); i++) {
+        g_autofree gchar *frame = g_strdup_printf(
+            "{\"v\":1,\"kind\":\"chat.typing\",\"payload\":{"
+            "\"room_id\":\"standup\",\"typing\":true,"
+            "\"cli_session\":\"%s\"}}", ids[i]);
+
+        capture.typing_seen = FALSE;
+        client_send(&client, frame);
+        g_assert_true(pump_until(have_typing, &capture, 2000));
+    }
+
+    g_assert_cmpuint(heard->len, ==, 2);
+    g_assert_cmpstr(g_ptr_array_index(heard, 0), ==, ids[6]);
+    g_assert_cmpstr(g_ptr_array_index(heard, 1), ==, ids[7]);
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
 /*
  * The one that matters: a real libreclaw channel against a real link
  * server.  Both were written from the same protocol description, which is
@@ -1754,6 +1819,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/link/typing-reaches-the-server",
                     test_typing_reaches_the_server);
+    g_test_add_func("/link/a-session-id-is-no-option",
+                    test_a_session_id_is_no_option);
     g_test_add_func("/link/server-starts", test_server_starts_and_restricts_the_socket);
     g_test_add_func("/link/stale-socket", test_stale_socket_is_cleared_but_live_one_is_not);
     g_test_add_func("/link/handshake", test_handshake_registers_the_agent);

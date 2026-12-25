@@ -339,7 +339,7 @@ see security.md).
 | `accounts` | list of mappings |  |  | Separate logins for an agent CLI, so two agents on one machine can spend two subscriptions. |
 | `accounts.id` | string |  |  | Identifier, and what agents.model.account names. |
 | `accounts.provider` | string |  |  | The agent CLI this login is for: claude-code, claude-tmux, codex-cli, grok-build or opencode. |
-| `accounts.config_dir` | path |  |  | The directory the CLI keeps this login in. |
+| `accounts.config_dir` | path |  |  | The directory the CLI keeps this login in: a whole path, or one from ~/. |
 | `accounts.description` | string |  |  | Whose login this is, or what it is for. |
 | `accounts.pay_per_use` | boolean | `false` |  | This login bills each use -- an API key -- rather than drawing on a subscription's limit. |
 

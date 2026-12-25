@@ -1126,6 +1126,7 @@ test_report_and_teardown(void)
 	g_autofree gchar *copy = NULL;
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *steps = NULL;
 	g_autofree gchar *report_path = NULL;
 	g_autoptr(JsonNode) got = NULL;
 	g_autoptr(JsonNode) listed = NULL;
@@ -1142,6 +1143,16 @@ test_report_and_teardown(void)
 	connect_agent(&fixture, copy);
 	workspace = clawt_agent_config_get_workspace(
 		clawt_config_get_agent(fixture.daemon->config, copy));
+
+	/* What the daemon keeps by its id, outside its own directories. */
+	steps = g_strdup_printf("%s/state/saved-steps/%s.yaml", fixture.dir,
+	                        copy);
+	{
+		g_autofree gchar *dir = g_path_get_dirname(steps);
+		g_autofree gchar *name = g_path_get_basename(steps);
+
+		write_file(dir, name, "x");
+	}
 
 	/* A stubbed call, a read, and the copy's conclusion. */
 	text = call_tool(&fixture, copy, NULL, "clawtilla_message_user",
@@ -1201,8 +1212,9 @@ test_report_and_teardown(void)
 	 * for -- the copy's mailbox close used to flush it, and no longer
 	 * does (VENTURE #416) -- so wait for it before looking.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(steps, G_FILE_TEST_EXISTS));
 	g_assert_null(clawt_config_get_agent(fixture.daemon->config, copy));
 	g_assert_cmpuint(events_of(&fixture, "rehearsal.finished"), ==, 1);
 
@@ -1274,7 +1286,7 @@ test_report_and_teardown(void)
 	g_clear_pointer(&got, json_node_unref);
 	got = ask_daemon(&fixture, "rehearsal.delete", payload);
 	g_free(payload);
-	clawt_store_writer_flush();   /* the directory goes on the writer */
+	clawt_store_writer_flush_removals();   /* the directory goes on the writer */
 	g_assert_false(g_file_test(report_path, G_FILE_TEST_EXISTS));
 
 	fixture_teardown(&fixture);
@@ -1463,6 +1475,7 @@ test_sweep(void)
 	g_autofree gchar *rdir = NULL;
 	g_autofree gchar *agent_state = NULL;
 	g_autofree gchar *agent_store = NULL;
+	g_autofree gchar *agent_launch = NULL;
 	g_autofree gchar *workspace = NULL;
 	g_autofree gchar *report_path = NULL;
 	g_autoptr(JsonParser) parser = json_parser_new();
@@ -1486,6 +1499,9 @@ test_sweep(void)
 	agent_store = g_build_filename(fixture.dir, "state", "stores",
 	                               "rh0badf00d-chief", NULL);
 	write_file(agent_store, "mailbox.db", "x");
+	agent_launch = g_build_filename(fixture.dir, "state", "launch",
+	                                "rh0badf00d-chief", NULL);
+	write_file(agent_launch, "relay.yaml", "x");
 	add_cost(agent_state, 30, g_get_real_time() / G_USEC_PER_SEC);
 	write_file(rdir, "report.json",
 	           "{\"id\":\"rh0badf00d\",\"state\":\"running\",\"created_at\":1,"
@@ -1500,6 +1516,7 @@ test_sweep(void)
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(agent_state, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(agent_store, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(agent_launch, G_FILE_TEST_EXISTS));
 	/* What the copy spent is still counted (VENTURE #1023). */
 	spent = clawt_usage_spent_list(fixture.daemon->state_dir, none, 0);
 	g_assert_cmpuint(spent->len, ==, 1);
@@ -2312,7 +2329,7 @@ test_sec_rooms(gconstpointer data)
 	 * context and does not wait for that job, so the file is not there
 	 * yet (VENTURE #465).  The assert stays: the line was accepted.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	transcript = g_build_filename(fixture.dir, "state", "transcripts",
 	                              "ops.ndjson", NULL);
 	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
@@ -2331,7 +2348,7 @@ test_sec_rooms(gconstpointer data)
 	                                          "done"));
 	drain(&fixture);
 	/* Same queue as the send above: the file is durable once it runs. */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 
 	g_assert_nonnull(clawt_room_manager_get(fixture.daemon->rooms, "ops"));
 	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
@@ -2946,7 +2963,7 @@ test_sec3_mixed_room(void)
 	 * there yet (VENTURE #465).  The assert stays: the line was accepted
 	 * and the copy's posts were not.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	transcript = g_build_filename(fixture.dir, "state", "transcripts",
 	                              "ops.ndjson", NULL);
 	g_assert_true(g_file_get_contents(transcript, &text, NULL, NULL));
@@ -3399,6 +3416,15 @@ rehearse_a_big_file(Fixture *fixture, const gchar *lead)
 	g_assert_true(g_file_set_contents(file, text->str, (gssize)text->len,
 	                                  NULL));
 
+	/* And something further down than the comparison goes. */
+	{
+		g_autoptr(GString) deep = g_string_new(workspace);
+
+		for (i = 0; i < 70; i++)
+			g_string_append(deep, "/d");
+		g_assert_cmpint(g_mkdir_with_parents(deep->str, 0700), ==, 0);
+	}
+
 	for (i = 0; i < 2; i++)
 		clawt_daemon_rehearsal_turn_began(fixture->daemon, copy);
 
@@ -3472,6 +3498,15 @@ test_diffs_off_the_loop_and_cut_at_a_character(void)
 		g_assert_true(g_utf8_validate(diff, -1, NULL));
 		g_assert_cmpuint(strlen(diff), <=, 256 * 1024);
 		g_assert_cmpuint(strlen(diff), >, 255 * 1024);
+		{
+			g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+			g_autofree gchar *text = NULL;
+
+			json_node_set_object(node, report);
+			text = json_to_string(node, FALSE);
+			g_assert_nonnull(strstr(text, "chief has 1 directory nested "
+			                              "more than 64 levels deep"));
+		}
 	}
 
 	fixture_teardown(&fixture);

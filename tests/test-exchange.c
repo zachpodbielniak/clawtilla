@@ -18,6 +18,7 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <utime.h>
 
 #include "clawt-test-util.h"
@@ -369,11 +370,77 @@ test_the_sweep_walks_on_a_worker(void)
     clawt_test_remove_tree(root);
 }
 
+/*
+ * An agent's computer writes its own directory in here, so it can put a
+ * link where a directory was while the sweep is under way.  What the link
+ * names has files of the same names, and they are not the sweep's.
+ */
+typedef struct {
+    gchar *box;
+    gchar *aside;
+    gchar *outside;
+} Swap;
+
+static gpointer
+swap_for_a_link(gpointer data)
+{
+    Swap *swap = data;
+
+    g_usleep(200 * 1000);
+    g_assert_cmpint(g_rename(swap->box, swap->aside), ==, 0);
+    g_assert_cmpint(symlink(swap->outside, swap->box), ==, 0);
+    return NULL;
+}
+
+static void
+test_the_sweep_stays_in_the_exchange(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-exchange-XXXXXX", NULL);
+    g_autofree gchar *root = g_build_filename(dir, "exchange", NULL);
+    g_autoptr(ClawtExchange) exchange = NULL;
+    GThread *thread;
+    Swap swap;
+    guint i;
+
+    swap.box = g_build_filename(root, "alice", NULL);
+    swap.aside = g_build_filename(dir, "aside", NULL);
+    swap.outside = g_build_filename(dir, "outside", NULL);
+
+    for (i = 0; i < 20; i++) {
+        g_autofree gchar *name = g_strdup_printf("f%02u", i);
+
+        write_aged_file(swap.box, name, 10, 30);
+        write_aged_file(swap.outside, name, 10, 30);
+    }
+
+    /* Slow enough that the walk is in the directory as it is swapped. */
+    exchange = clawt_exchange_new(root, 1);
+    clawt_exchange_set_walk_delay(25 * 1000);
+    thread = g_thread_new("swap", swap_for_a_link, &swap);
+    clawt_exchange_sweep(exchange, 0);
+    g_thread_join(thread);
+    clawt_exchange_set_walk_delay(0);
+
+    for (i = 0; i < 20; i++) {
+        g_autofree gchar *name = g_strdup_printf("f%02u", i);
+
+        if (!exists(swap.outside, name))
+            g_error("%s was removed outside the exchange", name);
+    }
+
+    clawt_test_remove_tree(dir);
+    g_free(swap.box);
+    g_free(swap.aside);
+    g_free(swap.outside);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
 
+    g_test_add_func("/exchange/the-sweep-stays-in-the-exchange",
+                    test_the_sweep_stays_in_the_exchange);
     g_test_add_func("/exchange/sweep-walks-on-a-worker",
                     test_the_sweep_walks_on_a_worker);
     g_test_add_func("/exchange/preparing-applies-the-cap",

@@ -1264,6 +1264,59 @@ inspect_spec(ClawtContainerComputer  *self,
     return g_steal_pointer(&out);
 }
 
+/*
+ * The host side of /tmp, made here rather than in the params, which a
+ * test builds without creating anything: 1777 as /tmp is, so a non-root
+ * user in the image writes there too.  Only the directory itself, never
+ * its parents: the workspace exists for any agent being created, and a
+ * create still running after its workspace was removed must not bring the
+ * workspace back.
+ *
+ * It is in the workspace, which the container has writable, and both the
+ * mode and podman's bind follow a link: one left there gave the container
+ * whatever directory of the user's it named.  So the directory is opened
+ * without following one, its mode is set on what was opened, and anything
+ * else refuses the container -- when it is made, and before every start,
+ * since podman looks the path up again each time.
+ */
+static gboolean
+prepare_tmp_dir(ClawtContainerComputer *self, GError **error)
+{
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *name = NULL;
+    g_autoptr(GError) local = NULL;
+
+    if (self->tmp_dir == NULL ||
+        mounts_claim(clawt_computer_get_mounts(CLAWT_COMPUTER(self)),
+                     "/tmp"))
+        return TRUE;
+
+    workspace = g_path_get_dirname(self->tmp_dir);
+    name = g_path_get_basename(self->tmp_dir);
+
+    if (clawt_beneath_mkdir(workspace, name, FALSE, 01777, &local))
+        return TRUE;
+
+    /* A directory of somebody else's, whose mode is theirs to set. */
+    if (g_error_matches(local, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED)) {
+        gint dir = clawt_beneath_open_dir(workspace, name, FALSE, NULL);
+
+        if (dir >= 0) {
+            close(dir);
+            g_message("container %s: %s; it is bound at /tmp as it is",
+                      self->name, local->message);
+            return TRUE;
+        }
+    }
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                "the container's /tmp is %s, and it cannot be used: %s. Move "
+                "what is there away and start the agent again, or mount "
+                "something of your own at /tmp",
+                self->tmp_dir, local->message);
+    return FALSE;
+}
+
 static gboolean
 container_provision(ClawtComputer *computer, GError **error)
 {
@@ -1295,17 +1348,12 @@ container_provision(ClawtComputer *computer, GError **error)
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_PROVISIONING,
                              NULL);
 
-    /*
-     * The host side of /tmp, made here rather than in the params, which
-     * a test builds without creating anything: 1777 as /tmp is, so a
-     * non-root user in the image writes there too.  Only the directory
-     * itself, never its parents: the workspace exists for any agent
-     * being created, and a create still running after its workspace was
-     * removed must not bring the workspace back.
-     */
-    if (self->tmp_dir != NULL &&
-        (g_mkdir(self->tmp_dir, 0700) == 0 || errno == EEXIST))
-        g_chmod(self->tmp_dir, 01777);
+    if (!prepare_tmp_dir(self, error)) {
+        clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
+                                 (error != NULL && *error != NULL)
+                                 ? (*error)->message : NULL);
+        return FALSE;
+    }
 
     /* Built where it can be tested; see ..._build_create_params(). */
     params = clawt_container_computer_build_create_params(self);
@@ -1826,7 +1874,8 @@ container_start(ClawtComputer *computer, GError **error)
      * agent's build could not take the desktop down; starting it without
      * one and saying nothing would be the quiet version of exactly that.
      */
-    if (!clawt_container_computer_apply_limits(self, error)) {
+    if (!prepare_tmp_dir(self, error) ||
+        !clawt_container_computer_apply_limits(self, error)) {
         clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
                                  (error != NULL && *error != NULL)
                                  ? (*error)->message : NULL);

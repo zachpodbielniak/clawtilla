@@ -104,7 +104,7 @@ old_mailbox(const gchar *state, guint n)
 			g_assert_no_error(error);
 		}
 	}
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 
 	/* As a killed daemon leaves it: the last messages are in the -wal. */
 	for (i = 0; i < G_N_ELEMENTS(beside); i++) {
@@ -285,7 +285,7 @@ test_an_old_agent_is_moved(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_cmpint(clawt_mailbox_depth(box), ==, 3);
 	g_clear_object(&box);
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	assert_moved(f);
 
 	/* Again, and again with nothing to do. */
@@ -485,6 +485,99 @@ test_a_file_planted_later_is_not_read(Fixture *f, gconstpointer data)
 	g_assert_cmpint(rows_in(victim, "memories"), ==, 1);
 }
 
+/*
+ * A marker that cannot be read says nothing about the files beside it:
+ * they were taken for the start of a move and replaced by whatever was in
+ * the old place, which is the agent's to write.
+ */
+static void
+test_a_marker_that_cannot_be_read(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *marker = g_build_filename(f->store, ".store", NULL);
+	g_autofree gchar *planted = g_build_filename(f->state, "memory.db", NULL);
+	guint round;
+
+	(void)data;
+
+	old_memory(f->state, "the operator likes tea");
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_true(clawt_agent_store_ready(f->memory, &error));
+		g_assert_no_error(error);
+	}
+	old_memory(f->state, "planted");
+	g_assert_true(g_file_test(planted, G_FILE_TEST_EXISTS));
+
+	for (round = 0; round < 2; round++) {
+		g_autoptr(GError) error = NULL;
+
+		if (round == 0)
+			g_assert_cmpint(g_chmod(marker, 0), ==, 0);
+		else
+			g_assert_true(g_file_set_contents(marker, "??", -1, NULL));
+
+		g_assert_false(clawt_agent_store_ready(f->memory, &error));
+		g_assert_nonnull(error);
+		g_assert_nonnull(strstr(error->message, "nothing was changed"));
+		g_assert_true(g_file_test(planted, G_FILE_TEST_EXISTS));
+		g_assert_cmpint(g_chmod(marker, 0600), ==, 0);
+	}
+
+	{
+		g_autoptr(ClawtMemoryStore) store = NULL;
+		g_autoptr(GPtrArray) found = NULL;
+
+		assert_gone(f->store, "memory.db.incoming");
+		g_assert_cmpint(rows_in(f->memory, "memories"), ==, 1);
+		assert_text(f->store, ".store", "??");
+	}
+}
+
+/*
+ * Gone back to an older clawtilla and come forward again: the files are
+ * in the old place, and the marker says there is nothing to take.  The
+ * agent is not started with an empty mailbox beside its real one, and
+ * what the message says to do brings it back.
+ */
+static void
+test_files_left_by_an_older_clawtilla(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *old = g_build_filename(f->state, "mailbox.db", NULL);
+	g_autofree gchar *aside = g_strconcat(f->store, ".aside", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtMailbox) box = NULL;
+	GLogLevelFlags fatal;
+	guint warnings = 0;
+	guint handler;
+
+	(void)data;
+
+	g_assert_true(clawt_agent_store_ready(f->mailbox, &error));
+	g_assert_no_error(error);
+	old_mailbox(f->state, 3);
+
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_MASK, count_warnings,
+	                            &warnings);
+	box = clawt_mailbox_new("scribe", f->mailbox, &error);
+	g_log_remove_handler("Clawtilla", handler);
+	g_log_set_always_fatal(fatal);
+
+	g_assert_null(box);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT);
+	g_assert_nonnull(strstr(error->message, old));
+	g_assert_false(g_file_test(f->mailbox, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(old, G_FILE_TEST_EXISTS));
+	g_clear_error(&error);
+
+	/* The remedy. */
+	g_assert_cmpint(g_rename(f->store, aside), ==, 0);
+	box = clawt_mailbox_new("scribe", f->mailbox, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(clawt_mailbox_depth(box), ==, 3);
+}
+
 /* ── The ledgers ─────────────────────────────────────────────────── */
 
 static void
@@ -586,7 +679,7 @@ test_a_fleet_is_moved(Fixture *f, gconstpointer data)
 	                        "memory.db"));
 
 	g_clear_object(&manager);
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	assert_moved(f);
 }
 
@@ -606,6 +699,10 @@ main(gint argc, gchar **argv)
 	    test_a_planted_file_is_not_moved);
 	ADD("/agent-store/a-file-planted-later-is-not-read",
 	    test_a_file_planted_later_is_not_read);
+	ADD("/agent-store/a-marker-that-cannot-be-read",
+	    test_a_marker_that_cannot_be_read);
+	ADD("/agent-store/files-left-by-an-older-clawtilla",
+	    test_files_left_by_an_older_clawtilla);
 	ADD("/agent-store/a-ledger-goes-with-its-sessions",
 	    test_a_ledger_goes_with_its_sessions);
 	ADD("/agent-store/a-fleet-is-moved", test_a_fleet_is_moved);

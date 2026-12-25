@@ -788,6 +788,10 @@ and before a file is put into it -- and again on the daemon's sweep,
 which is what catches an agent writing through the mount from inside
 its computer, where nothing on the host sees the write happen.
 
+With a cap on, directories nested more than 64 levels deep are removed
+too, and one agent's directory is thinned out when it holds more than
+500000 files and directories: neither has a size to go by.
+
 *** =defaults.libreclaw_binary=
 
 - Type :: path
@@ -803,6 +807,10 @@ both work without setting this.
 Set it when the one to run is somewhere else -- a second checkout, or
 an installed copy you want in preference to the build tree. Naming it
 here wins over all three.
+
+It has to be the libreclaw program itself: an agent with
+computer.confine_tools does not start on a wrapper script, since what
+that would start cannot be checked.
 
 *** =defaults.restart=
 
@@ -3337,8 +3345,9 @@ provider is the same CLI.
 - Required :: yes
 - Since :: 0.2.0
 
-The directory the CLI keeps this login in. ~ is expanded. A directory
-that would expose the daemon's sockets is refused.
+The directory the CLI keeps this login in: a whole path, or one from
+~/. A directory that would expose the daemon's sockets is refused, and
+so is computer.confine_tools for an agent that can write in it.
 
 *** =accounts.description=
 
@@ -7764,6 +7773,10 @@ and a container or VM with computer.workspace off -- neither can see
 the agent's task checkouts -- are refused: the agent is disabled with
 the reason, never run with its tools.
 
+So is one that could write in a CLI's login directory -- the usual one
+or an account's -- because its workspace, a shared folder, a host path
+or the exchange holds it: the hooks in there run on the host.
+
 The CLI's flags and the agent's prompt change, so it takes effect at
 the agent's next reset. The agent's own, not the shared machine's,
 when computer.use is set.
@@ -9375,6 +9388,11 @@ Only these and a small fixed set are passed through. The daemon's own
 environment is not inherited: a stray ANTHROPIC_API_KEY leaking into a
 subscription CLI would quietly move it onto pay-as-you-go billing
 nobody agreed to.
+
+With computer.confine_tools the GIT_* variables that name a repository
+or its configuration are not taken from here: the agent's CLI is given
+an empty repository of the daemon's, and its git work is done inside
+its computer.
 
 *** =agents.credentials=
 

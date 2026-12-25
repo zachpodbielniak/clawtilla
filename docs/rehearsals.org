@@ -246,7 +246,7 @@ The rooms a copy was in: a room with no live agent in it is the rehearsal's, and
 | =calls= | every call, oldest first: =agent=, =copy=, =room=, =tool=, =disposition=, =label=, =judged=, and =would_have= (stub, contained) or =arguments= (run), redacted |
 | =conclusions= | each copy's task: =task=, =parent=, =state=, =prompt=, =result= |
 | =steps= | the ledger's rows for the rehearsal |
-| =workspace_diffs= | per copy, each file =added=, =modified= or =removed= since the clone, with a =git diff --no-index= against the live file (256 KiB in all, cut at a character; each diff read only that far, VENTURE #768) |
+| =workspace_diffs= | per copy, each file =added=, =modified= or =removed= since the clone, with a =git diff --no-index= against the live file (256 KiB in all, cut at a character; each diff read only that far, VENTURE #768); what is more than 64 directories down is not compared, and =notes= says for which copy |
 | =transcripts= | the transcript files written |
 | =notes= | what the report must say: a container's state not cloned, a read-only routine, an agent named and not copied, a login not copied, a live room kept |
 

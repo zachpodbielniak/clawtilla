@@ -37,7 +37,9 @@ G_BEGIN_DECLS
  * following a symlink and never crossing into another file system.  An
  * entry that cannot be read (permissions, a vanished file) is skipped,
  * counted in @out_skipped and logged at debug level with its name
- * escaped.
+ * escaped.  Since 0.106.0 a tree is measured 64 levels down and for the
+ * first million entries; what is below or beyond that is not counted, and
+ * @out_skipped says so.
  *
  * Blocking.
  *
@@ -56,7 +58,8 @@ guint64 clawt_disk_usage(const gchar *path, guint *out_skipped);
  * The newest modification time of anything at or beneath @path, in
  * seconds since the epoch, without following symlinks.  Entries that
  * cannot be read are skipped, so the answer is a lower bound.  The walk
- * stops early at the first entry newer than @stop_after.
+ * stops early at the first entry newer than @stop_after, and since
+ * 0.106.0 goes no further than 64 levels down and a million entries.
  *
  * Blocking.
  *
@@ -79,15 +82,16 @@ gint64 clawt_disk_newest_mtime(const gchar *path, gint64 stop_after);
  * Ages out @dir's top-level entries, the way the ticket's stopgap did by
  * hand: an entry goes only when nothing inside it has been touched since
  * @cutoff, so a build somebody is in the middle of is never taken.
- * Removal goes through clawt_remove_tree() with @dir as the root, so
- * nothing outside @dir is reached, a symlink is unlinked rather than
- * followed, and @dir itself stays.  An entry that cannot be read or
+ * Everything is done from a descriptor of @dir, so nothing outside it is
+ * reached whatever is renamed or linked there meanwhile: a symlink is
+ * unlinked rather than followed, a @dir that is one is not entered at
+ * all, and @dir itself stays.  An entry that cannot be read or
  * removed -- a name that is not valid UTF-8 included -- is skipped and
  * logged, never a reason to stop.
  *
  * Blocking.
  *
- * Returns: %FALSE only when @dir itself cannot be opened
+ * Returns: %FALSE only when @dir itself is a link or cannot be opened
  *
  * Since: 0.89.0
  */

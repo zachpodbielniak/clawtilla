@@ -24,7 +24,7 @@
 #error "Only <clawtilla.h> can be included directly."
 #endif
 
-#include <glib.h>
+#include <gio/gio.h>
 
 #include "clawt-types.h"
 #include "config/clawt-config.h"
@@ -88,6 +88,65 @@ gchar *clawt_skill_commands_expand(ClawtAgentConfig  *agent,
                                    const gchar       *name,
                                    const gchar       *arguments,
                                    GError           **error);
+
+/**
+ * clawt_skill_commands_list_async:
+ * @agent: the agent whose workspace to look in
+ * @callback: (scope async): called on the caller's thread-default context
+ * @user_data: data for @callback
+ *
+ * clawt_skill_commands_list() on a worker thread: what is read is a
+ * directory the agent fills, and the daemon's loop is not to wait for it.
+ * @agent is only used before this returns.
+ *
+ * Since: 0.106.0
+ */
+void clawt_skill_commands_list_async(ClawtAgentConfig    *agent,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data);
+
+/**
+ * clawt_skill_commands_list_finish:
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (element-type ClawtSkillCommand): the
+ *   commands
+ *
+ * Since: 0.106.0
+ */
+GPtrArray *clawt_skill_commands_list_finish(GAsyncResult  *result,
+                                            GError       **error);
+
+/**
+ * clawt_skill_commands_expand_async:
+ * @agent: the agent whose workspace to look in
+ * @name: the command, with or without its leading slash
+ * @arguments: (nullable): everything typed after it
+ * @callback: (scope async): called on the caller's thread-default context
+ * @user_data: data for @callback
+ *
+ * clawt_skill_commands_expand() on a worker thread.
+ *
+ * Since: 0.106.0
+ */
+void clawt_skill_commands_expand_async(ClawtAgentConfig    *agent,
+                                       const gchar         *name,
+                                       const gchar         *arguments,
+                                       GAsyncReadyCallback  callback,
+                                       gpointer             user_data);
+
+/**
+ * clawt_skill_commands_expand_finish:
+ * @result: the #GAsyncResult
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the prompt, or %NULL with @error
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_skill_commands_expand_finish(GAsyncResult  *result,
+                                          GError       **error);
 
 /**
  * clawt_skill_commands_invocation:

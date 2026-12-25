@@ -675,7 +675,7 @@ test_tree_removal_off_the_loop(void)
 	g_assert_true(g_file_test(file, G_FILE_TEST_EXISTS));
 
 	clawt_store_writer_set_delay(0);
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	g_assert_false(g_file_test(top, G_FILE_TEST_EXISTS));
 	/* not inside the root: refused there, as clawt_remove_tree() does */
 	g_assert_true(g_file_test(outside, G_FILE_TEST_IS_DIR));

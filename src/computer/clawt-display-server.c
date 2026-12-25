@@ -705,12 +705,11 @@ clawt_display_xdotool_argv(const gchar *xdotool, ClawtInputEvent *event)
         } else if (event->kind == CLAWT_INPUT_SCROLL) {
             /*
              * X scrolls with buttons: 4 up, 5 down, 6 left, 7 right, one
-             * press a notch.  The larger axis decides; a scroll of 0 is
-             * still one notch, since it was asked for.
+             * press a notch.  The larger axis decides.
              */
             gboolean vertical = ABS(event->dy) >= ABS(event->dx);
             gdouble amount = vertical ? event->dy : event->dx;
-            guint notches = (guint)MAX(1.0, ABS(amount) + 0.5);
+            guint notches = clawt_input_event_get_notches(event);
             const gchar *button = vertical ? (amount < 0 ? "4" : "5")
                                            : (amount < 0 ? "6" : "7");
             g_autofree gchar *repeat = g_strdup_printf("%u", notches);
@@ -1106,6 +1105,14 @@ struct _ClawtDisplayServer {
     gchar               *vnc_password_file; /* where Xvnc reads it */
     gchar               *notes;
     gchar               *log;
+
+    /*
+     * The X tool running for whoever holds @op, and how many stops are
+     * waiting for @op: a stop ends the one and keeps another from
+     * starting.  Both under @lock.
+     */
+    GCancellable        *tool;
+    guint                stops;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtDisplayServer, clawt_display_server, G_TYPE_OBJECT)
@@ -1590,9 +1597,23 @@ clawt_display_server_stop(ClawtDisplayServer *self)
 {
     g_return_if_fail(CLAWT_IS_DISPLAY_SERVER(self));
 
+    /*
+     * Whatever holds @op may be waiting on an X tool, and a stop must not
+     * wait for that to be done.
+     */
+    g_mutex_lock(&self->lock);
+    self->stops++;
+    if (self->tool != NULL)
+        g_cancellable_cancel(self->tool);
+    g_mutex_unlock(&self->lock);
+
     g_mutex_lock(&self->op);
     stop_locked(self);
     g_mutex_unlock(&self->op);
+
+    g_mutex_lock(&self->lock);
+    self->stops--;
+    g_mutex_unlock(&self->lock);
 }
 
 gboolean
@@ -1769,17 +1790,77 @@ check_running(ClawtDisplayServer *self, GError **error)
     return FALSE;
 }
 
-/* Runs an X tool against this display and returns what it printed. */
+/* One X tool's run, on a context of its own. */
+typedef struct {
+    GCancellable *cancel;
+    GBytes       *out;
+    GBytes       *err;
+    GError       *error;
+    gboolean      late;
+    gboolean      done;
+    gboolean      exited;
+} ToolRun;
+
+static void
+on_tool_exited(GObject *source, GAsyncResult *result, gpointer data)
+{
+    g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
+    ((ToolRun *)data)->exited = TRUE;
+}
+
+static void
+on_tool_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ToolRun *run = data;
+
+    g_subprocess_communicate_finish(G_SUBPROCESS(source), result, &run->out,
+                                    &run->err, &run->error);
+    run->done = TRUE;
+}
+
+static gboolean
+on_tool_late(gpointer data)
+{
+    ToolRun *run = data;
+
+    run->late = TRUE;
+    g_cancellable_cancel(run->cancel);
+
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Runs an X tool against this display and returns what it printed.  With
+ * @op held, so it is given @seconds and no more, and a stop ends it
+ * sooner (clawt_display_server_stop()).
+ */
 static GBytes *
 run_x_tool(ClawtDisplayServer *self, const gchar * const *argv,
-           GError **error)
+           guint seconds, GError **error)
 {
     g_autoptr(GSubprocessLauncher) launcher = NULL;
     g_autoptr(GSubprocess) child = NULL;
     g_autoptr(GHashTable) extra = g_hash_table_new(g_str_hash, g_str_equal);
+    g_autoptr(GMainContext) context = NULL;
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    g_autoptr(GSource) timer = NULL;
     g_auto(GStrv) environment = NULL;
     g_autoptr(GBytes) out = NULL;
     g_autoptr(GBytes) err = NULL;
+    ToolRun run = { 0 };
+    gboolean stopping;
+
+    g_mutex_lock(&self->lock);
+    stopping = self->stops > 0;
+    if (!stopping)
+        self->tool = cancel;
+    g_mutex_unlock(&self->lock);
+
+    if (stopping) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
+                            "the virtual display is being stopped");
+        return NULL;
+    }
 
     g_hash_table_insert(extra, (gpointer)"DISPLAY", self->display);
     environment = clawt_build_child_environment(extra);
@@ -1787,11 +1868,64 @@ run_x_tool(ClawtDisplayServer *self, const gchar * const *argv,
     launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                                          G_SUBPROCESS_FLAGS_STDERR_PIPE);
     g_subprocess_launcher_set_environ(launcher, environment);
-    child = g_subprocess_launcher_spawnv(launcher, argv, error);
-    if (child == NULL)
+
+    context = g_main_context_new();
+    g_main_context_push_thread_default(context);
+
+    child = g_subprocess_launcher_spawnv(launcher, argv, &run.error);
+    if (child != NULL) {
+        run.cancel = cancel;
+        g_subprocess_wait_async(child, NULL, on_tool_exited, &run);
+        g_subprocess_communicate_async(child, NULL, cancel, on_tool_done,
+                                       &run);
+
+        timer = g_timeout_source_new(seconds * 1000);
+        g_source_set_callback(timer, on_tool_late, &run, NULL);
+        g_source_attach(timer, context);
+
+        while (!run.done)
+            g_main_context_iteration(context, TRUE);
+        g_source_destroy(timer);
+
+        /* The read was given up on; the program was not told. */
+        if (run.error != NULL)
+            g_subprocess_force_exit(child);
+
+        /*
+         * A cancelled call answers at its first error, with the reads of
+         * the other pipe still to finish on this context.  Nobody turns
+         * it again, so what is left there would hold it and the buffers.
+         */
+        while (!run.exited)
+            g_main_context_iteration(context, TRUE);
+        while (g_main_context_iteration(context, FALSE))
+            ;
+    }
+    g_main_context_pop_thread_default(context);
+
+    g_mutex_lock(&self->lock);
+    self->tool = NULL;
+    g_mutex_unlock(&self->lock);
+
+    out = run.out;
+    err = run.err;
+
+    if (run.error != NULL) {
+        if (run.late)
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
+                        "%s was not done after %u seconds and was stopped",
+                        argv[0], seconds);
+        else if (g_error_matches(run.error, G_IO_ERROR,
+                                 G_IO_ERROR_CANCELLED))
+            g_set_error_literal(error, CLAWT_ERROR,
+                                CLAWT_ERROR_NOT_CONNECTED,
+                                "the virtual display is being stopped");
+        else
+            g_propagate_error(error, g_steal_pointer(&run.error));
+
+        g_clear_error(&run.error);
         return NULL;
-    if (!g_subprocess_communicate(child, NULL, NULL, &out, &err, error))
-        return NULL;
+    }
 
     if (!g_subprocess_get_if_exited(child) ||
         g_subprocess_get_exit_status(child) != 0) {
@@ -1855,7 +1989,8 @@ clawt_display_server_capture(ClawtDisplayServer *self, GError **error)
         if (import == NULL)
             break;
         argv = clawt_display_import_argv(import, self->display);
-        png = run_x_tool(self, (const gchar * const *)argv, error);
+        png = run_x_tool(self, (const gchar * const *)argv, CALL_TIMEOUT_S,
+                             error);
         break;
     }
 
@@ -1921,8 +2056,13 @@ clawt_display_server_send_input(ClawtDisplayServer *self,
                                     "string was asked for and none was "
                                     "given");
             } else {
+                /* Typing takes xdotool 12 ms a character, and X its own. */
+                gulong typed = (event->kind == CLAWT_INPUT_TEXT)
+                               ? (gulong)g_utf8_strlen(event->text, -1) / 20
+                               : 0;
                 g_autoptr(GBytes) out =
-                    run_x_tool(self, (const gchar * const *)argv, error);
+                    run_x_tool(self, (const gchar * const *)argv,
+                               CALL_TIMEOUT_S + (guint)typed, error);
 
                 ok = out != NULL;
             }
@@ -2284,7 +2424,8 @@ clawt_display_server_list_windows(ClawtDisplayServer *self, GError **error)
             const gchar *search[] = { xdotool, "search", "--onlyvisible",
                                       "--name", "", NULL };
             g_autoptr(GError) none = NULL;
-            g_autoptr(GBytes) ids = run_x_tool(self, search, &none);
+            g_autoptr(GBytes) ids = run_x_tool(self, search, CALL_TIMEOUT_S,
+                                                   &none);
             g_autofree gchar *text = NULL;
             g_auto(GStrv) lines = NULL;
             guint i;
@@ -2303,7 +2444,7 @@ clawt_display_server_list_windows(ClawtDisplayServer *self, GError **error)
 
                 if (*lines[i] == '\0')
                     continue;
-                name = run_x_tool(self, name_argv, NULL);
+                name = run_x_tool(self, name_argv, CALL_TIMEOUT_S, NULL);
                 title = (name != NULL)
                     ? g_strndup(g_bytes_get_data(name, NULL),
                                 g_bytes_get_size(name))
@@ -2351,7 +2492,7 @@ clawt_display_server_dup_focused_title(ClawtDisplayServer *self)
         if (xdotool != NULL) {
             const gchar *argv[] = { xdotool, "getwindowfocus",
                                     "getwindowname", NULL };
-            g_autoptr(GBytes) out = run_x_tool(self, argv, NULL);
+            g_autoptr(GBytes) out = run_x_tool(self, argv, CALL_TIMEOUT_S, NULL);
 
             if (out != NULL) {
                 title = g_strndup(g_bytes_get_data(out, NULL),

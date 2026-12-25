@@ -17,7 +17,7 @@ make install-deps INSTALL_DEPS_FLAGS=--print # package list (ostree hosts: layer
 - `make install-deps` refuses an ostree-booted host (prints the list, exits 2) and Enterprise Linux. Flags via `INSTALL_DEPS_FLAGS`: `--build-only`, `--runtime-only`, `--print`, `--dry-run`, `--yes`, `--distro fedora|debian|arch`.
 - `glib.h: No such file or directory` means one package in `PKG_DEPS` is missing (pkg-config fails for the whole list).
 - Runtime tools only for features that use them: `podman` (container), `distrobox`, `bubblewrap` (bwrap confinement), libvirt + qemu + `qemu-img` + `virtiofsd` + `passt` + `xorriso` (VMs), `Xvfb` (`GSURF=1` browsers). See [computers.md](computers.md).
-- The daemon finds `libreclaw` beside `clawtillad`, then `deps/libreclaw/build/release`, then `PATH`. Leave `defaults.libreclaw_binary` unset unless the binary is elsewhere.
+- The daemon finds `libreclaw` beside `clawtillad`, then `deps/libreclaw/build/release`, then `PATH`. Leave `defaults.libreclaw_binary` unset unless the binary is elsewhere; it must name the program itself, not a wrapper script (a `computer.confine_tools` agent refuses to start on one: put what the script set in the agent's `env`).
 - `make install` installs to `PREFIX` (`/usr/local`).
 
 ## First run
@@ -31,7 +31,7 @@ clawtilla agent list          # STATE running, LINK up (link takes a few seconds
 clawtilla chat researcher     # or: clawtilla send researcher "hello"
 ```
 
-Config path: `-c PATH`, else `~/.clawtilla/config.yaml`. A missing file loads defaults. The daemon renders `<state_dir>/agents/<id>/config.yaml` from it on every start and reload; that file is generated, edits there are lost. `clawtilla config render <agent>` shows it without writing.
+Config path: `-c PATH`, else `~/.clawtilla/config.yaml`. A missing file loads defaults. The daemon renders `<state_dir>/agents/<id>/config.yaml` (`<state_dir>/launch/<id>/` with `computer.confine_tools`) from it on every start and reload; that file is generated, edits there are lost. `clawtilla config render <agent>` shows it without writing.
 
 ### `clawtillad` options
 
@@ -138,7 +138,7 @@ clawtilla backup restore ~/fleet.clawt ~/restored    # destination must not exis
 systemctl --user start clawtilla
 ```
 
-- Keeps root `config.yaml` (secret references only), workspaces, mailboxes, memories, `tasks.db`, transcripts, events, `routines.yaml`, `revisions.db`. Excludes at every depth: `secrets`, `credentials`, `token`, `tcp-token`, `daemon.lock`, `sessions`, `.git`, `.env`, `.ssh`, `.mcp.json`, and generated `agents/<id>/config.yaml`. Symlinks are never followed. Under `agents/` they are left out and named on stderr: assigned skills' links are made again at agent start, an agent's own (a venv, `node_modules/.bin`) need their tool run again, and `agents/<id>` itself (an `agent import --link` agent) is a directory to back up yourself. A symlink anywhere else fails creation. Limits 256 MiB archive, 64 MiB per file; larger fleets use the tar recipe in `docs/maintenance.org`.
+- Keeps root `config.yaml` (secret references only), workspaces, mailboxes, memories, `tasks.db`, transcripts, events, `routines.yaml`, `revisions.db`. Excludes at every depth: `secrets`, `credentials`, `token`, `tcp-token`, `daemon.lock`, `sessions`, `.git`, `.env`, `.ssh`, `.mcp.json`, and generated `agents/<id>/config.yaml` and `launch/`. Symlinks are never followed. Under `agents/` they are left out and named on stderr: assigned skills' links are made again at agent start, an agent's own (a venv, `node_modules/.bin`) need their tool run again, and `agents/<id>` itself (an `agent import --link` agent) is a directory to back up yourself. So is what an agent nested more than 64 directories deep (0.106.0). A symlink, or such nesting, anywhere else fails creation. Limits 256 MiB archive, 64 MiB per file; larger fleets use the tar recipe in `docs/maintenance.org`.
 - Restored files are 0600/dirs 0700 (restore executable bits). Not encrypted. VM disks, XDG data, external workspaces and secret stores are not included (VMs are rebuilt from image + seed).
 - After restoring and pointing the daemon at it: start, `clawtilla config validate`, `clawtilla agent list`; reconnect connectors (`clawtilla connector connect <name>`). Tokens and rendered configs regenerate.
 - Alternatives: `clawtilla fleet export <dir>` / `fleet import <dir> --preview` (portable pack, no secrets); `clawtilla history list|show|diff|restore` for config, persona and skill versions.
@@ -147,7 +147,7 @@ systemctl --user start clawtilla
 
 - Event log rotates itself (`daemon.event_log_days`, 30; 0 keeps all). Transcripts are never rotated.
 - Prune: `clawtilla image vm list` / `image vm rm NAME`; superseded overlays in `$XDG_DATA_HOME/clawtilla/vms/*/overlay-superseded.qcow2`; orphan domains `virsh -c qemu:///session list --all | grep clawt-`.
-- Remove an agent: `agent rm <id>` (config entry only; `agent import <id>` brings it back), `--with-computer` (container, or domain and disk), `--purge` (workspace, state dir, transcripts: irreversible). `agent discover` / `agent forget <id>` (moves aside to `.discarded`).
+- Remove an agent: `agent rm <id>` (config entry only; `agent import <id>` brings it back), `--with-computer` (container, or domain and disk), `--purge` (workspace, state dir, transcripts, store, CLI login, browser profile, saved steps: irreversible; its exchange directory stays). `agent discover` / `agent forget <id>` (moves aside to `.discarded`).
 - Rotate an agent's link token: `agent stop`, delete `<state_dir>/agents/<id>/token`, `agent start`.
 - Decommission: `clawtilla connector revoke <name>` for each before deleting state.
 

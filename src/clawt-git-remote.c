@@ -236,12 +236,9 @@ spawn_remote_list(
 	const gchar  *directory,
 	GError      **error
 ){
-	g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
+	g_autoptr(GSubprocessLauncher) launcher = clawt_git_launcher_new(
 		G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
 	g_autofree gchar *safe = g_strdup_printf("safe.directory=%s", directory);
-
-	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
-	g_subprocess_launcher_setenv(launcher, "GIT_PAGER", "cat", TRUE);
 
 	return g_subprocess_launcher_spawn(launcher, error, "git", "-c", safe,
 	                                   "-C", directory, "remote", "-v",

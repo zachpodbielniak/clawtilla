@@ -563,6 +563,62 @@ test_the_kept_start_time(void)
 	clawt_test_remove_tree(dir);
 }
 
+/*
+ * An agent removed while its session's start is being written is not a
+ * fault, wherever between the look and the write it goes: the caller warns
+ * about every error but "not there".  A warning about a directory a test
+ * had removed failed two unrelated suites on a loaded machine.
+ */
+typedef struct {
+	gchar *root;
+	gchar *state;
+	gint   stop;
+} Remover;
+
+static gpointer
+remove_and_make(gpointer data)
+{
+	Remover *remover = data;
+
+	while (!g_atomic_int_get(&remover->stop)) {
+		clawt_remove_tree(remover->state, remover->root, NULL);
+		g_mkdir(remover->state, 0700);
+	}
+
+	return NULL;
+}
+
+static void
+test_removed_while_keeping(void)
+{
+	g_autofree gchar *fault = NULL;
+	Remover remover = { NULL, NULL, 0 };
+	GThread *thread;
+	gint i;
+
+	remover.root = g_dir_make_tmp("clawt-age-XXXXXX", NULL);
+	remover.state = g_build_filename(remover.root, "beta", NULL);
+	g_mkdir(remover.state, 0700);
+	thread = g_thread_new("remover", remove_and_make, &remover);
+
+	for (i = 0; i < 20000 && fault == NULL; i++) {
+		g_autoptr(GError) error = NULL;
+
+		clawt_session_started_keep(remover.state, 1000 + i, &error);
+		if (error != NULL &&
+		    !g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+			fault = g_strdup(error->message);
+	}
+
+	g_atomic_int_set(&remover.stop, 1);
+	g_thread_join(thread);
+	clawt_test_remove_tree(remover.root);
+	g_free(remover.state);
+	g_free(remover.root);
+
+	g_assert_cmpstr(fault, ==, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -576,6 +632,9 @@ main(int argc, char **argv)
 	                test_the_clear_does_not_hold_the_loop);
 	g_test_add_func("/session-age/daemon/a-stop-keeps-session-work",
 	                test_a_stop_keeps_session_work);
+
+	g_test_add_func("/session-age/removed-while-keeping",
+	                test_removed_while_keeping);
 
 	return g_test_run();
 }

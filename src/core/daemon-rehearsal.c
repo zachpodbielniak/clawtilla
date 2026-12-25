@@ -803,14 +803,25 @@ copy_id_for(const gchar *rid, const gchar *live)
 	return g_steal_pointer(&id);
 }
 
-/* Each regular file under @dir, relative path -> "size:mtime". */
-static void
-manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel)
+/*
+ * As deep as a manifest looks: each level holds a directory open, and the
+ * workspace is the agent's to fill.
+ */
+#define MANIFEST_LEVELS (64)
+
+/*
+ * Each regular file under @dir, relative path -> "size:mtime".  Returns how
+ * many directories were too deep to look into.
+ */
+static guint
+manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel,
+              guint depth)
 {
 	g_autofree gchar *dir = (rel != NULL) ? g_build_filename(root, rel, NULL)
 	                                      : g_strdup(root);
 	g_autoptr(GDir) listing = g_dir_open(dir, 0, NULL);
 	const gchar *name;
+	guint deeper = 0;
 
 	while (listing != NULL && (name = g_dir_read_name(listing)) != NULL) {
 		g_autofree gchar *child_rel = (rel != NULL)
@@ -822,8 +833,12 @@ manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel)
 			continue;
 
 		if (S_ISDIR(st.st_mode)) {
-			if (g_strcmp0(name, ".git") != 0)
-				manifest_walk(manifest, root, child_rel);
+			if (g_strcmp0(name, ".git") == 0)
+				continue;
+			if (depth < MANIFEST_LEVELS)
+				deeper += manifest_walk(manifest, root, child_rel, depth + 1);
+			else
+				deeper++;
 		} else if (S_ISREG(st.st_mode)) {
 			g_hash_table_insert(manifest, g_steal_pointer(&child_rel),
 			                    g_strdup_printf("%" G_GINT64_FORMAT ":%"
@@ -832,6 +847,8 @@ manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel)
 			                                    (gint64)st.st_mtime));
 		}
 	}
+
+	return deeper;
 }
 
 /*
@@ -1246,7 +1263,7 @@ copy_clone_run(CopyMaking *making)
 	if (!clone_workspace(copy->live_workspace, copy->workspace,
 	                     &making->error))
 		return;
-	manifest_walk(copy->manifest, copy->workspace, NULL);
+	manifest_walk(copy->manifest, copy->workspace, NULL, 0);
 
 	/* Its memories, into its own state directory, and its own login. */
 	if (making->copy_state != NULL &&
@@ -1997,16 +2014,21 @@ clip_utf8(gchar *text, gsize budget)
 static gchar *
 bounded_diff(const gchar *theirs, const gchar *mine, gsize cap)
 {
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GSubprocess) diff = NULL;
 	g_autoptr(GString) out = g_string_new(NULL);
 	GInputStream *stream;
 	gchar chunk[8192];
 	gboolean cut = FALSE;
 
-	diff = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-	                        G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL,
-	                        "git", "diff", "--no-index", "--no-color", "--",
-	                        theirs, mine, NULL);
+	/* From the root, so that no repository around the daemon has a say. */
+	launcher = clawt_git_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                                  G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+	g_subprocess_launcher_set_cwd(launcher, "/");
+	diff = g_subprocess_launcher_spawn(launcher, NULL, "git", "diff",
+	                                   "--no-index", "--no-ext-diff",
+	                                   "--no-textconv", "--no-color", "--",
+	                                   theirs, mine, NULL);
 	if (diff == NULL)
 		return NULL;
 
@@ -2038,10 +2060,11 @@ bounded_diff(const gchar *theirs, const gchar *mine, gsize cap)
  * against the live file (read-only, through git diff --no-index),
  * redacted before it is clipped to the budget.  On the rehearsal's
  * diff worker (VENTURE #768): up to 400 git processes a copy, each run
- * on the loop, held the daemon for as long as they took.
+ * on the loop, held the daemon for as long as they took.  What the report
+ * is to say about them goes into @notes.
  */
 static JsonArray *
-collect_diffs(GPtrArray *copies, GPtrArray *secrets)
+collect_diffs(GPtrArray *copies, GPtrArray *secrets, GPtrArray *notes)
 {
 	JsonArray *out = json_array_new();
 	gsize budget = REHEARSAL_DIFF_MAX;
@@ -2063,8 +2086,14 @@ collect_diffs(GPtrArray *copies, GPtrArray *secrets)
 		gpointer key;
 		gpointer value;
 		guint listed = 0;
+		guint deeper = manifest_walk(now, copy->workspace, NULL, 0);
 
-		manifest_walk(now, copy->workspace, NULL);
+		if (deeper > 0)
+			g_ptr_array_add(notes, g_strdup_printf(
+				"%s has %u director%s nested more than %d levels deep in "
+				"its workspace: what changed in there is not shown",
+				copy->live, deeper, deeper == 1 ? "y" : "ies",
+				MANIFEST_LEVELS));
 
 		g_hash_table_iter_init(&iter, now);
 		while (g_hash_table_iter_next(&iter, &key, &value) &&
@@ -2275,6 +2304,7 @@ typedef struct {
 	GPtrArray   *copies;    /* DiffCopy */
 	GPtrArray   *secrets;
 	JsonArray   *diffs;     /* the worker's answer */
+	GPtrArray   *notes;     /* and what to say beside it */
 } DiffJob;
 
 static void
@@ -2286,8 +2316,19 @@ diff_job_free(gpointer data)
 	g_free(job->id);
 	g_ptr_array_unref(job->copies);
 	g_ptr_array_unref(job->secrets);
+	g_ptr_array_unref(job->notes);
 	g_clear_pointer(&job->diffs, json_array_unref);
 	g_free(job);
+}
+
+static void
+diffs_note(Rehearsal *r, DiffJob *job)
+{
+	guint i;
+
+	for (i = 0; i < job->notes->len; i++)
+		g_ptr_array_add(r->notes,
+		                g_strdup(g_ptr_array_index(job->notes, i)));
 }
 
 static void
@@ -2298,7 +2339,8 @@ diffs_thread(GTask *task, gpointer source, gpointer data,
 
 	(void)source;
 	(void)cancellable;
-	job->diffs = collect_diffs(job->copies, job->secrets);
+	job->diffs = collect_diffs(job->copies, job->secrets,
+	                           job->notes);
 	g_task_return_boolean(task, TRUE);
 }
 
@@ -2312,8 +2354,10 @@ on_diffs(GObject *source, GAsyncResult *result, gpointer data)
 	(void)data;
 
 	/* Gone with the daemon's stop: nothing left to report to. */
-	if (r != NULL)
+	if (r != NULL) {
+		diffs_note(r, job);
 		rehearsal_report(job->daemon, r, g_steal_pointer(&job->diffs));
+	}
 	diffs_out_add(job->daemon, -1);
 }
 
@@ -2332,6 +2376,7 @@ diffs_start(ClawtDaemon *self, Rehearsal *r, gboolean now)
 	job->daemon = g_object_ref(self);
 	job->id = g_strdup(r->id);
 	job->secrets = rehearsal_secrets(r);
+	job->notes = g_ptr_array_new_with_free_func(g_free);
 	job->copies = g_ptr_array_new_with_free_func(diff_copy_free);
 
 	for (i = 0; i < r->copies->len; i++) {
@@ -2355,8 +2400,10 @@ diffs_start(ClawtDaemon *self, Rehearsal *r, gboolean now)
 	}
 
 	if (now) {
-		JsonArray *diffs = collect_diffs(job->copies, job->secrets);
+		JsonArray *diffs = collect_diffs(job->copies, job->secrets,
+	                           job->notes);
 
+		diffs_note(r, job);
 		rehearsal_report(self, r, diffs);
 		diff_job_free(job);
 		return;
@@ -4177,6 +4224,13 @@ sweep(ClawtDaemon *self)
 					          unkept->message);
 				clawt_remove_tree(state, agents_root, NULL);
 				clawt_remove_tree(store, stores_root, NULL);
+				{
+					g_autofree gchar *launch = clawt_agent_launch_dir(state);
+					g_autofree gchar *launch_root =
+						g_path_get_dirname(launch);
+
+					clawt_remove_tree(launch, launch_root, NULL);
+				}
 				if (logins_root != NULL) {
 					g_autofree gchar *login = g_build_filename(logins_root,
 					                                           copy_id, NULL);

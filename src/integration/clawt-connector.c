@@ -948,8 +948,8 @@ clawt_connector_find_token_file(const gchar *secrets_dir,
 
     /*
      * Otherwise the daemon's own file, which may be newer than the
-     * configuration that names it: a confined relay reads the
-     * clawtilla.yaml its box was started with, and a connector moved
+     * configuration that names it: an agent's relay reads
+     * the relay.yaml of its last render, and a connector moved
      * out of the flat layout -- or connected for the first time -- since
      * then is only to be found where the daemon now keeps it.
      */

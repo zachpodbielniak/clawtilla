@@ -81,7 +81,7 @@ clawt_test_remove_tree(const gchar *path)
         return;
 
     if (!clawt_store_writer_is_current())
-        clawt_store_writer_flush();
+        clawt_store_writer_flush_removals();
 
     clawt_test_remove_tree_now(path);
 }

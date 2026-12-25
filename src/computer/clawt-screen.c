@@ -354,11 +354,12 @@ clawt_screen_gnome_input_argv(ClawtInputEvent *event)
          * reproduce.
          */
         {
+            const gdouble most = CLAWT_INPUT_SCROLL_NOTCHES_MAX;
             gchar dx[G_ASCII_DTOSTR_BUF_SIZE];
             gchar dy[G_ASCII_DTOSTR_BUF_SIZE];
 
-            g_ascii_dtostr(dx, sizeof(dx), event->dx);
-            g_ascii_dtostr(dy, sizeof(dy), event->dy);
+            g_ascii_dtostr(dx, sizeof(dx), CLAMP(event->dx, -most, most));
+            g_ascii_dtostr(dy, sizeof(dy), CLAMP(event->dy, -most, most));
             g_ptr_array_add(argv, g_strdup(dx));
             g_ptr_array_add(argv, g_strdup(dy));
         }
@@ -748,10 +749,9 @@ clawt_screen_gowl_input_tool(ClawtInputEvent *event, JsonNode **arguments)
 
     case CLAWT_INPUT_SCROLL: {
         /*
-         * The larger axis decides and the notches are whole, at least one,
-         * as clawt_display_xdotool_argv() counts them: the same call has
-         * to scroll as far on either kind of display.  gowl's own default
-         * is one notch, so the amount is always said.
+         * Counted as clawt_display_xdotool_argv() counts them: the same
+         * call has to scroll as far on either kind of display.  gowl's own
+         * default is one notch, so the amount is always said.
          */
         gboolean vertical = ABS(event->dy) >= ABS(event->dx);
         gdouble amount = vertical ? event->dy : event->dx;
@@ -762,7 +762,7 @@ clawt_screen_gowl_input_tool(ClawtInputEvent *event, JsonNode **arguments)
             vertical ? ((amount < 0) ? "up" : "down")
                      : ((amount < 0) ? "left" : "right"));
         json_object_set_double_member(
-            object, "amount", (gdouble)(gint)MAX(1.0, ABS(amount) + 0.5));
+            object, "amount", (gdouble)clawt_input_event_get_notches(event));
         break;
     }
     }

@@ -1202,6 +1202,10 @@ and a container or VM with computer.workspace off -- neither can see
 the agent's task checkouts -- are refused: the agent is disabled with
 the reason, never run with its tools.
 
+So is one that could write in a CLI's login directory -- the usual one
+or an account's -- because its workspace, a shared folder, a host path
+or the exchange holds it: the hooks in there run on the host.
+
 The CLI's flags and the agent's prompt change, so it takes effect at
 the agent's next reset. The agent's own, not the shared machine's,
 when computer.use is set.
@@ -2813,6 +2817,11 @@ Only these and a small fixed set are passed through. The daemon's own
 environment is not inherited: a stray ANTHROPIC_API_KEY leaking into a
 subscription CLI would quietly move it onto pay-as-you-go billing
 nobody agreed to.
+
+With computer.confine_tools the GIT_* variables that name a repository
+or its configuration are not taken from here: the agent's CLI is given
+an empty repository of the daemon's, and its git work is done inside
+its computer.
 
 ### `agents.credentials`
 

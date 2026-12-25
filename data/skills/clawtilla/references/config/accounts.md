@@ -49,8 +49,9 @@ provider is the same CLI.
 - Required: yes
 - Since: 0.2.0
 
-The directory the CLI keeps this login in. ~ is expanded. A directory
-that would expose the daemon's sockets is refused.
+The directory the CLI keeps this login in: a whole path, or one from
+~/. A directory that would expose the daemon's sockets is refused, and
+so is computer.confine_tools for an agent that can write in it.
 
 ### `accounts.description`
 

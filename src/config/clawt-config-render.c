@@ -231,6 +231,26 @@ append_key_int(GString *out, guint indent, const gchar *key, gint64 value)
     g_string_append_printf(out, "%s: %" G_GINT64_FORMAT "\n", key, value);
 }
 
+/* ai.environment, by clawt_agent_launch_git_environment(). */
+static void
+append_git_environment(GString *out, const gchar *state_dir)
+{
+    g_autoptr(GHashTable) variables =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_autofree gchar *git_dir = clawt_agent_launch_git_dir(state_dir);
+    g_autoptr(GList) names = NULL;
+    GList *at;
+
+    clawt_agent_launch_git_environment(variables, git_dir);
+    names = g_list_sort(g_hash_table_get_keys(variables),
+                        (GCompareFunc)g_strcmp0);
+
+    g_string_append(out, "  environment:\n");
+    for (at = names; at != NULL; at = at->next)
+        append_key_value(out, 4, at->data,
+                         g_hash_table_lookup(variables, at->data));
+}
+
 static void
 append_string_list(GString *out, guint indent, const gchar *key, GStrv list)
 {
@@ -391,6 +411,73 @@ plan_login_file(ClawtConfig             *config,
                            (guint)clawt_config_get_int(config,
                                "secrets.command_timeout_seconds"),
                            what, NULL, username);
+}
+
+/* The files the channel blocks name, whichever of them an agent has. */
+static const gchar *const channel_files[] = {
+    "matrix_credentials.json", "imap_credentials.json",
+    "smtp_credentials.json"
+};
+
+/*
+ * Plans the removal of the credential files @agent has no use for now.
+ *
+ * A file in there was only ever written: an integration removed, or
+ * scoped to somebody else, left its token and its password where the
+ * agent reads them (VENTURE #1034).  The channels' three are clawtilla's
+ * by name; any other goes if an earlier render put it there.
+ */
+static void
+plan_prune_credentials(ClawtConfig          *config,
+                       ClawtAgentConfig     *agent,
+                       GHashTable           *credentials,
+                       ClawtEgressBrokerPlan *broker,
+                       const gchar          *dir,
+                       ClawtFilePlan        *plan)
+{
+    g_autoptr(GPtrArray) keep = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) bindings =
+        clawt_integration_resolve_for_agent(config, agent);
+    ClawtIntegrationBinding *matrix =
+        clawt_integration_find_binding(bindings, "matrix");
+    ClawtIntegrationBinding *email =
+        clawt_integration_find_binding(bindings, "email");
+    g_autoptr(ClawtSecretRef) token = (matrix != NULL)
+        ? clawt_integration_binding_get_secret(matrix, "access_token") : NULL;
+    g_autoptr(ClawtSecretRef) password = (email != NULL)
+        ? clawt_integration_binding_get_secret(email, "password") : NULL;
+    GHashTableIter iter;
+    gpointer key;
+    guint i;
+
+    g_hash_table_iter_init(&iter, credentials);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        g_autofree gchar *upper = g_ascii_strup(key, -1);
+
+        if (!clawt_egress_broker_plan_is_brokered(broker, upper))
+            g_ptr_array_add(keep, g_strdup(key));
+    }
+
+    /* As plan_secret_file() and plan_login_file() decide it. */
+    for (i = 0; i < G_N_ELEMENTS(channel_files); i++) {
+        gboolean wanted = (i == 0)
+            ? token != NULL
+            : password != NULL &&
+              clawt_integration_binding_get_string(email, "username") != NULL;
+
+        if (wanted) {
+            g_ptr_array_add(keep, g_strdup(channel_files[i]));
+        } else if (!g_hash_table_contains(credentials, channel_files[i])) {
+            g_autofree gchar *path = g_build_filename(dir, channel_files[i],
+                                                      NULL);
+
+            clawt_file_plan_remove(plan, path);
+        }
+    }
+
+    g_ptr_array_sort_values(keep, (GCompareFunc)g_strcmp0);
+    g_ptr_array_add(keep, NULL);
+    clawt_file_plan_prune(plan, dir, (const gchar * const *)keep->pdata);
 }
 
 /* ── Channel blocks ──────────────────────────────────────────────── */
@@ -1549,8 +1636,31 @@ render_agent(ClawtConfig       *config,
      * validator has already disabled an agent whose CLI or computer
      * cannot carry it.
      */
-    if (clawt_agent_confine_tools_wanted(agent))
+    if (clawt_agent_confine_tools_wanted(agent)) {
         append_key_bool(out, 2, "confine_tools", TRUE);
+
+        /*
+         * And the only MCP servers it starts, in place of the workspace's
+         * .mcp.json: the workspace is what the agent's computer writes,
+         * and a server is a program on this machine.  A libreclaw that
+         * does not know the key is not started
+         * (clawt_agent_launch_check_libreclaw()).
+         */
+        if (state_dir != NULL) {
+            g_autofree gchar *servers =
+                clawt_agent_launch_mcp_path(state_dir);
+
+            append_key_value(out, 2, "mcp_config", servers);
+
+            /*
+             * What its CLI's own git is told.  The process of an agent
+             * has it in its environment already; this is for the CLIs
+             * that do not take theirs from there: one of an embedded
+             * agent, and one in the tmux server that agents share.
+             */
+            append_git_environment(out, state_dir);
+        }
+    }
     /*
      * The program an acp agent is (libreclaw's ai.command, since 0.28.0),
      * only for that provider: another CLI has nothing to start it with.
@@ -1633,7 +1743,7 @@ render_agent(ClawtConfig       *config,
 
         if (settings_wanted) {
             g_autofree gchar *settings =
-                clawt_workspace_claude_settings_path(state_dir);
+                clawt_agent_launch_settings_path(agent, state_dir);
 
             append_key_value(out, 4, "settings_path", settings);
         }
@@ -2253,6 +2363,14 @@ clawt_config_plan_agent_files(ClawtConfig       *config,
             : CLAWT_RUNTIME_NETWORK_OPEN,
             NULL);
 
+        /*
+         * What an earlier render wrote for a key, an account or a scope
+         * that is gone since goes first, so a credential that cannot be
+         * fetched below does not leave the old ones behind as well.
+         */
+        plan_prune_credentials(config, agent, credentials, broker,
+                               credentials_dir, plan);
+
         g_hash_table_iter_init(&iter, credentials);
 
         while (g_hash_table_iter_next(&iter, &key, &value)) {
@@ -2309,8 +2427,21 @@ clawt_config_plan_agent_files(ClawtConfig       *config,
      * agent's config.yaml, unchanged, on every verb that changes the
      * fleet -- 500 fsyncs on a 500-agent fleet for one agent.set.
      */
-    config_path = g_build_filename(state_dir, "config.yaml", NULL);
+    config_path = clawt_agent_launch_config_path(agent, state_dir);
     clawt_file_plan_write(plan, config_path, rendered, 0600, TRUE, 0);
+
+    /* One of the two is read; the other would be found first, or wrong. */
+    {
+        g_autofree gchar *beside = g_build_filename(state_dir, "config.yaml",
+                                                    NULL);
+        g_autofree gchar *launch = clawt_agent_launch_dir(state_dir);
+        g_autofree gchar *apart = g_build_filename(launch, "config.yaml",
+                                                   NULL);
+
+        clawt_file_plan_remove(plan,
+                               g_strcmp0(config_path, beside) == 0 ? apart
+                                                                   : beside);
+    }
 
     if (out_config_path != NULL)
         *out_config_path = g_steal_pointer(&config_path);

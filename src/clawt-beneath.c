@@ -17,10 +17,13 @@
 #endif
 
 #include "clawtilla.h"
+#include "clawt-walk.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glib/gstdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -885,4 +888,175 @@ clawt_beneath_rename(const gchar *root, const gchar *from, const gchar *to,
 	close(old_dir);
 
 	return ok;
+}
+
+/* ── Removing a tree ─────────────────────────────────────────────── */
+
+typedef struct {
+	const gchar  *shown;    /* what the top is called */
+	gint          refused;  /* why the entry now entered was not unlinked */
+	guint64       moves;    /* directories moved up to the top so far */
+	GError      **error;
+} RemoveWalk;
+
+/*
+ * How often the top is gone through again before it is given up: each time
+ * takes CLAWT_WALK_LEVELS off the depth, so this is deeper than anything
+ * but a tree somebody is adding to meanwhile.
+ */
+#define REMOVE_PASSES_MAX (20000)
+
+/* @name where the walk is, escaped: a name can hold any bytes but two. */
+static gchar *
+shown_below(ClawtWalk *walk, const gchar *shown, const gchar *name)
+{
+	g_autofree gchar *where = g_strescape(clawt_walk_get_where(walk), NULL);
+	g_autofree gchar *escaped = g_strescape(name, NULL);
+
+	return g_strconcat(shown, "/", where, *where != '\0' ? "/" : "",
+	                   escaped, NULL);
+}
+
+/*
+ * A directory as deep as the walk goes: moved to the top of the tree that
+ * is being removed, where the next pass finds it, so that nothing has to
+ * climb back out of it.  It stays inside that tree all the time, so a
+ * removal that is cut short leaves nothing elsewhere.  The rename works on
+ * names in two directories held open and follows nothing; whatever has
+ * been put at @name meanwhile is in the tree too, and goes with it.
+ */
+static gboolean
+move_to_top(ClawtWalk *walk, RemoveWalk *remove, gint dir, const gchar *name)
+{
+	guint tries;
+
+	if (unlinkat(dir, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
+		return TRUE;
+
+	for (tries = 0; tries < 100; tries++) {
+		g_autofree gchar *up = g_strdup_printf(
+			".clawt-removing-%08x-%" G_GUINT64_FORMAT, g_random_int(),
+			remove->moves);
+
+		if (renameat(dir, name, clawt_walk_get_top(walk), up) == 0) {
+			remove->moves++;
+			return TRUE;
+		}
+		if (errno == ENOENT)
+			return TRUE;
+		if (errno != EEXIST && errno != ENOTEMPTY && errno != ENOTDIR)
+			return FALSE;
+	}
+
+	return FALSE;
+}
+
+static ClawtWalkAnswer
+on_remove_walk(ClawtWalk *walk, ClawtWalkEvent event, gint dir,
+               const gchar *name, const struct stat *info, gint errnum,
+               gpointer user_data)
+{
+	RemoveWalk *remove = user_data;
+	g_autofree gchar *below = NULL;
+
+	(void)info;
+
+	switch (event) {
+	case CLAWT_WALK_FOUND:
+		/*
+		 * Unlinked before it is asked what it is: whatever is not a
+		 * directory is gone in one step, and only a directory has a
+		 * next one.
+		 */
+		if (unlinkat(dir, name, 0) == 0 || errno == ENOENT)
+			return CLAWT_WALK_NEXT;
+		remove->refused = errno;
+		return CLAWT_WALK_ENTER;
+	case CLAWT_WALK_LEFT:
+		if (unlinkat(dir, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
+			return CLAWT_WALK_NEXT;
+		errnum = errno;
+		break;
+	case CLAWT_WALK_FAILED:
+		if (errnum == ENOENT)
+			return CLAWT_WALK_NEXT;
+		/* Not a directory: the unlink said why it is still there. */
+		if (errnum == ENOTDIR || errnum == ELOOP)
+			errnum = remove->refused;
+		break;
+	case CLAWT_WALK_DEEP:
+		if (move_to_top(walk, remove, dir, name))
+			return CLAWT_WALK_NEXT;
+		errnum = errno;
+		break;
+	}
+
+	below = shown_below(walk, remove->shown, name);
+	set_errno(remove->error, errnum, "remove", below);
+
+	return CLAWT_WALK_STOP;
+}
+
+gboolean
+clawt_beneath_remove_at(gint dir, const gchar *name, const gchar *shown,
+                        GError **error)
+{
+	RemoveWalk remove = { NULL, 0, 0, NULL };
+	g_autoptr(GError) local = NULL;
+	guint passes = 0;
+	guint64 moves;
+	gint saved;
+
+	g_return_val_if_fail(name != NULL, FALSE);
+	g_return_val_if_fail(shown != NULL, FALSE);
+
+	if (unlinkat(dir, name, 0) == 0 || errno == ENOENT)
+		return TRUE;
+	saved = errno;
+
+	remove.shown = shown;
+	remove.error = &local;
+
+	/* Again as long as something was moved up: that is still there. */
+	do {
+		gint child;
+
+		do {
+			child = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+			                          O_CLOEXEC);
+		} while (child < 0 && errno == EINTR);
+
+		if (child < 0 && passes > 0 && errno == ENOENT)
+			return TRUE;
+		if (child < 0) {
+			set_errno(error, errno == ENOTDIR || errno == ELOOP ? saved
+			                                                    : errno,
+			          "remove", shown);
+			return FALSE;
+		}
+
+		if (++passes > REMOVE_PASSES_MAX) {
+			close(child);
+			g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+			            "could not remove %s: directories are being added "
+			            "to it", shown);
+			return FALSE;
+		}
+
+		moves = remove.moves;
+		if (!clawt_walk(child, on_remove_walk, &remove)) {
+			if (local != NULL)
+				g_propagate_error(error, g_steal_pointer(&local));
+			else
+				set_errno(error, errno, "read", shown);
+			return FALSE;
+		}
+	} while (remove.moves > moves);
+
+	if (unlinkat(dir, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+		set_errno(error, errno, "remove", shown);
+		return FALSE;
+	}
+
+	return TRUE;
 }

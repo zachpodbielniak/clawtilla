@@ -2337,43 +2337,18 @@ clawt_daemon_agent_rename(ClawtDaemon *self, JsonNode *request,
             add_move(job, old_own, new_own, NULL, NULL);
     }
 
-    /*
-     * What else is kept under the state directory by its id: its own
-     * browser's profile (clawt_browser_manager_obtain()), its box's own
-     * CLI login (clawt_login_private_root()) -- left behind, the next
-     * agent given the old id would have started signed in with it -- its
-     * mailbox and memories (clawt_agent_store_dir()), its
-     * virtual display's directory (clawt_config_display_dir()), the memory
-     * changes proposed to it, the desktop steps it saved and the look it
-     * was given in the office.
-     */
+    /* What else is kept under the state directory by its id. */
     {
-        static const struct {
-            const gchar *directory;
-            const gchar *format;
-        } kept[] = {
-            { "browsers", "agent.%s" },
-            { "logins", "%s" },
-            { "stores", "%s" },
-            { "displays", "%s" },
-            { "memory-review", "%s.json" },
-            { "saved-steps", "%s.yaml" },
-            { "office/characters", "%s" },
-        };
         guint i;
 
-        for (i = 0; i < G_N_ELEMENTS(kept); i++) {
-            g_autoptr(GString) old_leaf = g_string_new(kept[i].format);
-            g_autoptr(GString) new_leaf = g_string_new(kept[i].format);
-            g_autofree gchar *old_path = NULL;
-            g_autofree gchar *new_path = NULL;
+        for (i = 0; ; i++) {
+            g_autofree gchar *old_path =
+                clawt_daemon_dup_agent_kept_path(self, i, from);
+            g_autofree gchar *new_path =
+                clawt_daemon_dup_agent_kept_path(self, i, to);
 
-            g_string_replace(old_leaf, "%s", from, 1);
-            g_string_replace(new_leaf, "%s", to, 1);
-            old_path = g_build_filename(self->state_dir, kept[i].directory,
-                                        old_leaf->str, NULL);
-            new_path = g_build_filename(self->state_dir, kept[i].directory,
-                                        new_leaf->str, NULL);
+            if (old_path == NULL)
+                break;
 
             if (g_file_test(old_path, G_FILE_TEST_EXISTS))
                 add_move(job, old_path, new_path, NULL, NULL);

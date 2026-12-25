@@ -6,12 +6,13 @@
  *
  * This file is part of clawtilla.
  *
- * Nothing here leaves the machine or waits on a subprocess, so no verb
- * defers.  That is worth stating rather than assuming: `skill.expand`
+ * Nothing here leaves the machine or waits on a subprocess.  `skill.expand`
  * looks like the sort of thing that might run something, and it
  * deliberately cannot -- the command set it goes through has its shell
- * policy pinned off, so expansion is text substitution and returns at
- * once.
+ * policy pinned off, so expansion is text substitution.  It and
+ * `skill.commands` read the agent's workspace, though, and how much there
+ * is in it is up to the agent: those two answer from a worker
+ * (VENTURE #1030).
  */
 
 #include "clawtilla.h"
@@ -192,6 +193,99 @@ edit_name_list(GStrv        current,
     *out = (GStrv)g_ptr_array_free(values, FALSE);
 
     return TRUE;
+}
+
+/* ── What a workspace's commands are, from a worker ──────────────── */
+
+/* Somebody to answer later, or NULL for a call from inside the process. */
+static ClawtIpcPending *
+commands_pending(ClawtDaemon *self, JsonNode *request)
+{
+    if (self->ipc_server == NULL ||
+        !clawt_ipc_server_can_defer(self->ipc_server))
+        return NULL;
+
+    return clawt_ipc_server_defer(self->ipc_server, request);
+}
+
+static JsonNode *
+commands_reply(JsonNode *request, GPtrArray *commands)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    guint i;
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "commands");
+    json_builder_begin_array(builder);
+
+    for (i = 0; commands != NULL && i < commands->len; i++) {
+        ClawtSkillCommand *command = g_ptr_array_index(commands, i);
+
+        json_builder_begin_object(builder);
+        clawt_daemon_add_string_member(builder, "name", command->name);
+        clawt_daemon_add_string_member(builder, "description",
+                                       command->description);
+        clawt_daemon_add_string_member(builder, "argument_hint",
+                                       command->argument_hint);
+        clawt_daemon_add_string_member(builder, "origin", command->origin);
+        json_builder_end_object(builder);
+    }
+
+    json_builder_end_array(builder);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static JsonNode *
+expand_reply(JsonNode *request, const gchar *name, const gchar *prompt,
+             const GError *error)
+{
+    g_autoptr(JsonBuilder) builder = NULL;
+
+    if (prompt == NULL)
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+    clawt_daemon_add_string_member(builder, "name", name);
+    clawt_daemon_add_string_member(builder, "prompt", prompt);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+static void
+on_commands_listed(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ClawtIpcPending *pending = data;
+    g_autoptr(GPtrArray) commands =
+        clawt_skill_commands_list_finish(result, NULL);
+
+    (void)source;
+
+    clawt_ipc_pending_respond(
+        pending, commands_reply(clawt_ipc_pending_get_request(pending),
+                                commands));
+}
+
+static void
+on_command_expanded(GObject *source, GAsyncResult *result, gpointer data)
+{
+    ClawtIpcPending *pending = data;
+    JsonNode *request = clawt_ipc_pending_get_request(pending);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *prompt =
+        clawt_skill_commands_expand_finish(result, &error);
+
+    (void)source;
+
+    clawt_ipc_pending_respond(
+        pending,
+        expand_reply(request,
+                     clawt_ipc_payload_string(
+                         clawt_ipc_frame_get_payload(request), "name"),
+                     prompt, error));
 }
 
 JsonNode *
@@ -566,7 +660,7 @@ clawt_daemon_handle_skill(
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         ClawtAgentConfig *config;
         g_autoptr(GPtrArray) commands = NULL;
-        guint i;
+        ClawtIpcPending *pending;
 
         if (agent_id == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -578,35 +672,26 @@ clawt_daemon_handle_skill(
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
                                        "no such agent");
 
-        commands = clawt_skill_commands_list(config);
-
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "commands");
-        json_builder_begin_array(builder);
-
-        for (i = 0; i < commands->len; i++) {
-            ClawtSkillCommand *command = g_ptr_array_index(commands, i);
-
-            json_builder_begin_object(builder);
-            clawt_daemon_add_string_member(builder, "name", command->name);
-            clawt_daemon_add_string_member(builder, "description",
-                                           command->description);
-            clawt_daemon_add_string_member(builder, "argument_hint",
-                                           command->argument_hint);
-            clawt_daemon_add_string_member(builder, "origin", command->origin);
-            json_builder_end_object(builder);
+        pending = commands_pending(self, request);
+        if (pending != NULL) {
+            g_main_context_push_thread_default(self->main_context);
+            clawt_skill_commands_list_async(config, on_commands_listed,
+                                            pending);
+            g_main_context_pop_thread_default(self->main_context);
+            return NULL;
         }
 
-        json_builder_end_array(builder);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        commands = clawt_skill_commands_list(config);
+        return commands_reply(request, commands);
     }
 
     if (g_strcmp0(kind, "skill.expand") == 0) {
         const gchar *agent_id = clawt_ipc_payload_string(payload, "agent");
         const gchar *name = clawt_ipc_payload_string(payload, "name");
+        const gchar *arguments = clawt_ipc_payload_string(payload,
+                                                          "arguments");
         ClawtAgentConfig *config;
+        ClawtIpcPending *pending;
         g_autofree gchar *prompt = NULL;
 
         if (agent_id == NULL || name == NULL)
@@ -630,19 +715,18 @@ clawt_daemon_handle_skill(
          * is against a registry that already scanned the workspace, so
          * an unknown name is a miss rather than a traversal.
          */
-        prompt = clawt_skill_commands_expand(
-            config, name, clawt_ipc_payload_string(payload, "arguments"),
-            &error);
+        pending = commands_pending(self, request);
+        if (pending != NULL) {
+            g_main_context_push_thread_default(self->main_context);
+            clawt_skill_commands_expand_async(config, name, arguments,
+                                              on_command_expanded, pending);
+            g_main_context_pop_thread_default(self->main_context);
+            return NULL;
+        }
 
-        if (prompt == NULL)
-            return clawt_ipc_error_new(request, error->code, error->message);
-
-        json_builder_begin_object(builder);
-        clawt_daemon_add_string_member(builder, "name", name);
-        clawt_daemon_add_string_member(builder, "prompt", prompt);
-        json_builder_end_object(builder);
-
-        return clawt_ipc_response_new(request, json_builder_get_root(builder));
+        prompt = clawt_skill_commands_expand(config, name, arguments,
+                                             &error);
+        return expand_reply(request, name, prompt, error);
     }
 
     *handled = FALSE;

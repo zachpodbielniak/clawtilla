@@ -784,7 +784,8 @@ on_reaping_purged(gboolean ok, gboolean was_linked, const GError *error,
 {
     Reaping *reap = data;
 
-    clawt_daemon_teardown_files_done(reap->daemon, reap->agent_id);
+    clawt_daemon_teardown_files_done(reap->daemon, reap->agent_id,
+                                     error);
     g_hash_table_remove(reap->daemon->removing, reap->agent_id);
 
     if (reap->done != NULL)

@@ -413,8 +413,8 @@ gchar *clawt_connector_legacy_token_path(const gchar *secrets_dir,
  * A @configured path that is neither the daemon's own nor the old flat
  * one was chosen by somebody and is returned as it is.  Otherwise the
  * daemon's own file wins when it exists, because the configuration a
- * reader holds may be older than the credential: a confined relay
- * reads the clawtilla.yaml its box was started with, so a connector
+ * reader holds may be older than the credential: an agent's relay
+ * reads the relay.yaml of its last render, so a connector
  * moved or connected since then is found only here.
  *
  * Returns: (transfer full) (nullable): the path, or %NULL when nothing

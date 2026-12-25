@@ -146,6 +146,16 @@ save_job_write(SaveJob *job)
     const gchar *data = g_bytes_get_data(job->bytes, &length);
 
     /*
+     * The agent's own directory, made if this is the first thing ever
+     * put in it: resolve() answers where a path *would* be, so without
+     * this the very first attachment failed on a directory that had never
+     * been created.  Here and not on the loop, because it applies the size
+     * limit too, and that reads the whole exchange (VENTURE #1030).
+     */
+    if (!clawt_exchange_prepare(job->exchange, job->agent_id, &job->error))
+        return;
+
+    /*
      * Resolved here, next to the write, and not before the worker was
      * started: the answer is about links on disk at this moment.
      */
@@ -280,15 +290,6 @@ save_start(ClawtDaemon *self, JsonNode *request, ClawtAgent *agent,
     g_autoptr(GError) error = NULL;
     g_autoptr(GTask) task = NULL;
     SaveJob *job;
-
-    /*
-     * The agent's own directory, made if this is the first thing
-     * ever put in it. resolve() answers where a path *would* be, so
-     * without this the very first attachment failed on a directory
-     * that had never been created.
-     */
-    if (!clawt_exchange_prepare(self->exchange, agent_id, &error))
-        return clawt_ipc_error_new(request, error->code, error->message);
 
     job = g_new0(SaveJob, 1);
     job->daemon = g_object_ref(self);

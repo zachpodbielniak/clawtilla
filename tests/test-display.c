@@ -355,6 +355,11 @@ test_xdotool_argv(void)
           "xd mousemove --sync 1 2 click --repeat 2 6" },
         { CLAWT_INPUT_SCROLL, NULL, 1, 2, 0, 0, 0,
           "xd mousemove --sync 1 2 click --repeat 1 5" },
+        /* an agent's own number, and each notch is a click */
+        { CLAWT_INPUT_SCROLL, NULL, 1, 2, 0, 0, 1e9,
+          "xd mousemove --sync 1 2 click --repeat 50 5" },
+        { CLAWT_INPUT_SCROLL, NULL, 1, 2, 0, -1e300, 0,
+          "xd mousemove --sync 1 2 click --repeat 50 6" },
     };
     gsize i;
 
@@ -773,6 +778,57 @@ test_status_during_a_start(void)
 
     g_assert_true(GPOINTER_TO_INT(g_thread_join(thread)));
     g_assert_true(clawt_display_server_is_running(server));
+    clawt_display_server_stop(server);
+    fake_x_teardown(&fake);
+}
+
+static gpointer
+click_in_thread(gpointer data)
+{
+    g_autoptr(ClawtInputEvent) event =
+        clawt_input_event_new(CLAWT_INPUT_CLICK);
+
+    event->button = 1;
+    return GINT_TO_POINTER(clawt_display_server_send_input(data, event,
+                                                           NULL));
+}
+
+/*
+ * Stop is the operator's, and it does not wait for a tool that hangs.
+ * clawt-test: serial /display/server/stop-ends-a-tool
+ */
+static void
+test_stop_ends_a_tool(void)
+{
+    FakeX fake = { 0 };
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *mark = NULL;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *script = NULL;
+    g_autoptr(ClawtDisplayServer) server = NULL;
+    GThread *thread;
+    gint64 began;
+
+    fake_x_setup(&fake);
+    mark = g_build_filename(fake.root, "clicking", NULL);
+    body = g_strdup_printf("echo > '%s'\nexec sleep 12\n", mark);
+    script = write_script(fake.bin, "xdotool", body);
+    dir = g_build_filename(fake.root, "display", NULL);
+    server = clawt_display_server_new(CLAWT_DISPLAY_BACKEND_XVFB, dir, 640,
+                                      480);
+    g_assert_true(clawt_display_server_start(server, NULL));
+
+    thread = g_thread_new("click", click_in_thread, server);
+    g_assert_true(wait_for_file(mark, 10000));
+
+    began = g_get_monotonic_time();
+    clawt_display_server_stop(server);
+    g_assert_cmpint(g_get_monotonic_time() - began, <, 6 * G_USEC_PER_SEC);
+    g_assert_false(GPOINTER_TO_INT(g_thread_join(thread)));
+    g_assert_false(clawt_display_server_is_running(server));
+
+    /* And the next start is not refused for the stop that is over. */
+    g_assert_true(clawt_display_server_start(server, NULL));
     clawt_display_server_stop(server);
     fake_x_teardown(&fake);
 }
@@ -2521,6 +2577,8 @@ main(int argc, char *argv[])
     g_test_add_func("/display/server/lifecycle", test_server_lifecycle);
     g_test_add_func("/display/server/death-is-explained",
                     test_server_death_is_explained);
+    g_test_add_func("/display/server/stop-ends-a-tool",
+                    test_stop_ends_a_tool);
     g_test_add_func("/display/server/status-meanwhile",
                     test_status_during_a_start);
     g_test_add_func("/display/server/launch", test_server_launch);

@@ -796,6 +796,24 @@ gboolean clawt_agent_config_set_ephemeral_string(ClawtAgentConfig *agent,
 gchar *clawt_config_ephemeral_to_string(ClawtConfig *self);
 
 /**
+ * clawt_config_dup_relay_yaml:
+ * @self: a #ClawtConfig
+ * @agent: one of its agents
+ *
+ * What the relays of @agent's connectors read, as a configuration of its
+ * own: that agent's id, its provider and the connectors it is granted,
+ * with the few fleet settings a relay asks for.  A relay runs where the
+ * agent does, in its box when it has one, so nothing about another agent
+ * is in it, and no secret or reference to one.
+ *
+ * Returns: (transfer full): the document
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_config_dup_relay_yaml(ClawtConfig      *self,
+                                   ClawtAgentConfig *agent);
+
+/**
  * clawt_config_ephemeral_load:
  * @self: a #ClawtConfig
  * @yaml: (nullable): the store's document

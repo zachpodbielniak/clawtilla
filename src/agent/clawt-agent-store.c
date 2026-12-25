@@ -492,7 +492,93 @@ warn_of_leftovers(
 		g_warning("%s: clawtilla keeps this in %s and does not read it here; "
 		          "the agent can write this directory, so it is not taken. "
 		          "It is from the agent, or from an older clawtilla run "
-		          "since: look at it, and remove it", old, store);
+		          "since.  Look at it before it goes: if it is the one to "
+		          "keep, stop clawtillad, move %s away whole and start it "
+		          "again; if not, remove it", old, store, store);
+}
+
+/*
+ * Whether @store is without the database @path names while the old place
+ * has one.
+ *
+ * That is a fleet that went back to an older clawtilla, whose files were
+ * moved to where that one reads them, and that came forward again: the
+ * marker still says there is nothing to take, and the agent would start
+ * with an empty mailbox beside its real one.  It is not taken here
+ * either, because the agent could have put it there: said as the reason
+ * the agent does not start, for a person to decide.
+ */
+static gboolean
+left_behind(
+	const gchar *store,
+	const gchar *state,
+	const gchar *path,
+	GError     **error
+){
+	static const gchar *const databases[] = {
+		"mailbox.db", "memory.db", NULL
+	};
+	g_autofree gchar *name = g_path_get_basename(path);
+	g_autofree gchar *old = g_build_filename(state, name, NULL);
+	struct stat st;
+
+	if (!g_strv_contains(databases, name) || lstat(path, &st) == 0 ||
+	    errno != ENOENT || lstat(old, &st) != 0)
+		return FALSE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+	            "%s is not there, and there is a %s: nothing was opened and "
+	            "nothing was changed. If an older clawtilla ran since, it is "
+	            "this agent's: stop clawtillad, move %s away whole, with the "
+	            ".store in it, and start it again. If the agent made it, "
+	            "remove it and restart clawtillad", path, old, store);
+	return TRUE;
+}
+
+/*
+ * What the marker of @store says, in @out, or %NULL there for none.
+ * %FALSE when it could not be read, which is not the same as none: taken
+ * for it, a disk that gave one error had a whole store set aside.
+ */
+static gboolean
+read_marker(
+	const gchar *store,
+	gchar      **out,
+	GError     **error
+){
+	g_autofree gchar *marker = g_build_filename(store, MARKER, NULL);
+	g_autoptr(GError) local = NULL;
+	struct stat st;
+
+	*out = NULL;
+
+	if (lstat(marker, &st) != 0) {
+		if (errno == ENOENT)
+			return TRUE;
+		return fail_errno(error, "cannot tell whether this agent's files "
+		                  "are whole, and nothing was changed: cannot read",
+		                  marker);
+	}
+
+	if (!g_file_get_contents(marker, out, NULL, &local)) {
+		g_propagate_prefixed_error(
+			error, g_steal_pointer(&local),
+			"cannot tell whether this agent's files are whole, and nothing "
+			"was changed: ");
+		return FALSE;
+	}
+
+	if (g_strcmp0(*out, MARKER_CLEAN) != 0 &&
+	    g_strcmp0(*out, MARKER_MOVED) != 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s does not say what clawtilla writes there, and "
+		            "nothing was changed: restore it, or the whole of %s, "
+		            "from a backup", marker, store);
+		g_clear_pointer(out, g_free);
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 /* Under the lock. */
@@ -503,13 +589,15 @@ make_store(
 	GError     **error
 ){
 	g_autofree gchar *root = g_path_get_dirname(store);
-	g_autofree gchar *marker = g_build_filename(store, MARKER, NULL);
 	g_autofree gchar *incoming = g_strconcat(store, ".incoming", NULL);
 	g_autofree gchar *state_of = NULL;
 	g_autoptr(GError) local = NULL;
 	Take all = { state, 0, 0 };
 
-	if (g_file_get_contents(marker, &state_of, NULL, NULL)) {
+	if (!read_marker(store, &state_of, error))
+		return FALSE;
+
+	if (state_of != NULL) {
 		if (g_strcmp0(state_of, MARKER_CLEAN) == 0) {
 			warn_of_leftovers(store, state);
 			return TRUE;
@@ -608,7 +696,8 @@ clawt_agent_store_ready(
 	state = across(store, STORES, AGENTS);
 
 	g_mutex_lock(&store_lock);
-	ok = make_store(store, state, error);
+	ok = make_store(store, state, error) &&
+	     !left_behind(store, state, path, error);
 	g_mutex_unlock(&store_lock);
 
 	return ok;

@@ -886,8 +886,8 @@ clawt_connector_plan_for_name(ClawtConfig              *config,
 
     /*
      * Where the daemon keeps it now, which may be newer than this
-     * config: a confined relay reads the clawtilla.yaml its box started
-     * with, and its connector's directory is what is bound in.
+     * config: an agent's relay reads the relay.yaml of its last render
+     * (clawt_config_dup_relay_yaml()), and its connector's directory is what is bound in.
      */
     secrets_dir = clawt_config_get_path_value(config, "secrets.dir");
     token = clawt_connector_load_token(binding, secrets_dir, &local);

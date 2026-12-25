@@ -51,6 +51,19 @@ clawt_embedded_runtime_new(ClawtAgentConfig *config,
     return self;
 }
 
+void
+clawt_embedded_runtime_set_config_path(ClawtEmbeddedRuntime *self,
+                                       const gchar          *path)
+{
+    g_autofree gchar *copy = g_strdup(path);
+
+    g_return_if_fail(CLAWT_IS_EMBEDDED_RUNTIME(self));
+    g_return_if_fail(path != NULL);
+
+    g_free(self->config_path);
+    self->config_path = g_steal_pointer(&copy);
+}
+
 LcApp *
 clawt_embedded_runtime_get_app(ClawtEmbeddedRuntime *self)
 {
@@ -68,6 +81,25 @@ embedded_runtime_start(ClawtAgentRuntime *runtime, GError **error)
     if (self->running)
         return TRUE;
 
+    {
+        ClawtAgentConfig *config = clawt_agent_runtime_get_config(runtime);
+
+        if (config != NULL &&
+            !clawt_agent_launch_check_libreclaw(
+                clawt_agent_confine_tools_wanted(config), NULL, error))
+            return FALSE;
+
+        /* What ai.environment names in the configuration it reads. */
+        if (config != NULL && clawt_agent_confine_tools_wanted(config)) {
+            g_autofree gchar *state_dir =
+                clawt_agent_launch_state_dir(self->config_path);
+            g_autofree gchar *git_dir = clawt_agent_launch_git_dir(state_dir);
+
+            if (!clawt_agent_launch_make_git_dir(git_dir, error))
+                return FALSE;
+        }
+    }
+
     /*
      * The daemon's own PodEngine is not shared here.  Sharing it would be
      * cheaper, but it would also let one agent's container operations
@@ -75,7 +107,8 @@ embedded_runtime_start(ClawtAgentRuntime *runtime, GError **error)
      * afterwards.
      */
     if (self->db_path == NULL) {
-        g_autofree gchar *state_dir = g_path_get_dirname(self->config_path);
+        g_autofree gchar *state_dir =
+            clawt_agent_launch_state_dir(self->config_path);
 
         self->db_path = clawt_usage_database_path(state_dir);
         clawt_agent_db_set_in_process(self->db_path, TRUE);

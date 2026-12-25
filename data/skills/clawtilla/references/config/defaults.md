@@ -383,6 +383,10 @@ and before a file is put into it -- and again on the daemon's sweep,
 which is what catches an agent writing through the mount from inside
 its computer, where nothing on the host sees the write happen.
 
+With a cap on, directories nested more than 64 levels deep are removed
+too, and one agent's directory is thinned out when it holds more than
+500000 files and directories: neither has a size to go by.
+
 ### `defaults.libreclaw_binary`
 
 - Type: path
@@ -398,6 +402,10 @@ both work without setting this.
 Set it when the one to run is somewhere else -- a second checkout, or
 an installed copy you want in preference to the build tree. Naming it
 here wins over all three.
+
+It has to be the libreclaw program itself: an agent with
+computer.confine_tools does not start on a wrapper script, since what
+that would start cannot be checked.
 
 ### `defaults.restart`
 

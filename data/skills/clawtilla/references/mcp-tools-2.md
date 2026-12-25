@@ -96,7 +96,7 @@ yourself. See [skills-and-teach.md](skills-and-teach.md).
 | `clawtilla_display_move` | move the pointer without pressing | x*, y* | display-input | desktop_input |
 | `clawtilla_display_type` | type into the focused window | text* | display-input | desktop_input |
 | `clawtilla_display_key` | press one key or combo | key* | display-input | desktop_input |
-| `clawtilla_display_scroll` | scroll at a point | x*, y*, dy, dx | display-input | desktop_input |
+| `clawtilla_display_scroll` | scroll at a point, at most 50 notches a call | x*, y*, dy, dx | display-input | desktop_input |
 | `clawtilla_request_hands` | ask a person to take the screen; does not wait | reason* | screen | read |
 | `clawtilla_request_rebuild` | file a decision asking the operator to rebuild your machine | reason* | rebuild | read |
 

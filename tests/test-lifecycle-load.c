@@ -188,7 +188,7 @@ fixture_setup(Fixture *fixture, const gchar *agents)
     g_assert_true(clawt_daemon_start(fixture->daemon, &error));
     g_assert_no_error(error);
     clawt_daemon_render_flush(fixture->daemon);
-    clawt_store_writer_flush();
+    clawt_store_writer_flush_removals();
 
     socket = g_build_filename(fixture->dir, "daemon.sock", NULL);
     fixture->client = clawt_client_new(socket);

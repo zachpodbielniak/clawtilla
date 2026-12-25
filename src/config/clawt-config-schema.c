@@ -596,7 +596,11 @@ static const ClawtSchemaEntry schema[] = {
   "cap: whenever the exchange is opened for use -- when an agent starts,\n"
   "and before a file is put into it -- and again on the daemon's sweep,\n"
   "which is what catches an agent writing through the mount from inside\n"
-  "its computer, where nothing on the host sees the write happen.",
+  "its computer, where nothing on the host sees the write happen.\n"
+  "\n"
+  "With a cap on, directories nested more than 64 levels deep are removed\n"
+  "too, and one agent's directory is thinned out when it holds more than\n"
+  "500000 files and directories: neither has a size to go by.",
   "0.1.0" },
 
 { "defaults.libreclaw_binary", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_COMMENTED,
@@ -609,7 +613,11 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Set it when the one to run is somewhere else -- a second checkout, or\n"
   "an installed copy you want in preference to the build tree. Naming it\n"
-  "here wins over all three.",
+  "here wins over all three.\n"
+  "\n"
+  "It has to be the libreclaw program itself: an agent with\n"
+  "computer.confine_tools does not start on a wrapper script, since what\n"
+  "that would start cannot be checked.",
   "0.1.0" },
 
 { "defaults.restart", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
@@ -2465,8 +2473,10 @@ static const ClawtSchemaEntry schema[] = {
 
 { "accounts.config_dir", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_REQUIRED,
   NULL, NULL,
-  "The directory the CLI keeps this login in. ~ is expanded. A directory\n"
-  "that would expose the daemon's sockets is refused.", "0.2.0" },
+  "The directory the CLI keeps this login in: a whole path, or one from\n"
+  "~/. A directory that would expose the daemon's sockets is refused, and\n"
+  "so is computer.confine_tools for an agent that can write in it.",
+  "0.2.0" },
 
 { "accounts.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -5684,6 +5694,10 @@ static const ClawtSchemaEntry schema[] = {
   "the agent's task checkouts -- are refused: the agent is disabled with\n"
   "the reason, never run with its tools.\n"
   "\n"
+  "So is one that could write in a CLI's login directory -- the usual one\n"
+  "or an account's -- because its workspace, a shared folder, a host path\n"
+  "or the exchange holds it: the hooks in there run on the host.\n"
+  "\n"
   "The CLI's flags and the agent's prompt change, so it takes effect at\n"
   "the agent's next reset. The agent's own, not the shared machine's,\n"
   "when computer.use is set.", "0.89.0" },
@@ -6897,7 +6911,12 @@ static const ClawtSchemaEntry schema[] = {
   "Only these and a small fixed set are passed through. The daemon's own\n"
   "environment is not inherited: a stray ANTHROPIC_API_KEY leaking into a\n"
   "subscription CLI would quietly move it onto pay-as-you-go billing\n"
-  "nobody agreed to.", "0.1.0" },
+  "nobody agreed to.\n"
+  "\n"
+  "With computer.confine_tools the GIT_* variables that name a repository\n"
+  "or its configuration are not taken from here: the agent's CLI is given\n"
+  "an empty repository of the daemon's, and its git work is done inside\n"
+  "its computer.", "0.1.0" },
 
 { "agents.credentials", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Secret references for this agent, written to credential files at 0600.\n"

@@ -51,6 +51,19 @@ void clawt_process_runtime_set_binary(ClawtProcessRuntime *self,
                                       const gchar         *path);
 
 /**
+ * clawt_process_runtime_set_config_path:
+ * @self: a #ClawtProcessRuntime
+ * @path: the rendered libreclaw config.yaml to run against
+ *
+ * For the next start.  The object outlives the configuration it was made
+ * from, and computer.confine_tools decides where that file is.
+ *
+ * Since: 0.106.0
+ */
+void clawt_process_runtime_set_config_path(ClawtProcessRuntime *self,
+                                           const gchar         *path);
+
+/**
  * clawt_process_runtime_set_wants_matrix_glib:
  * @self: a #ClawtProcessRuntime
  * @wants: whether the agent's Matrix channel is libreclaw's matrix-glib
