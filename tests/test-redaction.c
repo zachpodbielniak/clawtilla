@@ -270,7 +270,10 @@ test_a_private_key_line_by_line(void)
 
 /*
  * A body as long as a key can be, with nothing that closes it, costs a
- * pass over the text and not one per marker.
+ * pass over the text and not one per marker.  (It cost the second for a
+ * while: over a minute for this text, where one pass takes a second.)
+ *
+ * clawt-test: serial /redaction/many-open-keys
  */
 static void
 test_many_open_keys_are_quick(void)
@@ -280,7 +283,7 @@ test_many_open_keys_are_quick(void)
     gint64 started;
     guint i;
 
-    for (i = 0; i < 40000; i++)
+    for (i = 0; i < 120000; i++)
         g_string_append(text, KEY_BEGIN "\n" KEY_LINE_1 "\n");
 
     started = g_get_monotonic_time();

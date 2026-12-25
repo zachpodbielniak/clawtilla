@@ -1742,6 +1742,27 @@ redact_shapes(void)
 /* A run of base64 at least this long is a line of a key. */
 #define REDACT_KEY_RUN (16)
 
+/*
+ * Whether @p starts with @word, and where "-----" comes next.  Not
+ * g_str_has_prefix(), which is a macro that asks the length of the whole
+ * rest of the text first: a text of nothing but markers took four times as
+ * long for twice the length.
+ */
+static gboolean
+starts_with(const gchar *p, const gchar *word)
+{
+    return strncmp(p, word, strlen(word)) == 0;
+}
+
+static const gchar *
+next_dashes(const gchar *p)
+{
+    while ((p = strchr(p, '-')) != NULL && !starts_with(p, "-----"))
+        p++;
+
+    return p;
+}
+
 static gboolean
 is_base64_char(gchar c)
 {
@@ -1758,7 +1779,7 @@ key_marker_end(const gchar *at, const gchar *word)
     const gchar *label = at + strlen(word);
     const gchar *close;
 
-    if (!g_str_has_prefix(at, word))
+    if (!starts_with(at, word))
         return NULL;
 
     close = label;
@@ -1767,7 +1788,7 @@ key_marker_end(const gchar *at, const gchar *word)
             *close == ' '))
         close++;
 
-    if (!g_str_has_prefix(close, "-----") ||
+    if (!starts_with(close, "-----") ||
         g_strstr_len(label, close - label, "PRIVATE KEY") == NULL)
         return NULL;
 
@@ -1826,7 +1847,7 @@ key_body_end(const gchar *body)
         p = skip_key_separators(p);
 
         for (i = 0; end == body && i < G_N_ELEMENTS(headers); i++) {
-            if (!g_str_has_prefix(p, headers[i]))
+            if (!starts_with(p, headers[i]))
                 continue;
             while (!at_line_end(p))
                 p++;
@@ -1921,7 +1942,7 @@ redact_private_keys(const gchar *text, gboolean approval)
 
     out = g_string_sized_new(strlen(text));
 
-    while ((p = strstr(p, "-----")) != NULL) {
+    while ((p = next_dashes(p)) != NULL) {
         const gchar *body = key_marker_end(p, "-----BEGIN ");
         const gchar *start = p;
         const gchar *end;
@@ -1929,7 +1950,7 @@ redact_private_keys(const gchar *text, gboolean approval)
 
         if (body != NULL) {
             end = key_body_end(body);
-            next = strstr(body, "-----");
+            next = next_dashes(body);
 
             if (end > body && next != NULL && next - body < REDACT_KEY_MAX) {
                 const gchar *closed = key_marker_end(next, "-----END ");
@@ -1998,8 +2019,8 @@ opens_a_text(const gchar *text, const gchar *name)
                 p++;
             else if (*p == '\\')
                 return FALSE;
-            else if (*p == '`' || g_str_has_prefix(p, "$(") ||
-                     g_str_has_prefix(p, "<<") || g_str_has_prefix(p, "$'") ||
+            else if (*p == '`' || starts_with(p, "$(") ||
+                     starts_with(p, "<<") || starts_with(p, "$'") ||
                      *p == '#')
                 return FALSE;
             else if (*p == '"' || *p == '\'') {
@@ -2010,7 +2031,7 @@ opens_a_text(const gchar *text, const gchar *name)
             if (*p == '\'')
                 open = NULL;
         } else {
-            if (*p == '\\' || *p == '`' || g_str_has_prefix(p, "$("))
+            if (*p == '\\' || *p == '`' || starts_with(p, "$("))
                 return FALSE;
             if (*p == '\'')
                 inner++;
@@ -2064,8 +2085,8 @@ approval_hides(const gchar *text, gsize match_start, gsize value_start,
         return 0;
 
     /* A program or a place is what the reader is asked about. */
-    if (*value == '/' || g_str_has_prefix(value, "./") ||
-        g_str_has_prefix(value, "../") ||
+    if (*value == '/' || starts_with(value, "./") ||
+        starts_with(value, "../") ||
         g_strstr_len(value, (gssize)length, "://") != NULL)
         return 0;
 
@@ -2090,7 +2111,7 @@ approval_hides(const gchar *text, gsize match_start, gsize value_start,
         sep--;
 
     /* A MySQL client's -p, which its value is glued to. */
-    if (value - name > 2 && g_str_has_prefix(value - 2, "-p") &&
+    if (value - name > 2 && starts_with(value - 2, "-p") &&
         g_ascii_isspace(value[-3]))
         return length;
 
