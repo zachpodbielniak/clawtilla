@@ -63,6 +63,7 @@ typedef struct {
     gboolean           starting;
 
     GQueue            *log_lines;   /* gchar*, oldest first */
+    ClawtRedactLines   log_redact;  /* a private key arrives in lines */
 
     /*
      * When the account's session allowance returns, as Unix seconds, or
@@ -612,7 +613,7 @@ clawt_agent_runtime_record_log_line(ClawtAgentRuntime *self,
     }
 
     {
-        gchar *redacted = clawt_redact_secrets(line);
+        gchar *redacted = clawt_redact_log_line(&priv->log_redact, line);
 
         g_queue_push_tail(priv->log_lines, redacted);
 

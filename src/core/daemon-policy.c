@@ -286,7 +286,8 @@ start_review(ClawtDaemon *self, const gchar *agent_id, const gchar *rule,
             "The call is something an agent with this role would be expected to do, "
             "and is safe to do without asking a person first.",
             "the call does what the role describes and risks nothing irreversible",
-            "the call is outside the role, irreversible, or costly to undo",
+            "the call is outside the role, irreversible, or costly to undo, or "
+            "what is hidden in it as [REDACTED] or cut could make it so",
             &error)) {
         g_autofree gchar *doubt = g_strdup_printf("The review could not be framed: %s",
                                                   error->message);

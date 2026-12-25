@@ -508,8 +508,27 @@ append_quoted(GString *out, const gchar *text)
     g_string_append_c(out, '"');
 }
 
+/*
+ * Whether the text of an argument called @name is for a person or a file:
+ * a line of it is not a command line, so a word after `password: ` in it is
+ * a password.  A name nobody listed is taken for a command, which shows
+ * more.
+ */
+static gboolean
+argument_is_prose(const gchar *name)
+{
+    static const gchar * const names[] = {
+        "message", "text", "body", "content", "contents", "title", "subject",
+        "prompt", "question", "summary", "description", "note", "notes",
+        "reason", "comment", "query", "details", "header", "headers", "value",
+        "old_string", "new_string", NULL
+    };
+
+    return g_strv_contains(names, name);
+}
+
 static void
-append_text_value(GString *out, const gchar *text, gsize cap)
+append_text_value(GString *out, const gchar *text, gboolean prose, gsize cap)
 {
     g_autofree gchar *head = NULL;
     g_autofree gchar *clean = NULL;
@@ -519,10 +538,11 @@ append_text_value(GString *out, const gchar *text, gsize cap)
     /*
      * Redacted before it is cut, since half a key is not recognised as
      * one; and only as much of it as could be shown, since redacting a
-     * file somebody is writing would hold the caller for nothing.
+     * file somebody is writing would hold the caller for nothing.  And
+     * redacted for an approval: what could run is never hidden (#1031).
      */
     head = clawt_utf8_cap(text, 8192);
-    clean = clawt_redact_secrets(head);
+    clean = clawt_redact_for_approval(head, prose);
     shown = clawt_utf8_cap(clean, cap);
     append_quoted(out, shown);
 
@@ -532,9 +552,16 @@ append_text_value(GString *out, const gchar *text, gsize cap)
                                (whole - MIN(strlen(head), whole)));
 }
 
+static gboolean
+holds_shell_syntax(const gchar *text)
+{
+    return strpbrk(text, "`;|&<>\n") != NULL || strstr(text, "$(") != NULL ||
+           strstr(text, "${") != NULL;
+}
+
 static void
-append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
-            guint depth)
+append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
+            gsize cap, guint depth)
 {
     if (node == NULL || JSON_NODE_HOLDS_NULL(node)) {
         g_string_append(out, "null");
@@ -578,7 +605,7 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
                         secret || argument_is_credential(l->data, text) ||
                         (named != NULL && g_strcmp0(l->data, "value") == 0 &&
                          argument_is_credential(named, text)),
-                        cap, depth + 1);
+                        prose || argument_is_prose(l->data), cap, depth + 1);
 
             /* No more is shown however many there are. */
             if (out->len > CLAWT_POLICY_CALL_MAX_BYTES * 8) {
@@ -605,7 +632,8 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
 
             if (i > 0)
                 g_string_append_c(out, ',');
-            append_node(out, item, secret || next_is_secret, cap, depth + 1);
+            append_node(out, item, secret || next_is_secret, prose, cap,
+                        depth + 1);
 
             /* A command line: `--password` and then its value. */
             next_is_secret = text != NULL && text[0] == '-' &&
@@ -626,11 +654,19 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
     /* A switch says nothing secret by itself, whatever it is called. */
     if (secret && json_node_get_value_type(node) != G_TYPE_BOOLEAN) {
         g_string_append(out, REDACTED);
+        /*
+         * Hidden for its name, not its shape, so nothing has looked at
+         * it: somebody who approves it is told it could be more than a
+         * password.
+         */
+        if (json_node_get_value_type(node) == G_TYPE_STRING &&
+            holds_shell_syntax(json_node_get_string(node)))
+            g_string_append(out, "[what is hidden holds shell syntax]");
         return;
     }
 
     if (json_node_get_value_type(node) == G_TYPE_STRING) {
-        append_text_value(out, json_node_get_string(node), cap);
+        append_text_value(out, json_node_get_string(node), prose, cap);
     } else {
         g_autofree gchar *scalar = json_to_string(node, FALSE);
 
@@ -654,7 +690,7 @@ clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
 
     for (i = 0; i < G_N_ELEMENTS(value_caps); i++) {
         g_string_truncate(shown, 0);
-        append_node(shown, node, FALSE, value_caps[i], 0);
+        append_node(shown, node, FALSE, FALSE, value_caps[i], 0);
         if (shown->len <= CLAWT_POLICY_CALL_MAX_BYTES)
             break;
     }

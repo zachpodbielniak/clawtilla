@@ -1580,15 +1580,39 @@ redact_shapes(void)
     static const gchar *standalone[] = {
         "sk-ant-[A-Za-z0-9_-]{16,}",
         "sk-[A-Za-z0-9]{20,}",
+        /*
+         * OpenAI's keys have carried their kind since 2024, OpenRouter's
+         * always have, and the hyphen after it stopped the pattern above
+         * dead.  A kind nobody has listed counts when what follows holds
+         * an unbroken dozen, which a key does and a hyphenated name (a
+         * branch, a package) does not.
+         */
+        "sk-(?:proj|svcacct|admin|None|or-v[0-9]+)-[A-Za-z0-9_-]{16,}",
+        "sk-[A-Za-z0-9]{2,12}-(?=[A-Za-z0-9_-]{0,256}?[A-Za-z0-9]{12})"
+        "[A-Za-z0-9_-]{20,}",
+        "[srp]k_(?:live|test)_[A-Za-z0-9]{16,}",
+        "whsec_[A-Za-z0-9+/=]{20,}",
+        "xai-[A-Za-z0-9]{20,}",
+        "gsk_[A-Za-z0-9]{20,}",
+        "hf_[A-Za-z0-9]{20,}",
+        "r8_[A-Za-z0-9]{20,}",
+        "pplx-[A-Za-z0-9]{20,}",
+        "crsr_[A-Za-z0-9_-]{20,}",
+        "npm_[A-Za-z0-9]{30,}",
+        "pypi-[A-Za-z0-9_-]{40,}",
+        "dckr_pat_[A-Za-z0-9_-]{20,}",
+        "tskey-[a-z]{2,16}-[A-Za-z0-9-]{16,}",
         "gh[pousr]_[A-Za-z0-9]{20,}",
         "github_pat_[A-Za-z0-9_]{20,}",
         "gl(?:pat|rt|ptt|soat|feat|cbt|dr|ft|imt|oat|rt)-[A-Za-z0-9_-]{16,}",
         "xox[abeoprs]-[A-Za-z0-9-]{10,}",
         "xapp-[A-Za-z0-9-]{10,}",
         "AIza[A-Za-z0-9_-]{30,}",
-        "AKIA[A-Z0-9]{16}",
+        "A(?:KIA|SIA)[A-Z0-9]{16}",
         "syt_[A-Za-z0-9_]{10,}",
-        "-----BEGIN[A-Z ]*PRIVATE KEY-----",
+        /* a JSON web token: two dotted parts that decode to `{"` */
+        "eyJ[A-Za-z0-9_-]{8,4096}\\.eyJ[A-Za-z0-9_-]{8,8192}"
+        "(?:\\.[A-Za-z0-9_-]{0,4096})?",
         NULL
     };
     /*
@@ -1631,7 +1655,15 @@ redact_shapes(void)
          * curl's -u / --user user:password (VENTURE #178): the user
          * stays, the password goes.  Without a colon there is no
          * password on the line (curl asks for it), so nothing matches.
+         *
+         * A container tool's -u is `user:group`, nobody's password, and
+         * `docker run -u 1000:1000` lost its group.  The first half finds
+         * that one and steps over it, so a curl later on the same line is
+         * still looked at.
          */
+        "(?:^|[\\s;&|(])(?:docker|podman|nerdctl)\\s"
+        "(?:(?!curl)[^\\n;&|]|(?<=\\\\)\\n){0,512}?\\s(?:-u\\s*|--user(?:\\s+|=))\\S+"
+        "(*SKIP)(*FAIL)|"
         "((?:^|\\s)(?:-u\\s*|--user(?:\\s+|=))[\"']?[^\\s:\"'/]+:)"
         "([^\\s\"']+)",
         /*
@@ -1656,10 +1688,17 @@ redact_shapes(void)
              * is an assignment whose value is two words, and taking only
              * the first replaced "Bearer", left the key beside it, and
              * left the bearer pattern below nothing to find it by.
+             *
+             * And a call is not a value: `int auth = oauth_new(ctx);` was
+             * kept as `int auth = [REDACTED]);`.  Only as source code
+             * spaces it, with a name for its first argument, so
+             * `PASSWORD=hunter(2)` is still a password.
              */
             g_autofree gchar *pattern = g_strdup_printf(
                 "((?i:%s)[\"']?\\s{0,64}[:=]\\s{0,64}[\"']?"
                 "(?:(?i:" REDACT_SCHEMES ")[ \\t]{1,64}[\"']?)?)"
+                "(?!(?<= = )[A-Za-z_][A-Za-z0-9_.:>-]{0,128}"
+                "\\((?:[A-Za-z_&*][^\\n\"'`$()]{0,200})?\\)(?:[;,)\\s]|$))"
                 "([^\\s\"',;)}]{4,})",
                 assignment_keys[i]);
 
@@ -1691,17 +1730,488 @@ redact_shapes(void)
     return (const GArray *)built;
 }
 
-gchar *
-clawt_redact_secrets(const gchar *text)
-{
-    const GArray *shapes;
-    gchar *work;
-    guint i;
+/* ── Private keys ─────────────────────────────────────────────────── */
 
-    if (text == NULL)
+/*
+ * A key's body is looked for this far after its BEGIN line.  The largest
+ * RSA key anybody makes is an eighth of it; a file that mentions BEGIN in
+ * one place and END in another is not one key.
+ */
+#define REDACT_KEY_MAX (64 * 1024)
+
+/* A run of base64 at least this long is a line of a key. */
+#define REDACT_KEY_RUN (16)
+
+static gboolean
+is_base64_char(gchar c)
+{
+    return g_ascii_isalnum(c) || c == '+' || c == '/' || c == '=';
+}
+
+/*
+ * After the dashes that close the marker @word ("-----BEGIN ") at @at, when
+ * it is a private key's; %NULL when it is a certificate's, or prose.
+ */
+static const gchar *
+key_marker_end(const gchar *at, const gchar *word)
+{
+    const gchar *label = at + strlen(word);
+    const gchar *close;
+
+    if (!g_str_has_prefix(at, word))
         return NULL;
 
-    shapes = redact_shapes();
+    close = label;
+    while (close - label < 64 &&
+           (g_ascii_isupper(*close) || g_ascii_isdigit(*close) ||
+            *close == ' '))
+        close++;
+
+    if (!g_str_has_prefix(close, "-----") ||
+        g_strstr_len(label, close - label, "PRIVATE KEY") == NULL)
+        return NULL;
+
+    return close + strlen("-----");
+}
+
+/*
+ * Past what separates two lines of a key: white space, quotes, and the
+ * escapes a line break is written as inside a JSON string or an env file.
+ */
+static const gchar *
+skip_key_separators(const gchar *p)
+{
+    for (;;) {
+        const gchar *q = p;
+
+        while (*q == '\\')
+            q++;
+        if (q > p && (*q == 'n' || *q == 'r' || *q == 't')) {
+            p = q + 1;
+        } else if (g_ascii_isspace(*p) || *p == '"' || *p == '\'' ||
+                   *p == ',') {
+            p++;
+        } else {
+            return p;
+        }
+    }
+}
+
+/* Whether a line, however its end is written, ends at @p. */
+static gboolean
+at_line_end(const gchar *p)
+{
+    return *p == '\0' || *p == '\n' || *p == '\r' || *p == '"' ||
+           *p == '\'' || (*p == '\\' && strchr("\\nr", p[1]) != NULL);
+}
+
+/*
+ * The end of the key body that starts at @body, for a key whose END line
+ * is not there: @body itself when nothing there is one.
+ */
+static const gchar *
+key_body_end(const gchar *body)
+{
+    static const gchar *const headers[] = {
+        "Proc-Type:", "DEK-Info:", "Version:", "Comment:"
+    };
+    const gchar *end = body;
+    const gchar *p = body;
+
+    while (p - body < REDACT_KEY_MAX) {
+        const gchar *run;
+        gboolean header = FALSE;
+        gsize i;
+
+        p = skip_key_separators(p);
+
+        for (i = 0; end == body && i < G_N_ELEMENTS(headers); i++) {
+            if (!g_str_has_prefix(p, headers[i]))
+                continue;
+            while (!at_line_end(p))
+                p++;
+            header = TRUE;
+            break;
+        }
+        if (header)
+            continue;
+
+        run = p;
+        while (is_base64_char(*p))
+            p++;
+
+        /*
+         * Every line of a key is long but the last, which is taken only
+         * when it follows one and is a line of its own: the words after a
+         * key are not part of it.
+         */
+        if (p - run < REDACT_KEY_RUN &&
+            (p == run || end == body || !at_line_end(p)))
+            break;
+
+        end = p;
+    }
+
+    return end;
+}
+
+/*
+ * The start of the key body that ends at @marker, an END line whose BEGIN
+ * is not in the text: @marker itself when nothing before it is one.
+ */
+static const gchar *
+key_body_start(const gchar *from, const gchar *marker)
+{
+    const gchar *start = marker;
+    const gchar *p = marker;
+    gboolean any = FALSE;
+
+    while (p > from && marker - p < REDACT_KEY_MAX) {
+        const gchar *run;
+
+        while (p > from && (g_ascii_isspace(p[-1]) || p[-1] == '"' ||
+                            p[-1] == '\'' || p[-1] == ','))
+            p--;
+        if (p - from >= 2 && p[-2] == '\\' && strchr("nrt", p[-1]) != NULL) {
+            p -= 2;
+            while (p > from && p[-1] == '\\')
+                p--;
+            continue;
+        }
+
+        run = p;
+        while (run > from && is_base64_char(run[-1]))
+            run--;
+        /* the `n` of an escaped line break belongs to the escape */
+        if (run > from && run[-1] == '\\' && run < p &&
+            strchr("nrt", *run) != NULL)
+            run++;
+
+        if (p - run < REDACT_KEY_RUN && (p == run || start != marker))
+            break;
+
+        any = any || p - run >= REDACT_KEY_RUN;
+        start = run;
+        p = run;
+    }
+
+    return any ? start : marker;
+}
+
+/*
+ * @text with its private keys taken out whole, or %NULL when it has none.
+ *
+ * Only the BEGIN line was taken for as long as this was a pattern among
+ * the others: the one line of a key that is no secret, with the key left
+ * under it (#1034).  A scan rather than a pattern, because a body is as
+ * long as the text and every pattern here is bounded.
+ *
+ * With @approval nothing but base64 goes: what stands between the two
+ * markers in a command is run by whatever runs the command.
+ */
+static gchar *
+redact_private_keys(const gchar *text, gboolean approval)
+{
+    GString *out;
+    const gchar *copied = text;
+    const gchar *p = text;
+
+    if (strstr(text, "PRIVATE KEY") == NULL)
+        return NULL;
+
+    out = g_string_sized_new(strlen(text));
+
+    while ((p = strstr(p, "-----")) != NULL) {
+        const gchar *body = key_marker_end(p, "-----BEGIN ");
+        const gchar *start = p;
+        const gchar *end;
+        const gchar *next;
+
+        if (body != NULL) {
+            end = key_body_end(body);
+            next = strstr(body, "-----");
+
+            if (end > body && next != NULL && next - body < REDACT_KEY_MAX) {
+                const gchar *closed = key_marker_end(next, "-----END ");
+
+                /* Whole, or nothing between where it stopped and its END. */
+                if (closed != NULL &&
+                    (!approval || skip_key_separators(end) == next))
+                    end = closed;
+            }
+        } else if ((end = key_marker_end(p, "-----END ")) != NULL) {
+            start = approval ? p : key_body_start(copied, p);
+            if (start == p) {
+                p = end;
+                continue;
+            }
+        } else {
+            p++;
+            continue;
+        }
+
+        g_string_append_len(out, copied, start - copied);
+        g_string_append(out, "[REDACTED]");
+        copied = p = end;
+    }
+
+    g_string_append(out, copied);
+
+    return g_string_free(out, FALSE);
+}
+
+/* ── What an approval may hide ────────────────────────────────────── */
+
+/* Text for a person, or a file's: a line of it is not a command line. */
+typedef struct {
+    gboolean prose;
+} ApprovalText;
+
+/*
+ * Whether @c means nothing to a shell wherever it stands.  What is not
+ * ASCII is a letter to one.
+ */
+static gboolean
+is_inert(gchar c)
+{
+    return (guchar)c >= 0x80 || g_ascii_isalnum(c) ||
+           (c != '\0' && strchr("_-+=/.,:@%^", c) != NULL);
+}
+
+/*
+ * Whether the quote just before @name opens a text that @name starts, read
+ * the way a shell reads it.  `Y="a "bearer x` closes one there, and `x` is
+ * a command; `-H "Bearer x"` opens one, and it is a header.  Also a member
+ * of a JSON object given whole in single quotes.  Anything this does not
+ * follow -- a substitution, a here document -- is a no.
+ */
+static gboolean
+opens_a_text(const gchar *text, const gchar *name)
+{
+    const gchar *open = NULL;       /* the quote we are inside */
+    const gchar *p;
+    guint inner = 0;                /* single quotes since a double one */
+
+    for (p = text; p < name - 1; p++) {
+        if (open == NULL) {
+            if (*p == '\\' && p + 1 < name - 1)
+                p++;
+            else if (*p == '\\')
+                return FALSE;
+            else if (*p == '`' || g_str_has_prefix(p, "$(") ||
+                     g_str_has_prefix(p, "<<") || g_str_has_prefix(p, "$'") ||
+                     *p == '#')
+                return FALSE;
+            else if (*p == '"' || *p == '\'') {
+                open = p;
+                inner = 0;
+            }
+        } else if (*open == '\'') {
+            if (*p == '\'')
+                open = NULL;
+        } else {
+            if (*p == '\\' || *p == '`' || g_str_has_prefix(p, "$("))
+                return FALSE;
+            if (*p == '\'')
+                inner++;
+            else if (*p == '"')
+                open = NULL;
+        }
+    }
+
+    if (open == NULL)
+        return *p == '"' || *p == '\'';
+
+    if (*open == '"')
+        return *p == '\'' && inner % 2 == 0;
+
+    /* `'{"a": "b", "password": "x"}'` */
+    if (*p != '"' || (open[1] != '{' && open[1] != '['))
+        return FALSE;
+    for (p = open; p < name; p++)
+        if (strchr(";&|\n", *p) != NULL)
+            return FALSE;
+    return TRUE;
+}
+
+/*
+ * How much of a value may be hidden from somebody approving the text it is
+ * in: the bytes from @value, and none when what looks like a secret could
+ * be what runs (#1031).
+ *
+ * The value of `NAME=` in a command is whatever its author put there, so
+ * nothing that can execute may go: not shell syntax, nor what follows it,
+ * nor a word that is not the value at all -- after `TOKEN= `, `X=bearer `
+ * or a line break the next word is the command.  When it is not certain,
+ * it is shown: a secret on a card is seen by the operator, whose it is,
+ * and a hidden command is run by them.
+ */
+static gsize
+approval_hides(const gchar *text, gsize match_start, gsize value_start,
+               gsize value_end, const ApprovalText *kind)
+{
+    const gchar *value = text + value_start;
+    const gchar *name = text + match_start;
+    const gchar *sep = value;
+    const gchar *word;
+    const gchar *p;
+    gsize length = 0;
+    gboolean gap = FALSE;
+
+    while (value_start + length < value_end && is_inert(value[length]))
+        length++;
+    if (length == 0)
+        return 0;
+
+    /* A program or a place is what the reader is asked about. */
+    if (*value == '/' || g_str_has_prefix(value, "./") ||
+        g_str_has_prefix(value, "../") ||
+        g_strstr_len(value, (gssize)length, "://") != NULL)
+        return 0;
+
+    /* The whole name: the pattern may have begun inside it. */
+    while (name < value && g_ascii_isspace(*name))
+        name++;
+    while (name > text && (g_ascii_isalnum(name[-1]) || name[-1] == '_' ||
+                           name[-1] == '-'))
+        name--;
+    word = name;
+    while (word > text && !g_ascii_isspace(word[-1]))
+        word--;
+
+    for (p = name; p < value; p++) {
+        if (*p == '\n' || *p == '\r')
+            return 0;
+        gap = gap || g_ascii_isspace(*p);
+    }
+
+    while (sep > name && (g_ascii_isspace(sep[-1]) || sep[-1] == '"' ||
+                          sep[-1] == '\''))
+        sep--;
+
+    /* A MySQL client's -p, which its value is glued to. */
+    if (value - name > 2 && g_str_has_prefix(value - 2, "-p") &&
+        g_ascii_isspace(value[-3]))
+        return length;
+
+    if (!gap) {
+        /* `TOKEN=x; $TOKEN` runs x, and so does an alias. */
+        if (sep > name && sep[-1] == '=') {
+            g_autofree gchar *id = NULL;
+            g_autofree gchar *plain = NULL;
+            g_autofree gchar *braced = NULL;
+
+            for (p = name; g_ascii_isalnum(*p) || *p == '_'; p++)
+                ;
+            id = g_strndup(name, (gsize)(p - name));
+            plain = g_strconcat("$", id, NULL);
+            braced = g_strconcat("${", id, NULL);
+            if (strstr(text, plain) != NULL || strstr(text, braced) != NULL ||
+                strstr(text, "${!") != NULL ||
+                g_strstr_len(text, name - text, "alias") != NULL)
+                return 0;
+        }
+
+        /* `registry/token:latest`: a tag, not a password. */
+        if (!kind->prose && sep == value && sep > name && sep[-1] == ':' &&
+            strcspn(value, "0123456789") >= length)
+            return 0;
+
+        return length;
+    }
+
+    /* `TOKEN= x` and `A=bearer x` run x, whoever the text is for. */
+    if (memchr(word, '=', (gsize)(name - word)) != NULL)
+        return 0;
+    for (p = name; p < value; p++)
+        if (*p == '=' && p > name && !g_ascii_isspace(p[-1]) &&
+            g_ascii_isspace(p[1]))
+            return 0;
+
+    if (kind->prose)
+        return length;
+
+    /*
+     * In a command, only where the name starts a text of its own.  After
+     * any other word it may be that word's argument, and the next word
+     * the program: `sudo -u bearer x`.
+     */
+    for (p = name; p > text && (p[-1] == ' ' || p[-1] == '\t' ||
+                                p[-1] == '-'); p--)
+        ;
+    if (p == text || (p[-1] == '\n' && (p - text < 2 || p[-2] != '\\')))
+        return length;
+
+    return name > text && opens_a_text(text, name) ? length : 0;
+}
+
+/* `-u name:password` is curl's; `python -u x:y.py` runs a file. */
+static gboolean
+approval_flag_is_curl(const gchar *text, gsize match_start)
+{
+    const gchar *start = text + match_start;
+    const gchar *p = start;
+
+    while (p > text && strchr(";&|\n`(", p[-1]) == NULL)
+        p--;
+
+    return g_strstr_len(p, start - p, "curl") != NULL;
+}
+
+/* One match, replaced by as much of a mask as an approval allows. */
+static gboolean
+approval_mask(const GMatchInfo *info, GString *out, gpointer data)
+{
+    const ApprovalText *kind = data;
+    const gchar *text = g_match_info_get_string(info);
+    gint start = 0;
+    gint end = 0;
+    gint value = -1;
+    gint value_end = -1;
+    gsize hidden;
+    const gchar *flag;
+
+    g_match_info_fetch_pos(info, 0, &start, &end);
+    g_match_info_fetch_pos(info, 2, &value, &value_end);
+    if (value < 0) {
+        g_string_append_len(out, text + start, end - start);
+        return FALSE;
+    }
+
+    hidden = approval_hides(text, (gsize)start, (gsize)value,
+                            (gsize)value_end, kind);
+
+    flag = text + start;
+    while (g_ascii_isspace(*flag))
+        flag++;
+    if (!kind->prose && *flag == '-') {
+        /* curl's own word, whose value nothing but a colon separates */
+        hidden = 0;
+        while (value + (gint)hidden < value_end &&
+               is_inert(text[value + (gint)hidden]))
+            hidden++;
+        if (!approval_flag_is_curl(text, (gsize)start))
+            hidden = 0;
+    }
+
+    g_string_append_len(out, text + start, value - start);
+    if (hidden > 0)
+        g_string_append(out, "[REDACTED]");
+    g_string_append_len(out, text + value + hidden,
+                        end - value - (gint)hidden);
+    return FALSE;
+}
+
+/* ── Redaction ────────────────────────────────────────────────────── */
+
+/* @approval: %NULL to take out all of every match. */
+static gchar *
+redact_text(const gchar *text, ApprovalText *approval)
+{
+    const GArray *shapes = redact_shapes();
+    gchar *work;
+    gchar *keys;
+    guint i;
 
     /*
      * Valid UTF-8 first (VENTURE #742).  GRegex refuses a subject that is
@@ -1713,13 +2223,25 @@ clawt_redact_secrets(const gchar *text)
      */
     work = g_utf8_make_valid(text, -1);
 
+    keys = redact_private_keys(work, approval != NULL);
+    if (keys != NULL) {
+        g_free(work);
+        work = keys;
+    }
+
     for (i = 0; i < shapes->len; i++) {
         const RedactShape *shape = &g_array_index(shapes, RedactShape, i);
-        gchar *replaced = shape->keeps_prefix
-            ? g_regex_replace(shape->regex, work, -1, 0, "\\1[REDACTED]", 0,
-                              NULL)
-            : g_regex_replace_literal(shape->regex, work, -1, 0,
-                                      "[REDACTED]", 0, NULL);
+        gchar *replaced;
+
+        if (!shape->keeps_prefix)
+            replaced = g_regex_replace_literal(shape->regex, work, -1, 0,
+                                               "[REDACTED]", 0, NULL);
+        else if (approval != NULL)
+            replaced = g_regex_replace_eval(shape->regex, work, -1, 0, 0,
+                                            approval_mask, approval, NULL);
+        else
+            replaced = g_regex_replace(shape->regex, work, -1, 0,
+                                       "\\1[REDACTED]", 0, NULL);
 
         if (replaced == NULL) {
             g_free(work);
@@ -1731,6 +2253,101 @@ clawt_redact_secrets(const gchar *text)
     }
 
     return work;
+}
+
+gchar *
+clawt_redact_secrets(const gchar *text)
+{
+    if (text == NULL)
+        return NULL;
+
+    return redact_text(text, NULL);
+}
+
+gchar *
+clawt_redact_for_approval(const gchar *text, gboolean prose)
+{
+    ApprovalText kind;
+
+    if (text == NULL)
+        return NULL;
+
+    kind.prose = prose;
+    return redact_text(text, &kind);
+}
+
+/* Lines a key may run to, and lines in a row that are not of one. */
+#define REDACT_KEY_LINES      (2000)
+#define REDACT_KEY_IDLE_LINES (8)
+
+gchar *
+clawt_redact_log_line(ClawtRedactLines *lines, const gchar *line)
+{
+    gchar *clean;
+    const gchar *p;
+    GString *out;
+    gboolean body = FALSE;
+
+    g_return_val_if_fail(lines != NULL, NULL);
+
+    if (line == NULL)
+        return NULL;
+
+    clean = clawt_redact_secrets(line);
+
+    /* A key that begins here and does not end here. */
+    for (p = line; (p = strstr(p, "-----BEGIN ")) != NULL; p++) {
+        if (key_marker_end(p, "-----BEGIN ") == NULL)
+            continue;
+        lines->remaining = strstr(p, "-----END ") == NULL
+            ? REDACT_KEY_LINES : 0;
+        lines->idle = 0;
+        return clean;
+    }
+
+    if (lines->remaining == 0)
+        return clean;
+
+    if (strstr(line, "-----END ") != NULL) {
+        lines->remaining = 0;
+        return clean;
+    }
+
+    /*
+     * Inside one.  Its lines arrive one call at a time, and nothing about
+     * one says what it is, so the BEGIN line is what is remembered.  Other
+     * lines may fall between them -- standard error is on the same ring --
+     * and are left alone but for a run of base64.
+     */
+    out = g_string_new(NULL);
+    p = clean;
+    while (*p != '\0') {
+        const gchar *run = p;
+
+        while (is_base64_char(*p))
+            p++;
+
+        if (p - run >= REDACT_KEY_RUN ||
+            (p > run && lines->idle == 0 &&
+             p[strspn(p, " \t\r\n")] == '\0' &&
+             strspn(clean, " \t") == (gsize)(run - clean))) {
+            g_string_append(out, "[REDACTED]");
+            body = TRUE;
+        } else {
+            g_string_append_len(out, run, p - run);
+        }
+
+        if (*p != '\0')
+            g_string_append_c(out, *p++);
+    }
+    g_free(clean);
+
+    lines->remaining--;
+    lines->idle = body ? 0 : lines->idle + 1;
+    if (lines->idle >= REDACT_KEY_IDLE_LINES)
+        lines->remaining = 0;
+
+    return g_string_free(out, FALSE);
 }
 
 gboolean

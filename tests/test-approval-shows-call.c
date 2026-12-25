@@ -127,6 +127,111 @@ test_credentials_are_not(void)
 }
 
 /*
+ * Whatever a command could run is on its card (#1031).  Each of these is a
+ * command, the part of it that must be seen, and -- where there is one --
+ * the secret beside it that must not.
+ */
+static void
+test_what_runs_is_never_hidden(void)
+{
+	static const struct {
+		const gchar *command;
+		const gchar *seen;
+		const gchar *hidden;
+	} cases[] = {
+		/* shell syntax where a value would be, and after one */
+		{ "make test AUTH=`run-me$IFS$9now`", "AUTH=`run-me$IFS$9now`",
+			NULL },
+		{ "curl -u ci:hunter2x;run${IFS}me;: https://example.org",
+			"-u ci:[REDACTED];run${IFS}me;: https://", "hunter2x" },
+		{ "make TOKEN=$(run-me) all", "TOKEN=$(run-me) all", NULL },
+		{ "TOKEN=hunter2x|run-me", "TOKEN=[REDACTED]|run-me", "hunter2x" },
+		{ "TOKEN=hunter2x&run-me", "TOKEN=[REDACTED]&run-me", "hunter2x" },
+		{ "PASSWORD=hunter2x>run-me", "[REDACTED]>run-me", "hunter2x" },
+		{ "PASSWORD=hunter2x<(run-me)", "[REDACTED]<(run-me)", "hunter2x" },
+		{ "mysql -phunter2x;run-me", "-p[REDACTED];run-me", "hunter2x" },
+		{ "git clone https://u:hunter2x`run-me`@h/r",
+			"u:[REDACTED]`run-me`@h", "hunter2x" },
+		/* the word after an empty or a finished assignment is the command */
+		{ "TOKEN= run-me-now", "TOKEN= run-me-now", NULL },
+		{ "X=bearer run-me-now", "X=bearer run-me-now", NULL },
+		{ "X=\"a \"bearer run-me-now", "bearer run-me-now", NULL },
+		{ "X=1 \\\nbearer run-me-now", "bearer run-me-now", NULL },
+		{ "echo token:\nrun-me-now", "run-me-now", NULL },
+		{ "sudo -u bearer run-me-now", "bearer run-me-now", NULL },
+		{ "echo \"$(X=bearer run-me-now)\"", "bearer run-me-now", NULL },
+		/* a program, a place, a name that is used further on */
+		{ "PASSWORD=/tmp/run-me sh x", "PASSWORD=/tmp/run-me", NULL },
+		{ "AUTH=https://example.org/run-me sh x", "example.org/run-me",
+			NULL },
+		{ "TOKEN=run-me-now; $TOKEN", "TOKEN=run-me-now", NULL },
+		{ "TOKEN=run-me-now; ${TOKEN}", "TOKEN=run-me-now", NULL },
+		{ "alias auth=run-me-now; auth", "auth=run-me-now", NULL },
+		{ "podman run example/token:latest", "token:latest", NULL },
+		{ "python -u run:me-now.py", "run:me-now.py", NULL },
+		/* a key's markers around something that is not a key */
+		{ "echo '-----BEGIN PRIVATE KEY-----'; run-me-now; "
+			"echo '-----END PRIVATE KEY-----'", "; run-me-now; ", NULL },
+		{ "echo '-----BEGIN PRIVATE KEY-----\n"
+			"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n'; "
+			"run-me-now\n-----END PRIVATE KEY-----", "run-me-now",
+			"MIIEvQ" },
+		/* and an ordinary secret is still hidden */
+		{ "curl -H \"Authorization: Bearer hunter2xhunter2x\" "
+			"https://example.org", "https://example.org", "hunter2x" },
+		{ "curl -H 'X-Auth-Token: hunter2x' https://example.org",
+			"https://example.org", "hunter2x" },
+		{ "curl -d '{\"user\": \"u\", \"password\": \"hunter2x\"}' h",
+			"\\\"password\\\": ", "hunter2x" },
+		{ "bash -c \"curl -H 'Bearer hunter2x' h\"", "Bearer [REDACTED]",
+			"hunter2x" },
+		{ "curl -u bob:hunter2x https://example.org", "-u bob:[REDACTED]",
+			"hunter2x" }
+	};
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(JsonObject) arguments = json_object_new();
+		g_autofree gchar *shown = NULL;
+		g_autoptr(GString) seen = g_string_new(cases[i].seen);
+
+		json_object_set_string_member(arguments, "command",
+			cases[i].command);
+		shown = clawt_policy_describe_call("Bash", arguments);
+		assert_has(shown, seen->str);
+		if (cases[i].hidden != NULL) {
+			assert_has(shown, "[REDACTED]");
+			assert_lacks(shown, cases[i].hidden);
+		}
+	}
+
+	/*
+	 * In a message or a file a line is not a command line, so the word
+	 * after `password: ` is one; but syntax is no more hidden there.
+	 */
+	{
+		g_autofree gchar *said = describe(
+			"{\"message\":\"the password: hunter2x\"}");
+		g_autofree gchar *file = describe(
+			"{\"content\":\"#!/bin/sh\\nTOKEN=`run-me`\\n"
+			"TOKEN= run-me-too\\n\"}");
+
+		assert_lacks(said, "hunter2x");
+		assert_has(file, "TOKEN=`run-me`");
+		assert_has(file, "TOKEN= run-me-too");
+	}
+
+	/* Hidden for its name: that it holds syntax is said. */
+	{
+		g_autofree gchar *shown = describe(
+			"{\"password\":\"hunter2x;run-me\"}");
+
+		assert_lacks(shown, "hunter2x");
+		assert_has(shown, "[REDACTED][what is hidden holds shell syntax]");
+	}
+}
+
+/*
  * A value that would fill the card is cut where it stands, so the one
  * after it is still seen; and a call that fits nowhere says so first.
  */
@@ -714,6 +819,8 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/approval/arguments", test_the_arguments_are_shown);
 	g_test_add_func("/approval/credentials", test_credentials_are_not);
+	g_test_add_func("/approval-shows-call/what-runs-is-never-hidden",
+		test_what_runs_is_never_hidden);
 	g_test_add_func("/approval/cut", test_a_cut_is_said);
 	g_test_add_func("/approval/plain", test_nothing_hides_in_the_text);
 	g_test_add_func("/approval/two-readings",

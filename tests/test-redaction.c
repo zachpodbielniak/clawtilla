@@ -147,6 +147,148 @@ test_other_well_known_shapes(void)
     assert_redacted("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE");
 }
 
+/*
+ * The shapes providers issue now (#1034).  OpenAI's carry their kind after
+ * the prefix, and the hyphen that put there stopped the older pattern.
+ */
+static void
+test_current_provider_keys(void)
+{
+    static const gchar *const keys[] = {
+        "sk-proj-Ab3dEf6hIj_kLm-nOp9rStUvWxYz0123",
+        "sk-svcacct-Ab3dEf6hIjkLmnOp9rStUvWxYz0123",
+        "sk-admin-Ab3dEf6hIjkLmnOp9rStUvWxYz0123",
+        "sk-or-v1-0123456789abcdef0123456789abcdef",
+        "sk-newkind-0123456789abcdef0123456789abcdef",
+        "sk_live_0123456789abcdefABCDEF",
+        "xai-0123456789abcdefABCDEF0123456789",
+        "gsk_0123456789abcdefABCDEF0123456789",
+        "hf_abcdefghijABCDEFGHIJabcdefghij",
+        "npm_0123456789abcdefABCDEF0123456789abcd",
+        "crsr_0123456789abcdefABCDEF0123456789",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",
+        NULL
+    };
+    guint i;
+
+    for (i = 0; keys[i] != NULL; i++) {
+        g_autofree gchar *said = g_strdup_printf("use %s for it", keys[i]);
+        g_autofree gchar *out = clawt_redact_secrets(said);
+
+        g_assert_cmpstr(out, ==, "use [REDACTED] for it");
+    }
+}
+
+#define KEY_LINE_1 "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMw"
+#define KEY_LINE_2 "AAAAtzc2gtZWQyNTUxOQAAACBub3RhcmVhbGtleW5vdGFyZWFsa2V5bm90"
+#define KEY_LINE_3 "YXJlYQ=="
+#define KEY_BEGIN  "-----BEGIN OPENSSH PRIVATE KEY-----"
+#define KEY_END    "-----END OPENSSH PRIVATE KEY-----"
+
+/*
+ * A private key goes whole.  Only its BEGIN line went, which is the one
+ * line of it that is no secret (#1034).
+ */
+static void
+test_a_private_key_goes_whole(void)
+{
+    static const gchar *const cases[][2] = {
+        /* as a file */
+        { "key:\n" KEY_BEGIN "\n" KEY_LINE_1 "\n" KEY_LINE_2 "\n" KEY_LINE_3
+          "\n" KEY_END "\nthen the rest",
+          "key:\n[REDACTED]\nthen the rest" },
+        /* on one line, as an env file or a JSON string has it */
+        { "K=\"" KEY_BEGIN "\\n" KEY_LINE_1 "\\n" KEY_LINE_3 "\\n" KEY_END
+          "\\n\" next", "K=\"[REDACTED]\\n\" next" },
+        /* cut short */
+        { KEY_BEGIN "\n" KEY_LINE_1 "\n" KEY_LINE_2 "\n" KEY_LINE_3,
+          "[REDACTED]" },
+        { KEY_BEGIN "\n" KEY_LINE_1 "\nand then some words",
+          "[REDACTED]\nand then some words" },
+        /* its beginning missing */
+        { "x " KEY_LINE_2 "\n" KEY_LINE_3 "\n" KEY_END " y",
+          "x [REDACTED] y" },
+        { "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+          "DEK-Info: AES-128-CBC,0123456789ABCDEF\n\n" KEY_LINE_1 "\n"
+          "-----END RSA PRIVATE KEY-----", "[REDACTED]" },
+        /* two of them, and what stands between */
+        { KEY_BEGIN "\n" KEY_LINE_1 "\n" KEY_END "\nand\n" KEY_BEGIN "\n"
+          KEY_LINE_2 "\n" KEY_END, "[REDACTED]\nand\n[REDACTED]" },
+        /* the marker in prose takes no words with it */
+        { "a key starts with -----BEGIN PRIVATE KEY----- and a certificate "
+          "does not",
+          "a key starts with [REDACTED] and a certificate does not" },
+        { "-----BEGIN CERTIFICATE-----\n" KEY_LINE_1
+          "\n-----END CERTIFICATE-----",
+          "-----BEGIN CERTIFICATE-----\n" KEY_LINE_1
+          "\n-----END CERTIFICATE-----" }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *out = clawt_redact_secrets(cases[i][0]);
+
+        g_assert_cmpstr(out, ==, cases[i][1]);
+    }
+}
+
+/* The same key in an agent's log, where each line comes on its own. */
+static void
+test_a_private_key_line_by_line(void)
+{
+    static const gchar *const lines[][2] = {
+        { "starting", "starting" },
+        { KEY_BEGIN, "[REDACTED]" },
+        { KEY_LINE_1, "[REDACTED]" },
+        { "task-01m7eccee891gjaattmk is running",
+          "task-[REDACTED] is running" },
+        { "  " KEY_LINE_2, "  [REDACTED]" },
+        { KEY_LINE_3, "[REDACTED]" },
+        { KEY_END, KEY_END },
+        { KEY_LINE_1, KEY_LINE_1 },
+        { "done", "done" }
+    };
+    ClawtRedactLines state = { 0, 0 };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(lines); i++) {
+        g_autofree gchar *out = clawt_redact_log_line(&state, lines[i][0]);
+
+        g_assert_cmpstr(out, ==, lines[i][1]);
+    }
+
+    /* One that never ends does not hold the log for ever. */
+    g_free(clawt_redact_log_line(&state, KEY_BEGIN));
+    for (i = 0; i < 8; i++)
+        g_free(clawt_redact_log_line(&state, "an ordinary line"));
+    {
+        g_autofree gchar *out = clawt_redact_log_line(&state, KEY_LINE_1);
+
+        g_assert_cmpstr(out, ==, KEY_LINE_1);
+    }
+}
+
+/*
+ * A body as long as a key can be, with nothing that closes it, costs a
+ * pass over the text and not one per marker.
+ */
+static void
+test_many_open_keys_are_quick(void)
+{
+    g_autoptr(GString) text = g_string_new(NULL);
+    g_autofree gchar *out = NULL;
+    gint64 started;
+    guint i;
+
+    for (i = 0; i < 40000; i++)
+        g_string_append(text, KEY_BEGIN "\n" KEY_LINE_1 "\n");
+
+    started = g_get_monotonic_time();
+    out = clawt_redact_secrets(text->str);
+    g_assert_cmpint(g_get_monotonic_time() - started, <, 20 * G_USEC_PER_SEC);
+    g_assert_null(strstr(out, KEY_LINE_1));
+}
+
 /* The shapes that were already covered, so widening did not narrow. */
 static void
 test_the_original_shapes_still_match(void)
@@ -264,6 +406,12 @@ test_command_line_passwords(void)
     assert_redacted("export STRIPE_KEY=hunter2pass", "hunter2pass");
     assert_redacted("SMTP_PASS=hunter2pass sendmail", "hunter2pass");
 
+    assert_redacted("docker run -u 1000:1000 i && curl -u bob:hunter2pass h",
+                    "hunter2pass");
+    assert_redacted("docker run image curl -u bob:hunter2pass h",
+                    "hunter2pass");
+    assert_redacted("PASSWORD=hunter(2pass) ./run", "hunter(2pass");
+
     /* What is around the password is still there to read. */
     {
         g_autofree gchar *out = clawt_redact_secrets(
@@ -286,6 +434,12 @@ test_command_line_flags_untouched(void)
         "sort -u names.txt",
         "curl -u bob https://example.org",
         "PATH=/usr/bin:/bin make",
+        /* a container's user and group, and a call that returns one */
+        "docker run -u 1000:1000 image",
+        "podman run --rm --user app:staff image",
+        "int auth = oauth_new(ctx);",
+        "token = json_node_get_string(node), next",
+        "git checkout sk-learn-some-hyphenated-branch-name-2024",
         NULL
     };
     guint i;
@@ -408,6 +562,14 @@ main(int argc, char *argv[])
     g_test_add_func("/redaction/forge-tokens", test_forge_tokens);
     g_test_add_func("/redaction/well-known-shapes",
                     test_other_well_known_shapes);
+    g_test_add_func("/redaction/current-provider-keys",
+                    test_current_provider_keys);
+    g_test_add_func("/redaction/private-key-whole",
+                    test_a_private_key_goes_whole);
+    g_test_add_func("/redaction/private-key-line-by-line",
+                    test_a_private_key_line_by_line);
+    g_test_add_func("/redaction/many-open-keys",
+                    test_many_open_keys_are_quick);
     g_test_add_func("/redaction/original-shapes",
                     test_the_original_shapes_still_match);
     g_test_add_func("/redaction/prose-untouched",

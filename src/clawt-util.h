@@ -341,8 +341,10 @@ gint64 clawt_id_get_time_ms(const gchar *id);
  *
  * Best effort, and deliberately so: it matches assignments, well-known
  * token shapes, the value after an `Authorization:` header or a bare
- * `Bearer`, and the password in a URL (`https://user:pass@host`).  An opaque OAuth access token pasted on its own has no shape
- * to recognise and will not be caught, so this is a net over the places
+ * `Bearer`, the password in a URL (`https://user:pass@host`), and a private
+ * key from its BEGIN line to its END line, or to where a cut one stops.  An
+ * opaque OAuth access token pasted on its own has no shape to recognise and
+ * will not be caught, so this is a net over the places
  * a credential is written by accident -- never a boundary a secret is
  * allowed to be on the wrong side of.
  *
@@ -637,6 +639,53 @@ GSource *clawt_timeout_add_seconds_full(guint          interval,
 gboolean clawt_secure_equals(const gchar *a, const gchar *b);
 
 gchar *clawt_redact_secrets(const gchar *text);
+
+/**
+ * clawt_redact_for_approval:
+ * @text: (nullable): text somebody is asked to approve
+ * @prose: whether it is a message or a file's contents, rather than what
+ *   may be a command line
+ *
+ * clawt_redact_secrets() for the card of an approval, where a mask must
+ * not hide anything that could run.  Only the characters of a value that
+ * mean nothing to a shell are masked: the mask stops at the first that
+ * does, and everything from there is shown.  What stands where a secret
+ * would but may be the command itself (`TOKEN= x`, `A=bearer x`), a path,
+ * an address, and a value the text goes on to use by its name are shown
+ * whole.
+ *
+ * It therefore hides less than clawt_redact_secrets().
+ *
+ * Returns: (transfer full) (nullable): the text to show
+ */
+gchar *clawt_redact_for_approval(const gchar *text, gboolean prose);
+
+/**
+ * ClawtRedactLines:
+ * @remaining: lines the private key being read may still run to
+ * @idle: lines since one that was part of it
+ *
+ * What clawt_redact_log_line() remembers from one line to the next.
+ * Zeroed is the start.
+ */
+typedef struct {
+    guint remaining;
+    guint idle;
+} ClawtRedactLines;
+
+/**
+ * clawt_redact_log_line:
+ * @lines: what is remembered between the lines of one stream
+ * @line: (nullable): the next line
+ *
+ * clawt_redact_secrets() for text that arrives a line at a time.  A
+ * private key is known by its first line alone, so the ones after it are
+ * taken out until its END line, or until several in a row are not part of
+ * one.
+ *
+ * Returns: (transfer full) (nullable): the redacted line
+ */
+gchar *clawt_redact_log_line(ClawtRedactLines *lines, const gchar *line);
 
 /**
  * clawt_fts5_phrase:

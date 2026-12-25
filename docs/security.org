@@ -661,6 +661,14 @@ credentials:
   every client.  The byte becomes U+FFFD.  A pattern that still cannot
   run over a text replaces the whole text with a note saying it could not
   be checked, rather than keeping what it could not check
+- a private key is taken out whole -- from its =BEGIN= line to its =END=
+  line, however it is wrapped, quoted, indented or joined with =\n=, and
+  with its =END= missing -- and an agent's log, which arrives one line at a
+  time, is followed across lines until the block closes or stops looking
+  like one (VENTURE #1034).  Current keys are known by their prefixes too:
+  OpenAI's =sk-proj-= and =sk-svcacct-=, OpenRouter, xAI, Groq, Hugging
+  Face, Replicate, Perplexity, Cursor, npm, PyPI, Docker, Tailscale, Stripe
+  webhook secrets, temporary AWS keys and JSON Web Tokens
 - a credential the integration's own type table declares --- a Matrix
   ~access_token~, an email ~password~ --- is *required* at the point the
   credential file would be written, whether the integration is an inline
@@ -1677,6 +1685,7 @@ A rule that does not parse makes the agent a shadow, with the rule in the reason
 Whichever way a call arrives -- a clawtilla tool, a connector, a desktop, remote view, an MCP app or the CLI's own tool -- the card an ~ask~ posts, what a ~hand_back~ files and what a ~review~ judges name the tool *and what it is called with* (VENTURE #1023; a connector's card used to name the tool alone, so approving it approved whatever it was about to do).  One function words it, =clawt_policy_describe_call()=:
 
 - The arguments are shown as JSON.  The value of an argument named like a credential, and anything shaped like one inside another value, is =[REDACTED]= -- in the text only; the call itself is not changed.
+- *Only the credential is hidden, never what runs* (VENTURE #1031).  Inside a command nothing is masked but characters that a shell gives no meaning to, so an operator, a substitution, a path, or a second command after the value is always on the card.  Where a value might be what runs -- it holds a space, it is a path or an address, or the command expands the variable again -- it is shown as it is: a card would rather show a password than hide a command.  An argument whose *name* is a credential's stays masked whole; when what it holds has shell syntax in it the card says =[what is hidden holds shell syntax]=, and that is a call to look at where it is made.
 - A call that fits is shown whole.  In one that does not, a long value is cut where it stands and says how much is not shown, so the arguments after it are still there.  The whole is at most 2400 bytes of arguments, and a call that fits nowhere starts with =[cut: ...]=.  *Not shown means not approved knowingly*: refuse a call whose cut part matters and have the agent do it in smaller steps, or read it where it is.
 - Direction overrides, zero-width and control characters are written as =\uXXXX=.
 - What runs is what was shown.  A relay passes on the line the agent sent, so it refuses one with more than one reading before anybody is asked (=clawt_policy_call_is_exact()=): a member given twice, a NUL inside a string, a number too large to hold; and a ~tools/call~ that does not name its tool as text or whose arguments are not an object.  The CLI has already read its own call by the time the hook sees it, so there the card says that what runs may differ.
