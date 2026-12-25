@@ -238,6 +238,23 @@ gboolean clawt_mailbox_nack(ClawtMailbox  *self,
                             GError       **error);
 
 /**
+ * clawt_mailbox_keep_to_forward:
+ * @self: a #ClawtMailbox
+ * @id: the item's id
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Marks a queued item as one to pass on to its task's new owner, so that a
+ * restart before that does not give it to this mailbox's agent.
+ *
+ * Returns: %TRUE if the item was queued and is marked
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_mailbox_keep_to_forward(ClawtMailbox  *self,
+                                       const gchar   *id,
+                                       GError       **error);
+
+/**
  * clawt_mailbox_move_item:
  * @self: a #ClawtMailbox
  * @id: the item's id

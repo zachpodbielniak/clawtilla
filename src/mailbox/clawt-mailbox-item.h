@@ -245,6 +245,32 @@ guint clawt_mailbox_item_get_brief(ClawtMailboxItem *self);
 void clawt_mailbox_item_set_brief(ClawtMailboxItem *self, guint brief);
 
 /**
+ * clawt_mailbox_item_get_to_forward:
+ * @self: a #ClawtMailboxItem
+ *
+ * Whether this was said about a task that has gone to another agent since,
+ * and waits to be passed on to it.
+ *
+ * Returns: %TRUE when it is not for the agent whose mailbox it is in
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_mailbox_item_get_to_forward(ClawtMailboxItem *self);
+
+/**
+ * clawt_mailbox_item_set_to_forward:
+ * @self: a #ClawtMailboxItem
+ * @to_forward: whether it waits to be passed on
+ *
+ * Set as an item is read; clawt_mailbox_keep_to_forward() is what marks
+ * one in the queue.
+ *
+ * Since: 0.106.0
+ */
+void clawt_mailbox_item_set_to_forward(ClawtMailboxItem *self,
+                                       gboolean          to_forward);
+
+/**
  * clawt_mailbox_item_get_review_of:
  * @self: a #ClawtMailboxItem
  *

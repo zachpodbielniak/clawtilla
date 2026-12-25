@@ -235,6 +235,7 @@ static const gchar *SCHEMA_SQL =
 	"  stuck_since INTEGER NOT NULL DEFAULT 0,"
 	"  review_of INTEGER NOT NULL DEFAULT 0,"
 	"  brief INTEGER NOT NULL DEFAULT 0,"
+	"  to_forward INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL,"
     "  not_before INTEGER NOT NULL DEFAULT 0,"
     "  expires_at INTEGER NOT NULL DEFAULT 0,"
@@ -521,6 +522,16 @@ apply_schema(sqlite3 *db, GError **error)
 		return FALSE;
 	}
 
+	/* And that it waits for its task's new owner.  Absent means no. */
+	if (!has_column(db, "items", "to_forward") &&
+		sqlite3_exec(db,
+			"ALTER TABLE items ADD COLUMN to_forward"
+			" INTEGER NOT NULL DEFAULT 0",
+			NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "adding to_forward to the mailbox");
+		return FALSE;
+	}
+
 	/*
 	 * Since VENTURE #230: the CLI session a turn ran in, as its agent
 	 * reported it, so a restart can resume that session rather than
@@ -605,6 +616,8 @@ item_from_row(sqlite3_stmt *stmt)
 		(guint)MAX(sqlite3_column_int(stmt, 31), 0));
 	clawt_mailbox_item_set_brief(item,
 		(guint)MAX(sqlite3_column_int(stmt, 32), 0));
+	clawt_mailbox_item_set_to_forward(item,
+		sqlite3_column_int(stmt, 33) != 0);
 
     return item;
 }
@@ -615,7 +628,7 @@ item_from_row(sqlite3_stmt *stmt)
     "created_at, not_before, expires_at, invites_reply, " \
 	"request_room, request_origin, request_task, model, composed, one_way, " \
 	"consult, room_round, chain, replays, message_id, operator_typed, " \
-	"stuck_since, review_of, brief"
+	"stuck_since, review_of, brief, to_forward"
 
 /* ── Depth ───────────────────────────────────────────────────────── */
 
@@ -2997,6 +3010,40 @@ clawt_mailbox_unlease(ClawtMailbox *self, const gchar *id, GError **error)
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_mailbox_keep_to_forward(ClawtMailbox  *self,
+                              const gchar   *id,
+                              GError       **error)
+{
+	sqlite3_stmt *stmt = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+	g_return_val_if_fail(id != NULL, FALSE);
+
+	if (sqlite3_prepare_v2(self->db,
+			"UPDATE items SET to_forward = 1 WHERE id = ? AND state IN (?, ?)",
+			-1, &stmt, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, self->db, "keeping a message to pass on");
+		return FALSE;
+	}
+
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int(stmt, 2, CLAWT_MAILBOX_PENDING);
+	sqlite3_bind_int(stmt, 3, CLAWT_MAILBOX_LEASED);
+
+	if (!step_write(self, stmt, "keeping a message to pass on", error))
+		return FALSE;
+
+	if (sqlite3_changes(self->db) == 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+		            "message %s is not waiting, so it cannot be kept to pass "
+		            "on", id);
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 gboolean

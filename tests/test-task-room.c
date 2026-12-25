@@ -1544,6 +1544,218 @@ test_what_cannot_be_passed_on_waits(void)
 	fixture_teardown(&fixture);
 }
 
+/* The daemon stops and starts, and what that led to has settled. */
+static void
+restart(Fixture *fixture)
+{
+	guint i;
+
+	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
+	g_clear_object(&fixture->daemon);
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+	fixture->daemon = clawt_daemon_new(fixture->config_path, fixture->context);
+	g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+	for (i = 0; i < 3; i++) {
+		clawt_store_writer_flush();
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+	}
+}
+
+/*
+ * And over a restart, which forgets what waits to be passed on: nothing
+ * but the mark in its mailbox says it is not the giver's to read.
+ */
+static void
+test_what_waits_to_be_passed_on_is_stored(gconstpointer data)
+{
+	gboolean at_the_sweep = GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	g_autoptr(GError) error = NULL;
+	ClawtMailbox *full;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	full = clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture.daemon->agents, "helper"));
+	task = chief_queues(&fixture, "Build the parser.");
+	/* In their own conversation, where worker still reads what it gets. */
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"chief", "worker", "Mind the tabs.", clawt_task_get_id(task), 0,
+		&error), >=, 0);
+	g_assert_no_error(error);
+	clawt_mailbox_set_policy(full, 1, CLAWT_OVERFLOW_REJECT, 5, 60, 1, 0);
+	chief_moves(&fixture, &chief, task);
+	assert_nothing_handed(&fixture, "helper", "Mind the tabs.");
+	link_close(&chief);
+
+	restart(&fixture);
+	if (at_the_sweep) {
+		clawt_mailbox_router_sweep(fixture.daemon->router);
+	} else {
+		link_open(&fixture, &worker, "worker");
+		assert_next_is_the_operators(&fixture, &worker, "What next?");
+	}
+	{
+		g_autoptr(GPtrArray) passed = handed_to(&fixture, "helper",
+			"Mind the tabs.");
+
+		g_assert_cmpuint(passed->len, ==, 1);
+	}
+
+	if (!at_the_sweep)
+		link_close(&worker);
+	fixture_teardown(&fixture);
+}
+
+/* On to a third before the second has read it: one line above it, not two. */
+static void
+test_passed_on_twice_is_wrapped_once(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	g_autofree gchar *said = NULL;
+	g_autoptr(GPtrArray) again = NULL;
+	const gchar *chiefs;
+	const gchar *body;
+	const gchar *line = "[clawtilla] This was for ";
+	ClawtTask *task;
+	guint i;
+	guint waiting = 0;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	chiefs = room_of(&fixture, "chief", "user");
+	task = chief_queues(&fixture, "Build the parser.");
+	said = tool_ok(&fixture, "chief", NULL, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"worker\","
+		         "\"body\":\"Mind the tabs.\"}"));
+	chief_moves(&fixture, &chief, task);
+	turn(&fixture, &chief, chiefs, TRUE);
+	hand_on(&fixture, "chief", chiefs, task, "worker");
+	turn(&fixture, &chief, chiefs, FALSE);
+	pump(&fixture, &chief);
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "worker");
+
+	again = handed_to(&fixture, "worker", line);
+	for (i = 0; i < again->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(again, i);
+
+		if (clawt_mailbox_item_get_state(item) != CLAWT_MAILBOX_PENDING)
+			continue;
+		waiting++;
+		body = clawt_mailbox_item_get_body(item);
+		g_assert_true(g_str_has_prefix(body,
+			"[clawtilla] This was for worker about task "));
+		g_assert_null(strstr(body + strlen(line), "This was for"));
+		g_assert_nonnull(strstr(body, "Mind the tabs."));
+	}
+	g_assert_cmpuint(waiting, ==, 1);
+
+	link_close(&chief);
+	fixture_teardown(&fixture);
+}
+
+/* A handoff of @task to helper as a stop leaves it: told, and not moved. */
+static ClawtHandoff *
+half_handed(Fixture *fixture, ClawtTask *task)
+{
+	ClawtHandoff *handoff = clawt_handoff_new(clawt_task_get_id(task),
+		"chief", "helper", "Yours.");
+	g_autoptr(ClawtMessage) notice = clawt_message_new("helper", "chief",
+		"[clawtilla] chief has handed you the parser.");
+	g_autoptr(GError) error = NULL;
+
+	clawt_handoff_set_owner(handoff, clawt_task_get_assignee(task));
+	g_assert_true(clawt_handoff_store_queue(fixture->daemon->handoffs,
+		handoff, &error));
+	g_assert_no_error(error);
+	clawt_message_set_composed(notice, TRUE);
+	clawt_message_set_task_id(notice, clawt_task_get_id(task));
+	clawt_message_set_brief(notice, clawt_task_get_owner_round(task) + 1);
+	g_assert_cmpint(clawt_mailbox_router_send(fixture->daemon->router, notice,
+		&error), >=, 0);
+	g_assert_no_error(error);
+
+	return handoff;
+}
+
+/*
+ * The notice went out and the task did not follow: it went to somebody
+ * else, or it was over.  helper never had it, and is not told that it does.
+ */
+static void
+test_a_notice_for_nothing_is_taken_back(gconstpointer data)
+{
+	gboolean went_elsewhere = GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link helper = { 0 };
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	task = chief_queues(&fixture, "Build the parser.");
+	handoff = half_handed(&fixture, task);
+	g_assert_cmpuint(count_briefs(&fixture, "helper", task), ==, 1);
+
+	if (went_elsewhere) {
+		g_assert_true(clawt_task_transfer_owner(task, "chief"));
+		clawt_task_manager_save(fixture.daemon->tasks, task, "moved");
+	} else {
+		g_assert_true(clawt_task_manager_cancel(fixture.daemon->tasks,
+			clawt_task_get_id(task), "Not needed.", "user") > 0);
+		clawt_daemon_handoff_pump(fixture.daemon);
+	}
+
+	link_open(&fixture, &helper, "helper");
+	assert_next_is_the_operators(&fixture, &helper, "What next?");
+	g_assert_cmpuint(count_briefs(&fixture, "helper", task), ==, 0);
+
+	link_close(&chief);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
+/*
+ * It has the notice and is busy, with that very work perhaps: the task is
+ * its own now, not once it is done.
+ */
+static void
+test_one_that_was_told_is_not_waited_for(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link helper = { 0 };
+	g_autoptr(ClawtHandoff) handoff = NULL;
+	const gchar *chat;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &helper, "helper");
+	chat = room_of(&fixture, "helper", "user");
+	task = chief_queues(&fixture, "Build the parser.");
+	turn(&fixture, &helper, chat, TRUE);
+	handoff = half_handed(&fixture, task);
+	g_assert_true(clawt_agent_get_busy(clawt_agent_manager_get(
+		fixture.daemon->agents, "helper")));
+
+	clawt_daemon_handoff_pump(fixture.daemon);
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "helper");
+	g_assert_cmpuint(count_briefs(&fixture, "helper", task), ==, 1);
+
+	link_close(&chief);
+	link_close(&helper);
+	fixture_teardown(&fixture);
+}
+
 /* A stop between the notice and the move: the notice is not sent again. */
 static void
 test_a_stop_inside_a_handoff(void)
@@ -1608,7 +1820,6 @@ test_a_restart_inside_a_handoff(gconstpointer data)
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *id = NULL;
 	ClawtTask *task;
-	guint i;
 
 	fixture_setup(&fixture, NULL);
 	task = chief_queues(&fixture, "Build the parser.");
@@ -1640,18 +1851,7 @@ test_a_restart_inside_a_handoff(gconstpointer data)
 		clawt_mailbox_router_task_moved(fixture.daemon->router, task,
 			"worker");
 
-	clawt_daemon_stop(fixture.daemon);
-	clawt_test_daemon_stopped();
-	g_clear_object(&fixture.daemon);
-	while (g_main_context_iteration(fixture.context, FALSE))
-		;
-	fixture.daemon = clawt_daemon_new(fixture.config_path, fixture.context);
-	g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
-	for (i = 0; i < 3; i++) {
-		clawt_store_writer_flush();
-		while (g_main_context_iteration(fixture.context, FALSE))
-			;
-	}
+	restart(&fixture);
 
 	task = clawt_task_manager_get(fixture.daemon->tasks, id);
 	g_assert_nonnull(task);
@@ -2103,6 +2303,22 @@ main(int argc, char *argv[])
 	                test_handed_on_twice_for_one_reason);
 	g_test_add_func("/task-room/cannot-be-passed-on",
 	                test_what_cannot_be_passed_on_waits);
+	g_test_add_data_func("/task-room/passed-on-after-a-restart/drain",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_what_waits_to_be_passed_on_is_stored);
+	g_test_add_data_func("/task-room/passed-on-after-a-restart/sweep",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_what_waits_to_be_passed_on_is_stored);
+	g_test_add_func("/task-room/passed-on-twice",
+	                test_passed_on_twice_is_wrapped_once);
+	g_test_add_data_func("/task-room/notice-for-nothing/elsewhere",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_a_notice_for_nothing_is_taken_back);
+	g_test_add_data_func("/task-room/notice-for-nothing/over",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_a_notice_for_nothing_is_taken_back);
+	g_test_add_func("/task-room/told-and-busy",
+	                test_one_that_was_told_is_not_waited_for);
 	g_test_add_func("/task-room/stop-inside-a-handoff",
 	                test_a_stop_inside_a_handoff);
 	g_test_add_data_func("/task-room/restart/before",
