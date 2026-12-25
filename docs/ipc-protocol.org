@@ -301,7 +301,10 @@ code is short-lived, single use and guess-limited, and never a token.
 *** attachment.*
 
 ~attachment.put~ carries a file from a client *into* an agent's exchange
-directory --- what somebody drags into the composer.  It answers ~name~,
+directory --- what somebody drags into the composer.  A name already
+taken there is never written over: the second ~image.png~ is saved as
+~image-2.png~ (since 0.106.0), and ~name~, ~host_path~ and ~path~ say
+so.  It answers ~name~,
 ~host_path~, ~path~ (where the agent sees it), ~bytes~ and, since 0.51.5,
 ~id~: a copy kept in the daemon's attachment store, as an agent's file
 is.  A client names the file in its message by both -- the host path for
@@ -3141,6 +3144,10 @@ Takes ~integration~ and sends one notification through it, ignoring its
 event list and its quiet hours.  A notifier is correct precisely when
 nothing happens, so this is the only honest way to check one.
 
+The reply is an empty object, or has ~note~ (since 0.106.0), a sentence to
+show: the credential could not be read again, and the one it had before was
+used.  A send that then failed says it in the error's message.
+
 *** Some replies arrive later
 
 ~integration.health~, ~integration.matrix_login~,
@@ -3273,6 +3280,8 @@ Subscribers receive:
 #+end_src
 
 Every kind published, by subject.  ~agent.removed~ goes out once for every way an agent leaves the fleet, a reload of a hand-edited config included -- which is how an agent is renamed -- and the agent's open notices are dismissed with it (VENTURE #440); ~agent.state~ carries =repeat: true= for a degraded entry inside =notices.degraded_cooldown_seconds=.
+
+~daemon.reloaded~ carries nothing and says that everything may differ: it goes out once, after the whole reload is in force, and an agent the file added or renamed has no event of its own.  A client treats it as a resync, asking again for every list it draws; what it is then told is the new fleet.
 
 | Subject | Kinds |
 |---------+-------|

@@ -1235,6 +1235,151 @@ test_a_failed_rebuild_keeps_the_running_account(
 	teardown(&fixture);
 }
 
+/* The config with @from written as @to, taken up by a reload. */
+static void
+reload_with(
+	Fixture     *fixture,
+	const gchar *from,
+	const gchar *to
+){
+	g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+	                                          NULL);
+	g_autofree gchar *yaml = config_text(fixture->dir, "");
+	g_autoptr(GString) edited = g_string_new(yaml);
+
+	if (from != NULL)
+		g_assert_cmpuint(g_string_replace(edited, from, to, 1), ==, 1);
+	g_assert_true(g_file_set_contents(path, edited->str, -1, NULL));
+	g_assert_true(clawt_daemon_reload(fixture->daemon, NULL));
+	wait_for_resolutions(fixture);
+}
+
+/*
+ * A cursor belongs to the mailbox it came from.  An AgentMail inbox taken
+ * out and a Stalwart one put in under the same name handed the new one
+ * the old one's timestamp, which its server refused at every poll, so no
+ * mail ever arrived.  The same inbox put back carries on where it was.
+ */
+static void
+test_a_cursor_does_not_outlive_its_mailbox(
+	void
+){
+	static const gchar *const others[][2] = {
+		{ "type: agentmail", "type: stalwart" },
+		{ "address: \"" INBOX "\"", "address: \"other@agentmail.test\"" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(others); i++) {
+		Fixture fixture = { 0 };
+		ClawtInboxStore *store;
+		g_autoptr(GPtrArray) labels = NULL;
+		g_autofree gchar *kept = NULL;
+		g_autofree gchar *after = NULL;
+		const gchar *label;
+
+		setup(&fixture, "");
+		store = fixture.daemon->inbox_store;
+		labels = clawt_inbox_service_labels_for(fixture.daemon->inbox_service,
+		                                        "alpha");
+		g_assert_cmpuint(labels->len, ==, 1);
+		label = g_ptr_array_index(labels, 0);
+		clawt_inbox_store_set_cursor(store, "alpha", label, "theirs");
+
+		/* out, and the same one back: it is the same mailbox */
+		reload_with(&fixture, "agents: [alpha]", "agents: [beta]");
+		reload_with(&fixture, NULL, NULL);
+		kept = clawt_inbox_store_get_cursor(store, "alpha", label);
+		g_assert_cmpstr(kept, ==, "theirs");
+
+		/* out, and another under the same name */
+		reload_with(&fixture, "agents: [alpha]", "agents: [beta]");
+		reload_with(&fixture, others[i][0], others[i][1]);
+		g_assert_nonnull(clawt_inbox_service_get_backend(
+			fixture.daemon->inbox_service, "alpha", label));
+		after = clawt_inbox_store_get_cursor(store, "alpha", label);
+		g_assert_cmpstr(after, ==, NULL);
+
+		teardown(&fixture);
+	}
+}
+
+/*
+ * A running account and its credential, at a reload somebody asked for:
+ * the same one leaves the account and its stream alone, a new one is
+ * taken up, a locked store changes nothing, and one that was taken away
+ * stops the account.  It read mail with the old one until a restart.
+ */
+static void
+test_a_reload_reads_the_credential_again(
+	void
+){
+	enum { SAME, ROTATED, LOCKED, GONE };
+	guint program;
+	guint what;
+
+	for (program = 0; program < 2; program++) {
+		for (what = SAME; what <= GONE; what++) {
+			Fixture fixture = { 0 };
+			g_autofree gchar *dir = g_dir_make_tmp("clawt-inbox-key-XXXXXX",
+			                                       NULL);
+			g_autofree gchar *key = g_build_filename(dir, "key", NULL);
+			g_autofree gchar *token = program
+				? g_strdup_printf("    token: {command: \"cat %s\"}\n", key)
+				: g_strdup_printf("    token: {file: \"%s\"}\n", key);
+			g_autoptr(ClawtInboxBackend) before = NULL;
+			g_autoptr(GPtrArray) labels = NULL;
+			g_autofree gchar *label = NULL;
+			ClawtInboxBackend *after;
+			GLogLevelFlags fatal;
+
+			/* a file that is missing has been taken away, not locked */
+			if (!program && what == LOCKED) {
+				clawt_test_remove_tree(dir);
+				continue;
+			}
+
+			g_test_message("%u %u", program, what);
+			g_assert_true(g_file_set_contents(key, KEY, -1, NULL));
+			token_yaml = token;
+			setup(&fixture, "");
+			wait_for_resolutions(&fixture);
+			labels = clawt_inbox_service_labels_for(
+				fixture.daemon->inbox_service, "alpha");
+			g_assert_cmpuint(labels->len, ==, 1);
+			label = g_strdup(g_ptr_array_index(labels, 0));
+			before = g_object_ref(clawt_inbox_service_get_backend(
+				fixture.daemon->inbox_service, "alpha", label));
+
+			if (what == ROTATED)
+				g_assert_true(g_file_set_contents(key, "another", -1, NULL));
+			else if (what == LOCKED || (what == GONE && !program))
+				g_assert_cmpint(g_unlink(key), ==, 0);
+			else if (what == GONE)
+				g_assert_true(g_file_set_contents(key, "\n", -1, NULL));
+
+			fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+			g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+			wait_for_resolutions(&fixture);
+			g_log_set_always_fatal(fatal);
+
+			after = clawt_inbox_service_get_backend(
+				fixture.daemon->inbox_service, "alpha", label);
+			if (what == SAME || what == LOCKED)
+				g_assert_true(after == before);
+			else if (what == ROTATED)
+				g_assert_true(after != NULL && after != before);
+			else
+				g_assert_null(after);
+
+			token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+			g_clear_object(&before);
+			teardown(&fixture);
+			clawt_test_remove_tree(dir);
+		}
+	}
+}
+
 /*
  * A credential that fails the first time is tried again: a password
  * manager still locked at daemon start left the inbox off until somebody
@@ -1271,6 +1416,115 @@ test_a_first_failure_is_tried_again(
 	wait_for_resolutions(&fixture);
 	g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==, 1);
 
+	teardown(&fixture);
+	clawt_test_remove_tree(dir);
+}
+
+/* Lines in @path: how often the program there has run. */
+static guint
+runs(
+	const gchar *path
+){
+	g_autofree gchar *text = NULL;
+	guint count = 0;
+	const gchar *p;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	for (p = text; *p != '\0'; p++)
+		count += *p == '\n';
+	return count;
+}
+
+/* @minutes pass; whatever is due then is done. */
+static void
+minutes_pass(
+	Fixture *fixture,
+	guint    minutes
+){
+	GSource *retry;
+
+	clawt_daemon_inbox_test_age(fixture->daemon,
+	                            (gint64)minutes * 60 * G_USEC_PER_SEC);
+	retry = g_object_get_data(G_OBJECT(fixture->daemon), "clawt-inbox-retry");
+	if (retry != NULL &&
+	    g_source_get_ready_time(retry) <= g_get_monotonic_time()) {
+		while (g_object_get_data(G_OBJECT(fixture->daemon),
+		                         "clawt-inbox-retry") == retry)
+			g_main_context_iteration(fixture->context, TRUE);
+	}
+	wait_for_resolutions(fixture);
+}
+
+/*
+ * A running account's command that fails after a reload is run again after
+ * 1, 2, 5 and then every 15 minutes, not every minute: it may be a prompt.
+ * A save meanwhile does not run it, a reload does and starts over, and so
+ * does a read that worked.
+ */
+static void
+test_a_failing_command_is_run_less_often(
+	void
+){
+	static const guint steps[] = { 1, 2, 5, 15, 15 };
+	Fixture fixture = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-inbox-key-XXXXXX", NULL);
+	g_autofree gchar *key = g_build_filename(dir, "key", NULL);
+	g_autofree gchar *ran = g_build_filename(dir, "ran", NULL);
+	g_autofree gchar *script = g_build_filename(dir, "program", NULL);
+	g_autofree gchar *text = g_strdup_printf(
+		"#!/bin/sh\necho >> '%s'\nexec cat '%s'\n", ran, key);
+	g_autofree gchar *token = g_strdup_printf(
+		"    token: {command: \"%s\"}\n", script);
+	GLogLevelFlags fatal;
+	guint before;
+	guint i;
+
+	g_assert_true(g_file_set_contents(script, text, -1, NULL));
+	g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+	g_assert_true(g_file_set_contents(key, KEY, -1, NULL));
+	token_yaml = token;
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	setup(&fixture, "");
+	token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(runs(ran), ==, 1);
+
+	g_assert_cmpint(g_unlink(key), ==, 0);
+	g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(runs(ran), ==, 2);
+
+	for (i = 0; i < G_N_ELEMENTS(steps); i++) {
+		before = runs(ran);
+		if (steps[i] > 1) {
+			minutes_pass(&fixture, steps[i] - 1);
+			clawt_daemon_inbox_sync(fixture.daemon, FALSE);
+			wait_for_resolutions(&fixture);
+			g_assert_cmpuint(runs(ran), ==, before);
+		}
+		minutes_pass(&fixture, 1);
+		g_assert_cmpuint(runs(ran), ==, before + 1);
+		g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==,
+		                 1);
+	}
+
+	/* at once, and from the first step again */
+	before = runs(ran);
+	g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(runs(ran), ==, before + 1);
+	minutes_pass(&fixture, 1);
+	g_assert_cmpuint(runs(ran), ==, before + 2);
+
+	/* it answers when it is next asked, and is asked no more */
+	g_assert_true(g_file_set_contents(key, KEY, -1, NULL));
+	minutes_pass(&fixture, 2);
+	g_assert_cmpuint(runs(ran), ==, before + 3);
+	minutes_pass(&fixture, 60);
+	g_assert_cmpuint(runs(ran), ==, before + 3);
+
+	g_log_set_always_fatal(fatal);
 	teardown(&fixture);
 	clawt_test_remove_tree(dir);
 }
@@ -1400,10 +1654,16 @@ main(
 	                test_a_message_date_does_not_hide_mail);
 	g_test_add_func("/inbox-agentmail/command-credential-off-the-loop",
 	                test_a_command_credential_does_not_hold_the_loop);
+	g_test_add_func("/inbox-agentmail/reload-reads-the-credential-again",
+	                test_a_reload_reads_the_credential_again);
 	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",
 	                test_a_failed_rebuild_keeps_the_running_account);
+	g_test_add_func("/inbox-agentmail/cursor-does-not-outlive-its-mailbox",
+	                test_a_cursor_does_not_outlive_its_mailbox);
 	g_test_add_func("/inbox-agentmail/first-failure-is-tried-again",
 	                test_a_first_failure_is_tried_again);
+	g_test_add_func("/inbox-agentmail/failing-command-is-run-less-often",
+	                test_a_failing_command_is_run_less_often);
 	g_test_add_func("/inbox-agentmail/mail-is-claimed-by-the-wake",
 	                test_mail_is_claimed_by_the_wake);
 	g_test_add_func("/inbox-agentmail/gate", test_gate);

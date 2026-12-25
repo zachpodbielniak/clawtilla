@@ -127,6 +127,9 @@ typedef struct {
     gboolean          authenticated;
     gboolean          closing;
 
+    /* The owner token it presented, as counted by the server; 0: none. */
+    guint             owner_token;
+
     /*
      * The paired device this connection authenticated as, or NULL for
      * the owner -- a unix client, or a network one that presented the
@@ -271,6 +274,7 @@ struct _ClawtIpcServer {
      */
     GPtrArray *listeners;      /* Listener*, owned */
     gchar     *tcp_token;
+    guint      token_serial;   /* moves when the owner token does */
     gchar     *tls_certificate;
     GTlsCertificate *tls_loaded;  /* read at start from the two paths */
 
@@ -404,8 +408,12 @@ clawt_ipc_server_set_token(ClawtIpcServer *self, const gchar *token)
 {
     g_return_if_fail(CLAWT_IS_IPC_SERVER(self));
 
+    if (g_strcmp0(self->tcp_token, token) == 0)
+        return;
+
     g_free(self->tcp_token);
     self->tcp_token = g_strdup(token);
+    self->token_serial++;
 }
 
 void
@@ -1265,6 +1273,31 @@ serving_leave(ClawtIpcServer *self, const Serving *outer)
     self->current_is_fed = outer->is_fed;
 }
 
+/*
+ * Whether whoever sent @client's request may still have it served.  A
+ * revoke closes the device's connections, and a request it had waiting
+ * ran all the same: what it was allowed was judged when it arrived.
+ */
+static gboolean
+client_still_stands(ClawtIpcServer *self, Client *client)
+{
+    if (client->closing || client->draining)
+        return FALSE;
+
+    if (client->owner_token != 0 && client->owner_token != self->token_serial)
+        return FALSE;
+
+    if (client->device_id != NULL) {
+        g_autoptr(ClawtDevice) device = self->devices != NULL
+            ? clawt_device_store_lookup(self->devices, client->device_id)
+            : NULL;
+
+        return device != NULL;
+    }
+
+    return TRUE;
+}
+
 JsonNode *
 clawt_ipc_server_dispatch_pending(ClawtIpcServer          *self,
                                   ClawtIpcPending         *pending,
@@ -1276,6 +1309,12 @@ clawt_ipc_server_dispatch_pending(ClawtIpcServer          *self,
 
     g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), NULL);
     g_return_val_if_fail(pending != NULL && func != NULL, NULL);
+
+    if (!client_still_stands(self, pending->client)) {
+        g_message("ipc: %s was not run: whoever sent it has gone",
+                  clawt_ipc_frame_get_kind(pending->request));
+        return NULL;
+    }
 
     /*
      * The request's own connection is current again, so whatever the
@@ -1364,6 +1403,8 @@ handle_builtin(ClawtIpcServer *self, Client *client, JsonNode *request,
 
             client->authenticated = TRUE;
             client->device_id = g_steal_pointer(&device_id);
+            if (client->device_id == NULL)
+                client->owner_token = self->token_serial;
         }
 
         json_builder_begin_object(builder);
@@ -1416,6 +1457,7 @@ handle_builtin(ClawtIpcServer *self, Client *client, JsonNode *request,
          * a device they just paired by mistake would expect.
          */
         client->authenticated = TRUE;
+        client->owner_token = 0;
         g_free(client->device_id);
         client->device_id = g_strdup(device_id);
 

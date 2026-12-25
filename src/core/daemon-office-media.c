@@ -308,11 +308,8 @@ clawt_daemon_office_media_ask(
 
 	/* A road with no key is refused now, where the person asking reads it. */
 	for (i = 0; i < roads->len; i++) {
-		g_autoptr(AiMediaGenerator) client =
-			clawt_daemon_media_office_client(self, g_ptr_array_index(roads, i),
-			                                 error);
-
-		if (client == NULL)
+		if (!clawt_daemon_media_office_check(self, g_ptr_array_index(roads, i),
+		                                     error))
 			return FALSE;
 	}
 
@@ -1140,6 +1137,33 @@ on_first_submitted(
 	wait_for(road, id, on_first_done);
 }
 
+static void start_road(ClawtDaemon *self, ClawtAgentConfig *agent,
+                       const gchar *name);
+
+/* A road waiting for its key. */
+typedef struct {
+	gchar *agent;
+	gchar *road;
+} RoadWait;
+
+static void
+on_road_key(
+	ClawtDaemon *self,
+	gboolean     stopped,
+	gpointer     data
+){
+	RoadWait *wait = data;
+	/* looked up again: it may have been removed meanwhile */
+	ClawtAgentConfig *agent = !stopped
+		? clawt_config_get_agent(self->config, wait->agent) : NULL;
+
+	if (agent != NULL)
+		start_road(self, agent, wait->road);
+	g_free(wait->agent);
+	g_free(wait->road);
+	g_free(wait);
+}
+
 static void
 start_road(
 	ClawtDaemon      *self,
@@ -1148,7 +1172,18 @@ start_road(
 ){
 	g_autoptr(GError) error = NULL;
 	g_autoptr(AiMediaRequest) request = NULL;
-	Road *road = g_new0(Road, 1);
+	RoadWait *wait = g_new0(RoadWait, 1);
+	Road *road;
+
+	wait->agent = g_strdup(clawt_agent_config_get_id(agent));
+	wait->road = g_strdup(name);
+	if (clawt_daemon_media_office_wait(self, name, on_road_key, wait))
+		return;
+	g_free(wait->agent);
+	g_free(wait->road);
+	g_free(wait);
+
+	road = g_new0(Road, 1);
 
 	road->self = g_object_ref(self);
 	road->agent = g_strdup(clawt_agent_config_get_id(agent));

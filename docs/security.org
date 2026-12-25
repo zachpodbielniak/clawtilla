@@ -280,6 +280,8 @@ rather than starting from an empty list that the next pairing would
 write over the devices the damaged file still describes.  The owner
 token keeps working either way.
 
+One kind of damage is repaired (since 0.106.0): a control character, which YAML cannot hold and which older versions wrote when a device's name had one.  The daemon reads the file with those characters as spaces, writes it back, says so in its log, and keeps the file as it was at ~devices.yaml.damaged~ (0600).  A device's name is now one line of at most 128 characters, with control characters made spaces, whether it came with the code or from the device.
+
 *** Revoking and expiring close what is open
 
 Refusing the next ~control.hello~ is not enough: a client that stays
@@ -616,6 +618,45 @@ credentials:
   secret nobody asked for, and it outlives the rotation meant to retire it
 - the command backend has a timeout, because a locked password manager
   blocks rather than fails and would otherwise block daemon startup
+- nothing that answers other people waits for one.  Everything of the
+  daemon's own that needs a credential -- a notifier, a connector's
+  client secret, the mail server's administrator, an inbox, the web
+  search, a media service, a trigger -- has its =command:= run beside the
+  main loop, and is not run again for a minute (since 0.106.0).  A
+  request that needs it is answered when it is in -- and not carried out
+  at all if whoever sent it has hung up, or its device was revoked,
+  meanwhile; a file or an environment variable is read in place.  After a
+  failure the command is left alone for 15 seconds, however many requests
+  need it, and tried again at the next use after that; ~clawtilla config
+  reload~ has every one run again
+- a credential clawtilla /sends/ goes on being used when it cannot be
+  read, for a day after the first read that fails, and the log warns,
+  naming the reference.  A reload somebody asks for ends that when the
+  secret is gone -- the file is missing or empty, the command answered
+  with nothing -- so removing one and running ~clawtilla config reload~
+  stops its use, an inbox that is running on it and a device sign-in
+  still under way included
+- a command that times out or exits with an error may be a locked
+  password manager and is not taken for a secret that is gone.  =pass=
+  also exits with an error for an entry that was deleted, so a deleted
+  =pass= entry goes on being used for up to a day from the reload (for
+  something that reads its secret only when it needs it, from the first
+  use after that); take the reference out of the configuration to stop
+  it at once
+- an =env:= secret is read from the daemon's own environment, which is
+  fixed when it starts: unsetting the variable elsewhere and reloading
+  changes nothing.  Take the reference out, or restart the daemon without
+  the variable
+- with no value, a request is refused saying why, and nothing is sent
+  without the secret it was told to use
+- a secret clawtilla /checks others by/, a trigger's, is not kept like
+  that: see [[file:triggers.org][triggers]]
+- values stay in the daemon's memory for as long as the configuration
+  names them, not for a minute; one it names no longer is wiped at the
+  next reload
+- an empty file is no secret, as an unset variable and a command that
+  prints nothing are none, and neither a file nor a command's output may
+  be larger than 64 KiB: such a command is ended there
 - successful command stdout has trailing CR/LF removed, while nonzero exits, empty output and output that is not UTF-8 fail resolution
 - a command runs in its own process group, which is killed on timeout (and the command itself, should it have left the group); its stdout is then closed rather than drained, so even a descendant that leaves the group cannot hold startup open through an inherited stdout pipe
 - the group is never signalled by a number that may no longer be ours.  Once a group's leader is reaped and the group is empty, the kernel may give that pid -- and so that pgid -- to an unrelated process, and a deadline that signalled it would kill a stranger's group.  So the command is watched through a pidfd of its own: on exit its status is read with ~WNOWAIT~, which leaves it a zombie, and a zombie's pid cannot be reused.  The deadline's kills therefore stay safe however long ago the command exited, and still reach a background descendant in its group (~bash -c 'sleep 4 & exit 0'~); the command is reaped only after the last kill.  A descendant that moved to a session of its own (~setsid sleep 4~) is out of the group's reach and is left running; only its hold on stdout is cut.  On a kernel without ~pidfd_open(2)~ (before 5.3) a GLib child watch is used instead, which reaps at exit, so the group is not signalled once the command has exited: there a background descendant of an exited command survives the deadline

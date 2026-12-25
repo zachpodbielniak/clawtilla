@@ -47,7 +47,9 @@ Two rules on the front matter, and both are load-bearing:
   -- every harness lists name and description so the model can decide
   whether to read the body.  An unbounded description is an unbounded
   prompt on every turn, paid for by every agent the skill is assigned
-  to.
+  to.  Text that
+  would not load again -- over the cap, or with an angle bracket -- is
+  refused before anything is written, whichever door it comes through.
 
 Every other front-matter key is preserved verbatim and acted on by
 nobody.  ~allowed-tools~ is the reason that is the rule rather than an

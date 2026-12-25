@@ -4688,6 +4688,7 @@ on_settings_action(HtmxRequest *request, GHashTable *params,
                    gpointer user_data)
 {
     g_autofree gchar *failure = NULL;
+    g_autofree gchar *told = NULL;
     SettingsAction *action = user_data;
     g_autofree gchar *subject = clawt_web_param(params, action->param);
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
@@ -4701,6 +4702,8 @@ on_settings_action(HtmxRequest *request, GHashTable *params,
 
     if (reply == NULL)
         failure = g_strdup(clawt_web_app_last_error(action->app));
+    else if (g_strcmp0(action->kind, "integration.notify_test") == 0)
+        told = clawt_notify_test_text(reply);
 
     if (g_strcmp0(action->page, "images") == 0)
         content = images_content(action->app);
@@ -4718,7 +4721,7 @@ on_settings_action(HtmxRequest *request, GHashTable *params,
                                  failure, TRUE);
 
     return settings_response(action->app, request, action->page, content,
-                             action->done, FALSE);
+                             told != NULL ? told : action->done, FALSE);
 }
 
 /*

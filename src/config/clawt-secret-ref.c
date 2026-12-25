@@ -16,10 +16,14 @@
 #include <string.h>
 #include <glib-unix.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/pidfd.h>
 #include <sys/wait.h>
+
+/* No secret is larger: past this a file or a command is refused. */
+#define CLAWT_SECRET_MAX_BYTES (64 * 1024)
 
 struct _ClawtSecretRef {
     ClawtSecretBackend  backend;
@@ -154,6 +158,57 @@ clawt_secret_ref_parse(gpointer             spec,
 }
 
 /*
+ * A whole file of at most %CLAWT_SECRET_MAX_BYTES.  Not
+ * g_file_get_contents(), which reads all there is: a reference that
+ * names a log, or /dev/zero, took the daemon's memory with it.
+ */
+static gboolean
+read_bounded(const gchar *path, gchar **contents, gsize *length,
+             GError **error)
+{
+	g_autofree gchar *buffer = g_malloc0(CLAWT_SECRET_MAX_BYTES + 2);
+	gsize got = 0;
+	gint saved = 0;
+	gint fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		saved = errno;
+
+	while (fd >= 0 && got <= CLAWT_SECRET_MAX_BYTES) {
+		gssize n = read(fd, buffer + got, CLAWT_SECRET_MAX_BYTES + 1 - got);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			saved = errno;
+		if (n <= 0)
+			break;
+		got += (gsize)n;
+	}
+	if (fd >= 0)
+		(void)close(fd);
+
+	if (saved != 0) {
+		memset(buffer, 0, got);
+		g_set_error_literal(error, G_FILE_ERROR,
+		                    g_file_error_from_errno(saved),
+		                    g_strerror(saved));
+		return FALSE;
+	}
+	if (got > CLAWT_SECRET_MAX_BYTES) {
+		memset(buffer, 0, got);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+		            "it is larger than %d KiB, which no secret is",
+		            CLAWT_SECRET_MAX_BYTES / 1024);
+		return FALSE;
+	}
+
+	*contents = g_steal_pointer(&buffer);
+	*length = got;
+	return TRUE;
+}
+
+/*
  * Reads a file, trimming exactly one trailing newline.
  *
  * Trimming matters: `echo secret > file` is how everybody creates these, and
@@ -166,6 +221,7 @@ resolve_file(const gchar *locator, const gchar *base_dir, GError **error)
     g_autofree gchar *path = NULL;
     g_autofree gchar *contents = NULL;
     gsize length = 0;
+    gchar *secret;
 
     if (g_path_is_absolute(locator) || locator[0] == '~')
         path = clawt_expand_path(locator);
@@ -174,7 +230,7 @@ resolve_file(const gchar *locator, const gchar *base_dir, GError **error)
     else
         path = g_strdup(locator);
 
-    if (!g_file_get_contents(path, &contents, &length, error)) {
+    if (!read_bounded(path, &contents, &length, error)) {
         g_prefix_error(error, "secret file %s: ", path);
         return NULL;
     }
@@ -183,7 +239,21 @@ resolve_file(const gchar *locator, const gchar *base_dir, GError **error)
            (contents[length - 1] == '\n' || contents[length - 1] == '\r'))
         length--;
 
-    return g_strndup(contents, length);
+    /*
+     * An empty file is no secret, as an empty variable and a command that
+     * printed nothing are none: taken for one, the message went out with
+     * no credential, or a signature was checked against "".
+     */
+    secret = g_strndup(contents, length);
+    memset(contents, 0, length);
+    if (*secret == '\0') {
+        g_free(secret);
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+                    "secret file %s is empty", path);
+        return NULL;
+    }
+
+    return secret;
 }
 
 static gchar *
@@ -244,6 +314,7 @@ typedef struct {
 	gboolean      reaped;
 	gboolean      timed_out;
 	gboolean      grace_expired;
+	gboolean      too_large;
 	gint          read_errno;
 } CommandWait;
 
@@ -330,6 +401,8 @@ command_close_stdout(CommandWait *wait)
 	}
 }
 
+static void command_kill(CommandWait *wait);
+
 /**
  * on_command_stdout:
  * @fd: the non-blocking read end of the command's stdout
@@ -352,6 +425,17 @@ on_command_stdout(gint fd, GIOCondition condition, gpointer user_data)
 	for (;;) {
 		n = read(fd, buffer, sizeof(buffer));
 		if (n > 0) {
+			/*
+			 * Ended here, not measured at the end of file: a command
+			 * that never stops printing has none, and took the daemon's
+			 * memory until its deadline.
+			 */
+			if (wait->output->len + (gsize)n > CLAWT_SECRET_MAX_BYTES) {
+				wait->too_large = TRUE;
+				memset(buffer, 0, sizeof(buffer));
+				command_kill(wait);
+				return G_SOURCE_REMOVE;
+			}
 			g_string_append_len(wait->output, buffer, n);
 			continue;
 		}
@@ -627,6 +711,7 @@ on_abandoned_command_exited(GPid pid, gint wait_status, gpointer user_data)
 static gchar *
 resolve_command(const gchar *locator,
                 guint        timeout_seconds,
+                gboolean    *unanswered,
                 GError     **error)
 {
 	g_autoptr(GMainContext) context = NULL;
@@ -673,6 +758,7 @@ resolve_command(const gchar *locator,
 	wait.reaped = FALSE;
 	wait.timed_out = FALSE;
 	wait.grace_expired = FALSE;
+	wait.too_large = FALSE;
 	wait.read_errno = 0;
 
 	/*
@@ -791,7 +877,16 @@ resolve_command(const gchar *locator,
 		          CLAWT_SECRET_COMMAND_REAP_GRACE_SECONDS, locator);
 	}
 
+	if (wait.too_large) {
+		memset(output->str, 0, output->len);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+		            "secret command printed more than %d KiB, which no "
+		            "secret is: %s", CLAWT_SECRET_MAX_BYTES / 1024, locator);
+		return NULL;
+	}
+
 	if (wait.timed_out) {
+		*unanswered = TRUE;
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT,
 		            "secret command did not finish within %u seconds: %s",
 		            timeout_seconds, locator);
@@ -806,6 +901,7 @@ resolve_command(const gchar *locator,
 	}
 
 	if (!g_spawn_check_wait_status(wait.wait_status, NULL)) {
+		*unanswered = TRUE;
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
 		            "secret command exited non-zero: %s", locator);
 		return NULL;
@@ -838,13 +934,22 @@ resolve_command(const gchar *locator,
 	return g_strndup(output->str, length);
 }
 
-gchar *
-clawt_secret_ref_resolve(ClawtSecretRef  *self,
-                         const gchar     *base_dir,
-                         guint            command_timeout_seconds,
-                         GError         **error)
+/*
+ * @unanswered says whether a failure may be only for now: a command that
+ * ran out of time, or left with an error, is what a locked password
+ * manager does.  One whose entry was deleted leaves with an error too,
+ * and the two cannot be told apart, so what is done with it is bounded in
+ * time by whoever asks.  A file that is gone, a variable that is unset
+ * and a command that answered with nothing have said no.
+ */
+static gchar *
+resolve(ClawtSecretRef  *self,
+        const gchar     *base_dir,
+        guint            command_timeout_seconds,
+        gboolean        *unanswered,
+        GError         **error)
 {
-    g_return_val_if_fail(self != NULL, NULL);
+    *unanswered = FALSE;
 
     switch (self->backend) {
     case CLAWT_SECRET_BACKEND_FILE:
@@ -854,7 +959,8 @@ clawt_secret_ref_resolve(ClawtSecretRef  *self,
         return resolve_env(self->locator, error);
 
     case CLAWT_SECRET_BACKEND_COMMAND:
-        return resolve_command(self->locator, command_timeout_seconds, error);
+        return resolve_command(self->locator, command_timeout_seconds,
+                               unanswered, error);
 
     default:
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
@@ -863,10 +969,25 @@ clawt_secret_ref_resolve(ClawtSecretRef  *self,
     }
 }
 
+gchar *
+clawt_secret_ref_resolve(ClawtSecretRef  *self,
+                         const gchar     *base_dir,
+                         guint            command_timeout_seconds,
+                         GError         **error)
+{
+    gboolean unanswered;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    return resolve(self, base_dir, command_timeout_seconds, &unanswered,
+                   error);
+}
+
 typedef struct {
     ClawtSecretRef *ref;
     gchar          *base_dir;
     guint           timeout;
+    gboolean        unanswered;    /* written by the worker, read after it */
 } ResolveJob;
 
 static void
@@ -901,8 +1022,8 @@ resolve_thread(GTask *task, gpointer source, gpointer data,
     (void)source;
     (void)cancellable;
 
-    secret = clawt_secret_ref_resolve(job->ref, job->base_dir, job->timeout,
-                                      &error);
+    secret = resolve(job->ref, job->base_dir, job->timeout, &job->unanswered,
+                     &error);
     if (secret == NULL)
         g_task_return_error(task, error);
     else
@@ -937,6 +1058,21 @@ gchar *
 clawt_secret_ref_resolve_finish(GAsyncResult *result, GError **error)
 {
     g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+gchar *
+clawt_secret_ref_resolve_finish_full(GAsyncResult *result,
+                                     gboolean *unanswered, GError **error)
+{
+    ResolveJob *job;
+
+    g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+    g_return_val_if_fail(unanswered != NULL, NULL);
+
+    job = g_task_get_task_data(G_TASK(result));
+    *unanswered = job->unanswered;
 
     return g_task_propagate_pointer(G_TASK(result), error);
 }

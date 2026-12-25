@@ -1162,30 +1162,48 @@ clawt_notify_send_finish(GAsyncResult *result, GError **error)
 
 /* ── The notifier ────────────────────────────────────────────────── */
 
+/* Somebody pressed Test. */
+typedef struct {
+    ClawtNotifier *notifier;    /* unowned; the task holds it as its source */
+    gchar         *name;
+    gchar         *note;        /* what they should know of a send, or NULL */
+} TestSend;
+
+/* A send held until its credential answers. */
+typedef struct {
+    ClawtNotifier           *notifier;
+    TestSend                *test;          /* unowned: its task's; or NULL */
+    ClawtIntegrationBinding *binding;
+    ClawtSecretRef          *ref;
+    ClawtNotification       *notification;
+    GCancellable            *cancellable;
+    GAsyncReadyCallback      callback;
+    gpointer                 user_data;
+} HeldSend;
+
 struct _ClawtNotifier {
     GObject parent_instance;
 
-    ClawtConfig *config;      /* owned; replaced on reload */
+    ClawtConfig  *config;     /* owned; replaced on reload */
 
     /*
-     * Credentials, resolved once when the configuration loads.
+     * Credentials, read when the configuration loads and again only after
+     * a failure.
      *
      * A `{command: "pass show ..."}` reference against a locked password
-     * manager blocks until its timeout, and this runs on the daemon's
-     * main context -- so doing it per notification would make the
-     * notifier the slowest thing in the daemon, on the path that exists
-     * to be fast.
+     * manager waits for its whole timeout, so a send that needs one is
+     * held meanwhile.  Reload ran it here, on the daemon's loop, once per
+     * notifier -- having thrown the working token away first, so one
+     * failure sent every later notification with no credential at all.
      */
-    GHashTable *tokens;       /* instance name -> gchar*, owned */
+    ClawtSecretCache *credentials;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtNotifier, clawt_notifier, G_TYPE_OBJECT)
 
 static void
-wipe_token(gpointer data)
+wipe_token(gchar *token)
 {
-    gchar *token = data;
-
     if (token == NULL)
         return;
 
@@ -1199,7 +1217,7 @@ clawt_notifier_finalize(GObject *object)
     ClawtNotifier *self = CLAWT_NOTIFIER(object);
 
     g_clear_object(&self->config);
-    g_clear_pointer(&self->tokens, g_hash_table_unref);
+    g_clear_object(&self->credentials);
 
     G_OBJECT_CLASS(clawt_notifier_parent_class)->finalize(object);
 }
@@ -1213,8 +1231,7 @@ clawt_notifier_class_init(ClawtNotifierClass *klass)
 static void
 clawt_notifier_init(ClawtNotifier *self)
 {
-    self->tokens = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                          wipe_token);
+    self->credentials = clawt_secret_cache_new();
 }
 
 ClawtNotifier *
@@ -1227,73 +1244,247 @@ clawt_notifier_new(ClawtConfig *config)
     return self;
 }
 
+/*
+ * The reference to the credential @binding's backend sends, or %NULL
+ * when it sends none.
+ *
+ * It is the token, except under Apprise, where it is the whole URL -- a
+ * key of its own so that a URL is never written where a reader expects a
+ * bare token.  The desktop and a command take none, so nothing about a
+ * leftover `token:` holds them up.
+ */
+static ClawtSecretRef *
+credential_ref_for(ClawtIntegrationBinding *binding)
+{
+    const gchar *nick = clawt_integration_binding_get_string(binding,
+                                                             "backend");
+    gint backend = CLAWT_NOTIFY_BACKEND_DESKTOP;
+
+    /* An unknown backend is refused by the send, which names them all. */
+    if (nick == NULL ||
+        !clawt_enum_from_nick(CLAWT_TYPE_NOTIFY_BACKEND, nick, &backend))
+        return NULL;
+
+    switch ((ClawtNotifyBackend)backend) {
+    case CLAWT_NOTIFY_BACKEND_NTFY:
+    case CLAWT_NOTIFY_BACKEND_GOTIFY:
+    case CLAWT_NOTIFY_BACKEND_MATRIX:
+        return clawt_integration_binding_get_secret(binding, "token");
+
+    case CLAWT_NOTIFY_BACKEND_APPRISE:
+        return clawt_integration_binding_get_secret(binding, "apprise_url");
+
+    case CLAWT_NOTIFY_BACKEND_DESKTOP:
+    case CLAWT_NOTIFY_BACKEND_COMMAND:
+        return NULL;
+    }
+
+    return NULL;
+}
+
+/* What the log calls the user of @binding's credential. */
+static gchar *
+credential_user(ClawtIntegrationBinding *binding)
+{
+    return g_strdup_printf("notify '%s'",
+                           clawt_integration_binding_get_name(binding));
+}
+
+/*
+ * Send with what the credential has, or say why it cannot be sent.
+ *
+ * Never without: a notifier that names a token means it, and a server
+ * that wants one refuses the notification after this end has already
+ * called it delivered.
+ */
+static void
+credential_send(const gchar *token, const GError *problem,
+                ClawtSecretRef *ref, ClawtIntegrationBinding *binding,
+                ClawtNotification *notification, GCancellable *cancellable,
+                GAsyncReadyCallback callback, gpointer user_data)
+{
+    if (token == NULL) {
+        g_autoptr(GTask) task = g_task_new(NULL, cancellable, callback,
+                                           user_data);
+        g_autofree gchar *described = clawt_secret_ref_describe(ref);
+
+        g_task_set_source_tag(task, clawt_notify_send_async);
+        g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+                                "not sent: its credential could not be "
+                                "resolved from %s: %s", described,
+                                problem->message);
+        return;
+    }
+
+    clawt_notify_send_async(binding, notification, token, cancellable,
+                            callback, user_data);
+}
+
+/* Its credential has answered, one way or the other. */
+static void
+on_credential_answered(ClawtSecretCache *cache, gpointer user_data)
+{
+    HeldSend *held = user_data;
+    g_autofree gchar *used_by = credential_user(held->binding);
+    g_autoptr(GError) error = NULL;
+    gchar *token = clawt_secret_cache_read(cache, held->ref, used_by, &error);
+
+    /*
+     * A test that arrives with last week's token says the token works, to
+     * somebody who may be pressing it to see that the new one does.
+     */
+    if (held->test != NULL && token != NULL &&
+        !clawt_secret_cache_is_current(cache, held->ref)) {
+        g_autofree gchar *described = clawt_secret_ref_describe(held->ref);
+
+        held->test->note = g_strdup_printf(
+            "Its credential could not be read again from %s, so the one it "
+            "had before was used; the daemon's log says why.", described);
+    }
+
+    credential_send(token, error, held->ref, held->binding,
+                    held->notification, held->cancellable, held->callback,
+                    held->user_data);
+
+    wipe_token(token);
+    clawt_secret_ref_free(held->ref);
+    clawt_integration_binding_unref(held->binding);
+    clawt_notification_free(held->notification);
+    g_clear_object(&held->cancellable);
+    g_object_unref(held->notifier);
+    g_free(held);
+}
+
+/*
+ * The one way out for a notification, a test or a real one.
+ *
+ * @test is a person pressing Test: they are asking whether it works now,
+ * so a credential that failed is asked for at once and waited for.
+ * A notification goes out with the token that last worked and waits only
+ * when there is none.
+ */
+static void
+send_through(ClawtNotifier *self, ClawtIntegrationBinding *binding,
+             ClawtNotification *notification, TestSend *test,
+             GCancellable *cancellable, GAsyncReadyCallback callback,
+             gpointer user_data)
+{
+    g_autoptr(ClawtSecretRef) ref = credential_ref_for(binding);
+    g_autofree gchar *used_by = credential_user(binding);
+    HeldSend *held;
+
+    if (ref == NULL) {
+        clawt_notify_send_async(binding, notification, NULL, cancellable,
+                                callback, user_data);
+        return;
+    }
+
+    if (test == NULL) {
+        g_autoptr(GError) error = NULL;
+        gchar *token = clawt_secret_cache_read(self->credentials, ref,
+                                               used_by, &error);
+
+        /* None, but one is on its way: that one is worth the wait. */
+        if (token != NULL ||
+            !clawt_secret_cache_is_asking(self->credentials, ref)) {
+            credential_send(token, error, ref, binding, notification,
+                            cancellable, callback, user_data);
+            wipe_token(token);
+            return;
+        }
+    }
+
+    /* Not the refusal of a moment ago, which is_ready() would settle for. */
+    if (test != NULL &&
+        !clawt_secret_cache_is_current(self->credentials, ref) &&
+        !clawt_secret_cache_is_asking(self->credentials, ref))
+        clawt_secret_cache_refresh(self->credentials, ref, used_by);
+
+    held = g_new0(HeldSend, 1);
+    held->notifier = g_object_ref(self);
+    held->test = test;
+    held->binding = clawt_integration_binding_ref(binding);
+    held->ref = clawt_secret_ref_copy(ref);
+    held->notification = clawt_notification_copy(notification);
+    held->cancellable = (cancellable != NULL)
+        ? g_object_ref(cancellable) : NULL;
+    held->callback = callback;
+    held->user_data = user_data;
+    clawt_secret_cache_ask(self->credentials, ref, used_by,
+                           on_credential_answered, held);
+}
+
+/* Read again what @binding sends, once per credential in one reload. */
+static void
+refresh_binding(ClawtNotifier *self, ClawtIntegrationBinding *binding,
+                GHashTable *used)
+{
+    g_autoptr(ClawtSecretRef) ref = credential_ref_for(binding);
+    g_autofree gchar *used_by = NULL;
+    gchar *key;
+
+    if (ref == NULL)
+        return;
+
+    key = clawt_secret_ref_describe(ref);
+
+    if (!g_hash_table_add(used, key))
+        return;
+
+    used_by = credential_user(binding);
+    clawt_secret_cache_refresh(self->credentials, ref, used_by);
+}
+
 void
 clawt_notifier_reload(ClawtNotifier *self, ClawtConfig *config)
 {
-    g_autofree gchar *secrets_dir = NULL;
+    g_autoptr(GHashTable) used = NULL;
     GPtrArray *instances;
-    guint timeout;
+    GPtrArray *agents;
     guint i;
+    guint j;
 
     g_return_if_fail(CLAWT_IS_NOTIFIER(self));
     g_return_if_fail(CLAWT_IS_CONFIG(config));
 
     g_set_object(&self->config, config);
-    g_hash_table_remove_all(self->tokens);
+    clawt_secret_cache_set_config(self->credentials, config);
+    clawt_secret_cache_expire(self->credentials);
 
-    secrets_dir = clawt_config_get_path_value(config, "secrets.dir");
-    timeout = (guint)clawt_config_get_int(config,
-                                          "secrets.command_timeout_seconds");
+    used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     instances = clawt_config_get_integrations(config);
+    agents = clawt_config_get_agents(config);
 
     for (i = 0; instances != NULL && i < instances->len; i++) {
         ClawtIntegrationConfig *instance = g_ptr_array_index(instances, i);
-        const ClawtIntegrationInfo *info;
-        g_autoptr(ClawtSecretRef) ref = NULL;
-        g_autoptr(GError) error = NULL;
-        gchar *token;
-
-        info = clawt_integration_find(
+        const ClawtIntegrationInfo *info = clawt_integration_find(
             clawt_integration_config_get_type_id(instance));
+        g_autoptr(ClawtIntegrationBinding) binding = NULL;
 
         if (info == NULL || info->kind != CLAWT_INTEGRATION_KIND_NOTIFY)
             continue;
 
-        /*
-         * The credential is the token, except under Apprise, where it is
-         * the whole URL -- a key of its own so that a URL is never
-         * written where a reader expects a bare token.
-         */
-        ref = clawt_integration_config_get_secret(
-            instance, NULL,
-            g_strcmp0(clawt_integration_config_get_string(instance, NULL,
-                                                          "backend"),
-                      "apprise") == 0 ? "apprise_url" : "token");
-
-        if (ref == NULL)
-            continue;
-
-        token = clawt_secret_ref_resolve(ref, secrets_dir, timeout, &error);
-
-        if (token == NULL) {
-            g_autofree gchar *described = clawt_secret_ref_describe(ref);
-
-            /*
-             * One notifier disabled, not a failed reload.  Being unable
-             * to buzz a phone is not a reason to stop a fleet, and the
-             * warning names the reference rather than the value.
-             */
-            g_warning("notify '%s': could not resolve %s: %s; that notifier "
-                      "is off until it can be",
-                      clawt_integration_config_get_name(instance), described,
-                      error != NULL ? error->message : "unknown reason");
-            continue;
-        }
-
-        g_hash_table_insert(self->tokens,
-                            g_strdup(clawt_integration_config_get_name(instance)),
-                            token);
+        binding = clawt_integration_binding_for_instance(instance, info,
+                                                         NULL);
+        refresh_binding(self, binding, used);
     }
+
+    /* And as each agent has them, which may name a secret of its own. */
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        g_autoptr(GPtrArray) bindings = clawt_integration_resolve_for_agent(
+            config, g_ptr_array_index(agents, i));
+
+        for (j = 0; j < bindings->len; j++) {
+            ClawtIntegrationBinding *binding = g_ptr_array_index(bindings, j);
+
+            if (clawt_integration_binding_get_info(binding)->kind ==
+                CLAWT_INTEGRATION_KIND_NOTIFY)
+                refresh_binding(self, binding, used);
+        }
+    }
+
+    /* What nothing names any more goes. */
+    clawt_secret_cache_keep(self->credentials, used);
 }
 
 static void
@@ -1416,9 +1607,8 @@ deliver(ClawtNotifier *self, ClawtIntegrationBinding *binding,
     g_free(shaped->title);
     shaped->title = headline(binding, notification);
 
-    clawt_notify_send_async(binding, shaped,
-                            g_hash_table_lookup(self->tokens, name),
-                            NULL, on_notification_sent, g_strdup(name));
+    send_through(self, binding, shaped, NULL, NULL, on_notification_sent,
+                 g_strdup(name));
 }
 
 /*
@@ -1524,11 +1714,6 @@ clawt_notifier_notify(ClawtNotifier *self, ClawtNotification *notification)
 
 /* ── Testing one ─────────────────────────────────────────────────── */
 
-typedef struct {
-    ClawtNotifier *notifier;    /* unowned; the task holds it as its source */
-    gchar         *name;
-} TestSend;
-
 static void
 test_send_free(TestSend *self)
 {
@@ -1536,6 +1721,7 @@ test_send_free(TestSend *self)
         return;
 
     g_free(self->name);
+    g_free(self->note);
     g_free(self);
 }
 
@@ -1543,11 +1729,21 @@ static void
 on_test_sent(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     g_autoptr(GTask) task = user_data;
+    const TestSend *test = g_task_get_task_data(task);
     g_autoptr(GError) error = NULL;
 
     (void)source;
 
     if (!clawt_notify_send_finish(result, &error)) {
+        /* An old token is the likeliest reason a server said no. */
+        if (test->note != NULL) {
+            g_autofree gchar *why = g_strdup_printf("%s. %s", error->message,
+                                                    test->note);
+
+            g_free(error->message);
+            error->message = g_steal_pointer(&why);
+        }
+
         g_task_return_error(task, g_steal_pointer(&error));
         return;
     }
@@ -1633,17 +1829,41 @@ clawt_notifier_test_async(ClawtNotifier       *self,
     test->name = g_strdup(name);
     g_task_set_task_data(task, test, (GDestroyNotify)test_send_free);
 
-    clawt_notify_send_async(binding, notification,
-                            g_hash_table_lookup(self->tokens, name),
-                            cancellable, on_test_sent, task);
+    send_through(self, binding, notification, test, cancellable,
+                 on_test_sent, task);
 }
 
 gboolean
 clawt_notifier_test_finish(ClawtNotifier *self, GAsyncResult *result,
                            GError **error)
 {
+    return clawt_notifier_test_finish_full(self, result, NULL, error);
+}
+
+gboolean
+clawt_notifier_test_finish_full(ClawtNotifier *self, GAsyncResult *result,
+                                gchar **out_note, GError **error)
+{
+    const TestSend *test;
+
     g_return_val_if_fail(CLAWT_IS_NOTIFIER(self), FALSE);
     g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 
+    /* None when it was refused before there was anything to send. */
+    test = g_task_get_task_data(G_TASK(result));
+
+    if (out_note != NULL)
+        *out_note = test != NULL ? g_strdup(test->note) : NULL;
+
     return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+gchar *
+clawt_notify_test_text(JsonNode *reply)
+{
+    const gchar *note = clawt_ipc_payload_string(
+        clawt_ipc_reply_object(reply), "note");
+
+    return g_strconcat("Sent. If nothing arrived, the notifier is not "
+                       "reaching you.", note != NULL ? " " : NULL, note, NULL);
 }

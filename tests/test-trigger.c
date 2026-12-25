@@ -1850,6 +1850,39 @@ verify_standard(const gchar *secret, const gchar *stamp, const gchar *signature)
 }
 
 /*
+ * The signature covers every byte that arrived.  It was computed over
+ * the body as text, which ends at a NUL, so what followed one was
+ * delivered as signed whatever it said.
+ */
+static void
+test_a_gitlab_signature_covers_the_whole_body(void)
+{
+    static const gchar more[] = " and more";
+    gsize signed_length = strlen(PUSH_BODY);
+    gsize length = signed_length + 1 + sizeof(more);
+    g_autofree gchar *altered = g_malloc0(length);
+    g_autofree gchar *stamp = g_strdup_printf(
+        "%" G_GINT64_FORMAT, g_get_real_time() / G_USEC_PER_SEC);
+    g_autofree gchar *signature = standard_signature(
+        (const guchar *)SECRET, strlen(SECRET), "msg_1", stamp, PUSH_BODY);
+    g_autoptr(GHashTable) headers =
+        headers_of("webhook-id", "msg_1", "webhook-timestamp", stamp,
+                   "webhook-signature", signature, NULL);
+    ClawtTriggerHandler *handler =
+        clawt_trigger_handler_for(CLAWT_TRIGGER_PROVIDER_GITLAB);
+
+    /* the signed text, a NUL, and something nobody signed */
+    memcpy(altered, PUSH_BODY, signed_length);
+    memcpy(altered + signed_length + 1, more, sizeof(more));
+
+    g_assert_true(clawt_trigger_handler_verify(
+        handler, SECRET, headers, (const guchar *)altered, signed_length,
+        NULL));
+    g_assert_false(clawt_trigger_handler_verify(
+        handler, SECRET, headers, (const guchar *)altered, length, NULL));
+}
+
+/*
  * GitLab's signing token is Standard Webhooks: `whsec_` and the key in
  * base64, and a signed time that has to be about now.  The key was taken
  * to be the text of the token, so no such delivery verified, and one
@@ -1923,6 +1956,8 @@ main(int argc, char *argv[])
                     test_a_body_changed_after_signing_is_refused);
     g_test_add_func("/trigger/gitlab-standard-webhook",
                     test_a_gitlab_signature_is_a_standard_webhook);
+    g_test_add_func("/trigger/verify/gitlab-signature-covers-the-body",
+                    test_a_gitlab_signature_covers_the_whole_body);
     g_test_add_func("/trigger/gitlab-verbatim",
                     test_gitlab_compares_the_token_verbatim);
     g_test_add_func("/trigger/forgejo-not-github",

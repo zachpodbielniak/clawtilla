@@ -58,7 +58,7 @@ The generated unit runs `/usr/local/bin/clawtillad --foreground --config %h/.cla
 
 ## Reaching a daemon from another machine
 
-- `daemon.tailscale` (default true) listens on this machine's tailnet address at `daemon.tcp_port` (8792) when Tailscale is up. `daemon.tcp_enabled` (false) adds `daemon.tcp_address` (127.0.0.1). Every network listener requires a token; TLS via `daemon.tls_cert` / `daemon.tls_key` (without it the token crosses in clear; the daemon warns).
+- `daemon.tailscale` (default true) listens on this machine's tailnet address at `daemon.tcp_port` (8792) when Tailscale is up. `daemon.tcp_enabled` (false) adds `daemon.tcp_address` (127.0.0.1); with it on, a `tcp_port` over 65535 stops the daemon from starting. Every network listener requires a token; TLS via `daemon.tls_cert` / `daemon.tls_key` (without it the token crosses in clear; the daemon warns).
 - Owner token: `daemon.token_file`, else generated `<state_dir>/tcp-token`. Print it on the daemon's machine: `clawtilla daemon token` (read from disk; never sent over IPC).
 - Saved profiles live in `$XDG_CONFIG_HOME/clawtilla/connections.yaml` (0600), shared by every client.
 

@@ -197,8 +197,8 @@ GStrv clawt_notify_expand_argv(const gchar        *command,
  *
  * The token is passed in rather than resolved here, because resolving a
  * `command` reference can block for as long as its timeout and this runs
- * on the daemon's main context.  #ClawtNotifier resolves it once when
- * the configuration loads.
+ * on the daemon's main context.  #ClawtNotifier resolves it on a worker
+ * when the configuration loads, and holds a send that needs it.
  */
 void clawt_notify_send_async(ClawtIntegrationBinding *binding,
                              ClawtNotification       *notification,
@@ -269,6 +269,9 @@ G_DECLARE_FINAL_TYPE(ClawtNotifier, clawt_notifier, CLAWT, NOTIFIER, GObject)
  * clawt_notifier_new:
  * @config: the fleet configuration
  *
+ * The notifier works on the main context that is thread-default when it
+ * is made: a credential that comes from a program answers there.
+ *
  * Returns: (transfer full): a new #ClawtNotifier
  */
 ClawtNotifier *clawt_notifier_new(ClawtConfig *config);
@@ -278,11 +281,15 @@ ClawtNotifier *clawt_notifier_new(ClawtConfig *config);
  * @self: a #ClawtNotifier
  * @config: the fleet configuration
  *
- * Rereads the notify integrations and resolves their credentials.
+ * Rereads the notify integrations and asks for their credentials again.
+ * A `command:` one is run on a worker, so this never waits for it.
  *
- * A credential that cannot be resolved disables *that* notifier with a
- * warning rather than failing the reload: being unable to buzz a phone
- * is not a reason to stop a fleet.
+ * A credential that cannot be resolved is a warning, not a failed
+ * reload: being unable to buzz a phone is not a reason to stop a fleet.
+ * The notifier keeps the one it had, if any; with none, what would have
+ * gone through it is refused with the reason rather than sent without a
+ * credential, and it is asked for again at a later notification or at
+ * once by clawt_notifier_test_async().
  */
 void clawt_notifier_reload(ClawtNotifier *self, ClawtConfig *config);
 
@@ -332,6 +339,41 @@ void clawt_notifier_test_async(ClawtNotifier       *self,
 gboolean clawt_notifier_test_finish(ClawtNotifier  *self,
                                     GAsyncResult   *result,
                                     GError        **error);
+
+/**
+ * clawt_notifier_test_finish_full:
+ * @self: a #ClawtNotifier
+ * @result: the #GAsyncResult
+ * @out_note: (out) (optional) (nullable) (transfer full): what whoever
+ *   pressed Test should be told about it, as a sentence: that the
+ *   credential could not be read again and an older one was used
+ * @error: (out) (optional): return location for a #GError, which says the
+ *   same when that send failed
+ *
+ * clawt_notifier_test_finish(), with what a send that was accepted does
+ * not say by itself.
+ *
+ * Returns: %TRUE if it was accepted
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_notifier_test_finish_full(ClawtNotifier  *self,
+                                         GAsyncResult   *result,
+                                         gchar         **out_note,
+                                         GError        **error);
+
+/**
+ * clawt_notify_test_text:
+ * @reply: (nullable): the daemon's answer to `integration.notify_test`
+ *
+ * What a client says when a test was accepted, so that all of them say
+ * the same: that it was sent, and the daemon's `note` when there is one.
+ *
+ * Returns: (transfer full): a sentence or two
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_notify_test_text(JsonNode *reply);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtNotification, clawt_notification_free)
 

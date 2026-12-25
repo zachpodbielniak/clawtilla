@@ -73,14 +73,14 @@ integrations:
 | `set <name> [--agent ID] key=value ...` | `integration.update` | change; `--agent` writes into that agent's `per_agent` |
 | `scope <name> all\|none\|a,b` | `integration.update` | who gets it (a list means `selected`) |
 | `rm <name>` | `integration.remove` | remove; credential files it wrote stay on disk |
-| `test <name>` | `integration.notify_test` | send a test notification (ignores events and quiet hours) |
+| `test <name>` | `integration.notify_test` | send a test notification (ignores events and quiet hours); says so when the credential could not be read again and the older one was used |
 | `matrix-flows <name> [homeserver] [--agent ID]` | `integration.matrix_flows` | the login flows that server offers |
 | `matrix-login <name> <homeserver> <user> [--agent ID]` | `integration.matrix_login` | password sign-in; password read echo-off |
 | `matrix-login <name> <homeserver> --flow sso\|oidc [--idp ID] [--agent ID]` | `integration.matrix_login` then `integration.matrix_login_await` | print the URL to open; the token stays on the daemon |
 | `matrix-rooms <name> [--agent ID]` | `integration.matrix_rooms` | the account's joined rooms, by id and name |
 | `health <agent> [integration]` | `integration.health` | connectivity checks; non-zero exit on any failure |
 
-`key=value` follows the schema (`integrations.<key>` must exist or it is refused): lists comma-separated, and a secret key takes a **reference only** -- `token=file:PATH`, `access_token=env:NAME`, `password=command:"pass show x"`. A literal is refused. An empty secret field in a client means "keep what is set"; an empty number means the default (JSON null in the payload, never 0).
+`key=value` follows the schema (`integrations.<key>` must exist or it is refused): lists comma-separated, and a secret key takes a **reference only** -- `token=file:PATH`, `access_token=env:NAME`, `password=command:"pass show x"`. A literal is refused. A `command:` runs beside the daemon's loop when it is needed, at most once a minute, and not for 15 s after a failure. If it cannot be read, the value that last worked is used for up to a day (the log warns); with none the request is refused. **To stop a credential's use: take its reference out of the config** -- that works for every kind, at once (with a reload when you edited the file by hand). Removing the file and then `clawtilla config reload` does too (an inbox running on it stops, and so does a device sign-in under way). A reload is not enough for `env:`, which is read from the daemon's own environment (take the reference out, or restart the daemon without the variable), nor for a deleted `pass` entry: a `command:` that exits with an error counts as a locked store, not as removed, and the old value goes on for up to a day from the reload. A running inbox whose `command:` fails runs it again after 1, 2, 5, then every 15 minutes; a reload runs it at once. An empty file is no secret; 64 KiB is the most one may be (all since 0.106.0). An empty secret field in a client means "keep what is set"; an empty number means the default (JSON null in the payload, never 0).
 
 Health is `integration health <agent>`.
 
@@ -200,7 +200,7 @@ No `events` key means the defaults below; `events: []` means none at all. An emp
 
 - `quiet_hours: "23:00-07:00"` (local, wraps midnight) silences that instance fully; an unparseable range is refused when set (0.105.0+, as is any `events`, `priority`, `backend` or other choice the type does not have); one already in the file silences nothing. Two instances with different `events`/quiet hours = buzz for errors at night but not questions.
 - Muted agents (`clawtilla mute <agent> [--for 2h]`) are skipped by every notifier.
-- Credentials resolve at config load; an unresolvable one disables that notifier with a warning.
+- Credentials resolve at config load and on reload, off the main loop (0.106.0). A failed resolve keeps the credential that worked (a warning says so); with none, sends are refused with "could not be resolved" and it is retried at a later notification or at once by `integration test` -- no reload needed.
 - `integration health` says nothing useful about a notifier (always "ok"); `integration test` is the check.
 - Apprise URL is never on argv: written to a fresh 0600 temp file per send.
 

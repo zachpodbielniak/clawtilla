@@ -1296,6 +1296,14 @@ clawt_revisions_record(ClawtRevisions  *self,
     return id;
 }
 
+gboolean
+clawt_revisions_is_kind(const gchar *kind)
+{
+    static const gchar *const kinds[] = { "config", "persona", "skill", NULL };
+
+    return kind != NULL && g_strv_contains(kinds, kind);
+}
+
 JsonNode *
 clawt_revisions_list(ClawtRevisions *self,
                      const gchar    *kind,

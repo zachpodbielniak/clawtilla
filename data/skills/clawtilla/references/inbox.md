@@ -89,7 +89,8 @@ the inbox and an **inbox-scoped** key (read, label, send) stored at
 - An inbox not `live` in `inbox list` has a problem column saying why
   (not provisioned, a secret that does not resolve, mode off with no url).
 - Changing any inbox key rebuilds just that account at the next reload;
-  its schedule and cursor survive.
+  its schedule and cursor survive. A label that now names another service or
+  another `address` starts afresh from now; the old mailbox's rows are dropped.
 - The cursor moves only when every arrival of a poll is stored; one the
   store refused is polled again (0.96.0).
 - Remove a managed server's state with `podman unshare rm -rf`.

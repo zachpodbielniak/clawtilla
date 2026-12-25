@@ -573,6 +573,28 @@ test_an_unknown_name_is_refused(void)
 		  "\"value\":\"typo\"}", "typo" },
 		{ "project.create",
 		  "{\"project\":\"new\",\"review_by\":\"typo\"}", "typo" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\".\"}", "not a full path" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\"~other/repo\"}", "not a full path" },
+		{ "project.create",
+		  "{\"project\":\"new\",\"directory\":\"src/new\"}",
+		  "not a full path" },
+		/* this one ended the daemon: written, unreadable, no error set */
+		{ "skill.create",
+		  "{\"name\":\"bad\",\"description\":\"use <b>it</b>\","
+		  "\"body\":\"x\"}", "description" },
+		{ "revision.list", "{\"kind\":\"shwo\"}", "shwo" },
+		{ "revision.list",
+		  "{\"kind\":\"persona\",\"subject\":\"typo/SOUL.org\"}",
+		  "typo/SOUL.org" },
+		{ "revision.list",
+		  "{\"kind\":\"skill\",\"subject\":\"typo\"}", "typo" },
+		{ "revision.restore", "{\"id\":\"1x\"}", "1x" },
+		{ "revision.show", "{\"id\":\"1x\"}", "1x" },
+		{ "revision.diff", "{\"from\":\"1\",\"to\":\"2x\"}", "2x" },
 		{ "agent.set",
 		  "{\"agent\":\"chief\",\"key\":\"review_by\","
 		  "\"value\":\"typo\"}", "typo" },
@@ -614,6 +636,17 @@ test_an_unknown_name_is_refused(void)
 		{ "agent.set",
 		  "{\"agent\":\"chief\",\"key\":\"review_by\","
 		  "\"value\":\"bob\"}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\"/src/site\"}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\"\"}", NULL },
+		{ "revision.list", "{\"kind\":\"config\"}", NULL },
+		/* a real agent's file with no version yet is an empty list */
+		{ "revision.list",
+		  "{\"kind\":\"persona\",\"subject\":\"chief/NOPE.org\"}",
+		  NULL },
 		{ "agent.stop", "{\"agent\":\"chief\"}", NULL }
 	};
 	Fixture fixture = { 0 };
@@ -627,6 +660,26 @@ test_an_unknown_name_is_refused(void)
 
 	for (i = 0; i < G_N_ELEMENTS(fine); i++)
 		assert_done(&fixture, fine[i].kind, fine[i].payload);
+
+	/* below the home directory: stored as given, and read as the path */
+	{
+		ClawtConfig *config;
+		g_autoptr(ClawtProjectSpec) project = NULL;
+		g_autofree gchar *path = g_build_filename(g_get_home_dir(), "repo",
+		                                          NULL);
+		g_autofree gchar *text = NULL;
+
+		assert_done(&fixture, "project.set",
+		            "{\"project\":\"site\",\"key\":\"directory\","
+		            "\"value\":\"~/repo\"}");
+		config = clawt_daemon_get_config(fixture.daemon);
+		project = clawt_config_get_project(config, "site");
+		g_assert_cmpstr(project->directory, ==,
+		                path);
+		g_assert_true(g_file_get_contents(fixture.config_path, &text, NULL,
+		                                  NULL));
+		g_assert_nonnull(strstr(text, "~/repo"));
+	}
 
 	fixture_teardown(&fixture);
 }

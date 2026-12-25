@@ -24,6 +24,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "config/clawt-secret-ref-private.h"
 #include "clawt-http.h"
 
 #include <errno.h>
@@ -222,16 +223,20 @@ inbox_session(
 	return self->inbox_session;
 }
 
-/* A credential, resolved.  Never logged. */
+/*
+ * A credential, read through the daemon's secrets.  Never logged, and
+ * never waited for: a `command:` one is asked for before this, on a
+ * worker (add_account(), handle_provision()).
+ */
 static gchar *
-resolve_ref(
+read_ref(
 	ClawtDaemon     *self,
 	ClawtSecretRef  *ref,
 	const gchar     *name,
 	const gchar     *key,
 	GError         **error
 ){
-	g_autofree gchar *secrets_dir = NULL;
+	g_autofree gchar *used_by = NULL;
 	gchar *value;
 
 	if (ref == NULL) {
@@ -240,11 +245,8 @@ resolve_ref(
 		return NULL;
 	}
 
-	secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-	value = clawt_secret_ref_resolve(ref, secrets_dir,
-		(guint)clawt_config_get_int(self->config,
-		                            "secrets.command_timeout_seconds"),
-		error);
+	used_by = g_strdup_printf("integration '%s'", name);
+	value = clawt_daemon_secret_read(self, ref, used_by, error);
 	if (value != NULL)
 		g_strstrip(value);
 	return value;
@@ -404,6 +406,130 @@ pending_prints(
 	return table;
 }
 
+/*
+ * How long an account goes on with the credential it has while that
+ * cannot be read again: as the secret cache has it.
+ */
+#define KEEP_USEC (G_GINT64_CONSTANT(24) * 60 * 60 * G_USEC_PER_SEC)
+
+/* What is known of the credential a running account was made with. */
+typedef struct {
+	gchar    *digest;         /* SHA-256: whether it is still the same */
+	gint64    failing_since;  /* monotonic; 0 when it could be read */
+	gboolean  recheck;        /* a reload was asked for since it was read */
+} Credential;
+
+static void
+credential_free(
+	gpointer data
+){
+	Credential *credential = data;
+
+	g_free(credential->digest);
+	g_free(credential);
+}
+
+/* By account key, one for each in inbox_prints. */
+static GHashTable *
+credentials(
+	ClawtDaemon *self
+){
+	GHashTable *table = g_object_get_data(G_OBJECT(self),
+	                                      "clawt-inbox-credentials");
+
+	if (table == NULL) {
+		table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		                              credential_free);
+		g_object_set_data_full(G_OBJECT(self), "clawt-inbox-credentials",
+		                       table, (GDestroyNotify)g_hash_table_unref);
+	}
+	return table;
+}
+
+/*
+ * Whether a running account loses its credential to a failure to read it:
+ * at once when a reload was asked for and it is gone -- that is how
+ * somebody takes it away, and the account went on reading mail with it
+ * until the daemon was restarted -- and after a day in any case.
+ */
+static gboolean
+credential_is_lost(
+	Credential *credential,
+	gboolean    unanswered
+){
+	gint64 now = g_get_monotonic_time();
+
+	if (credential->failing_since == 0)
+		credential->failing_since = now;
+	return (credential->recheck && !unanswered) ||
+	       now - credential->failing_since >= KEEP_USEC;
+}
+
+/*
+ * How long an account whose `command:` credential failed while it ran
+ * waits before the command is run again, by how often it has failed.  It
+ * was run every minute: with a password manager that prompts, a prompt
+ * every minute for as long as nobody was there to answer.
+ */
+static const guint backoff_minutes[] = { 1, 2, 5, 15 };
+
+typedef struct {
+	gchar  *print;     /* the settings it failed for */
+	guint   failures;  /* in a row */
+	gint64  due;       /* monotonic */
+} Backoff;
+
+static void
+backoff_free(
+	gpointer data
+){
+	Backoff *backoff = data;
+
+	g_free(backoff->print);
+	g_free(backoff);
+}
+
+/* By account key; gone once it is read, or a reload is asked for. */
+static GHashTable *
+backoffs(
+	ClawtDaemon *self
+){
+	GHashTable *table = g_object_get_data(G_OBJECT(self),
+	                                      "clawt-inbox-backoffs");
+
+	if (table == NULL) {
+		table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		                              backoff_free);
+		g_object_set_data_full(G_OBJECT(self), "clawt-inbox-backoffs", table,
+		                       (GDestroyNotify)g_hash_table_unref);
+	}
+	return table;
+}
+
+/* Counts a failure; returns the minutes until it is tried again. */
+static guint
+backoff_next(
+	ClawtDaemon *self,
+	const gchar *key,
+	const gchar *print
+){
+	Backoff *backoff = g_hash_table_lookup(backoffs(self), key);
+	guint minutes;
+
+	if (backoff == NULL || g_strcmp0(backoff->print, print) != 0) {
+		backoff = g_new0(Backoff, 1);
+		backoff->print = g_strdup(print);
+		g_hash_table_replace(backoffs(self), g_strdup(key), backoff);
+	}
+
+	minutes = backoff_minutes[MIN(backoff->failures,
+	                              G_N_ELEMENTS(backoff_minutes) - 1)];
+	backoff->failures++;
+	backoff->due = g_get_monotonic_time() +
+	               (gint64)minutes * 60 * G_USEC_PER_SEC;
+	return minutes;
+}
+
 static gboolean
 on_retry_sync(
 	gpointer data
@@ -411,25 +537,31 @@ on_retry_sync(
 	ClawtDaemon *self = data;
 
 	g_object_set_data(G_OBJECT(self), "clawt-inbox-retry", NULL);
-	clawt_daemon_inbox_sync(self);
+	clawt_daemon_inbox_sync(self, FALSE);
 	return G_SOURCE_REMOVE;
 }
 
 /*
- * Tries the accounts again in a minute.  A credential that could not be
+ * Tries the accounts again at @due (monotonic), or sooner when one is due
+ * sooner; those whose time has not come are passed over.  A credential that could not be
  * resolved -- a password manager that was locked, a command that timed
  * out once -- used to wait for the next reload, which nothing arranges.
  */
 static void
 schedule_retry(
-	ClawtDaemon *self
+	ClawtDaemon *self,
+	gint64       due
 ){
-	GSource *source;
+	GSource *source = g_object_get_data(G_OBJECT(self), "clawt-inbox-retry");
 
-	if (g_object_get_data(G_OBJECT(self), "clawt-inbox-retry") != NULL)
+	if (source != NULL) {
+		if (due < g_source_get_ready_time(source))
+			g_source_set_ready_time(source, due);
 		return;
+	}
 
-	source = g_timeout_source_new_seconds(60);
+	source = g_timeout_source_new(0);
+	g_source_set_ready_time(source, due);
 	g_source_set_callback(source, on_retry_sync, self, NULL);
 	g_source_attach(source, self->main_context);
 	/* the daemon outlives this: torn down with the inbox service */
@@ -439,9 +571,9 @@ schedule_retry(
 }
 
 /*
- * Says why an account that never ran is not there, once per reason: it
- * is tried again every minute, and a file nobody has made yet would
- * otherwise be a line in the log for each.
+ * Says why an account that does not run is not there, once per reason:
+ * it is tried again every minute, or in @minutes and then later, and a
+ * file nobody has made yet would otherwise be a line in the log for each.
  */
 static void
 warn_not_watched(
@@ -450,8 +582,14 @@ warn_not_watched(
 	const gchar *agent_id,
 	const gchar *label,
 	const gchar *why,
-	gboolean     retried
+	gboolean     retried,
+	guint        minutes
 ){
+	g_autofree gchar *again = !retried ? g_strdup("")
+		: g_hash_table_contains(backoffs(self), key)
+		? g_strdup_printf("; it is not watched, and is tried again in %u "
+		                  "minute%s", minutes, minutes == 1 ? "" : "s")
+		: g_strdup("; it is not watched, and is tried again every minute");
 	GHashTable *said = g_object_get_data(G_OBJECT(self), "clawt-inbox-said");
 
 	if (said == NULL) {
@@ -464,9 +602,19 @@ warn_not_watched(
 		return;
 
 	g_hash_table_replace(said, g_strdup(key), g_strdup(why));
-	g_warning("inbox: %s/%s: %s%s", agent_id, label, why,
-	          retried ? "; it is not watched, and is tried again every minute"
-	                  : "");
+	g_warning("inbox: %s/%s: %s%s", agent_id, label, why, again);
+}
+
+/* Whether its credential is a program's answer, which may be a prompt. */
+static gboolean
+runs_a_command(
+	ClawtIntegrationBinding *binding
+){
+	g_autoptr(ClawtSecretRef) ref = clawt_integration_binding_get_secret(binding,
+	                                                                     "token");
+
+	return ref != NULL &&
+	       clawt_secret_ref_get_backend(ref) == CLAWT_SECRET_BACKEND_COMMAND;
 }
 
 /*
@@ -492,9 +640,15 @@ finish_account(
 	ClawtIntegrationBinding *binding,
 	const gchar             *print,
 	gchar                   *secret,
-	const GError            *resolve_error
+	const GError            *resolve_error,
+	gboolean                 unanswered
 ){
 	g_autofree gchar *key = g_strconcat(agent_id, "\x1f", label, NULL);
+	g_autofree gchar *digest = secret != NULL
+		? g_compute_checksum_for_string(G_CHECKSUM_SHA256, secret, -1) : NULL;
+	Credential *credential = g_hash_table_lookup(credentials(self), key);
+	gboolean running = clawt_inbox_service_get_backend(self->inbox_service,
+	                                                   agent_id, label) != NULL;
 	g_autoptr(GError) error = resolve_error != NULL
 		? g_error_copy(resolve_error) : NULL;
 	g_autoptr(ClawtInboxBackend) backend = NULL;
@@ -503,25 +657,57 @@ finish_account(
 	g_auto(GStrv) ignore = NULL;
 	ClawtInboxAccountConfig config;
 	gint wake = CLAWT_INBOX_WAKE_OFF;
+	guint minutes = 1;
+
+	/* what a program answered resets it, whatever is made of the answer */
+	if (resolve_error == NULL)
+		g_hash_table_remove(backoffs(self), key);
+	else if (runs_a_command(binding) &&
+	         (running || g_hash_table_contains(backoffs(self), key)))
+		minutes = backoff_next(self, key, print);
+
+	/* read again and the same: its stream stays open */
+	if (digest != NULL && running && credential != NULL &&
+	    g_strcmp0(credential->digest, digest) == 0 &&
+	    g_strcmp0(g_hash_table_lookup(self->inbox_prints, key), print) == 0) {
+		memset(secret, 0, strlen(secret));
+		credential->recheck = FALSE;
+		credential->failing_since = 0;
+		return;
+	}
 
 	if (secret != NULL) {
 		backend = backend_build(self, binding, secret, &error);
 		memset(secret, 0, strlen(secret));
 	}
 
+	if (backend == NULL && running && resolve_error != NULL &&
+	    credential != NULL && credential_is_lost(credential, unanswered)) {
+		clawt_inbox_service_remove_account(self->inbox_service, agent_id,
+		                                   label);
+		g_hash_table_remove(credentials(self), key);
+		running = FALSE;
+	}
+
 	if (backend == NULL) {
-		if (clawt_inbox_service_get_backend(self->inbox_service, agent_id,
-		                                    label) != NULL) {
+		gint64 retry_at = g_get_monotonic_time() +
+		                  (gint64)minutes * 60 * G_USEC_PER_SEC;
+
+		if (running) {
 			g_warning("inbox: %s/%s: %s; the account keeps running on its "
-			          "previous settings and is tried again in a minute",
-			          agent_id, label, error->message);
-			schedule_retry(self);
+			          "previous settings%s, and is tried again in %u "
+			          "minute%s", agent_id, label, error->message,
+			          resolve_error != NULL
+			          ? " for up to a day (take the reference out to stop it "
+			            "at once)" : "",
+			          minutes, minutes == 1 ? "" : "s");
+			schedule_retry(self, retry_at);
 			return;
 		}
 		warn_not_watched(self, key, agent_id, label, error->message,
-		                 resolve_error != NULL);
+		                 resolve_error != NULL, minutes);
 		if (resolve_error != NULL)
-			schedule_retry(self);
+			schedule_retry(self, retry_at);
 		/* never ran: a broken account is not watched with stale settings */
 		g_hash_table_remove(self->inbox_prints, key);
 		return;
@@ -557,8 +743,32 @@ finish_account(
 	config.max_wakes_per_hour = (guint)CLAMP(
 		clawt_integration_binding_get_int(binding, "max_wakes_per_hour"), 0, 120);
 
+	/*
+	 * The label may have named another mailbox before -- removed and
+	 * added again as another service, or pointed at another address --
+	 * and a cursor is an answer to one service about one mailbox.  Asked
+	 * here because every way of adding an account comes through here, a
+	 * hand edit while the daemon was stopped included.
+	 */
+	{
+		const gchar *address = clawt_integration_binding_get_string(binding,
+		                                                            "address");
+		g_autofree gchar *lower = g_ascii_strdown(address != NULL
+		                                          ? address : "", -1);
+		g_autofree gchar *source = g_strdup_printf("%s %s",
+			clawt_integration_binding_get_info(binding)->id, lower);
+
+		if (clawt_inbox_store_set_source(self->inbox_store, agent_id, label, source))
+			g_message("inbox: %s/%s: now reads another mailbox, so what was "
+			          "kept about the old one is forgotten and new mail "
+			          "counts from now", agent_id, label);
+	}
+
 	clawt_inbox_service_set_account(self->inbox_service, &config, backend);
 	g_hash_table_replace(self->inbox_prints, g_strdup(key), g_strdup(print));
+	credential = g_new0(Credential, 1);
+	credential->digest = g_steal_pointer(&digest);
+	g_hash_table_replace(credentials(self), g_strdup(key), credential);
 
 	/* it runs: the same failure later is news again */
 	if (g_object_get_data(G_OBJECT(self), "clawt-inbox-said") != NULL)
@@ -572,6 +782,7 @@ typedef struct {
 	gchar                   *label;
 	ClawtIntegrationBinding *binding;   /* owned */
 	gchar                   *print;
+	gchar                   *ticket;    /* what pending_prints() has for it */
 } AccountJob;
 
 static void
@@ -583,6 +794,7 @@ account_job_free(
 	g_free(job->label);
 	clawt_integration_binding_unref(job->binding);
 	g_free(job->print);
+	g_free(job->ticket);
 	g_free(job);
 }
 
@@ -598,17 +810,18 @@ on_account_secret(
 	g_autofree gchar *key = g_strconcat(job->agent_id, "\x1f", job->label,
 	                                    NULL);
 	g_autofree gchar *secret = NULL;
+	gboolean unanswered = FALSE;
 
 	(void)source;
 
-	secret = clawt_secret_ref_resolve_finish(result, &error);
+	secret = clawt_secret_ref_resolve_finish_full(result, &unanswered, &error);
 	if (secret != NULL)
 		g_strstrip(secret);
 
 	/* superseded by a newer sync, or the daemon's inbox is gone */
 	if (self->inbox_service == NULL ||
 	    g_strcmp0(g_hash_table_lookup(pending_prints(self), key),
-	              job->print) != 0) {
+	              job->ticket) != 0) {
 		if (secret != NULL)
 			memset(secret, 0, strlen(secret));
 		account_job_free(job);
@@ -617,7 +830,7 @@ on_account_secret(
 	g_hash_table_remove(pending_prints(self), key);
 
 	finish_account(self, job->agent_id, job->label, job->binding, job->print,
-	               secret, error);
+	               secret, error, unanswered);
 	account_job_free(job);
 }
 
@@ -631,6 +844,10 @@ add_account(
 ){
 	g_autofree gchar *key = g_strconcat(agent_id, "\x1f", label, NULL);
 	g_autofree gchar *print = fingerprint_of(self, binding);
+	g_autofree gchar *resolving = g_strconcat(print, "\x1e", NULL);
+	const Credential *credential = g_hash_table_lookup(credentials(self), key);
+	const Backoff *backoff = g_hash_table_lookup(backoffs(self), key);
+	const gchar *ticket;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(ClawtSecretRef) ref = NULL;
 	g_autofree gchar *secret = NULL;
@@ -638,13 +855,22 @@ add_account(
 	g_hash_table_add(keep, g_strdup(key));
 
 	/* unchanged: leave its stream open and its poll on schedule */
-	if (g_strcmp0(g_hash_table_lookup(self->inbox_prints, key), print) == 0 &&
+	if ((credential == NULL || !credential->recheck) &&
+	    g_strcmp0(g_hash_table_lookup(self->inbox_prints, key), print) == 0 &&
 	    clawt_inbox_service_get_backend(self->inbox_service, agent_id, label) != NULL)
 		return;
 
 	/* already being resolved for these very settings */
-	if (g_strcmp0(g_hash_table_lookup(pending_prints(self), key), print) == 0)
+	ticket = g_hash_table_lookup(pending_prints(self), key);
+	if (ticket != NULL && g_str_has_prefix(ticket, resolving))
 		return;
+
+	/* it failed for these very settings, and its time has not come */
+	if (backoff != NULL && g_strcmp0(backoff->print, print) == 0 &&
+	    g_get_monotonic_time() < backoff->due) {
+		schedule_retry(self, backoff->due);
+		return;
+	}
 
 	if (!backend_precheck(binding, &error)) {
 		g_warning("inbox: %s/%s: %s", agent_id, label, error->message);
@@ -652,6 +878,7 @@ add_account(
 		g_hash_table_remove(keep, key);
 		g_hash_table_remove(self->inbox_prints, key);
 		g_hash_table_remove(pending_prints(self), key);
+		g_hash_table_remove(credentials(self), key);
 		return;
 	}
 
@@ -669,14 +896,17 @@ add_account(
 		g_autofree gchar *secrets_dir =
 			clawt_config_get_path_value(self->config, "secrets.dir");
 		AccountJob *job = g_new0(AccountJob, 1);
+		/* one asked for by a reload is not answered by one before it */
+		static guint serial = 0;
 
 		job->daemon = g_object_ref(self);
 		job->agent_id = g_strdup(agent_id);
 		job->label = g_strdup(label);
 		job->binding = clawt_integration_binding_ref(binding);
 		job->print = g_strdup(print);
+		job->ticket = g_strdup_printf("%s%u", resolving, ++serial);
 		g_hash_table_replace(pending_prints(self), g_strdup(key),
-		                     g_strdup(print));
+		                     g_strdup(job->ticket));
 
 		if (self->main_context != NULL)
 			g_main_context_push_thread_default(self->main_context);
@@ -690,9 +920,10 @@ add_account(
 	}
 
 	g_hash_table_remove(pending_prints(self), key);
-	secret = resolve_ref(self, ref, clawt_integration_binding_get_name(binding),
-	                     "token", &error);
-	finish_account(self, agent_id, label, binding, print, secret, error);
+	secret = read_ref(self, ref, clawt_integration_binding_get_name(binding),
+	                  "token", &error);
+	finish_account(self, agent_id, label, binding, print, secret, error,
+	               FALSE);
 	if (clawt_inbox_service_get_backend(self->inbox_service, agent_id,
 	                                    label) == NULL)
 		g_hash_table_remove(keep, key);
@@ -700,18 +931,29 @@ add_account(
 
 void
 clawt_daemon_inbox_sync(
-	ClawtDaemon *self
+	ClawtDaemon *self,
+	gboolean     asked
 ){
 	g_autoptr(GHashTable) keep = NULL;
 	GPtrArray *agents;
 	GHashTableIter iter;
 	gpointer key;
+	gpointer value;
 	guint i;
 
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
 	if (self->inbox_service == NULL)
 		return;
+
+	if (asked) {
+		/* what is being read was asked for before this reload */
+		g_hash_table_remove_all(pending_prints(self));
+		g_hash_table_remove_all(backoffs(self));
+		g_hash_table_iter_init(&iter, credentials(self));
+		while (g_hash_table_iter_next(&iter, NULL, &value))
+			((Credential *)value)->recheck = TRUE;
+	}
 
 	keep = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	agents = clawt_config_get_agents(self->config);
@@ -742,6 +984,32 @@ clawt_daemon_inbox_sync(
 		if (!g_hash_table_contains(keep, key))
 			g_hash_table_iter_remove(&iter);
 	}
+	g_hash_table_iter_init(&iter, credentials(self));
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		if (!g_hash_table_contains(keep, key))
+			g_hash_table_iter_remove(&iter);
+	}
+	g_hash_table_iter_init(&iter, backoffs(self));
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		if (!g_hash_table_contains(keep, key))
+			g_hash_table_iter_remove(&iter);
+	}
+}
+
+void
+clawt_daemon_inbox_test_age(
+	ClawtDaemon *self,
+	gint64       usec
+){
+	GSource *retry = g_object_get_data(G_OBJECT(self), "clawt-inbox-retry");
+	GHashTableIter iter;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, backoffs(self));
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		((Backoff *)value)->due -= usec;
+	if (retry != NULL)
+		g_source_set_ready_time(retry, g_source_get_ready_time(retry) - usec);
 }
 
 /* ── Delivering a wake ───────────────────────────────────────────── */
@@ -1588,9 +1856,13 @@ handle_provision(
 	ClawtAgentConfig *agent = agent_id != NULL
 		? clawt_config_get_agent(self->config, agent_id) : NULL;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSecretRef) admin_ref = NULL;
+	JsonNode *later = NULL;
+	g_autofree gchar *used_by = NULL;
 	const gchar *existing;
 	const gchar *agent_name;
 	const gchar *type;
+	gboolean agentmail;
 	Provision *provision;
 
 	if (agent == NULL)
@@ -1617,6 +1889,19 @@ handle_provision(
 		                           "this agent already has an inbox there; "
 		                           "remove its address first to make another");
 
+	/*
+	 * The credential that makes the account, before anything is made: a
+	 * password manager that is locked is waited for off the loop.
+	 */
+	agentmail = g_strcmp0(type, "agentmail") == 0;
+	admin_ref = agentmail
+		? clawt_integration_config_get_secret(instance, agent_id, "admin_token")
+		: clawt_daemon_mailserver_admin_ref(self);
+	used_by = agentmail ? g_strdup_printf("integration '%s'", name)
+	                    : g_strdup("mailserver.admin");
+	if (clawt_daemon_secret_defer(self, request, admin_ref, used_by, &later))
+		return later;
+
 	provision = g_new0(Provision, 1);
 	provision->daemon = self;
 	provision->agent_id = g_strdup(agent_id);
@@ -1630,7 +1915,7 @@ handle_provision(
 		                                          ? account : name);
 	}
 
-	if (g_strcmp0(type, "agentmail") == 0) {
+	if (agentmail) {
 		g_autofree gchar *api = NULL;
 		g_autofree gchar *ws = NULL;
 		g_autofree gchar *admin = NULL;
@@ -1638,12 +1923,7 @@ handle_provision(
 		const gchar *url = clawt_integration_config_get_string(instance, agent_id,
 		                                                       "url");
 
-		{
-			g_autoptr(ClawtSecretRef) ref = clawt_integration_config_get_secret(
-				instance, agent_id, "admin_token");
-
-			admin = resolve_ref(self, ref, name, "admin_token", &error);
-		}
+		admin = read_ref(self, admin_ref, name, "admin_token", &error);
 		if (admin == NULL) {
 			g_prefix_error(&error, "provisioning needs the organisation key: ");
 			provision_free(provision);
@@ -1871,7 +2151,7 @@ clawt_daemon_inbox_setup(
 	if (self->mcp_tools != NULL)
 		clawt_mcp_tools_set_inbox_hooks(self->mcp_tools, &hooks, self, NULL);
 
-	clawt_daemon_inbox_sync(self);
+	clawt_daemon_inbox_sync(self, FALSE);
 	clawt_inbox_service_start(self->inbox_service);
 }
 
@@ -1894,6 +2174,8 @@ clawt_daemon_inbox_teardown(
 	g_clear_pointer(&self->inbox_prints, g_hash_table_unref);
 	/* a resolution that lands now finds no service and drops itself */
 	g_object_set_data(G_OBJECT(self), "clawt-inbox-pending", NULL);
+	g_object_set_data(G_OBJECT(self), "clawt-inbox-credentials", NULL);
+	g_object_set_data(G_OBJECT(self), "clawt-inbox-backoffs", NULL);
 	g_object_set_data(G_OBJECT(self), "clawt-inbox-retry", NULL);
 	if (self->inbox_session != NULL)
 		soup_session_abort(self->inbox_session);

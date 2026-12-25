@@ -222,6 +222,33 @@ adopt_kept_credential(ClawtDaemon *self, ClawtIntegrationConfig *instance)
     clawt_integration_config_set_string(instance, NULL, "token_file", path);
 }
 
+/* integration.matrix_rooms, waiting for the account's token. */
+typedef struct {
+    ClawtIpcPending *pending;
+    gchar           *homeserver;
+} MatrixRoomsAsk;
+
+static void
+on_matrix_rooms_token(GObject *source, GAsyncResult *result, gpointer data)
+{
+    MatrixRoomsAsk *ask = data;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *token = clawt_secret_ref_resolve_finish(result, &error);
+
+    (void)source;
+
+    if (token == NULL)
+        clawt_ipc_pending_respond(ask->pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(ask->pending),
+                                CLAWT_ERROR_SECRET, error->message));
+    else
+        clawt_matrix_rooms_async(ask->homeserver, token, NULL,
+                                 clawt_daemon_on_matrix_rooms, ask->pending);
+
+    g_free(ask->homeserver);
+    g_free(ask);
+}
+
 JsonNode *
 clawt_daemon_handle_integration(
     ClawtDaemon  *self,
@@ -730,10 +757,10 @@ clawt_daemon_handle_integration(
         ClawtIntegrationConfig *instance = (name != NULL)
             ? clawt_config_get_integration(self->config, name) : NULL;
         g_autoptr(ClawtSecretRef) ref = NULL;
-        g_autofree gchar *token = NULL;
         g_autofree gchar *secrets_dir = NULL;
         const gchar *homeserver;
         ClawtIpcPending *pending;
+        MatrixRoomsAsk *ask;
 
         if (instance == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -750,16 +777,6 @@ clawt_daemon_handle_integration(
                                        "homeserver and token to list with");
 
         secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-        token = clawt_secret_ref_resolve(
-            ref, secrets_dir,
-            (guint)clawt_config_get_int(self->config,
-                                        "secrets.command_timeout_seconds"),
-            &error);
-
-        if (token == NULL)
-            return clawt_ipc_error_new(request, CLAWT_ERROR_SECRET,
-                                       error->message);
-
         pending = clawt_ipc_server_defer(self->ipc_server, request);
 
         if (pending == NULL)
@@ -767,8 +784,18 @@ clawt_daemon_handle_integration(
                                        "this request cannot be answered "
                                        "later");
 
-        clawt_matrix_rooms_async(homeserver, token, NULL,
-                                 clawt_daemon_on_matrix_rooms, pending);
+        ask = g_new0(MatrixRoomsAsk, 1);
+        ask->pending = pending;
+        ask->homeserver = g_strdup(homeserver);
+
+        /* A password manager may take its time: never on the loop. */
+        g_main_context_push_thread_default(self->main_context);
+        clawt_secret_ref_resolve_async(
+            ref, secrets_dir,
+            (guint)clawt_config_get_int(self->config,
+                                        "secrets.command_timeout_seconds"),
+            NULL, on_matrix_rooms_token, ask);
+        g_main_context_pop_thread_default(self->main_context);
 
         return NULL;
     }

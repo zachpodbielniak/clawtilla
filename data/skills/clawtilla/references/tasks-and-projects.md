@@ -123,7 +123,7 @@ projects:
 - Month = tasks MADE this calendar month (local time), summed from usage ledgers, read at most once a minute.
 - Hard stop refuses delegation, new tasks, worktree routine/trigger runs and held releases with `LOOP_LIMIT`; running work continues.
 - Hard stop while the month is unread (every start) or unreadable: new work refused with the reason; a held task stays held and is released when the figure is in. A failed read never counts as $0: the last figure stands.
-- Manage: `clawtilla project list` (month spend, `(stopped)`), `clawtilla project create <id> key=value ...` (name, directory, goal, review_by, agents, monthly_budget_usd, budget_warn_percent, budget_hard_stop), `clawtilla project set <id> <key> <value>` (`""` removes), `clawtilla project rm <id>`. IPC `project.list/create/set/remove`. VENTURE keys: `venture_repo_id`, `venture_milestone_id`, `venture_goal_id`.
+- Manage: `clawtilla project list` (month spend, `(stopped)`), `clawtilla project create <id> key=value ...` (name, directory, goal, review_by, agents, monthly_budget_usd, budget_warn_percent, budget_hard_stop), `clawtilla project set <id> <key> <value>` (`""` removes), `clawtilla project rm <id>`. `directory` is a full path: the CLI resolves `.` or `~/x` where you run it, IPC takes `~/repo` (its own home) and refuses a relative one. IPC `project.list/create/set/remove`. VENTURE keys: `venture_repo_id`, `venture_milestone_id`, `venture_goal_id`.
 
 ## The agent board (`task.board`, since 0.78.0)
 
@@ -175,7 +175,7 @@ clawtilla task venture-retry <id>      # requeue given-up VENTURE writes (task.v
 
 `revisions.db` keeps every saved version of the config, each persona `.org` file, and every skill's `SKILL.md` (newest 200 per subject; >2 MiB refused; secrets redacted). A config version keeps secret references (`{file: x}`, `{env: X}`, a bare secret file name, `*_file` paths), comments and layout, and replaces only literal values -- credential-named scalars that are not references and anything token-shaped -- with `"[REDACTED]"`, so every version parses and restores (0.95.0; before, a version naming a token file could not be restored). A restore takes each `[REDACTED]` value from the live config (same keys, list entries by `id`/`name`) and is refused, naming the keys, when it has none there.
 ```
-clawtilla history [list] [config|persona|skill] [SUBJECT]   # persona subject: scout/SOUL.org
+clawtilla history [list] [config|persona|skill] [SUBJECT]   # persona subject: scout/SOUL.org; an unknown word, kind, name or id exits 1
 clawtilla history show <id>
 clawtilla history diff <id> [<newer id>]                    # one id = compare with now
 clawtilla history restore <id>                              # goes through the edit path; becomes newest; redacted secrets are taken from the live config, refused by key when it has none

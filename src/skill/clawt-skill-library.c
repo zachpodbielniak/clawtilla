@@ -694,6 +694,20 @@ library_write(ClawtSkillLibrary  *self,
 {
     g_autofree gchar *file = NULL;
     g_autofree gchar *text = NULL;
+    g_autoptr(ClawtSkill) parsed = NULL;
+
+    /*
+     * The parse the next scan will make, before anything is on disk and
+     * for every door at once.  Only a replacement made it, so a new
+     * skill whose description the parser refuses was written, dropped by
+     * the scan, and handed back as NULL with no error -- which the
+     * daemon then read a message out of, and died.
+     */
+    text = clawt_skill_render(skill);
+    parsed = clawt_skill_parse(text, -1, clawt_skill_get_name(skill), error);
+
+    if (parsed == NULL)
+        return FALSE;
 
     if (!clawt_ensure_dir(directory, 0700, error))
         return FALSE;
@@ -702,7 +716,6 @@ library_write(ClawtSkillLibrary  *self,
         return FALSE;
 
     file = g_build_filename(directory, "SKILL.md", NULL);
-    text = clawt_skill_render(skill);
 
     if (!clawt_write_file_atomic(file, text, -1, 0600, FALSE, error))
         return FALSE;
@@ -711,6 +724,33 @@ library_write(ClawtSkillLibrary  *self,
                   clawt_skill_get_name(skill), text);
 
     return TRUE;
+}
+
+/*
+ * Reread the library after a write, and answer with what was written.
+ *
+ * NULL always comes with an error: a file that was written and cannot be
+ * read back (removed by somebody in between, a disk gone read-only) is a
+ * failure with a reason, and every caller reads that reason.
+ */
+static ClawtSkill *
+library_written(ClawtSkillLibrary  *self,
+                const gchar        *name,
+                GError            **error)
+{
+    ClawtSkill *skill;
+
+    clawt_skill_library_scan(self);
+    g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
+
+    skill = clawt_skill_library_lookup(self, name);
+
+    if (skill == NULL)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "'%s' was written to %s but could not be read back; the "
+                    "library's problems say why", name, self->directory);
+
+    return skill;
 }
 
 /*
@@ -802,10 +842,7 @@ library_create(ClawtSkillLibrary  *self,
     if (!library_write(self, skill, directory, error))
         return NULL;
 
-    clawt_skill_library_scan(self);
-    g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
-
-    return clawt_skill_library_lookup(self, name);
+    return library_written(self, name, error);
 }
 
 ClawtSkill *
@@ -845,7 +882,6 @@ clawt_skill_library_replace(ClawtSkillLibrary  *self,
     g_autofree gchar *directory = NULL;
     g_autofree gchar *rendered = NULL;
     g_autofree gchar *digest = NULL;
-    g_autoptr(ClawtSkill) parsed = NULL;
     g_autoptr(ClawtSkill) updated = NULL;
     ClawtSkill *current;
 
@@ -900,26 +936,17 @@ clawt_skill_library_replace(ClawtSkillLibrary  *self,
     clawt_skill_set_body(updated, body != NULL ? body : "");
 
     /*
-     * The parse a read would make, before the write rather than after
-     * it: a replacement that will not load is refused while the old
-     * file is still there.
+     * library_write() parses it before writing, so a replacement that
+     * will not load is refused while the old file is still there.
      */
     rendered = clawt_skill_render(updated);
-    parsed = clawt_skill_parse(rendered, -1, name, error);
-
-    if (parsed == NULL)
-        return NULL;
-
     digest = clawt_skill_digest(rendered);
     clawt_skill_set_digest(updated, digest);
 
     if (!library_write(self, updated, directory, error))
         return NULL;
 
-    clawt_skill_library_scan(self);
-    g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
-
-    return clawt_skill_library_lookup(self, name);
+    return library_written(self, name, error);
 }
 
 /*
@@ -1114,10 +1141,7 @@ clawt_skill_library_import(ClawtSkillLibrary  *self,
         }
     }
 
-    clawt_skill_library_scan(self);
-    g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
-
-    return clawt_skill_library_lookup(self, name);
+    return library_written(self, name, error);
 }
 
 gboolean

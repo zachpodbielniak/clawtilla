@@ -247,6 +247,62 @@ test_a_created_skill_needs_a_description(void)
 }
 
 /*
+ * A description the parser refuses is refused before anything is written,
+ * with a reason.  It was written, dropped by the rescan and returned as
+ * NULL with no error, and skill.create read the message of that error --
+ * so the daemon died with every agent it was running.
+ */
+static void
+test_a_description_that_will_not_load_is_refused(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *longest = g_strnfill(CLAWT_SKILL_MAX_DESCRIPTION, 'a');
+    g_autofree gchar *too_long = g_strnfill(CLAWT_SKILL_MAX_DESCRIPTION + 1,
+                                            'a');
+    const gchar *refused[3];
+    g_autofree gchar *directory = NULL;
+    guint taught;
+    guint i;
+
+    refused[0] = "Use when a <file> is given";
+    refused[1] = "a > b";
+    refused[2] = too_long;
+
+    fixture_setup(&fixture, NULL);
+    clawt_skill_library_scan(fixture.library);
+    directory = g_build_filename(fixture.skills_dir, "release", NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+        for (taught = 0; taught < 2; taught++) {
+            g_autoptr(GError) error = NULL;
+            ClawtSkill *skill;
+
+            skill = taught
+                ? clawt_skill_library_create_taught(fixture.library,
+                      "release", refused[i], "Steps", "teach", &error)
+                : clawt_skill_library_create(fixture.library, "release",
+                                             refused[i], NULL, &error);
+
+            g_assert_null(skill);
+            g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+            g_assert_false(g_file_test(directory, G_FILE_TEST_EXISTS));
+        }
+    }
+
+    /* The longest allowed is allowed. */
+    {
+        g_autoptr(GError) error = NULL;
+
+        g_assert_nonnull(clawt_skill_library_create(fixture.library,
+                                                    "release", longest,
+                                                    NULL, &error));
+        g_assert_no_error(error);
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * The assertion the whole security posture rests on.
  *
  * A registry audit found working exfiltration payloads in between 2% and
@@ -869,6 +925,8 @@ main(int argc, char *argv[])
                     test_a_malformed_skill_is_reported_not_dropped);
 
     g_test_add_func("/skill/created-enabled", test_a_created_skill_is_enabled);
+    g_test_add_func("/skill/created-description-must-load",
+                    test_a_description_that_will_not_load_is_refused);
     g_test_add_func("/skill/created-needs-description",
                     test_a_created_skill_needs_a_description);
     g_test_add_func("/skill/imported-disabled",

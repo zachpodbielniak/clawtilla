@@ -1522,32 +1522,54 @@ clawt_routine_calendar_upcoming(
 
 /* ── The zone ────────────────────────────────────────────────────── */
 
+/* The zone a file is: the name after "zoneinfo/", of it or its link. */
+static gchar *
+zone_of_file(
+	const gchar *path
+){
+	const gchar *within = strstr(path, "zoneinfo/");
+	g_autofree gchar *target = NULL;
+
+	if (within == NULL) {
+		target = g_file_read_link(path, NULL);
+		within = (target != NULL) ? strstr(target, "zoneinfo/") : NULL;
+	}
+
+	if (within == NULL || within[strlen("zoneinfo/")] == '\0')
+		return NULL;
+
+	return g_strdup(within + strlen("zoneinfo/"));
+}
+
 gchar *
 clawt_routine_calendar_zone_name(void)
 {
 	g_autoptr(GTimeZone) zone = g_time_zone_new_local();
 	const gchar *identifier = g_time_zone_get_identifier(zone);
-	g_autofree gchar *target = NULL;
-	const gchar *within;
+	const gchar *path = "/etc/localtime";
+	gchar *name;
+
+	/* POSIX allows a colon before the name; it is not part of it. */
+	if (identifier != NULL && *identifier == ':')
+		identifier++;
 
 	/*
-	 * A TZ such as "America/Detroit" is the name.  ":/etc/localtime",
-	 * an absolute path, or GLib's own "Local" is not, and neither is
-	 * "UTC" when it only means nothing was found -- so those fall
-	 * through to the file /etc/localtime points at.
+	 * A zone with TZ set is the one TZ names, UTC included: GLib runs
+	 * in UTC when TZ says so, and when TZ names nothing it knows.  Only
+	 * with no TZ does "UTC" possibly mean that nothing was found, and
+	 * then the file /etc/localtime points at is asked.  Asked while TZ
+	 * was UTC, it named a zone the runs were not in.
 	 */
-	if (identifier != NULL && *identifier != '\0' && *identifier != ':' &&
-	    *identifier != '/' && g_strcmp0(identifier, "Local") != 0 &&
-	    g_strcmp0(identifier, "UTC") != 0)
+	if (identifier != NULL && *identifier == '/')
+		path = identifier;
+	else if (identifier != NULL && *identifier != '\0' &&
+	         g_strcmp0(identifier, "Local") != 0 &&
+	         (g_strcmp0(identifier, "UTC") != 0 || g_getenv("TZ") != NULL))
 		return g_strdup(identifier);
 
-	target = g_file_read_link("/etc/localtime", NULL);
-	within = (target != NULL) ? strstr(target, "zoneinfo/") : NULL;
+	name = zone_of_file(path);
 
-	if (within != NULL && within[strlen("zoneinfo/")] != '\0')
-		return g_strdup(within + strlen("zoneinfo/"));
-
-	return g_strdup("UTC");
+	return (name != NULL) ? name : g_strdup("UTC");
 }
 
 /* ── iCalendar ───────────────────────────────────────────────────── */

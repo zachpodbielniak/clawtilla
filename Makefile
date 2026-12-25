@@ -103,6 +103,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/config/clawt-choices.h \
 	$(SRCDIR)/config/clawt-appearance.h \
 	$(SRCDIR)/config/clawt-secret-ref.h \
+	$(SRCDIR)/config/clawt-secret-cache.h \
 	$(SRCDIR)/core/clawt-event.h \
 	$(SRCDIR)/core/clawt-notice-store.h \
 	$(SRCDIR)/core/clawt-daemon.h \
@@ -373,6 +374,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/config/clawt-fleet-pack.c \
 	$(SRCDIR)/config/clawt-schema-render.c \
 	$(SRCDIR)/config/clawt-secret-ref.c \
+	$(SRCDIR)/config/clawt-secret-cache.c \
 	$(SRCDIR)/core/clawt-event.c \
 	$(SRCDIR)/core/clawt-notice-store.c \
 	$(SRCDIR)/core/clawt-daemon.c \
@@ -402,6 +404,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-turn.c \
 	$(SRCDIR)/core/daemon-handoff.c \
 	$(SRCDIR)/core/daemon-search.c \
+	$(SRCDIR)/core/daemon-secret.c \
 	$(SRCDIR)/core/daemon-policy.c \
 	$(SRCDIR)/core/daemon-idle.c \
 	$(SRCDIR)/core/daemon-teardown.c \

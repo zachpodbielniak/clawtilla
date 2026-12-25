@@ -455,10 +455,11 @@ on_integration_checked(GtkButton *button, gpointer user_data)
             dialog->window, "integration.notify_test",
             clawt_build_payload("integration", dialog->name, NULL));
 
-        if (reply != NULL)
-            clawt_window_toast(dialog->window,
-                               "Sent. If nothing arrived, it is not "
-                               "reaching you.");
+        if (reply != NULL) {
+            g_autofree gchar *text = clawt_notify_test_text(reply);
+
+            clawt_window_toast(dialog->window, text);
+        }
 
         return;
     }

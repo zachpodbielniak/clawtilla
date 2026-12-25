@@ -49,7 +49,14 @@ static const gchar SCHEMA_SQL[] =
 	"  label    TEXT NOT NULL,"
 	"  at       INTEGER NOT NULL"
 	");"
-	"CREATE INDEX IF NOT EXISTS wakes_by_inbox ON wakes(agent_id, label, at);";
+	"CREATE INDEX IF NOT EXISTS wakes_by_inbox ON wakes(agent_id, label, at);"
+	/* which mailbox the rows above are about, since a label can be reused */
+	"CREATE TABLE IF NOT EXISTS sources ("
+	"  agent_id TEXT NOT NULL,"
+	"  label    TEXT NOT NULL,"
+	"  source   TEXT NOT NULL,"
+	"  PRIMARY KEY (agent_id, label)"
+	");";
 
 #define BUSY_TIMEOUT_MS (5000)
 
@@ -863,6 +870,7 @@ clawt_inbox_store_forget(
 		"DELETE FROM arrivals WHERE agent_id = ?1 AND label = ?2",
 		"DELETE FROM cursors WHERE agent_id = ?1 AND label = ?2",
 		"DELETE FROM wakes WHERE agent_id = ?1 AND label = ?2",
+		"DELETE FROM sources WHERE agent_id = ?1 AND label = ?2",
 	};
 	guint i;
 
@@ -877,6 +885,47 @@ clawt_inbox_store_forget(
 		sqlite3_step(stmt);
 		sqlite3_finalize(stmt);
 	}
+}
+
+gboolean
+clawt_inbox_store_set_source(
+	ClawtInboxStore *self,
+	const gchar     *agent_id,
+	const gchar     *label,
+	const gchar     *source
+){
+	sqlite3_stmt *stmt;
+	g_autofree gchar *held = NULL;
+	gboolean other;
+
+	g_return_val_if_fail(CLAWT_IS_INBOX_STORE(self), FALSE);
+	g_return_val_if_fail(agent_id != NULL && label != NULL, FALSE);
+	g_return_val_if_fail(source != NULL, FALSE);
+
+	stmt = prepare_keyed(self,
+		"SELECT source FROM sources WHERE agent_id = ?1 AND label = ?2",
+		agent_id, label, NULL);
+	if (stmt != NULL && sqlite3_step(stmt) == SQLITE_ROW)
+		held = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
+	sqlite3_finalize(stmt);
+
+	if (g_strcmp0(held, source) == 0)
+		return FALSE;
+
+	/* no record is a database older than this table: its rows are kept */
+	other = held != NULL;
+	if (other)
+		clawt_inbox_store_forget(self, agent_id, label);
+
+	stmt = prepare_keyed(self,
+		"INSERT OR REPLACE INTO sources(agent_id, label, source)"
+		" VALUES (?1, ?2, ?3)", agent_id, label, source);
+	if (stmt == NULL || sqlite3_step(stmt) != SQLITE_DONE)
+		g_warning("inbox: %s/%s: which mailbox it reads was not kept: %s",
+		          agent_id, label, sqlite3_errmsg(self->db));
+	sqlite3_finalize(stmt);
+
+	return other;
 }
 
 void
@@ -918,6 +967,7 @@ clawt_inbox_store_rename_agent(
 		"UPDATE OR REPLACE arrivals SET agent_id = ?2 WHERE agent_id = ?1",
 		"UPDATE OR REPLACE cursors SET agent_id = ?2 WHERE agent_id = ?1",
 		"UPDATE wakes SET agent_id = ?2 WHERE agent_id = ?1",
+		"UPDATE OR REPLACE sources SET agent_id = ?2 WHERE agent_id = ?1",
 	};
 	guint i;
 

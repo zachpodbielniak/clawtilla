@@ -232,7 +232,9 @@ advance, which is why it is second choice.  Register
 =http://127.0.0.1:8765/callback=, or whatever ~connectors.redirect_port~
 says.
 
-Google is here although it has a device flow, because that flow does not grant the Drive and Gmail scopes the entry asks for: register an OAuth client of type /Desktop app/ and set its secret as ~client_secret~.  A Google connector signed in earlier keeps renewing as before.  Slack and Notion take a key instead (~clawtilla connector key~): Slack redirects a bot's sign-in to https only, and Notion's token endpoint wants the client authenticated in a way a catalogue entry cannot say.  An overlay file (see [[*The catalogue][The catalogue]]) puts any of the three back the other way.
+A sign-in under way ends when a reload takes its connector out, changes its ~client_id~ or ~client_secret~, or, when you asked for the reload, finds the client secret gone (since 0.106.0): clawtilla stops polling, and whoever is waiting for it is told why.  A client secret whose command fails may be a locked password manager, and the sign-in goes on.
+
+Google is here although it has a device flow, because that flow does not grant the Drive and Gmail scopes the entry asks for: register an OAuth client of type /Desktop app/ and set its secret as ~client_secret~.  A ~client_secret~ given as a =command:= runs beside the daemon's loop, and the sign-in or the renewal waits for its answer.  One that is named and cannot be resolved is a refusal saying so, before the provider is asked anything (since 0.106.0): it used to be left out, and the provider's =invalid_client= said nothing about a locked password manager.  A Google connector signed in earlier keeps renewing as before.  Slack and Notion take a key instead (~clawtilla connector key~): Slack redirects a bot's sign-in to https only, and Notion's token endpoint wants the client authenticated in a way a catalogue entry cannot say.  An overlay file (see [[*The catalogue][The catalogue]]) puts any of the three back the other way.
 
 The listener binds 127.0.0.1 only.  A redirect carries an authorization
 code in a URL, and a listener on every interface offers that code to
@@ -362,7 +364,7 @@ clawtilla: there is already a github account here ('gh-work'); give this one an 
 
 The first account may go without; it has nothing to be told apart from yet, and its prefix falls back to its name if a second arrives.  A configuration written before this rule keeps loading: the check is on *adding*, never on reading.  Every client shows the label on the connector's row (~github -- work~), and the add form says it is required for a second account.
 
-Disconnecting is per row: ~revoke~ and ~rm~ act on the one connector named, and a new sign-in on one account never touches another's token file.  A revocation is sent with the connector's client secret when it has one, as its token requests are; it was sent without, and a provider that wants a confidential client's secret refused it (VENTURE #828).  See [[*Revoking][Revoking]] for what is sent.
+Disconnecting is per row: ~revoke~ and ~rm~ act on the one connector named, and a new sign-in on one account never touches another's token file.  A revocation is sent with the connector's client secret when it has one, as its token requests are; it was sent without, and a provider that wants a confidential client's secret refused it (VENTURE #828).  A client secret that cannot be resolved does not keep a credential here: the local copy is forgotten first, and the provider is asked without it, with a warning in the log.  See [[*Revoking][Revoking]] for what is sent.
 
 ** Client IDs
 
@@ -1672,7 +1674,7 @@ that matter here:
 | ~integrations.url~                     | a remote MCP server; all a ~remote~ connector needs |
 | ~integrations.instance~                | for a service you host                    |
 | ~integrations.client_id~               | the application you registered            |
-| ~integrations.client_secret~           | a secret reference, if the provider needs one |
+| ~integrations.client_secret~           | a secret reference, if the provider needs one; one that cannot be resolved refuses the sign-in or the renewal |
 | ~integrations.scopes~                  | what to ask for                           |
 | ~integrations.token_file~              | where the credential went; set for you    |
 | ~integrations.credential_name~         | the variable or header it goes in         |

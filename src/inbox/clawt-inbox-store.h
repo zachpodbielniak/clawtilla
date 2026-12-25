@@ -457,6 +457,34 @@ clawt_inbox_store_forget(
 );
 
 /**
+ * clawt_inbox_store_set_source:
+ * @self: a #ClawtInboxStore
+ * @agent_id: the agent
+ * @label: the inbox
+ * @source: which mailbox this label now reads: its service and address
+ *
+ * Says whose rows and cursor these are, before the inbox is watched.
+ *
+ * A label outlives what it named: an AgentMail inbox removed and a
+ * Stalwart one added under the same name has the same key here, and a
+ * cursor means something only to the service that made it.  So when
+ * @source is not the one recorded, everything kept under the label is
+ * forgotten, as clawt_inbox_store_forget() does.  The same mailbox put
+ * back keeps its cursor and its schedule.
+ *
+ * Returns: %TRUE when another mailbox's rows were forgotten
+ *
+ * Since: 0.106.0
+ */
+gboolean
+clawt_inbox_store_set_source(
+	ClawtInboxStore *self,
+	const gchar     *agent_id,
+	const gchar     *label,
+	const gchar     *source
+);
+
+/**
  * clawt_inbox_store_prune:
  * @self: a #ClawtInboxStore
  * @before: microseconds since the epoch

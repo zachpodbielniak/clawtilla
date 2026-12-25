@@ -34,7 +34,7 @@ agents:
         url: "http://127.0.0.1:8087"
 #+end_src
 
-It is =one_per_agent=: two servers would be two answers to "search the web" with nothing to say which was meant. The token is a secret reference, resolved by the daemon once per agent and never written into the agent's files.
+It is =one_per_agent=: two servers would be two answers to "search the web" with nothing to say which was meant. The token is a secret reference, resolved by the daemon once per agent and never written into the agent's files. A =command:= token runs beside the daemon's loop when a tool first needs it, never to decide whether the tools are listed: they are offered, and a call whose token cannot be resolved says so (since 0.106.0).
 
 The integration's health check asks the server for its LQL environment (=GET /api/v1/query/environment=): the cheapest request that proves both that the API answers and that LQL is on. A 401 with a token configured counts as reachable, because the token is deliberately not resolved for a health check -- a password manager behind it may block.
 

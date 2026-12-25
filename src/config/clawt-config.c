@@ -4849,12 +4849,19 @@ warn_block_keys(ClawtConfig *self,
                 !clawt_config_schema_check_text(entry, path,
                                                 yaml_node_get_string(node),
                                                 &why)) {
+                /* A number that is out of range is still that number. */
+                gboolean whole = entry->type == CLAWT_SCHEMA_INT &&
+                    g_ascii_string_to_signed(yaml_node_get_string(node), 10,
+                                             G_MININT64, G_MAXINT64, NULL,
+                                             NULL);
                 g_autofree gchar *said = g_strdup_printf(
-                    "%s%s%s; it reads as %s",
+                    "%s%s%s%s",
                     (where != NULL) ? where : "", (where != NULL) ? ": " : "",
                     why->message,
-                    entry->type == CLAWT_SCHEMA_INT
-                        ? "the number it starts with, or 0" : "false");
+                    whole ? ""
+                    : entry->type == CLAWT_SCHEMA_INT
+                        ? "; it reads as the number it starts with, or 0"
+                        : "; it reads as false");
 
                 /* once: two rows can spell one path inside an agent */
                 if (!g_ptr_array_find_with_equal_func(self->warnings, said,
@@ -7064,6 +7071,64 @@ clawt_config_get_secret(ClawtConfig *self, const gchar *key)
     return ref;
 }
 
+static void
+collect_secret_refs(YamlNode *node, ClawtSecretBackend backend,
+                    GPtrArray *refs)
+{
+    ClawtSecretRef *ref;
+    guint i;
+
+    if (node == NULL)
+        return;
+
+    switch (yaml_node_get_node_type(node)) {
+    case YAML_NODE_MAPPING: {
+        YamlMapping *mapping = yaml_node_get_mapping(node);
+
+        for (i = 0; i < yaml_mapping_get_size(mapping); i++)
+            collect_secret_refs(yaml_mapping_get_value(mapping, i), backend,
+                                refs);
+        break;
+    }
+
+    case YAML_NODE_SEQUENCE: {
+        YamlSequence *sequence = yaml_node_get_sequence(node);
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++)
+            collect_secret_refs(yaml_sequence_get_element(sequence, i),
+                                backend, refs);
+        return;
+    }
+
+    case YAML_NODE_SCALAR:
+        break;
+
+    case YAML_NODE_NULL:
+        return;
+    }
+
+    /* Most of a file is not one, which is not an error here. */
+    ref = clawt_secret_ref_parse(node, backend, NULL);
+    if (ref != NULL)
+        g_ptr_array_add(refs, ref);
+}
+
+GPtrArray *
+clawt_config_get_secret_refs(ClawtConfig *self)
+{
+    GPtrArray *refs;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    refs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_secret_ref_free);
+    collect_secret_refs(self->root, (ClawtSecretBackend)
+                        clawt_config_get_enum(self, "secrets.default_backend"),
+                        refs);
+
+    return refs;
+}
+
 gchar *
 clawt_config_get_path_value(ClawtConfig *self, const gchar *key)
 {
@@ -7082,6 +7147,30 @@ clawt_config_get_int(ClawtConfig *self, const gchar *key)
     const gchar *value = clawt_config_get_string(self, key);
 
     return (value != NULL) ? g_ascii_strtoll(value, NULL, 10) : 0;
+}
+
+gboolean
+clawt_config_get_port(ClawtConfig  *self,
+                      const gchar  *key,
+                      guint16      *port,
+                      GError      **error)
+{
+    gint64 number;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(port != NULL, FALSE);
+
+    number = clawt_config_get_int(self, key);
+
+    if (number < 0 || number > G_MAXUINT16) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "%s is %" G_GINT64_FORMAT "; a port is 0 to 65535", key,
+                    number);
+        return FALSE;
+    }
+
+    *port = (guint16)number;
+    return TRUE;
 }
 
 gdouble
@@ -11702,6 +11791,22 @@ clawt_config_set_project_value(ClawtConfig  *self,
     if (!clawt_config_schema_check_text(clawt_config_schema_lookup(schema_key),
                                         key, value, error))
         return FALSE;
+
+    /*
+     * A relative one would be read against the daemon's own directory,
+     * which is nobody's repository: the project then matched no task and
+     * its brief, reviewer and budget applied to none, in silence.  One
+     * below the home directory is stored as it was given: whoever reads
+     * it expands it, as they do one written by hand.
+     */
+    if (g_strcmp0(key, "directory") == 0 && !g_path_is_absolute(value) &&
+        g_strcmp0(value, "~") != 0 && !g_str_has_prefix(value, "~/")) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a full path: a project's directory starts "
+                    "with / or ~/ (it is a path on the daemon's machine)",
+                    value);
+        return FALSE;
+    }
 
     /* Typed as the schema says, so the file reads as it would by hand. */
     if (g_strcmp0(key, "monthly_budget_usd") == 0) {

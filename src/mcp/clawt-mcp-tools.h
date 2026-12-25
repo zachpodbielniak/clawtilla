@@ -498,6 +498,42 @@ typedef AiLibresearchSearch *(*ClawtMcpSearchFunc)(const gchar  *agent_id,
                                                    GError      **error);
 
 /**
+ * ClawtMcpSearchReply:
+ * @client: (nullable): the client, or %NULL when there is none to use
+ * @error: (nullable): why there is none
+ * @reply_data: as handed to the hook
+ *
+ * How a request for the agent's search client is answered, exactly once.
+ *
+ * Since: 0.106.0
+ */
+typedef void (*ClawtMcpSearchReply)(AiLibresearchSearch *client,
+                                    const GError        *error,
+                                    gpointer             reply_data);
+
+/**
+ * ClawtMcpSearchHooks:
+ * @available: whether the agent's integrations name a server: asked by
+ *   the gate and by nothing else, so it must not wait for anything
+ * @client: finds the agent's client and answers through the reply, at
+ *   once or when the token its server wants has been read
+ *
+ * What the daemon supplies so agents can search.  In place of
+ * clawt_mcp_tools_set_search_func(), whose one function had to answer on
+ * the spot and so ran a `command:` token's program on the loop, for the
+ * tool list as well as for a call.
+ *
+ * Since: 0.106.0
+ */
+typedef struct {
+    gboolean (*available)(const gchar *agent_id, gpointer user_data);
+    void     (*client)(const gchar         *agent_id,
+                       ClawtMcpSearchReply  reply,
+                       gpointer             reply_data,
+                       gpointer             user_data);
+} ClawtMcpSearchHooks;
+
+/**
  * ClawtMcpRoutineFunc:
  * @verb: "add", "update" or "remove"
  * @id: the routine
@@ -963,6 +999,21 @@ void clawt_mcp_tools_set_search_func(ClawtMcpTools      *self,
                                      ClawtMcpSearchFunc  func,
                                      gpointer            user_data,
                                      GDestroyNotify      destroy);
+
+
+/**
+ * clawt_mcp_tools_set_search_hooks:
+ * @self: a #ClawtMcpTools
+ * @hooks: (nullable): the hooks, copied
+ * @user_data: passed to each hook
+ *
+ * Asked before clawt_mcp_tools_set_search_func()'s function when set.
+ *
+ * Since: 0.106.0
+ */
+void clawt_mcp_tools_set_search_hooks(ClawtMcpTools             *self,
+                                      const ClawtMcpSearchHooks *hooks,
+                                      gpointer                   user_data);
 
 /**
  * ClawtPolicyReplyFunc:

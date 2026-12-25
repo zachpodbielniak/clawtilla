@@ -2699,6 +2699,8 @@ struct _ClawtMcpTools {
     GDestroyNotify           skill_propose_destroy;
 
     ClawtMcpSearchFunc      search;
+    ClawtMcpSearchHooks     search_hooks;
+    gpointer                search_hooks_data;
     gpointer                search_data;
     GDestroyNotify          search_destroy;
 
@@ -3007,6 +3009,21 @@ clawt_mcp_tools_set_search_func(ClawtMcpTools      *self,
     self->search = func;
     self->search_data = user_data;
     self->search_destroy = destroy;
+}
+
+void
+clawt_mcp_tools_set_search_hooks(ClawtMcpTools             *self,
+                                 const ClawtMcpSearchHooks *hooks,
+                                 gpointer                   user_data)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    if (hooks != NULL)
+        self->search_hooks = *hooks;
+    else
+        memset(&self->search_hooks, 0, sizeof(self->search_hooks));
+
+    self->search_hooks_data = hooks != NULL ? user_data : NULL;
 }
 
 void
@@ -5779,10 +5796,14 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
     case NEEDS_WEB_RESEARCH:
         /*
          * Only to an agent whose integrations name a libresearch server.
-         * Asked of the same hook the call uses, so "offered" and "works"
-         * cannot disagree about which agents have one.
+         * Asked of whoever finds the client for a call, so "offered" and
+         * "works" cannot disagree about which agents have one.
          */
-        {
+        if (self->search_hooks.available != NULL) {
+            if (!self->search_hooks.available(agent_id,
+                                              self->search_hooks_data))
+                return FALSE;
+        } else {
             g_autoptr(AiLibresearchSearch) client = NULL;
 
             if (self->search == NULL)
@@ -17176,40 +17197,31 @@ on_web_done(GObject *source, GAsyncResult *result, gpointer user_data)
 }
 
 /*
- * Starts one web tool.  Answers through @async in every case, a refusal
- * included, because the caller has already deferred its IPC frame.
+ * Runs one web tool against @client, or says why there is none.  Answers
+ * through @async in every case, a refusal included, because the caller has
+ * already deferred its IPC frame.
  */
 static void
-web_call_start(ClawtMcpTools *self, const gchar *agent_id, const gchar *tool,
-               JsonObject *arguments, WebAsync *async)
+web_call_with(ClawtMcpTools *self, AiLibresearchSearch *client,
+              const GError *error, const gchar *tool, JsonObject *arguments,
+              WebAsync *async)
 {
-    g_autoptr(GError) error = NULL;
-    g_autoptr(AiLibresearchSearch) client = NULL;
     const gchar *refusal = NULL;
 
-    /*
-     * Pushed before the client is asked for, not just before the request:
-     * libsoup binds a session to the context it was created on, so a
-     * client built under the process default and then used from the
-     * tools' context sends a request nothing ever reads the answer to.
-     */
-    if (self->main_context != NULL)
-        g_main_context_push_thread_default(self->main_context);
-
-    client = self->search != NULL
-        ? self->search(agent_id, self->search_data, &error) : NULL;
     if (client == NULL) {
-        g_autofree gchar *text = g_strdup_printf(
-            "No libresearch server is configured for you%s%s",
-            error != NULL ? ": " : ".", error != NULL ? error->message : "");
+        g_autofree gchar *text = error != NULL
+            ? g_strdup_printf("Your libresearch server cannot be used: %s",
+                              error->message)
+            : g_strdup("No libresearch server is configured for you.");
 
         g_task_return_pointer(async->outer, make_response(async->request_id, text, TRUE),
                               (GDestroyNotify)json_node_unref);
         web_async_free(async);
-        if (self->main_context != NULL)
-            g_main_context_pop_thread_default(self->main_context);
         return;
     }
+
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
 
     if (g_strcmp0(tool, "clawtilla_web_search") == 0) {
         const gchar *query = argument_string(arguments, "query");
@@ -17280,6 +17292,62 @@ web_call_start(ClawtMcpTools *self, const gchar *agent_id, const gchar *tool,
                               (GDestroyNotify)json_node_unref);
         web_async_free(async);
     }
+}
+
+/* A call waiting for its client. */
+typedef struct {
+    ClawtMcpTools *tools;       /* owned */
+    JsonObject    *arguments;   /* owned, nullable */
+    WebAsync      *async;
+} WebWait;
+
+static void
+on_web_client(AiLibresearchSearch *client, const GError *error,
+              gpointer reply_data)
+{
+    WebWait *wait = reply_data;
+
+    web_call_with(wait->tools, client, error, wait->async->tool,
+                  wait->arguments, wait->async);
+    g_object_unref(wait->tools);
+    g_clear_pointer(&wait->arguments, json_object_unref);
+    g_free(wait);
+}
+
+/* Starts one web tool: finds the agent's client, then runs it. */
+static void
+web_call_start(ClawtMcpTools *self, const gchar *agent_id,
+               JsonObject *arguments, WebAsync *async)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(AiLibresearchSearch) client = NULL;
+
+    if (self->search_hooks.client != NULL) {
+        WebWait *wait = g_new0(WebWait, 1);
+
+        wait->tools = g_object_ref(self);
+        wait->arguments = arguments != NULL ? json_object_ref(arguments)
+                                            : NULL;
+        wait->async = async;
+        self->search_hooks.client(agent_id, on_web_client, wait,
+                                  self->search_hooks_data);
+        return;
+    }
+
+    /*
+     * Pushed before the client is asked for, not just before the request:
+     * libsoup binds a session to the context it was created on, so a
+     * client built under the process default and then used from the
+     * tools' context sends a request nothing ever reads the answer to.
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    client = self->search != NULL
+        ? self->search(agent_id, self->search_data, &error) : NULL;
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    web_call_with(self, client, error, async->tool, arguments, async);
 }
 
 /* ── Grok bots ───────────────────────────────────────────────────── */
@@ -19713,7 +19781,7 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         web->outer = outer;
         web->request_id = (request_id != NULL) ? json_node_ref(request_id) : NULL;
         web->tool = g_strdup(tool);
-        web_call_start(self, agent_id, web->tool, arguments, web);
+        web_call_start(self, agent_id, arguments, web);
         return;
     }
 

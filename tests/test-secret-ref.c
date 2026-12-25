@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <signal.h>
 #include <string.h>
+
+#include "clawt-test-util.h"
 #include <sys/wait.h>
 
 /* Mirrors CLAWT_SECRET_COMMAND_REAP_GRACE_SECONDS in clawt-secret-ref.c. */
@@ -674,10 +676,88 @@ test_command_resolves_off_the_loop(void)
 	g_free(wait.value);
 }
 
+/*
+ * A file with nothing in it is a failure, as an empty command is, and so
+ * is anything larger than a secret can be; the largest is not.
+ */
+static void
+test_file_size(gconstpointer data)
+{
+	static const struct {
+		gsize    length;
+		gboolean newline;
+		gboolean works;
+	} files[] = {
+		{ 0, FALSE, FALSE },
+		{ 0, TRUE, FALSE },
+		{ 1, TRUE, TRUE },
+		{ 64 * 1024, FALSE, TRUE },
+		{ 64 * 1024, TRUE, FALSE },
+		{ 1024 * 1024, FALSE, FALSE }
+	};
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-secret-size-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "secret", NULL);
+	guint i;
+
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(files); i++) {
+		g_autoptr(ClawtSecretRef) ref = clawt_secret_ref_new(
+			CLAWT_SECRET_BACKEND_FILE, path);
+		g_autoptr(GString) text = g_string_new(NULL);
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *value = NULL;
+
+		g_test_message("file %u", i);
+		g_string_set_size(text, files[i].length);
+		memset(text->str, 'x', files[i].length);
+		if (files[i].newline)
+			g_string_append_c(text, '\n');
+		g_assert_true(g_file_set_contents(path, text->str,
+		                                  (gssize)text->len, NULL));
+
+		value = clawt_secret_ref_resolve(ref, NULL, 0, &error);
+		if (files[i].works) {
+			g_assert_no_error(error);
+			g_assert_cmpuint(strlen(value), ==, files[i].length);
+		} else {
+			g_assert_null(value);
+			g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET);
+			g_assert_nonnull(strstr(error->message, path));
+		}
+	}
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * A command that prints more than a secret can be is refused, and one
+ * that never stops is ended by that, not by its time.
+ */
+static void
+test_command_prints_too_much(void)
+{
+	static const gchar *const commands[] = {
+		"head -c 65537 /dev/zero", "yes"
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(commands); i++) {
+		g_autoptr(ClawtSecretRef) ref = clawt_secret_ref_new(
+			CLAWT_SECRET_BACKEND_COMMAND, commands[i]);
+		g_autoptr(GError) error = NULL;
+
+		g_assert_null(clawt_secret_ref_resolve(ref, NULL, 60, &error));
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET);
+		g_assert_nonnull(strstr(error->message, "more than 64 KiB"));
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
+	g_test_add_data_func("/secret-ref/file/size", NULL, test_file_size);
+	g_test_add_func("/secret-ref/command/prints-too-much",
+	                test_command_prints_too_much);
 	g_test_add_func("/secret-ref/command/success", test_command_success);
 	g_test_add_func("/secret-ref/command/resolves-off-the-loop",
 	                test_command_resolves_off_the_loop);

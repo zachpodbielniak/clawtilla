@@ -25,6 +25,9 @@
  */
 #define LAST_SEEN_WRITE_GRANULARITY_SECONDS (300)
 
+/* The longest name a device keeps, in characters: a list row's worth. */
+#define NAME_MAX_CHARS (128)
+
 /* How long the rate limit's window is. */
 #define REDEEM_WINDOW_SECONDS (60)
 
@@ -414,23 +417,73 @@ member_int(YamlMapping *mapping, const gchar *key)
     return (text != NULL) ? g_ascii_strtoll(text, NULL, 10) : 0;
 }
 
-/* Single-quoted, so nothing in a device name needs escaping but a quote. */
+/*
+ * @text with everything a YAML file may not hold made a space, and valid
+ * UTF-8 whatever it was.
+ *
+ * YAML has no way to write a raw control character: the reader refuses
+ * the whole file, so one in one device's name locked out every paired
+ * device at the next start.  @lines keeps the line breaks and tabs, for
+ * a whole file rather than one value.
+ */
+static gchar *
+without_controls(const gchar *text, gboolean lines)
+{
+    g_autofree gchar *valid = g_utf8_make_valid(text, -1);
+    GString *out = g_string_sized_new(strlen(valid));
+    const gchar *p;
+
+    for (p = valid; *p != '\0'; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+
+        if (lines && (c == '\n' || c == '\r' || c == '\t'))
+            g_string_append_c(out, (gchar)c);
+        else if (g_unichar_iscntrl(c) || c == 0x2028 || c == 0x2029 ||
+                 c == 0xFEFF || c == 0xFFFE || c == 0xFFFF)
+            g_string_append_c(out, ' ');
+        else
+            g_string_append_unichar(out, c);
+    }
+
+    return g_string_free(out, FALSE);
+}
+
+/* What a device may be called: one short line, or %NULL for no name. */
+static gchar *
+clean_name(const gchar *name)
+{
+    g_autofree gchar *clean = NULL;
+
+    if (name == NULL)
+        return NULL;
+
+    clean = without_controls(name, FALSE);
+
+    if (g_utf8_strlen(clean, -1) > NAME_MAX_CHARS)
+        *g_utf8_offset_to_pointer(clean, NAME_MAX_CHARS) = '\0';
+
+    g_strstrip(clean);
+
+    return (*clean != '\0') ? g_steal_pointer(&clean) : NULL;
+}
+
+/*
+ * Single-quoted, so nothing needs escaping but a quote -- once the
+ * characters no quoting can carry are gone.  A newline is one of them: it
+ * would end the scalar and start a key.
+ */
 static void
 append_quoted(GString *out, const gchar *key, const gchar *value)
 {
+    g_autofree gchar *clean = without_controls(value != NULL ? value : "",
+                                               FALSE);
     const gchar *p;
 
     g_string_append_printf(out, "    %s: '", key);
 
-    for (p = (value != NULL) ? value : ""; *p != '\0'; p++) {
-        /*
-         * A newline in a name would end the scalar and start a key; a
-         * name is one line, so it becomes a space.
-         */
+    for (p = clean; *p != '\0'; p++) {
         if (*p == '\'')
             g_string_append(out, "''");
-        else if (*p == '\n' || *p == '\r')
-            g_string_append_c(out, ' ');
         else
             g_string_append_c(out, *p);
     }
@@ -504,9 +557,70 @@ save_or_warn(ClawtDeviceStore *self, const gchar *what)
                   error->message);
 }
 
+/*
+ * A file clawtilla itself wrote badly, read as it was meant.
+ *
+ * Until 0.106.0 a device's name was written with whatever control
+ * characters it held.  Making those spaces changes a name and nothing
+ * else -- they are never structure, and an id or a hash has none -- so
+ * when that alone lets the file be read, it is, rather than leaving every
+ * paired device refused until somebody edits a file they have never
+ * opened.  Anything else wrong with it stays an error.
+ *
+ * Returns: the parser holding the document, or %NULL
+ */
+static YamlParser *
+parse_without_controls(const gchar *text, gsize length)
+{
+    g_autoptr(YamlParser) parser = NULL;
+    g_autofree gchar *clean = NULL;
+
+    /* A NUL would hide the rest of the file: that is not this damage. */
+    if (strlen(text) != length)
+        return NULL;
+
+    clean = without_controls(text, TRUE);
+
+    if (g_strcmp0(clean, text) == 0)
+        return NULL;
+
+    parser = yaml_parser_new();
+
+    if (!yaml_parser_load_from_data(parser, clean, -1, NULL))
+        return NULL;
+
+    return g_steal_pointer(&parser);
+}
+
+/* Write the recovered list back, keeping the damaged file beside it. */
+static void
+save_recovered(ClawtDeviceStore *self, const gchar *damaged, gsize length)
+{
+    g_autofree gchar *aside = g_strconcat(self->path, ".damaged", NULL);
+    g_autoptr(GError) error = NULL;
+
+    g_warning("devices: %s held control characters, which YAML cannot; %u "
+              "paired device%s read from it without them, and the file as "
+              "it was is kept as %s", self->path, self->entries->len,
+              self->entries->len == 1 ? "" : "s", aside);
+
+    if (!clawt_write_file_atomic(aside, damaged, (gssize)length, 0600, FALSE,
+                                 &error)) {
+        /* Not written over without a copy: it is recovered again next time. */
+        g_warning("devices: could not keep %s (%s), so %s is left as it is "
+                  "for now", aside, error->message, self->path);
+        return;
+    }
+
+    save_or_warn(self, "the list was recovered");
+}
+
 gboolean
 clawt_device_store_load(ClawtDeviceStore *self, GError **error)
 {
+    g_autoptr(GError) parse_error = NULL;
+    gboolean recovered = FALSE;
+    gsize text_length = 0;
     g_autoptr(YamlParser) parser = NULL;
     g_autofree gchar *text = NULL;
     YamlNode *root;
@@ -522,7 +636,7 @@ clawt_device_store_load(ClawtDeviceStore *self, GError **error)
     if (!g_file_test(self->path, G_FILE_TEST_EXISTS))
         return TRUE;
 
-    if (!g_file_get_contents(self->path, &text, NULL, error)) {
+    if (!g_file_get_contents(self->path, &text, &text_length, error)) {
         g_prefix_error(error, "%s: ", self->path);
         return FALSE;
     }
@@ -532,20 +646,41 @@ clawt_device_store_load(ClawtDeviceStore *self, GError **error)
 
     parser = yaml_parser_new();
 
-    if (!yaml_parser_load_from_data(parser, text, -1, error)) {
-        g_prefix_error(error, "%s: ", self->path);
-        return FALSE;
+    if (!yaml_parser_load_from_data(parser, text, -1, &parse_error)) {
+        g_clear_object(&parser);
+        parser = parse_without_controls(text, text_length);
+
+        if (parser == NULL) {
+            g_propagate_prefixed_error(error, g_steal_pointer(&parse_error),
+                                       "%s: ", self->path);
+            return FALSE;
+        }
+
+        recovered = TRUE;
     }
 
     root = yaml_parser_get_root(parser);
 
-    if (root == NULL || yaml_node_get_node_type(root) != YAML_NODE_MAPPING)
+    if (root == NULL || yaml_node_get_node_type(root) == YAML_NODE_NULL)
         return TRUE;
 
-    list = yaml_mapping_get_member(yaml_node_get_mapping(root), "devices");
+    /*
+     * Something that is not a list of devices is refused like something
+     * that is not YAML: read as "none", the next pairing would write that
+     * over whatever it is.
+     */
+    list = (yaml_node_get_node_type(root) == YAML_NODE_MAPPING)
+        ? yaml_mapping_get_member(yaml_node_get_mapping(root), "devices")
+        : NULL;
 
-    if (list == NULL || yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE)
+    if (list != NULL && yaml_node_get_node_type(list) == YAML_NODE_NULL)
         return TRUE;
+
+    if (list == NULL || yaml_node_get_node_type(list) != YAML_NODE_SEQUENCE) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "%s: there is no list of devices in it", self->path);
+        return FALSE;
+    }
 
     sequence = yaml_node_get_sequence(list);
     length = yaml_sequence_get_length(sequence);
@@ -574,7 +709,7 @@ clawt_device_store_load(ClawtDeviceStore *self, GError **error)
 
         entry = g_new0(Entry, 1);
         entry->device.id = g_strdup(id);
-        entry->device.name = g_strdup(member_string(mapping, "name"));
+        entry->device.name = clean_name(member_string(mapping, "name"));
         entry->device.created = member_int(mapping, "created");
         entry->device.last_seen = member_int(mapping, "last_seen");
         entry->last_seen_saved = entry->device.last_seen;
@@ -582,6 +717,9 @@ clawt_device_store_load(ClawtDeviceStore *self, GError **error)
 
         g_ptr_array_add(self->entries, entry);
     }
+
+    if (recovered)
+        save_recovered(self, text, text_length);
 
     return TRUE;
 }
@@ -662,8 +800,7 @@ clawt_device_store_begin_pairing(ClawtDeviceStore  *self,
     clear_code(self);
 
     self->code = g_strdup(code);
-    self->code_name = (name != NULL && *name != '\0') ? g_strdup(name)
-                                                      : NULL;
+    self->code_name = clean_name(name);
     self->code_expires_at = now + CLAWT_DEVICE_CODE_LIFETIME_SECONDS;
 
     if (expires_at != NULL)
@@ -726,6 +863,7 @@ clawt_device_store_redeem(ClawtDeviceStore  *self,
     g_autofree gchar *typed = NULL;
     g_autofree gchar *token = NULL;
     g_autofree gchar *id = NULL;
+    g_autofree gchar *own_name = NULL;
     const gchar *chosen_name;
     gboolean matches;
     Entry *entry;
@@ -800,8 +938,9 @@ clawt_device_store_redeem(ClawtDeviceStore  *self,
     if (id == NULL)
         return NULL;
 
+    own_name = clean_name(name);
     chosen_name = (self->code_name != NULL) ? self->code_name
-                : (name != NULL && *name != '\0') ? name
+                : (own_name != NULL) ? own_name
                 : "unnamed device";
 
     entry = g_new0(Entry, 1);

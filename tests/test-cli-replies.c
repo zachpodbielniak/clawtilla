@@ -849,6 +849,44 @@ test_relative_paths_are_the_callers(void)
     }
 }
 
+/*
+ * A project's directory is where the person typing it is, whichever verb
+ * takes it: `project set ID directory .` stored the dot, so the project
+ * matched no repository.  An empty one still takes the field away.
+ */
+static void
+test_a_project_directory_is_a_full_path(void)
+{
+    static const struct {
+        const gchar *argv[5];
+        const gchar *member;
+        const gchar *typed;    /* what is joined to here, or NULL for "" */
+    } verbs[] = {
+        { { "project", "create", "site", "directory=./sub", NULL },
+          "directory", "sub" },
+        { { "project", "set", "site", "directory", "./sub" }, "value",
+          "sub" },
+        { { "project", "set", "site", "directory", "." }, "value", "." },
+        { { "project", "set", "site", "directory", "" }, "value", NULL }
+    };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+        FakeDaemon *fake = fake_start("{}");
+        g_autofree gchar *here = realpath(fake->dir, NULL);
+        g_autofree gchar *wanted = verbs[i].typed != NULL
+            ? g_canonicalize_filename(verbs[i].typed, here) : g_strdup("");
+        g_autofree gchar *got = NULL;
+        g_autofree gchar *out = NULL;
+
+        run_cli(fake, fake->dir, &out, verbs[i].argv[0], verbs[i].argv[1],
+                verbs[i].argv[2], verbs[i].argv[3], verbs[i].argv[4], NULL);
+        got = sent_string(fake, verbs[i].member);
+        g_assert_cmpstr(got, ==, wanted);
+        fake_stop(fake);
+    }
+}
+
 /* Words after a free-text argument are part of it, quoted or not. */
 static void
 test_free_text_is_sent_whole(void)
@@ -1217,6 +1255,8 @@ main(gint argc, gchar *argv[])
                     test_config_reload_reports_refusals);
     g_test_add_func("/cli-replies/relative-paths",
                     test_relative_paths_are_the_callers);
+    g_test_add_func("/cli-replies/project-directory",
+                    test_a_project_directory_is_a_full_path);
     g_test_add_func("/cli-replies/free-text-whole",
                     test_free_text_is_sent_whole);
     g_test_add_func("/cli-replies/settings-read-or-refused",
