@@ -2756,6 +2756,11 @@ on_menu_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 {
     ClawtWindow *self = user_data;
     const gchar *name = g_action_get_name(G_ACTION(action));
+    /*
+     * Copied before anything asks the daemon: the next right-click frees
+     * the one the menu holds, and names another agent in its place.
+     */
+    g_autofree gchar *agent = g_strdup(self->menu_agent);
 
     (void)parameter;
 
@@ -2766,8 +2771,8 @@ on_menu_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
      * not looking at is how the wrong one goes.
      */
     if (g_strcmp0(name, "delete") == 0) {
-        g_autofree gchar *agent = g_strdup(self->menu_agent != NULL
-            ? self->menu_agent : self->selected_agent);
+        if (agent == NULL)
+            agent = g_strdup(self->selected_agent);
 
         if (agent != NULL && g_strcmp0(agent, self->selected_agent) != 0)
             clawt_gtk_select_agent(self, agent);
@@ -2782,15 +2787,14 @@ on_menu_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
      * the agent: the form names it, and the copy is what does the work.
      */
     if (g_strcmp0(name, "rehearse") == 0) {
-        clawt_gtk_open_rehearse_form(self, self->menu_agent);
+        clawt_gtk_open_rehearse_form(self, agent);
         return;
     }
 
     /* Silenced, or let through again, for every client. */
     if (g_strcmp0(name, "mute") == 0) {
-        clawt_gtk_set_agent_muted(self, self->menu_agent,
-                                  !clawt_gtk_agent_muted(self,
-                                                         self->menu_agent));
+        clawt_gtk_set_agent_muted(self, agent,
+                                  !clawt_gtk_agent_muted(self, agent));
         return;
     }
 
@@ -2831,7 +2835,7 @@ on_menu_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
     {
         g_autofree gchar *kind = g_strconcat("agent.", name, NULL);
 
-        clawt_gtk_agent_action_for(self, self->menu_agent, kind);
+        clawt_gtk_agent_action_for(self, agent, kind);
     }
 }
 
@@ -2961,9 +2965,11 @@ on_menu_team(GSimpleAction *action, GVariant *parameter, gpointer user_data)
     ClawtWindow *self = user_data;
     const gchar *team = g_variant_get_string(parameter, NULL);
     g_autoptr(GVariant) state = g_action_get_state(G_ACTION(action));
+    /* another right-click during the save names another agent there */
+    g_autofree gchar *agent = g_strdup(self->menu_agent);
     g_autofree gchar *message = NULL;
 
-    if (self->menu_agent == NULL)
+    if (agent == NULL)
         return;
 
     /*
@@ -2975,16 +2981,16 @@ on_menu_team(GSimpleAction *action, GVariant *parameter, gpointer user_data)
         g_strcmp0(g_variant_get_string(state, NULL), team) == 0)
         return;
 
-    if (!clawt_gtk_apply_setting_for(self, self->menu_agent, "team", team,
-                                     NULL))
+    if (!clawt_gtk_apply_setting_for(self, agent, "team", team, NULL))
         return;
 
-    g_simple_action_set_state(action, g_variant_new_string(team));
+    /* the tick is about whoever the menu is on now */
+    if (g_strcmp0(self->menu_agent, agent) == 0)
+        g_simple_action_set_state(action, g_variant_new_string(team));
 
     message = (*team != '\0')
-              ? g_strdup_printf("%s moved to %s.", self->menu_agent, team)
-              : g_strdup_printf("%s taken off its team.",
-                                self->menu_agent);
+              ? g_strdup_printf("%s moved to %s.", agent, team)
+              : g_strdup_printf("%s taken off its team.", agent);
 
     clawt_window_toast(self, message);
 
@@ -2993,7 +2999,8 @@ on_menu_team(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 }
 
 /*
- * Powers the right-clicked agent's machine on, off, or off and on.
+ * Powers @agent's machine on, off, or off and on, as the item called @name
+ * says.
  *
  * The agent and its machine are different things and the menu says so:
  * these are under a Computer submenu, where the bare verbs are
@@ -3001,19 +3008,11 @@ on_menu_team(GSimpleAction *action, GVariant *parameter, gpointer user_data)
  * "Stop machine" and "Stop" would be a guess every time.
  */
 static void
-on_menu_computer(GSimpleAction *action, GVariant *parameter,
-                 gpointer user_data)
+menu_computer(ClawtWindow *self, const gchar *agent, const gchar *name)
 {
-    ClawtWindow *self = user_data;
-    const gchar *name = g_action_get_name(G_ACTION(action));
     const gchar *kind;
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(JsonBuilder) payload = json_builder_new();
-
-    (void)parameter;
-
-    if (self->menu_agent == NULL)
-        return;
 
     /*
      * Spelled out rather than assembled from the action name.  A kind
@@ -3040,7 +3039,7 @@ on_menu_computer(GSimpleAction *action, GVariant *parameter,
      */
     json_builder_begin_object(payload);
     json_builder_set_member_name(payload, "agent");
-    json_builder_add_string_value(payload, self->menu_agent);
+    json_builder_add_string_value(payload, agent);
     json_builder_set_member_name(payload, "remove");
     json_builder_add_boolean_value(payload, TRUE);
     json_builder_end_object(payload);
@@ -3058,9 +3057,9 @@ on_menu_computer(GSimpleAction *action, GVariant *parameter,
                   ? g_strdup_printf(
                         "%s: the machine is %s. It does not survive a stop, "
                         "so starting it builds a fresh one.",
-                        self->menu_agent, state)
+                        agent, state)
                   : g_strdup_printf("%s: the machine is %s.",
-                                    self->menu_agent, state);
+                                    agent, state);
 
         clawt_window_toast(self, message);
     }
@@ -3074,9 +3073,15 @@ on_menu_computer(GSimpleAction *action, GVariant *parameter,
     clawt_gtk_refresh_selected(self);
 }
 
+/*
+ * What was asked about.  The agent is the one the question names, not the
+ * one the menu is on when it is answered: asked about one, right-clicked
+ * another and answered, and the other's machine was the one that went.
+ */
 typedef struct {
     ClawtWindow   *window;
-    GSimpleAction *action;
+    gchar         *agent;
+    gchar         *name;        /* the item: "computer-stop" */
 } ComputerConfirm;
 
 static void
@@ -3088,9 +3093,10 @@ on_removing_stop_confirmed(AdwAlertDialog *dialog, const gchar *response,
     (void)dialog;
 
     if (g_strcmp0(response, "stop") == 0)
-        on_menu_computer(confirm->action, NULL, confirm->window);
+        menu_computer(confirm->window, confirm->agent, confirm->name);
 
-    g_clear_object(&confirm->action);
+    g_free(confirm->agent);
+    g_free(confirm->name);
     g_free(confirm);
 }
 
@@ -3111,13 +3117,19 @@ on_menu_computer_maybe_confirm(GSimpleAction *action, GVariant *parameter,
 {
     ClawtWindow *self = user_data;
     const gchar *name = g_action_get_name(G_ACTION(action));
+    g_autofree gchar *agent = g_strdup(self->menu_agent);
     ComputerConfirm *confirm;
     AdwAlertDialog *ask;
     g_autofree gchar *body = NULL;
 
+    (void)parameter;
+
+    if (agent == NULL)
+        return;
+
     if (!self->menu_stop_removes ||
         g_strcmp0(name, "computer-start") == 0) {
-        on_menu_computer(action, parameter, user_data);
+        menu_computer(self, agent, name);
         return;
     }
 
@@ -3126,7 +3138,7 @@ on_menu_computer_maybe_confirm(GSimpleAction *action, GVariant *parameter,
         "it goes -- anything the agent installed, and anything it wrote "
         "outside a shared folder.\n\n"
         "Set computer.container.keep to keep it instead.",
-        self->menu_agent != NULL ? self->menu_agent : "This agent");
+        agent);
 
     ask = ADW_ALERT_DIALOG(adw_alert_dialog_new(
         g_strcmp0(name, "computer-stop") == 0
@@ -3143,7 +3155,8 @@ on_menu_computer_maybe_confirm(GSimpleAction *action, GVariant *parameter,
 
     confirm = g_new0(ComputerConfirm, 1);
     confirm->window = self;
-    confirm->action = g_object_ref(action);
+    confirm->agent = g_steal_pointer(&agent);
+    confirm->name = g_strdup(name);
 
     g_signal_connect(ask, "response", G_CALLBACK(on_removing_stop_confirmed),
                      confirm);

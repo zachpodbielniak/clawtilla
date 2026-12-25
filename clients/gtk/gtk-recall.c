@@ -228,6 +228,19 @@ operator_show(ClawtWindow *self, const gchar *text)
     self->operator_shown = g_strdup(text);
 }
 
+gboolean
+clawt_gtk_operator_is_edited(ClawtWindow *self)
+{
+    g_autofree gchar *now = NULL;
+
+    if (self->operator_view == NULL || self->operator_shown == NULL)
+        return FALSE;
+
+    now = operator_text(self);
+
+    return g_strcmp0(now, self->operator_shown) != 0;
+}
+
 void
 clawt_gtk_operator_forget(ClawtWindow *self)
 {

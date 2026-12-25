@@ -2915,8 +2915,8 @@ test_a_board_is_one_fleets(void)
 	arrived(&f);
 	g_assert_false(page_says(GTK_WIDGET(f.window), "BoardOfScout"));
 	g_assert_false(page_says(GTK_WIDGET(f.window), "Scouts task"));
-	draw_board(&f);
-	settle(300);
+	/* by itself: nobody presses Board again */
+	settle(900);
 	g_assert_cmpuint(count_sent_with(other, "task.board", "agent", "scout"),
 	                 ==, 0);
 	g_assert_cmpuint(count_sent_with(other, "task.board", "agent", "other"),
@@ -2930,6 +2930,7 @@ test_a_reload_fills_the_filters_again(void)
 {
 	Fixture f;
 	guint asked;
+	guint boards;
 
 	fixture_start(&f, NULL);
 	clawt_gtk_select_agent(f.window, "scout");
@@ -2939,9 +2940,11 @@ test_a_reload_fills_the_filters_again(void)
 	asked = count_sent(f.fake, "team.list");
 	draw_board(&f);
 	g_assert_cmpuint(count_sent(f.fake, "team.list"), ==, asked);
+	boards = count_sent(f.fake, "task.board");
 	clawt_gtk_board_on_reload(f.window);
-	draw_board(&f);
+	settle(600);
 	g_assert_cmpuint(count_sent(f.fake, "team.list"), >, asked);
+	g_assert_cmpuint(count_sent(f.fake, "task.board"), >, boards);
 	fixture_stop(&f);
 }
 
@@ -3126,6 +3129,476 @@ test_a_silent_daemon_can_be_left(void)
 	leave(&f, other);
 }
 
+/* ── What a wait is about, and what is lost by leaving (VENTURE #1034) ─ */
+
+static const FakeAnswer FILES[] = {
+	FLEET_ANSWERS,
+	{ "attachment.put",
+	  "{\"id\":\"a1\",\"name\":\"notes.txt\",\"path\":\"/x/notes.txt\"}", 0 },
+	{ "skill.expand", "{\"prompt\":\"Deploy it now\"}", 0 },
+	{ "msg.send", "{}", 0 },
+	{ NULL, NULL, 0 }
+};
+
+static void
+attach(Fixture *f, const gchar *name)
+{
+	g_autoptr(GBytes) bytes = g_bytes_new_static("hello", 5);
+
+	queue_attachment(f->window, name, bytes);
+}
+
+static void
+rover_gets_a_file(Fixture *f)
+{
+	clawt_gtk_select_agent(f->window, "rover");
+	attach(f, "rovers.txt");
+}
+
+/*
+ * A file attached for Rover while Scout's command is expanded stays with
+ * Rover, and the one Scout's message had goes with it.
+ */
+static void
+test_a_file_goes_with_its_message(void)
+{
+	Fixture f;
+	g_autoptr(JsonNode) message = NULL;
+
+	fixture_start(&f, "skill.expand");
+	f.fake->answers = FILES;
+	f.answer = "{\"prompt\":\"Deploy it now\"}";
+	clawt_gtk_select_agent(f.window, "scout");
+	attach(&f, "scouts.txt");
+	f.steps = 0;
+	f.step = rover_gets_a_file;
+	clawt_gtk_entry_set_text(f.window, "/deploy");
+	send_message(&f);
+	settle(100);
+	g_assert_cmpuint(f.steps, >, 0);
+
+	message = fake_last(f.fake, "msg.send");
+	g_assert_nonnull(message);
+	g_assert_nonnull(strstr(sent(message, "body"), "scouts.txt"));
+	g_assert_null(strstr(sent(message, "body"), "rovers.txt"));
+	g_assert_cmpuint(count_sent_with(f.fake, "attachment.put", "name",
+	                                 "rovers.txt"), ==, 0);
+	g_assert_cmpstr(f.window->selected_agent, ==, "rover");
+	g_assert_cmpuint(f.window->pending->len, ==, 1);
+	g_assert_cmpstr(((Attachment *)g_ptr_array_index(
+	                    f.window->pending, 0))->name, ==, "rovers.txt");
+	fixture_stop(&f);
+}
+
+/* A command that is no message leaves the files where they are. */
+static void
+test_a_command_leaves_the_files(void)
+{
+	Fixture f;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	attach(&f, "scouts.txt");
+	clawt_gtk_entry_set_text(f.window, "/help");
+	send_message(&f);
+	g_assert_cmpuint(count_sent(f.fake, "attachment.put"), ==, 0);
+	g_assert_cmpuint(f.window->pending->len, ==, 1);
+	fixture_stop(&f);
+}
+
+/* Refused with Rover on screen: the file is Scout's again, not Rover's. */
+static void
+test_a_refused_file_goes_back_where_it_was(void)
+{
+	Fixture f;
+
+	fixture_start(&f, "attachment.put");
+	f.fake->answers = FILES;
+	f.fake->refuse_kind = "msg.send";
+	f.fake->refuse_code = CLAWT_ERROR_FAILED;
+	f.answer = "{\"id\":\"a1\",\"path\":\"/x/scouts.txt\"}";
+	clawt_gtk_select_agent(f.window, "scout");
+	attach(&f, "scouts.txt");
+	f.steps = 0;
+	f.step = choose_rover;
+	clawt_gtk_entry_set_text(f.window, "read this");
+	send_message(&f);
+	settle(50);
+	g_assert_cmpuint(f.steps, >, 0);
+	g_assert_cmpuint(count_sent(f.fake, "msg.send"), ==, 1);
+	g_assert_cmpstr(f.window->selected_agent, ==, "rover");
+	g_assert_cmpuint(f.window->pending->len, ==, 0);
+
+	clawt_gtk_select_agent(f.window, "scout");
+	g_assert_cmpuint(f.window->pending->len, ==, 1);
+	g_assert_cmpstr(((Attachment *)g_ptr_array_index(
+	                    f.window->pending, 0))->name, ==, "scouts.txt");
+	fixture_stop(&f);
+}
+
+static ClawtWindow *other_window;
+
+/* The first window's daemon has not answered; the second's has. */
+static void
+the_other_window_leaves(Fixture *f)
+{
+	ClawtClient *theirs = other_window->client;
+
+	switch_connection(other_window, elsewhere);
+	g_assert_true(other_window->client != theirs);
+	g_assert_null(other_window->switch_client);
+	g_assert_false(clawt_client_is_connected(theirs));
+	g_assert_true(clawt_client_is_connected(f->client));
+	g_assert_true(f->window->client == f->client);
+}
+
+/* A slow daemon in one window is no reason for another to wait. */
+static void
+test_a_wait_is_one_daemons(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ANSWERS, NULL);
+	FakeDaemon *third = fake_start(ANSWERS, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	g_autoptr(ClawtConnection) last =
+		clawt_connection_new_local("third", third->path);
+	g_autoptr(ClawtClient) client = clawt_connection_create_client(second);
+	g_autoptr(JsonNode) answer = NULL;
+
+	fixture_start(&f, "task.board");
+	g_assert_true(clawt_client_connect(client, NULL));
+	other_window = open_window(f.app, client, second);
+	settle(100);
+	elsewhere = last;
+	f.steps = 0;
+	f.step = the_other_window_leaves;
+	answer = clawt_window_request_quiet(f.window, "task.board", NULL);
+	g_assert_cmpuint(f.steps, ==, 1);
+	g_assert_nonnull(answer);
+
+	gtk_window_destroy(GTK_WINDOW(other_window));
+	fixture_stop(&f);
+	fake_stop(other);
+	fake_stop(third);
+}
+
+/* A form opened, and a line typed, while the screen is being let go. */
+static void
+a_form_opens(Fixture *f)
+{
+	clawt_gtk_present_dialog(g_object_get_data(G_OBJECT(f->app), "form"),
+	                         GTK_WIDGET(f->window));
+	clawt_gtk_entry_set_text(f->window, "typed at the last moment");
+}
+
+/* It belongs to the daemon being left, like one that was open before. */
+static void
+test_a_form_opened_while_leaving(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ELSEWHERE, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	g_autofree gchar *key = clawt_draft_key("first", "scout");
+	g_autofree gchar *kept = NULL;
+	AdwDialog *form = g_object_ref_sink(adw_dialog_new());
+
+	fixture_start(&f, NULL);
+	f.fake->answers = MACHINES;
+	clawt_gtk_select_agent(f.window, "scout");
+	adw_view_stack_set_visible_child_name(f.window->computer_stack, "screen");
+	settle(200);
+	g_assert_true(f.window->screen_watching);
+	g_object_set_data(G_OBJECT(f.app), "form", form);
+	f.fake->hold_kind = "computer.observe_stop";
+	f.steps = 0;
+	f.step = a_form_opens;
+
+	switch_connection(f.window, second);
+	settle(400);
+	g_assert_cmpuint(f.steps, ==, 1);
+	arrived(&f);
+	g_assert_null(gtk_widget_get_root(GTK_WIDGET(form)));
+	g_assert_nonnull(strstr(f.window->last_toast, "an open dialog"));
+	kept = clawt_draft_store_get(NULL, key);
+	g_assert_cmpstr(kept, ==, "typed at the last moment");
+	g_object_set_data(G_OBJECT(f.app), "form", NULL);
+	g_object_unref(form);
+	leave(&f, other);
+}
+
+/*
+ * A bubble on a daemon that stopped answering loses the connection with
+ * the window that gave up on it, and is given it back.
+ */
+static void
+test_a_bubble_gets_its_daemon_back(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ANSWERS, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	Bubble *bubble;
+
+	fixture_start(&f, "task.board");
+	clawt_client_set_auto_reconnect(f.client, TRUE);
+	clawt_gtk_point_install(GTK_APPLICATION(f.app), f.client);
+	bubble = open_point(&f);
+	settle(100);
+	elsewhere = second;
+	f.steps = 0;
+	f.step = hold_again;
+	clawt_window_request_quiet(f.window, "task.board", NULL);
+	settle(200);
+	g_assert_true(f.window->client != f.client);
+	g_assert_true(bubble->client == f.client);
+	g_assert_true(clawt_client_is_connected(f.client) ||
+	              clawt_client_is_reconnecting(f.client));
+
+	/* and with the bubble gone nobody needs it */
+	gtk_window_destroy(bubble->window);
+	settle(50);
+	g_assert_false(clawt_client_is_reconnecting(f.client));
+	clawt_client_disconnect(point_app(G_APPLICATION(f.app))->client);
+	leave(&f, other);
+}
+
+static const FakeAnswer TWO_SWITCHES[] = {
+	FLEET_ANSWERS,
+	{ "integration.list", "{\"integrations\":["
+	  "{\"name\":\"desk\",\"type\":\"mcp\",\"scope\":\"selected\","
+	  "\"agents\":[],\"covers\":false},"
+	  "{\"name\":\"lamp\",\"type\":\"mcp\",\"scope\":\"selected\","
+	  "\"agents\":[],\"covers\":false}],\"bindings\":[]}", 0 },
+	{ "integration.update", "{}", 0 },
+	{ NULL, NULL, 0 }
+};
+
+static void
+flip_another_and_leave(Fixture *f)
+{
+	GtkWidget *row = find(GTK_WIDGET(f->window->inspector),
+	                      ADW_TYPE_SWITCH_ROW, "lamp");
+
+	g_assert_nonnull(row);
+	adw_switch_row_set_active(ADW_SWITCH_ROW(row), TRUE);
+	clawt_gtk_select_room(f->window, "standup");
+	settle(100);
+}
+
+/* Two flipped, and a room opened before the first was sent: both go. */
+static void
+test_a_room_opened_loses_no_switch(void)
+{
+	Fixture f;
+	GtkWidget *row;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = TWO_SWITCHES;
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_refresh_selected(f.window);
+	row = find(GTK_WIDGET(f.window->inspector), ADW_TYPE_SWITCH_ROW, "desk");
+	g_assert_nonnull(row);
+	f.fake->hold_kind = "integration.list";
+	f.answer = TWO_SWITCHES[G_N_ELEMENTS(TWO_SWITCHES) - 3].payload;
+	f.steps = 0;
+	f.step = flip_another_and_leave;
+	adw_switch_row_set_active(ADW_SWITCH_ROW(row), TRUE);
+	settle(500);
+	g_assert_cmpuint(count_sent_with(f.fake, "integration.update", "name",
+	                                 "desk"), ==, 1);
+	g_assert_cmpuint(count_sent_with(f.fake, "integration.update", "name",
+	                                 "lamp"), ==, 1);
+	fixture_stop(&f);
+}
+
+/* What a right-click on another row does to the name the menu holds. */
+static void
+menu_on(ClawtWindow *window, const gchar *agent)
+{
+	g_free(window->menu_agent);
+	window->menu_agent = g_strdup(agent);
+}
+
+static void
+right_click_scout(Fixture *f)
+{
+	menu_on(f->window, "scout");
+}
+
+static void
+menu_item(ClawtWindow *window, const gchar *name, GVariant *target)
+{
+	g_action_group_activate_action(G_ACTION_GROUP(window->agent_actions),
+	                               name, target);
+}
+
+/* The form is about Rover, whoever is right-clicked while it opens. */
+static void
+test_a_rehearsal_is_of_the_one_asked_for(void)
+{
+	Fixture f;
+	AdwDialog *form;
+	GtkWidget *row;
+
+	fixture_start(&f, NULL);
+	menu_on(f.window, "rover");
+	f.fake->hold_kind = "agent.list";
+	f.answer = FLEET;
+	f.steps = 0;
+	f.step = right_click_scout;
+	menu_item(f.window, "rehearse", NULL);
+	g_assert_cmpuint(f.steps, >, 0);
+	form = adw_application_window_get_visible_dialog(
+		ADW_APPLICATION_WINDOW(f.window));
+	g_assert_nonnull(form);
+	row = find(GTK_WIDGET(form), ADW_TYPE_COMBO_ROW, "Agent");
+	g_assert_nonnull(row);
+	g_assert_cmpuint(adw_combo_row_get_selected(ADW_COMBO_ROW(row)), ==, 1);
+	clawt_gtk_close_dialog(form);
+	settle(400);
+	fixture_stop(&f);
+}
+
+/* The team menu says who was moved, and the machine asked about goes. */
+static void
+test_the_menu_acts_on_the_one_it_opened_on(void)
+{
+	static const FakeAnswer TEAMS[] = {
+		FLEET_ANSWERS,
+		{ "team.list", "{\"teams\":[]}", 0 },
+		{ "room.list", "{\"rooms\":[]}", 0 },
+		{ "computer.stop", "{\"state\":\"stopped\"}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	AdwDialog *ask;
+
+	fixture_start(&f, "agent.set");
+	f.fake->answers = TEAMS;
+	menu_on(f.window, "rover");
+	f.steps = 0;
+	f.step = right_click_scout;
+	menu_item(f.window, "team", g_variant_new_string("night"));
+	g_assert_cmpuint(f.steps, >, 0);
+	g_assert_cmpstr(f.window->last_toast, ==, "rover moved to night.");
+
+	menu_on(f.window, "rover");
+	f.window->menu_stop_removes = TRUE;
+	menu_item(f.window, "computer-stop", NULL);
+	ask = adw_application_window_get_visible_dialog(
+		ADW_APPLICATION_WINDOW(f.window));
+	g_assert_true(ADW_IS_ALERT_DIALOG(ask));
+	menu_on(f.window, "scout");
+	press(GTK_WIDGET(ask), "Stop");
+	settle(400);
+	g_assert_cmpuint(count_sent_with(f.fake, "computer.stop", "agent",
+	                                 "rover"), ==, 1);
+	g_assert_cmpuint(count_sent(f.fake, "computer.stop"), ==, 1);
+	fixture_stop(&f);
+}
+
+/* What was typed on a page goes with the daemon too, and that is said. */
+static void
+test_unsaved_pages_are_named(void)
+{
+	static const FakeAnswer HERE[] = {
+		FLEET_ANSWERS,
+		{ "operator.get", "{\"text\":\"one\",\"enabled\":true,"
+		  "\"learned\":[]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	FakeDaemon *other = fake_start(HERE, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+
+	fixture_start(&f, NULL);
+	f.fake->answers = HERE;
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_refresh_operator(f.window);
+	gtk_editable_set_text(GTK_EDITABLE(f.window->description_row), "Listens");
+	gtk_text_buffer_set_text(gtk_text_view_get_buffer(
+		GTK_TEXT_VIEW(f.window->operator_view)), "one, edited", -1);
+	switch_connection(f.window, second);
+	settle(50);
+	g_assert_nonnull(strstr(f.window->last_toast, "the Agent page"));
+	g_assert_nonnull(strstr(f.window->last_toast, "your profile"));
+	g_assert_null(strstr(f.window->last_toast, "dialog"));
+	leave(&f, other);
+
+	/* and nothing is said of pages that were only looked at */
+	fixture_start(&f, NULL);
+	f.fake->answers = HERE;
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_refresh_operator(f.window);
+	other = fake_start(ELSEWHERE, NULL);
+	g_clear_pointer(&second, clawt_connection_free);
+	second = clawt_connection_new_local("second", other->path);
+	switch_connection(f.window, second);
+	settle(50);
+	g_assert_null(strstr(f.window->last_toast, "not saved"));
+	leave(&f, other);
+}
+
+static void
+leave_it_unanswered(Fixture *f)
+{
+	switch_connection(f->window, elsewhere);
+}
+
+/*
+ * Sends @text to a daemon that takes @kind and says nothing, goes to
+ * another meanwhile, and gives what was said and what was kept.
+ */
+static void
+cut_off(const gchar *kind, const gchar *text, const gchar *said)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ANSWERS, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	g_autofree gchar *key = clawt_draft_key("first", "scout");
+	g_autofree gchar *typed = NULL;
+	g_autofree gchar *kept = NULL;
+	guint chooses;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = FILES;
+	clawt_gtk_select_agent(f.window, "scout");
+	settle(50);
+	clawt_gtk_entry_set_text(f.window, text);
+	elsewhere = second;
+	f.fake->hold_kind = kind;
+	/* nothing answers from here on */
+	g_source_remove(f.timer);
+	f.timer = g_timeout_add_seconds(3600, on_held, &f);
+	chooses = g_timeout_add_once(100, (GSourceOnceFunc)leave_it_unanswered,
+	                             &f);
+	g_assert_cmpuint(chooses, >, 0);
+	send_message(&f);
+
+	/* it has not gone yet: that is for an idle */
+	g_assert_true(f.window->client == f.client);
+	g_assert_nonnull(strstr(f.window->last_toast, said));
+	typed = clawt_gtk_entry_text(f.window);
+	g_assert_cmpstr(typed, ==, text);
+	settle(200);
+	arrived(&f);
+	kept = clawt_draft_store_get(NULL, key);
+	g_assert_cmpstr(kept, ==, text);
+	leave(&f, other);
+}
+
+/* A message the switch cut off is not lost, and not said to be sent. */
+static void
+test_a_message_cut_off_is_said(void)
+{
+	cut_off("msg.send", "are you there", "message may have been sent");
+	cut_off("skill.expand", "/deploy", "command may have been carried out");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3287,6 +3760,28 @@ main(int argc, char **argv)
 	                test_a_form_goes_with_its_daemon);
 	g_test_add_func("/gtk/lifetimes/a-silent-daemon-can-be-left",
 	                test_a_silent_daemon_can_be_left);
+	g_test_add_func("/gtk/lifetimes/a-file-goes-with-its-message",
+	                test_a_file_goes_with_its_message);
+	g_test_add_func("/gtk/lifetimes/a-command-leaves-the-files",
+	                test_a_command_leaves_the_files);
+	g_test_add_func("/gtk/lifetimes/a-refused-file-goes-back-where-it-was",
+	                test_a_refused_file_goes_back_where_it_was);
+	g_test_add_func("/gtk/lifetimes/a-wait-is-one-daemons",
+	                test_a_wait_is_one_daemons);
+	g_test_add_func("/gtk/lifetimes/a-form-opened-while-leaving",
+	                test_a_form_opened_while_leaving);
+	g_test_add_func("/gtk/lifetimes/a-bubble-gets-its-daemon-back",
+	                test_a_bubble_gets_its_daemon_back);
+	g_test_add_func("/gtk/lifetimes/a-room-opened-loses-no-switch",
+	                test_a_room_opened_loses_no_switch);
+	g_test_add_func("/gtk/lifetimes/a-rehearsal-is-of-the-one-asked-for",
+	                test_a_rehearsal_is_of_the_one_asked_for);
+	g_test_add_func("/gtk/lifetimes/the-menu-acts-on-the-one-it-opened-on",
+	                test_the_menu_acts_on_the_one_it_opened_on);
+	g_test_add_func("/gtk/lifetimes/unsaved-pages-are-named",
+	                test_unsaved_pages_are_named);
+	g_test_add_func("/gtk/lifetimes/a-message-cut-off-is-said",
+	                test_a_message_cut_off_is_said);
 	status = g_test_run();
 	clawt_test_remove_tree(home);
 

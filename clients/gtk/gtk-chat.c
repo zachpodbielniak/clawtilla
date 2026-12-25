@@ -1428,9 +1428,9 @@ fetch_attachment(ClawtWindow *self, const gchar *id)
         return g_steal_pointer(&path);
 
     /* In pieces when it is large: a reply holds 8 MiB (VENTURE #976). */
-    clawt_gtk_wait_begin();
+    clawt_gtk_wait_begin(self->client);
     file = clawt_client_get_attachment(self->client, id, NULL, &error);
-    clawt_gtk_wait_end();
+    clawt_gtk_wait_end(self->client);
 
     if (file == NULL) {
         toast_transfer_error(self, error);
@@ -4339,6 +4339,7 @@ void
 clawt_gtk_drop_attachments(ClawtWindow *self)
 {
     g_ptr_array_set_size(self->pending, 0);
+    g_hash_table_remove_all(self->returned);
 
     if (self->attachments != NULL)
         refresh_attachment_strip(self);
@@ -4542,34 +4543,21 @@ on_attach_clicked(GtkButton *button, gpointer user_data)
  * them reachable: an agent reads files with its own tools, and one it
  * has not been told about is one it will not open.
  *
- * @taken is given the files, which have left the composer: the caller
- * drops them once the message has gone, and puts them back when it has
- * not (restore_attachments()).
+ * @files have left the composer already (take_attachments()): sending one
+ * waits with the window alive, for seconds when it is large, and a chip
+ * removed or a file added meanwhile would change the list under the loop.
  *
  * Returns: (transfer full): the body to actually send
  */
 static gchar *
 body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body,
-                      GPtrArray **taken)
+                      GPtrArray *files)
 {
-    g_autoptr(GPtrArray) files = NULL;
     GString *out = NULL;
     guint i;
 
-    if (self->pending->len == 0)
+    if (files == NULL)
         return g_strdup(body);
-
-    /*
-     * Taken from the composer before the first is sent.  Sending waits
-     * with the window alive, for seconds when a file is large, and a chip
-     * removed or a file added meanwhile would change the list under the
-     * loop below.
-     */
-    files = g_steal_pointer(&self->pending);
-    self->pending = g_ptr_array_new_with_free_func(
-        (GDestroyNotify)clawt_gtk_attachment_free);
-    refresh_attachment_strip(self);
-    *taken = g_ptr_array_ref(files);
 
     /*
      * The block itself is clawt_attachment_block_*()'s, shared with lrg
@@ -4583,11 +4571,11 @@ body_with_attachments(ClawtWindow *self, const gchar *agent, const gchar *body,
         g_autoptr(JsonNode) reply = NULL;
         g_autoptr(GError) error = NULL;
 
-        clawt_gtk_wait_begin();
+        clawt_gtk_wait_begin(self->client);
         reply = clawt_client_put_attachment(self->client, agent,
                                             attachment->name,
                                             attachment->bytes, &error);
-        clawt_gtk_wait_end();
+        clawt_gtk_wait_end(self->client);
 
         if (reply == NULL) {
             toast_transfer_error(self, error);
@@ -5245,6 +5233,10 @@ run_slash_command(ClawtWindow *self, const gchar *text, gchar **expanded)
 
             return TRUE;
         }
+
+        /* nobody said there is none: send_composer() says what happened */
+        if (!clawt_client_is_connected(place->client))
+            return TRUE;
 
         message = g_strdup_printf(
             "There is no %s. Type /help for the list.", name);
@@ -6415,16 +6407,48 @@ clawt_gtk_load_history(ClawtWindow *self)
 }
 
 /*
- * A message that was refused gives its files back, ahead of any queued
- * while it was on its way.
+ * The files that go with the message being sent, out of the composer.
+ *
+ * Returns: (transfer full) (nullable): %NULL when there are none
+ */
+static GPtrArray *
+take_attachments(ClawtWindow *self)
+{
+    GPtrArray *files;
+
+    if (self->pending->len == 0)
+        return NULL;
+
+    files = g_steal_pointer(&self->pending);
+    self->pending = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_gtk_attachment_free);
+    refresh_attachment_strip(self);
+
+    return files;
+}
+
+/*
+ * A message that did not go gives its files back, ahead of any queued
+ * while it was on its way -- to the composer they were taken from.  With
+ * another conversation on screen they wait for that one to be opened
+ * again: put in the composer there, they went to somebody else with the
+ * next message.
  */
 static void
-restore_attachments(ClawtWindow *self, GPtrArray *files)
+restore_attachments(ClawtWindow *self, const ClawtGtkPlace *place,
+                    const gchar *key, GPtrArray *files)
 {
     guint i;
 
     if (files == NULL)
         return;
+
+    if (!clawt_gtk_place_agent_holds(place, self)) {
+        if (key != NULL)
+            g_hash_table_insert(self->returned, g_strdup(key),
+                                g_ptr_array_ref(files));
+        return;
+    }
 
     for (i = 0; i < files->len; i++) {
         Attachment *from = g_ptr_array_index(files, i);
@@ -6436,6 +6460,37 @@ restore_attachments(ClawtWindow *self, GPtrArray *files)
     }
 
     refresh_attachment_strip(self);
+}
+
+void
+clawt_gtk_reclaim_attachments(ClawtWindow *self, const gchar *id)
+{
+    g_autoptr(GPtrArray) files = NULL;
+    g_autofree gchar *key = NULL;
+    g_autoptr(ClawtGtkPlace) place = NULL;
+
+    if (!g_hash_table_steal_extended(self->returned, id, (gpointer *)&key,
+                                     (gpointer *)&files))
+        return;
+
+    place = clawt_gtk_place_new(self);
+    restore_attachments(self, place, key, files);
+}
+
+/*
+ * Says what became of a message whose connection went while it was on its
+ * way.  A failure with nobody connected is otherwise the banner's to tell,
+ * and the banner goes when the window reaches another daemon: the text
+ * was simply no longer there (VENTURE #1034).
+ */
+static void
+say_cut_off(ClawtWindow *self, const gchar *what)
+{
+    g_autofree gchar *text = g_strdup_printf(
+        "The connection went before the daemon answered. %s Its text is "
+        "kept in that conversation.", what);
+
+    clawt_window_toast(self, text);
 }
 
 /*
@@ -6480,6 +6535,9 @@ send_composer(ClawtWindow *self)
     g_autoptr(GPtrArray) files = NULL;
     const gchar *target;
     g_autofree gchar *key = NULL;
+    g_autofree gchar *looking_at = NULL;
+    gboolean connected;
+    gboolean sent;
     gboolean still_here;
 
     /* A room, or a named session, is somewhere to send to. */
@@ -6510,6 +6568,17 @@ send_composer(ClawtWindow *self)
     key = g_strdup(selected_label(self));
     target = (place->room_entry != NULL) ? place->room_entry
         : (place->session != NULL) ? place->session : place->agent;
+    connected = clawt_client_is_connected(place->client);
+
+    /*
+     * And what goes with it, for the same reason: a file attached for
+     * somebody else while a command was expanded went to the first one.
+     * The line about what the operator is looking at is this
+     * conversation's too -- kept fresh by gtk-view.c's timer, so sending
+     * never waits for a capture.
+     */
+    files = take_attachments(self);
+    looking_at = clawt_gtk_view_decorate(self, "");
 
     /*
      * A command never reaches the agent.  A mistyped one arriving as a
@@ -6527,7 +6596,14 @@ send_composer(ClawtWindow *self)
              * what it put in the composer itself (/retry) stays.
              */
             if (expanded == NULL) {
-                forget_sent(self, place, key, typed);
+                restore_attachments(self, place, key, files);
+
+                if (connected && !clawt_client_is_connected(place->client))
+                    say_cut_off(self, "The command may have been carried "
+                                      "out.");
+                else
+                    forget_sent(self, place, key, typed);
+
                 return;
             }
 
@@ -6548,31 +6624,41 @@ send_composer(ClawtWindow *self)
 
     /*
      * While this window has remote view on for the conversation, the
-     * message says what the operator is looking at -- the line kept
-     * fresh by gtk-view.c's timer, so sending never waits for a capture.
+     * message says what the operator was looking at as it was sent.
      */
     {
-        gchar *decorated = clawt_gtk_view_decorate(self, body);
+        gchar *decorated = g_strconcat(looking_at, body, NULL);
 
         g_free(body);
         body = decorated;
     }
 
-    if (self->pending->len > 0 && files_for == NULL) {
+    if (files != NULL && files_for == NULL) {
+        restore_attachments(self, place, key, files);
         clawt_window_toast(self, NO_FILE_AGENT);
         return;
     }
 
-    full = body_with_attachments(self, files_for, body, &files);
+    full = body_with_attachments(self, files_for, body, files);
+    sent = clawt_client_is_connected(place->client);
 
     reply = clawt_window_request(
         self, "msg.send",
         clawt_build_payload("target", target, "body", full, "from", "user",
                             NULL));
 
-    /* Refused: the text was never taken out, and the files go back. */
+    /*
+     * Refused: the text was never taken out, and the files go back.  A
+     * connection lost with the message on it is not a refusal, and only
+     * the daemon knows whether it was taken.
+     */
     if (reply == NULL) {
-        restore_attachments(self, files);
+        restore_attachments(self, place, key, files);
+
+        if (connected && !clawt_client_is_connected(place->client))
+            say_cut_off(self, sent ? "The message may have been sent."
+                                   : "The message was not sent.");
+
         return;
     }
 

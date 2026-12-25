@@ -151,14 +151,16 @@ open_client(ClawtConnection *connection)
 
     clawt_client_set_auto_reconnect(client, TRUE);
 
+    /* saying hello waits like any request, with the other windows alive */
+    clawt_gtk_wait_begin(client);
+
     if (!clawt_client_connect(client, &error)) {
         g_printerr("clawtilla-gtk: %s\n", error->message);
         clawt_client_start_reconnecting(client);
     }
 
-    clawt_gtk_wait_begin();
     clawt_client_subscribe(client, 0, NULL, NULL);
-    clawt_gtk_wait_end();
+    clawt_gtk_wait_end(client);
 
     return client;
 }

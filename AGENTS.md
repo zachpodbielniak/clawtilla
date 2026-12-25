@@ -2209,8 +2209,10 @@ versions apart.
   opened on whoever had been clicked meanwhile (#1035). `make
   gtk-selection` refuses a function that reads the selection after a wait;
   `selection-now: WHY` in a comment answers it. A daemon switch waits for
-  the last wait to end, so `self->client` is the same one after a request,
-  and closes the dialogs open on the old daemon.
+  the last wait *on that window's client* to end, so `self->client` is the
+  same one after a request, and closes the dialogs open on the old daemon.
+  The composer's files are part of the selection: `send_composer()` takes
+  them before its first request, and what else a send reads goes there too.
 - A popover parented to a leaf widget is one of that widget's children: to a
   `GtkListBox` it makes a remove-loop spin for ever; to a `GtkEntry` the window
   **never maps at all** -- no window, no log line, nothing to attach to.

@@ -107,22 +107,62 @@ clawt_build_payload(const gchar *first_key, ...)
 
 /* ── Waiting for an answer ───────────────────────────────────────── */
 
-/* How many synchronous waits this thread is inside. */
+/*
+ * How many synchronous waits this thread is inside, and on each client how
+ * many of them are for its daemon.
+ *
+ * Two answers, because they are two questions.  A window being destroyed
+ * asks the first: the code under any wait may be its own.  A window going
+ * to another daemon asks the second, since only a wait on the client it
+ * has can have its code underneath -- and with one count for both, a
+ * daemon that did not answer in one window took the connection of another
+ * window, whose daemon was fine (VENTURE #1034).
+ */
 static guint waits = 0;
 
-void
-clawt_gtk_wait_begin(void)
+#define CLIENT_WAITS_KEY "clawt-gtk-waits"
+
+static guint
+client_waits(ClawtClient *client)
 {
+    return GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(client),
+                                              CLIENT_WAITS_KEY));
+}
+
+void
+clawt_gtk_wait_begin(ClawtClient *client)
+{
+    g_return_if_fail(CLAWT_IS_CLIENT(client));
+
+    /* held until the end, which is asked of it whoever has let it go */
+    g_object_ref(client);
+    g_object_set_data(G_OBJECT(client), CLIENT_WAITS_KEY,
+                      GUINT_TO_POINTER(client_waits(client) + 1));
     waits++;
 }
 
 void
-clawt_gtk_wait_end(void)
+clawt_gtk_wait_end(ClawtClient *client)
 {
-    g_return_if_fail(waits > 0);
+    guint left;
 
-    if (--waits == 0)
+    g_return_if_fail(CLAWT_IS_CLIENT(client));
+    g_return_if_fail(waits > 0 && client_waits(client) > 0);
+
+    left = client_waits(client) - 1;
+    g_object_set_data(G_OBJECT(client), CLIENT_WAITS_KEY,
+                      GUINT_TO_POINTER(left));
+    g_object_unref(client);
+    waits--;
+
+    if (left == 0 || waits == 0)
         clawt_window_close_waiting();
+}
+
+gboolean
+clawt_gtk_client_is_waiting(ClawtClient *client)
+{
+    return client != NULL && client_waits(client) > 0;
 }
 
 gboolean
@@ -137,9 +177,9 @@ clawt_gtk_request(ClawtClient *client, const gchar *kind, JsonNode *payload,
 {
     JsonNode *reply;
 
-    clawt_gtk_wait_begin();
+    clawt_gtk_wait_begin(client);
     reply = clawt_client_request(client, kind, payload, error);
-    clawt_gtk_wait_end();
+    clawt_gtk_wait_end(client);
 
     return reply;
 }

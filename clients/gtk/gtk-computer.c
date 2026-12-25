@@ -173,13 +173,13 @@ screen_set_watching(ClawtWindow *self, gboolean want)
     if (self->client == NULL || !clawt_client_is_connected(self->client))
         return;
 
-    clawt_gtk_wait_begin();
+    clawt_gtk_wait_begin(self->client);
     reply = clawt_client_request_full(
         self->client, "computer.observe_stop",
         clawt_build_payload("agent", self->screen_agent,
                             "watcher", CLAWT_GTK_WATCHER_NAME, NULL),
         SCREEN_STOP_SECONDS, NULL);
-    clawt_gtk_wait_end();
+    clawt_gtk_wait_end(self->client);
 }
 
 /*

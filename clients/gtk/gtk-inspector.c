@@ -4543,6 +4543,24 @@ keep_edits(ClawtWindow *self, const gchar *agent)
     }
 }
 
+gboolean
+clawt_gtk_inspector_is_edited(ClawtWindow *self)
+{
+    gboolean edited;
+
+    if (self->inspector_page == NULL)
+        return FALSE;
+
+    /* read off the rows as a redraw would, then dropped again */
+    keep_edits(self, self->inspector_page->agent);
+    edited = self->inspector_edits != NULL &&
+             (g_hash_table_size(self->inspector_edits->rows) > 0 ||
+              self->inspector_edits->fallbacks != NULL);
+    g_clear_pointer(&self->inspector_edits, edits_free);
+
+    return edited;
+}
+
 /* Empties the page, and with it whose page it was. */
 static void
 inspector_empty(ClawtWindow *self)
@@ -4564,8 +4582,17 @@ clawt_gtk_inspector_forget(ClawtWindow *self)
 {
     inspector_empty(self);
     g_clear_pointer(&self->inspector_edits, edits_free);
+}
 
-    /* a switch still waiting to be sent was for the last daemon's agent */
+/*
+ * For a daemon left behind, and only there.  Each row in the queue names
+ * its own agent, so a room opened, or another agent, changes nothing about
+ * it: emptied with the page, the second of two quick flips was lost and
+ * nothing said so (VENTURE #1034).
+ */
+void
+clawt_gtk_inspector_forget_switches(ClawtWindow *self)
+{
     g_ptr_array_set_size(integration_queue(self), 0);
 }
 

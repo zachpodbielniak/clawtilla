@@ -1093,6 +1093,9 @@ void
 clawt_gtk_board_on_reload(ClawtWindow *self)
 {
     board_of(self)->filters_ready = FALSE;
+
+    /* only opening the Board asked again, so an open one kept the old fleet */
+    schedule_board(self);
 }
 
 void
@@ -1125,6 +1128,14 @@ clawt_gtk_board_forget(ClawtWindow *self)
     set_banner(board, NULL);
     redraw_board(board);
     gtk_widget_queue_draw(GTK_WIDGET(board->timeline));
+
+    /*
+     * An open Board reads the next daemon by itself: emptied and left, it
+     * stayed blank until somebody pressed Board again.  From an idle, by
+     * when the window has its new client; and before the pages are read,
+     * so a switch that is slow over those does not hold it back.
+     */
+    schedule_board(self);
 }
 
 void

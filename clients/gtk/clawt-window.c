@@ -1040,6 +1040,7 @@ restore_draft(ClawtWindow *self, const gchar *id)
     }
 
     clawt_gtk_entry_set_text(self, held);
+    clawt_gtk_reclaim_attachments(self, id);
 }
 
 /* What is about the conversation that was on screen, and stays with it. */
@@ -5888,8 +5889,11 @@ reload_after_gap(gpointer user_data)
 
     reload_after_connect(self);
 
-    if (self->client != NULL)
+    if (self->client != NULL) {
+        /* no page's own reading asks for the Board */
+        clawt_gtk_board_on_reload(self);
         on_page_shown(self);
+    }
 
     return G_SOURCE_REMOVE;
 }
@@ -6156,6 +6160,7 @@ forget_daemon_state(ClawtWindow *self)
      * a Save of that profile wrote it to the new daemon (VENTURE #1034).
      */
     clawt_gtk_inspector_forget(self);
+    clawt_gtk_inspector_forget_switches(self);
     clawt_gtk_mailbox_forget(self);
     clawt_gtk_operator_forget(self);
     clawt_gtk_board_forget(self);
@@ -6240,35 +6245,51 @@ on_window_active_changed(GObject    *object,
         publish_connection(CLAWT_WINDOW(object));
 }
 
+/* Whether a window or a Point and Chat bubble is on @client. */
+static gboolean
+client_is_used(GtkApplication *app, ClawtClient *client)
+{
+    GList *l;
+
+    if (app == NULL)
+        return FALSE;
+
+    if (clawt_gtk_point_uses(app, client))
+        return TRUE;
+
+    for (l = gtk_application_get_windows(app); l != NULL; l = l->next)
+        if (CLAWT_IS_WINDOW(l->data) &&
+            CLAWT_WINDOW(l->data)->client == client)
+            return TRUE;
+
+    return FALSE;
+}
+
 /*
  * Closes @client's connection once no window and no Point and Chat
  * bubble is on it.  Dropping the last reference to one does not: the
  * read waiting on the socket holds the client, so it stayed connected,
  * and counted by the daemon as somebody watching, for the life of the
  * process.
+ *
+ * One still used is left as it is, or brought back: a window that could
+ * not wait for its daemon any longer ended the connection to leave it
+ * (on_switch_overdue()), and nothing else would open it again for the
+ * bubble that is still on it.
  */
 void
 clawt_gtk_client_release(GtkApplication *app, ClawtClient *client)
 {
-    GList *l;
-
-    if (app != NULL) {
-        if (clawt_gtk_point_uses(app, client))
-            return;
-
-        for (l = gtk_application_get_windows(app); l != NULL; l = l->next)
-            if (CLAWT_IS_WINDOW(l->data) &&
-                CLAWT_WINDOW(l->data)->client == client)
-                return;
-    }
-
-    clawt_client_disconnect(client);
+    if (!client_is_used(app, client))
+        clawt_client_disconnect(client);
+    else if (!clawt_client_is_connected(client))
+        clawt_client_start_reconnecting(client);
 }
 
 /* How long a request in flight may hold up a change of daemon. */
 #define SWITCH_PATIENCE_MS (3000)
 
-/* Windows whose change of daemon waits for the end of a request. */
+/* Windows whose change of daemon waits for their own to answer. */
 static GPtrArray *switching = NULL;
 
 /* The daemon somebody chose and then changed their mind about. */
@@ -6286,7 +6307,8 @@ forget_pending_switch(ClawtWindow *self)
 
 /*
  * The old daemon has had its time.  Letting its connection go ends every
- * wait on it, and the end of the last one makes the switch.
+ * wait on it, and the end of the last one makes the switch.  Whoever else
+ * is on that connection gets it back then (clawt_gtk_client_release()).
  */
 static gboolean
 on_switch_overdue(gpointer user_data)
@@ -6295,7 +6317,9 @@ on_switch_overdue(gpointer user_data)
 
     self->switch_timer = 0;
 
-    if (self->client != NULL && self->switch_client != NULL)
+    /* answered just now: the switch is already on its way */
+    if (self->switch_client != NULL &&
+        clawt_gtk_client_is_waiting(self->client))
         clawt_client_disconnect(self->client);
 
     return G_SOURCE_REMOVE;
@@ -6339,25 +6363,68 @@ close_daemon_dialogs(ClawtWindow *self)
 }
 
 /*
+ * What the person loses by leaving, as the toast names it: a change that
+ * was typed and not saved belongs to the daemon it was typed for, and
+ * losing it without a word reads as having saved it.
+ *
+ * Returns: (transfer full): "" for nothing
+ */
+static gchar *
+what_a_switch_drops(ClawtWindow *self, gboolean closed_some)
+{
+    g_autoptr(GPtrArray) lost = g_ptr_array_new();
+    g_autofree gchar *names = NULL;
+
+    if (closed_some)
+        g_ptr_array_add(lost, (gpointer)"an open dialog");
+    if (clawt_gtk_inspector_is_edited(self))
+        g_ptr_array_add(lost, (gpointer)"changes on the Agent page");
+    if (clawt_gtk_operator_is_edited(self))
+        g_ptr_array_add(lost, (gpointer)"changes to your profile");
+    if (self->pending->len > 0 || g_hash_table_size(self->returned) > 0)
+        g_ptr_array_add(lost, (gpointer)"attached files");
+
+    if (lost->len == 0)
+        return g_strdup("");
+
+    g_ptr_array_add(lost, NULL);
+    names = g_strjoinv(", ", (gchar **)lost->pdata);
+
+    return g_strdup_printf(" Closed and not saved, because it belonged to "
+                           "the other daemon: %s.", names);
+}
+
+/*
  * Leaves this window's daemon for @client's.  Only ever with nothing
- * waiting: see switch_connection().
+ * waiting for the one it leaves: see switch_connection().
  */
 static void
 finish_switch(ClawtWindow *self, ClawtConnection *connection,
               ClawtClient *client)
 {
     g_autoptr(ClawtClient) old = NULL;
-    gboolean closed_some;
+    g_autofree gchar *dropped = NULL;
+
+    /*
+     * What the old daemon is doing for this window ends there, while it
+     * can still be told.  First, because telling it waits, for seconds
+     * when it is slow: whatever is typed or opened meanwhile is still the
+     * old daemon's, and has to be found by everything below.  Closed
+     * before the wait, a dialog opened during it went on to the new
+     * daemon.
+     */
+    clawt_gtk_computer_forget(self);
+
+    /* and the window itself may have been closed meanwhile */
+    if (self->closing) {
+        clawt_client_disconnect(client);
+        return;
+    }
+
+    dropped = what_a_switch_drops(self, close_daemon_dialogs(self));
 
     /* under the old connection's name, while it is still the active one */
     stash_draft(self);
-
-    /*
-     * And what the old daemon is doing for this window ends there, while
-     * it can still be told.
-     */
-    closed_some = close_daemon_dialogs(self);
-    clawt_gtk_computer_forget(self);
 
     old = self->client;
     if (old != NULL)
@@ -6413,9 +6480,9 @@ finish_switch(ClawtWindow *self, ClawtConnection *connection,
      * nothing in another's; asking a fresh daemon to resume from it
      * either replays the wrong events or reports it cannot resume.
      */
-    clawt_gtk_wait_begin();
-    clawt_client_subscribe(self->client, 0, NULL, NULL);
-    clawt_gtk_wait_end();
+    clawt_gtk_wait_begin(client);
+    clawt_client_subscribe(client, 0, NULL, NULL);
+    clawt_gtk_wait_end(client);
 
     update_connection_label(self);
     rebuild_connection_menu(self);
@@ -6435,23 +6502,43 @@ finish_switch(ClawtWindow *self, ClawtConnection *connection,
         g_autofree gchar *where = clawt_connection_describe(connection);
         g_autofree gchar *message = g_strdup_printf(
             "Connected to %s (%s).%s", clawt_connection_get_name(connection),
-            where, closed_some
-                ? " What was open belonged to the other daemon, so it was "
-                  "closed and not saved." : "");
+            where, dropped);
 
         clawt_window_toast(self, message);
     }
 }
 
-/* The switches that waited for a request to end.  Called with none running. */
+/* The next window whose daemon has answered, or was sent back. */
+static ClawtWindow *
+next_to_switch(void)
+{
+    guint i;
+
+    for (i = 0; switching != NULL && i < switching->len; i++) {
+        ClawtWindow *self = g_ptr_array_index(switching, i);
+
+        if (!clawt_gtk_client_is_waiting(self->client))
+            return g_ptr_array_steal_index(switching, i);
+    }
+
+    if (switching != NULL && switching->len == 0)
+        g_clear_pointer(&switching, g_ptr_array_unref);
+
+    return NULL;
+}
+
+/*
+ * The switches that waited for a request to end.  One at a time, looking
+ * again after each: a switch waits for the new daemon, and by the end of
+ * that others may have become ready, or gone.
+ */
 static void
 finish_pending_switches(void)
 {
-    g_autoptr(GPtrArray) held = g_steal_pointer(&switching);
-    guint i;
+    ClawtWindow *next;
 
-    for (i = 0; held != NULL && i < held->len; i++) {
-        ClawtWindow *self = g_ptr_array_index(held, i);
+    while ((next = next_to_switch()) != NULL) {
+        g_autoptr(ClawtWindow) self = next;
         g_autoptr(ClawtConnection) connection =
             g_steal_pointer(&self->switch_connection);
         g_autoptr(ClawtClient) client = g_steal_pointer(&self->switch_client);
@@ -6474,15 +6561,23 @@ finish_pending_switches(void)
  * put under the function that was waiting: what it wrote next went to the
  * new fleet, under names read from the old one.  Checking the client after
  * each of several hundred waits would leave the next one unchecked, so the
- * window's client does not change inside a wait at all.
+ * window's client does not change inside a wait for it at all.  A wait for
+ * another window's daemon is no reason to stay: none of this window's code
+ * is under it.
  */
 static void
-switch_connection(ClawtWindow *self, ClawtConnection *connection)
+switch_connection(ClawtWindow *self, ClawtConnection *chosen)
 {
+    /* the menu it came from is built again whenever a daemon answers */
+    g_autoptr(ClawtConnection) connection = clawt_connection_copy(chosen);
     g_autoptr(ClawtClient) client = NULL;
     g_autoptr(GError) error = NULL;
+    guint asked;
+    gboolean connected;
 
-    g_return_if_fail(connection != NULL);
+    g_return_if_fail(chosen != NULL);
+
+    asked = ++self->switch_asked;
 
     /*
      * Already there.  Reconnecting would be a visible no-op, and a switch
@@ -6505,7 +6600,17 @@ switch_connection(ClawtWindow *self, ClawtConnection *connection)
      * first would leave the window showing nothing, connected to
      * nowhere, because of a typo in a port.
      */
-    if (!clawt_client_connect(client, &error)) {
+    clawt_gtk_wait_begin(client);
+    connected = clawt_client_connect(client, &error);
+    clawt_gtk_wait_end(client);
+
+    /* closed, or another one chosen, while this daemon said hello */
+    if (self->closing || asked != self->switch_asked) {
+        clawt_client_disconnect(client);
+        return;
+    }
+
+    if (!connected) {
         g_autofree gchar *where = clawt_connection_describe(connection);
         g_autofree gchar *message =
             g_strdup_printf("%s (%s): %s", clawt_connection_get_name(connection),
@@ -6520,7 +6625,7 @@ switch_connection(ClawtWindow *self, ClawtConnection *connection)
     /* the last one chosen is the one that counts */
     forget_pending_switch(self);
 
-    if (!clawt_gtk_is_waiting()) {
+    if (!clawt_gtk_client_is_waiting(self->client)) {
         finish_switch(self, connection, client);
         return;
     }
@@ -9280,6 +9385,7 @@ clawt_window_dispose(GObject *object)
     g_clear_pointer(&self->muted, g_hash_table_unref);
     g_clear_pointer(&self->alerts_agent, g_free);
     g_clear_pointer(&self->pending, g_ptr_array_unref);
+    g_clear_pointer(&self->returned, g_hash_table_unref);
 
 
     G_OBJECT_CLASS(clawt_window_parent_class)->dispose(object);
@@ -9341,12 +9447,13 @@ release_closing(gpointer user_data)
     (void)user_data;
     closing_idle = 0;
 
+    finish_pending_switches();
+
     /* run from inside another wait: the end of that one asks again */
     if (clawt_gtk_is_waiting())
         return G_SOURCE_REMOVE;
 
     held = g_steal_pointer(&closing);
-    finish_pending_switches();
 
     /* A dialog is already closed; dropping the reference finishes it. */
     for (i = 0; held != NULL && i < held->len; i++)
@@ -9533,6 +9640,8 @@ clawt_window_init(ClawtWindow *self)
                              (GDestroyNotify)g_ptr_array_unref);
     self->sidebar_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, NULL);
+    self->returned = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                           (GDestroyNotify)g_ptr_array_unref);
     self->pending = g_ptr_array_new_with_free_func(
         (GDestroyNotify)clawt_gtk_attachment_free);
 
