@@ -49,6 +49,23 @@ typedef struct _ClawtLoginPlan ClawtLoginPlan;
 typedef struct _ClawtLoginSync ClawtLoginSync;
 
 /**
+ * clawt_login_nth_loaded_dir: (skip)
+ * @provider: (nullable): the CLI, or a provider's name
+ * @login: its login directory
+ * @nth: counted from 0
+ *
+ * The names of the directories in @login that the CLI loads what it runs
+ * from: skills, plugins, hooks and the like.
+ *
+ * Returns: (transfer none) (nullable): a name, or %NULL past the last
+ *
+ * Since: 0.106.0
+ */
+const gchar *clawt_login_nth_loaded_dir(const gchar *provider,
+                                        const gchar *login,
+                                        guint        nth);
+
+/**
  * clawt_login_plan_new: (skip)
  * @agent: the agent
  *

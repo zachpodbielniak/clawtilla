@@ -2238,9 +2238,11 @@ clawt_daemon_handle_agent(
                                            teams);
             }
 
+            clawt_agent_confine_listing_begin();
             for (i = 0; i < ordered->len; i++)
                 clawt_daemon_add_agent_object(self, builder,
                                               g_ptr_array_index(ordered, i));
+            clawt_agent_confine_listing_end();
         }
 
         /* Configured Grok bots, with no start or stop. */

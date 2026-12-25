@@ -141,8 +141,11 @@ const gchar *clawt_confine_tools_computer_refusal(ClawtComputerType type);
  * Whether @config can run with `computer.confine_tools` on, whatever it
  * says now: its computer type, its provider's CLI and every fallback's,
  * and that nothing it can write holds, or is in, a CLI's login directory
- * or what clawtilla starts its CLI from.  Paths are judged with their
- * links followed.
+ * or what clawtilla starts its CLI from, or what a link in such a
+ * directory leads to.  Paths are judged with their links followed.  A part
+ * of a writable directory counts as out of reach when the computer really
+ * holds it: a read-only mount directly below, or with bubblewrap a denied
+ * directory.
  * The one answer for the shadow decision, the clients' disabled toggle
  * and agent.set's refusal, so the three cannot disagree.
  *
@@ -150,6 +153,27 @@ const gchar *clawt_confine_tools_computer_refusal(ClawtComputerType type);
  *   %NULL when it can
  */
 gchar *clawt_agent_confine_tools_refusal(ClawtAgentConfig *config);
+
+/**
+ * clawt_agent_confine_listing_begin: (skip)
+ *
+ * Until the matching clawt_agent_confine_listing_end(), and on this thread,
+ * clawt_agent_confine_tools_refusal() reads each login directory once.
+ * For a caller that asks it of every agent in a row; anything that decides
+ * whether one agent starts asks without it.  Calls nest.
+ *
+ * Since: 0.106.0
+ */
+void clawt_agent_confine_listing_begin(void);
+
+/**
+ * clawt_agent_confine_listing_end: (skip)
+ *
+ * Ends what clawt_agent_confine_listing_begin() began.
+ *
+ * Since: 0.106.0
+ */
+void clawt_agent_confine_listing_end(void);
 
 /**
  * clawt_agent_confine_tools_mount_refusal:

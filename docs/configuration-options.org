@@ -7765,7 +7765,9 @@ the reason, never run with its tools.
 
 So is one that could write in a CLI's login directory -- the usual one
 or an account's -- because its workspace, a shared folder, a host path
-or the exchange holds it: the hooks in there run on the host.
+or the exchange holds it: the hooks in there run on the host. A link
+in such a directory counts as well, unless what it leads to is held
+read-only by the agent's computer (docs/computers.org).
 
 The CLI's flags and the agent's prompt change, so it takes effect at
 the agent's next reset. The agent's own, not the shared machine's,

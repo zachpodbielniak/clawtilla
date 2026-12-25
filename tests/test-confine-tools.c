@@ -485,6 +485,372 @@ test_a_login_in_reach_is_a_shadow(void)
     clawt_test_remove_tree(dir);
 }
 
+/* A link at @D/@link to @D/@to, with what is above both. */
+static void
+link_to(const gchar *dir, const gchar *link, const gchar *to)
+{
+    g_autofree gchar *at = g_build_filename(dir, link, NULL);
+    g_autofree gchar *above = g_path_get_dirname(at);
+    g_autofree gchar *target = g_build_filename(dir, to, NULL);
+    g_autofree gchar *beside = g_path_get_dirname(target);
+
+    g_assert_cmpint(g_mkdir_with_parents(above, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(beside, 0700), ==, 0);
+    g_assert_cmpint(symlink(target, at), ==, 0);
+}
+
+#define VM "    computer:\n      type: vm\n      confine_tools: true\n"
+#define MOUNT(source, target, mode) \
+    "        - source: \"@D/" source "\"\n          target: " target "\n" \
+    "          mode: " mode "\n"
+#define DOTS "      mounts:\n" MOUNT("dots", "/x", "rw")
+
+/*
+ * Where the links in a login lead counts like the login itself, and what
+ * the agent's computer really keeps read-only does not (VENTURE #1030).
+ */
+static void
+test_a_linked_login_is_a_shadow(void)
+{
+    static const struct {
+        const gchar *login;   /* the account's, in @D */
+        const gchar *agent;
+        const gchar *says;    /* NULL: nothing is wrong with it */
+        const gchar *cure;
+        const gchar *not_said;
+    } table[] = {
+        /* settings.json is a link into a directory shared writable */
+        { "stow", BOX DOTS, "stow/settings.json is a link to",
+          "source @D/dots/claude, target /x/claude and mode ro", NULL },
+        { "stow", BOX DOTS MOUNT("dots/claude", "/x/claude", "ro"), NULL,
+          NULL, NULL },
+        { "stow", BOX DOTS MOUNT("dots/claude", "/y", "ro"),
+          "is a link to", NULL, NULL },
+        { "stow", BOX DOTS MOUNT("dots/claude", "/x/claude", "rw"),
+          "is a link to", NULL, NULL },
+        { "stow", BOX "      mounts:\n" MOUNT("dots", "/x", "ro"), NULL,
+          NULL, NULL },
+        /* a guest's root takes a mount away again */
+        { "stow", VM DOTS MOUNT("dots/claude", "/x/claude", "ro"),
+          "is a link to", NULL, "add a mount" },
+        /* the workspace is where the container has it */
+        { "stow", "    workspace: \"@D/dots\"\n" BOX, "is a link to",
+          "target /mnt/clawtilla/workspace/claude and mode ro", NULL },
+        { "stow", "    workspace: \"@D/dots\"\n" BOX "      mounts:\n"
+          MOUNT("dots/claude", "/mnt/clawtilla/workspace/claude", "ro"),
+          NULL, NULL, NULL },
+
+        /* a host computer holds nothing without bubblewrap */
+        { "stow", HOST "        confine: bwrap\n"
+          "        allow_paths: [\"@D/dots\"]\n", "is a link to",
+          "source @D/dots/claude and mode ro, or name that directory in "
+          "computer.host.deny_paths", "set computer.host.confine" },
+        { "stow", HOST "        confine: bwrap\n"
+          "        allow_paths: [\"@D/dots\"]\n"
+          "        deny_paths: [\"@D/dots/claude\"]\n", NULL, NULL, NULL },
+        { "stow", HOST "        confine: bwrap\n"
+          "        allow_paths: [\"@D/dots\"]\n"
+          "      mounts:\n" MOUNT("dots/claude", "/z", "ro"), NULL, NULL,
+          NULL },
+        { "stow", HOST "        confine: allowlist\n"
+          "        allow_paths: [\"@D/dots\"]\n"
+          "        deny_paths: [\"@D/dots/claude\"]\n"
+          "      mounts:\n" MOUNT("dots/claude", "/z", "ro"), "is a link to",
+          "set computer.host.confine to bwrap", NULL },
+        /* a file that is denied is not held, and that is said */
+        { "bare", HOST "        confine: bwrap\n"
+          "        allow_paths: [\"@D/dots\"]\n"
+          "        deny_paths: [\"@D/dots/bare.json\"]\n",
+          "computer.host.deny_paths names @D/dots/bare.json",
+          "put @D/dots/bare.json in a directory of its own", NULL },
+        /* further down, a directory on the way can be renamed */
+        { "far", BOX DOTS MOUNT("dots/a/b", "/x/a/b", "ro"), "is a link to",
+          "can be renamed with that in it", NULL },
+        { "far", BOX DOTS MOUNT("dots/a", "/x/a", "rw")
+          MOUNT("dots/a/b", "/x/a/b", "ro"), NULL, NULL, NULL },
+        { "far", BOX DOTS MOUNT("dots/a", "/x/a", "ro"), NULL, NULL, NULL },
+        /* and opened again below what holds it */
+        { "far", BOX DOTS MOUNT("dots/a", "/x/a", "ro")
+          MOUNT("dots/a/b", "/x/a/b", "rw"), "is a link to", NULL, NULL },
+
+        /* a skill, by itself and with all of them in a linked directory */
+        { "skill", BOX "      mounts:\n" MOUNT("checkout", "/x", "rw"),
+          "skill/skills/clawtilla is a link to",
+          "make install-skill SKILLS_COPY=1", NULL },
+        { "skills", BOX DOTS, "skills/skills/mine is a link to",
+          "copy the skill there", NULL },
+        { "hook", BOX DOTS, "hook/hooks/pre/run.sh is a link to", NULL,
+          NULL },
+        /* the link's own directory decides where it leads */
+        { "twice", BOX DOTS, "twice/CLAUDE.md is a link to", NULL, NULL },
+
+        { "stow", BOX "      mounts:\n" MOUNT("other", "/x", "rw"), NULL,
+          NULL, NULL },
+        { "crowd", BOX, "has more than 20000 entries", "make it smaller",
+          NULL },
+    };
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-confine-XXXXXX", NULL);
+    g_autofree gchar *crowd = g_build_filename(dir, "crowd/skills", NULL);
+    g_autofree gchar *other = g_build_filename(dir, "other", NULL);
+    g_autofree gchar *dots = g_build_filename(dir, "dots/bare.json", NULL);
+    guint i;
+
+    g_assert_cmpint(g_mkdir(other, 0700), ==, 0);
+    link_to(dir, "stow/settings.json", "dots/claude/settings.json");
+    link_to(dir, "bare/settings.json", "dots/bare.json");
+    g_assert_true(g_file_set_contents(dots, "{}", -1, NULL));
+    link_to(dir, "far/settings.json", "dots/a/b/settings.json");
+    link_to(dir, "skill/skills/clawtilla", "checkout/data/skills/clawtilla");
+    link_to(dir, "skills/skills", "elsewhere/all");
+    link_to(dir, "elsewhere/all/mine", "dots/mine");
+    link_to(dir, "hook/hooks/pre/run.sh", "dots/run.sh");
+    link_to(dir, "twice/CLAUDE.md", "dots/CLAUDE.md");
+    link_to(dir, "dots/CLAUDE.md", "elsewhere/CLAUDE.md");
+    g_assert_cmpint(g_mkdir_with_parents(crowd, 0700), ==, 0);
+    for (i = 0; i <= 20000; i++) {
+        g_autofree gchar *name = g_strdup_printf("%s/%u", crowd, i);
+
+        g_assert_cmpint(mknod(name, S_IFREG | 0600, 0), ==, 0);
+    }
+
+    for (i = 0; i < G_N_ELEMENTS(table); i++) {
+        g_autofree gchar *agent_yaml = filled_in(table[i].agent, dir);
+        g_autofree gchar *top = g_strdup_printf(
+            "accounts:\n  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"%s/%s\"\n", dir, table[i].login);
+        g_autoptr(ClawtConfig) config = fleet(dir, top, agent_yaml);
+        g_autofree gchar *why = clawt_agent_confine_tools_refusal(
+            clawt_config_get_agent(config, "coder"));
+
+        g_test_message("%u %s%s -> %s", i, table[i].login, agent_yaml, why);
+        if (table[i].says == NULL) {
+            g_assert_null(why);
+            continue;
+        }
+        g_assert_nonnull(why);
+        {
+            g_autofree gchar *says = filled_in(table[i].says, dir);
+
+            g_assert_nonnull(strstr(why, says));
+        }
+        g_assert_nonnull(strstr(why, "turn computer.confine_tools off"));
+        if (table[i].cure != NULL) {
+            g_autofree gchar *cure = filled_in(table[i].cure, dir);
+
+            g_assert_nonnull(strstr(why, cure));
+        }
+        if (table[i].not_said != NULL)
+            g_assert_null(strstr(why, table[i].not_said));
+    }
+
+    /* The fleet's folders hold and are held the same way. */
+    {
+        g_autofree gchar *top = filled_in(
+            "  mounts:\n    - source: \"@D/dots\"\n      target: /x\n"
+            "      mode: rw\n    - source: \"@D/dots/claude\"\n"
+            "      target: /x/claude\n      mode: ro\n"
+            "accounts:\n  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"@D/stow\"\n", dir);
+        g_autofree gchar *own = filled_in(
+            BOX "      mounts:\n" MOUNT("dots/claude", "/x/claude", "rw"),
+            dir);
+        g_autoptr(ClawtConfig) held = fleet(dir, top, BOX);
+        g_autoptr(ClawtConfig) undone = fleet(dir, top, own);
+        g_autofree gchar *none = clawt_agent_confine_tools_refusal(
+            clawt_config_get_agent(held, "coder"));
+        g_autofree gchar *why = clawt_agent_confine_tools_refusal(
+            clawt_config_get_agent(undone, "coder"));
+
+        g_assert_null(none);
+        g_assert_nonnull(why);
+    }
+
+    /* Added one after the other: what holds it has to be there first. */
+    {
+        g_autofree gchar *top = filled_in(
+            "accounts:\n  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"@D/stow\"\n", dir);
+        g_autoptr(ClawtConfig) config = fleet(dir, top, BOX);
+        ClawtAgentConfig *agent = clawt_config_get_agent(config, "coder");
+        g_autofree gchar *all = g_build_filename(dir, "dots", NULL);
+        g_autofree gchar *part = g_build_filename(all, "claude", NULL);
+        g_autoptr(ClawtMount) wide = clawt_mount_new(all, "/x");
+        g_autoptr(ClawtMount) over = clawt_mount_new(part, "/x/claude");
+        g_autofree gchar *first = NULL;
+        g_autofree gchar *second = NULL;
+        g_autofree gchar *third = NULL;
+
+        clawt_mount_set_mode(wide, CLAWT_MOUNT_MODE_RW);
+        clawt_mount_set_mode(over, CLAWT_MOUNT_MODE_RO);
+        first = clawt_agent_confine_tools_mount_refusal(agent, wide, FALSE);
+        g_assert_nonnull(first);
+        second = clawt_agent_confine_tools_mount_refusal(agent, over, FALSE);
+        g_assert_null(second);
+        g_assert_true(clawt_agent_config_add_mount(agent, over));
+        third = clawt_agent_confine_tools_mount_refusal(agent, wide, FALSE);
+        g_assert_null(third);
+    }
+
+    /* A listing reads a login once, and only a listing. */
+    {
+        g_autofree gchar *top = filled_in(
+            "accounts:\n  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"@D/late\"\n", dir);
+        g_autofree gchar *yaml = filled_in(BOX DOTS, dir);
+        g_autofree gchar *late = g_build_filename(dir, "late", NULL);
+        g_autoptr(ClawtConfig) config = NULL;
+        ClawtAgentConfig *agent;
+        g_autofree gchar *before = NULL;
+        g_autofree gchar *during = NULL;
+        g_autofree gchar *after = NULL;
+
+        g_assert_cmpint(g_mkdir(late, 0700), ==, 0);
+        config = fleet(dir, top, yaml);
+        agent = clawt_config_get_agent(config, "coder");
+        clawt_agent_confine_listing_begin();
+        before = clawt_agent_confine_tools_refusal(agent);
+        link_to(dir, "late/settings.json", "dots/late.json");
+        during = clawt_agent_confine_tools_refusal(agent);
+        clawt_agent_confine_listing_end();
+        after = clawt_agent_confine_tools_refusal(agent);
+        g_assert_null(before);
+        g_assert_null(during);
+        g_assert_nonnull(after);
+    }
+
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * What is accepted on a host computer does hold, in a real box: the agent
+ * neither writes there nor puts another directory in its place.
+ */
+static void
+test_what_holds_a_link_does_hold(void)
+{
+    static const gchar *const covers[] = {
+        "        deny_paths: [\"@D/dots/claude\"]\n",
+        "      mounts:\n" MOUNT("dots/claude", "/z", "ro"),
+        "      mounts:\n" MOUNT("dots/a", "/z", "rw")
+        MOUNT("dots/a/b", "/zz", "ro"),
+    };
+    static const gchar *const held[] = {
+        "dots/claude", "dots/claude", "dots/a/b"
+    };
+    g_autofree gchar *bwrap = g_find_program_in_path("bwrap");
+    guint i;
+
+    if (g_getenv("CLAWT_TEST_INTEGRATION") == NULL || bwrap == NULL) {
+        g_test_skip("needs CLAWT_TEST_INTEGRATION=1 and bubblewrap");
+        return;
+    }
+
+    for (i = 0; i < G_N_ELEMENTS(covers); i++) {
+        g_autofree gchar *dir = g_dir_make_tmp("clawt-confine-XXXXXX", NULL);
+        g_autofree gchar *home = g_build_filename(dir, "agents/coder", NULL);
+        g_autofree gchar *held_dir = g_build_filename(dir, held[i], NULL);
+        g_autofree gchar *file = g_build_filename(held_dir, "settings.json",
+                                                  NULL);
+        g_autofree gchar *text = g_strconcat(
+            HOST "        confine: bwrap\n"
+            "        allow_paths: [\"@D/dots\"]\n", covers[i], NULL);
+        g_autofree gchar *agent_yaml = filled_in(text, dir);
+        g_autoptr(ClawtConfig) config = NULL;
+        g_autoptr(ClawtComputer) computer = NULL;
+        g_autoptr(ClawtExecResult) result = NULL;
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *why = NULL;
+        g_autofree gchar *now = NULL;
+        g_autofree gchar *line = NULL;
+        g_autofree gchar *top = NULL;
+        g_autofree gchar *above = NULL;
+        g_autofree gchar *beside = NULL;
+        const gchar *argv[] = { "sh", "-c", NULL, NULL };
+
+        g_assert_cmpint(g_mkdir_with_parents(home, 0700), ==, 0);
+        link_to(dir, i < 2 ? "stow/settings.json" : "far/settings.json",
+                i < 2 ? "dots/claude/settings.json"
+                      : "dots/a/b/settings.json");
+        g_assert_true(g_file_set_contents(file, "{}", -1, NULL));
+
+        top = g_strdup_printf(
+            "accounts:\n  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"%s/%s\"\n", dir, i < 2 ? "stow" : "far");
+        config = fleet(dir, top, agent_yaml);
+        why = clawt_agent_confine_tools_refusal(
+            clawt_config_get_agent(config, "coder"));
+        g_assert_null(why);
+        computer = clawt_computer_factory_create(
+            clawt_config_get_agent(config, "coder"), NULL, NULL, &error);
+        g_assert_no_error(error);
+
+        above = g_path_get_dirname(held_dir);
+        line = g_strdup_printf(
+            "d=%s; p=%s; echo no > $d/settings.json; mv $d $d-2; "
+            "mv $p $p-2; rm -rf $p; mkdir -p $d; "
+            "echo no > $d/settings.json; echo yes > %s/dots/beside; true",
+            held_dir, above, dir);
+        argv[2] = line;
+        result = clawt_computer_exec(computer, argv, home, 20, NULL, &error);
+        g_assert_no_error(error);
+        g_assert_nonnull(result);
+
+        /* the box did run, and may write in the rest of it */
+        beside = g_build_filename(dir, "dots/beside", NULL);
+        g_assert_true(g_file_test(beside, G_FILE_TEST_EXISTS));
+        g_assert_true(g_file_get_contents(file, &now, NULL, NULL));
+        g_assert_cmpstr(now, ==, "{}");
+
+        clawt_test_remove_tree(dir);
+    }
+}
+
+/* What a refusal suggests has to be something that is then accepted. */
+static void
+test_a_login_refusal_can_be_followed(void)
+{
+    static const struct {
+        const gchar *agent;
+        const gchar *says;
+        const gchar *not_said;
+    } table[] = {
+        /* the daemon's sockets are below it, so mode ro is refused too */
+        { BOX "      mounts:\n        - source: \"@D\"\n"
+          "          target: /x\n          mode: rw\n",
+          "share a directory that does not hold it", "mode ro" },
+        /* a login that is denied, where that is only words */
+        { HOST "        confine: allowlist\n        allow_paths: [\"@D\"]\n"
+          "        deny_paths: [\"@D/login\"]\n",
+          "holds only with computer.host.confine: bwrap", NULL },
+        { BOX "    env:\n      CLAUDE_CONFIG_DIR: ~/logins/mine\n",
+          "CLAUDE_CONFIG_DIR in env: is '~/logins/mine'", NULL },
+        { BOX "    env:\n      HOME: \"~\"\n", "HOME in env: is '~'",
+          NULL },
+    };
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-confine-XXXXXX", NULL);
+    g_autofree gchar *login = g_build_filename(dir, "login", NULL);
+    g_autofree gchar *top = filled_in(
+        "accounts:\n  - id: spare\n    provider: claude-code\n"
+        "    config_dir: \"@D/login\"\n", dir);
+    guint i;
+
+    g_assert_cmpint(g_mkdir(login, 0700), ==, 0);
+    for (i = 0; i < G_N_ELEMENTS(table); i++) {
+        g_autofree gchar *agent_yaml = filled_in(table[i].agent, dir);
+        g_autoptr(ClawtConfig) config = fleet(dir, top, agent_yaml);
+        g_autofree gchar *why = clawt_agent_confine_tools_refusal(
+            clawt_config_get_agent(config, "coder"));
+
+        g_test_message("%s", why);
+        g_assert_nonnull(why);
+        g_assert_nonnull(strstr(why, table[i].says));
+        if (table[i].not_said != NULL)
+            g_assert_null(strstr(why, table[i].not_said));
+    }
+
+    clawt_test_remove_tree(dir);
+}
+
 /*
  * libreclaw refuses a turn on a login directory that is not absolute, or
  * that is in a confined agent's workspace.  Neither gets as far.
@@ -1409,6 +1775,12 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/confine-tools/refusals-are-shadows",
                     test_refusals_are_shadows);
     g_test_add_func("/confine-tools/the-ones-that-can", test_the_ones_that_can);
+    g_test_add_func("/confine-tools/a-linked-login-is-a-shadow",
+                    test_a_linked_login_is_a_shadow);
+    g_test_add_func("/confine-tools/what-holds-a-link-does-hold",
+                    test_what_holds_a_link_does_hold);
+    g_test_add_func("/confine-tools/a-login-refusal-can-be-followed",
+                    test_a_login_refusal_can_be_followed);
     g_test_add_func("/confine-tools/a-login-in-reach-is-a-shadow",
                     test_a_login_in_reach_is_a_shadow);
     g_test_add_func("/confine-tools/the-rendered-login-is-whole",

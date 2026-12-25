@@ -4646,6 +4646,8 @@ reload_agents_from_root(ClawtConfig *self)
     sequence = yaml_node_get_sequence(node);
     length = yaml_sequence_get_length(sequence);
 
+    clawt_agent_confine_listing_begin();
+
     for (i = 0; i < length; i++) {
         YamlNode *element = yaml_sequence_get_element(sequence, i);
         ClawtAgentConfig *agent;
@@ -4716,6 +4718,8 @@ reload_agents_from_root(ClawtConfig *self)
 
         g_ptr_array_add(self->agents, agent);
     }
+
+    clawt_agent_confine_listing_end();
 }
 
 /*
