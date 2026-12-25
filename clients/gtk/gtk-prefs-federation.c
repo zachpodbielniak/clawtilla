@@ -558,6 +558,7 @@ peer_row(ClawtWindow *self, JsonObject *peer)
                                                        alias, FALSE, TRUE));
     }
     actions_row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(actions_row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(actions_row), "This link");
     adw_action_row_set_subtitle(ADW_ACTION_ROW(actions_row),
                                 clawt_json_string(peer, "endpoint", "It dials this fleet"));
@@ -566,6 +567,7 @@ peer_row(ClawtWindow *self, JsonObject *peer)
 
     {
         GtkWidget *words = adw_action_row_new();
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(words), FALSE);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(words), "Safety words");
         adw_action_row_set_subtitle(ADW_ACTION_ROW(words),
                                     clawt_json_string(peer, "safety_words", "?"));
@@ -737,85 +739,76 @@ clawt_gtk_federation_on_event(ClawtWindow *self, ClawtEvent *event)
 
 /* ---- rules (0.72.0) ---------------------------------------------------- */
 
-/* Sends the rules whole; the daemon checks each before it saves any. */
+/*
+ * Takes @drop out of the rules or puts @added in, on the list the daemon
+ * holds now; it checks each before it saves any.  The page is drawn again
+ * when @drop turned out to be gone, since that is what it shows wrong.
+ */
 static void
-send_rules(ClawtWindow *self, GPtrArray *rules)
+change_rules(ClawtWindow *self, const gchar *drop, const gchar *added)
 {
-    g_autoptr(JsonBuilder) b = json_builder_new();
+    g_autoptr(JsonNode) now = clawt_window_request(self, "federation.rules", NULL);
     g_autoptr(JsonNode) reply = NULL;
-    guint i;
+    g_autoptr(GError) error = NULL;
+    JsonNode *change;
 
-    json_builder_begin_object(b);
-    json_builder_set_member_name(b, "rules");
-    json_builder_begin_array(b);
-    for (i = 0; i < rules->len; i++)
-        json_builder_add_string_value(b, g_ptr_array_index(rules, i));
-    json_builder_end_array(b);
-    json_builder_end_object(b);
-    reply = clawt_window_request(self, "federation.rules", json_builder_get_root(b));
+    /* the refusal was toasted by the request itself */
+    if (now == NULL)
+        return;
+
+    change = clawt_fed_rules_change(now, drop, added, &error);
+    if (change == NULL) {
+        clawt_window_toast(self, error->message);
+        clawt_gtk_refresh_settings_federation(self);
+        return;
+    }
+
+    reply = clawt_window_request(self, "federation.rules", change);
     if (reply != NULL)
         clawt_gtk_refresh_settings_federation(self);
-}
-
-static GPtrArray *
-current_rules(ClawtWindow *self)
-{
-    g_autoptr(JsonNode) reply = clawt_window_request(self, "federation.rules", NULL);
-    JsonObject *o = payload_or_null(reply);
-    JsonArray *list = o != NULL && json_object_has_member(o, "rules")
-        ? json_object_get_array_member(o, "rules") : NULL;
-    GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
-    guint i;
-
-    for (i = 0; list != NULL && i < json_array_get_length(list); i++)
-        g_ptr_array_add(out, g_strdup(json_array_get_string_element(list, i)));
-    return out;
 }
 
 static void
 on_rule_remove(GtkButton *button, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
-    g_autoptr(GPtrArray) rules = current_rules(self);
-    guint index = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "clawt-rule-index"));
+    /* copied: a refresh inside the request destroys the button */
+    g_autofree gchar *rule = g_strdup(g_object_get_data(G_OBJECT(button), "clawt-rule"));
 
-    if (index < rules->len) {
-        g_ptr_array_remove_index(rules, index);
-        send_rules(self, rules);
-    }
+    change_rules(user_data, rule, NULL);
 }
 
 static void
 on_rule_add(AdwEntryRow *row, gpointer user_data)
 {
-    ClawtWindow *self = user_data;
-    g_autoptr(GPtrArray) rules = current_rules(self);
-    const gchar *text = gtk_editable_get_text(GTK_EDITABLE(row));
+    g_autofree gchar *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(row))));
 
-    if (text == NULL || *text == '\0')
-        return;
-    g_ptr_array_add(rules, g_strdup(text));
-    send_rules(self, rules);
+    if (*text != '\0')
+        change_rules(user_data, NULL, text);
 }
 
 static void
 fill_rules(ClawtWindow *self)
 {
-    g_autoptr(GPtrArray) rules = current_rules(self);
+    g_autoptr(JsonNode) reply = clawt_window_request(self, "federation.rules", NULL);
+    JsonObject *o = payload_or_null(reply);
+    JsonArray *rules = o != NULL && json_object_has_member(o, "rules")
+        ? json_object_get_array_member(o, "rules") : NULL;
     GtkWidget *add = adw_entry_row_new();
     guint i;
 
-    for (i = 0; i < rules->len; i++) {
+    for (i = 0; rules != NULL && i < json_array_get_length(rules); i++) {
+        const gchar *rule = json_array_get_string_element(rules, i);
         GtkWidget *row = adw_action_row_new();
         GtkWidget *remove = gtk_button_new_from_icon_name("user-trash-symbolic");
 
         adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
-        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), g_ptr_array_index(rules, i));
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), rule);
         gtk_widget_add_css_class(row, "monospace");
         gtk_widget_add_css_class(remove, "flat");
         gtk_widget_set_valign(remove, GTK_ALIGN_CENTER);
         gtk_widget_set_tooltip_text(remove, "Remove this rule");
-        g_object_set_data(G_OBJECT(remove), "clawt-rule-index", GUINT_TO_POINTER(i));
+        /* by its text: its place may be another rule's by the time it is pressed */
+        g_object_set_data_full(G_OBJECT(remove), "clawt-rule", g_strdup(rule), g_free);
         g_signal_connect(remove, "clicked", G_CALLBACK(on_rule_remove), self);
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), remove);
         gtk_widget_add_css_class(row, "clawt-fed-rule");

@@ -60,6 +60,31 @@ gchar *clawt_fed_audit_line(JsonObject *entry,
                             gint64      now);
 
 /**
+ * clawt_fed_rules_change:
+ * @reply: (nullable): the answer to `federation.rules` sent with nothing,
+ *   read for this change
+ * @drop: (nullable): the rule to take out, as its row showed it
+ * @added: (nullable): the rule to put at the end
+ * @error: return location for a #GError
+ *
+ * The list a client sends to change one rule.  The daemon replaces the
+ * rules whole, so a change is made to the ones it holds now -- and a rule
+ * is named by its text, never by its place: another client or an edit of
+ * clawtilla.yaml moves the places, and Remove then took out the rule that
+ * had moved into the one on screen.
+ *
+ * Returns: (transfer full) (nullable): the `federation.rules` payload, or
+ *   %NULL with @error set when @reply has no rules to change or @drop is
+ *   not among them, and then nothing is to be sent
+ *
+ * Since: 0.106.0
+ */
+JsonNode *clawt_fed_rules_change(JsonNode     *reply,
+                                 const gchar  *drop,
+                                 const gchar  *added,
+                                 GError      **error);
+
+/**
  * ClawtFedChip:
  * @kind: `tier`, `owner`, `tag` or `online`
  * @label: what the chip says

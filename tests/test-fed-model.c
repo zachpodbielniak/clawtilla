@@ -769,6 +769,49 @@ run_sql(
  * cut short between the copy and the removal leaves the rows in both
  * files and log.db marked, and the next start only removes.
  */
+/*
+ * One rule changed in a list that is written whole: named by its text,
+ * and made to the list as it is, or not at all.
+ */
+static void
+test_one_rule_changes(void)
+{
+    g_autoptr(JsonNode) now = json_from_string(
+        "{\"rules\":[\"new: reach=none\",\"a: reach=all\",\"b: reach=listed\"]}", NULL);
+    g_autoptr(JsonNode) none = json_from_string("{\"rules\":[]}", NULL);
+    g_autoptr(JsonNode) empty = json_from_string("{}", NULL);
+    g_autoptr(JsonNode) less = NULL;
+    g_autoptr(JsonNode) more = NULL;
+    g_autoptr(JsonNode) first = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *text = NULL;
+
+    /* drawn as the first row, and the second by the time it was pressed */
+    less = clawt_fed_rules_change(now, "a: reach=all", NULL, &error);
+    g_assert_no_error(error);
+    text = json_to_string(less, FALSE);
+    g_assert_cmpstr(text, ==, "{\"rules\":[\"new: reach=none\",\"b: reach=listed\"]}");
+
+    more = clawt_fed_rules_change(now, NULL, "c: reach=all", &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+                         json_node_get_object(more), "rules")), ==, 4);
+
+    g_assert_null(clawt_fed_rules_change(now, "gone: reach=all", NULL, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+    g_clear_error(&error);
+
+    /* no list is not an empty one */
+    g_assert_null(clawt_fed_rules_change(NULL, NULL, "c: reach=all", &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+    g_clear_error(&error);
+    g_assert_null(clawt_fed_rules_change(empty, NULL, "c: reach=all", NULL));
+
+    first = clawt_fed_rules_change(none, NULL, "c: reach=all", &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(first);
+}
+
 static void
 test_store_adopts_the_audit(void)
 {
@@ -946,6 +989,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-model/mentions-rules-and-refs", test_mentions_rules_and_refs);
     g_test_add_func("/fed-model/a-selector-follows-a-renamed-agent",
                     test_a_selector_follows_a_renamed_agent);
+    g_test_add_func("/fed-model/one-rule-changes", test_one_rule_changes);
     g_test_add_func("/fed-model/store", test_store);
     g_test_add_func("/fed-model/store-adopts-the-audit", test_store_adopts_the_audit);
 
