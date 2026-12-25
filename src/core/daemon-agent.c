@@ -3101,21 +3101,42 @@ clawt_daemon_handle_agent(
         {
             g_autoptr(GString) moved = g_string_new(NULL);
             g_autoptr(GString) failed = g_string_new(NULL);
-            g_autofree gchar *login_path = clawt_login_private_root(
-                self->config, agent_id);
-            g_autofree gchar *store_path = clawt_agent_store_dir(
-                self->state_dir, agent_id);
-            const gchar *paths[] = { state_path, workspace_path,
-                                     login_path, store_path };
-            g_autofree gchar *suffix = discarded_suffix(
-                paths, G_N_ELEMENTS(paths));
+            g_autoptr(GPtrArray) all =
+                g_ptr_array_new_with_free_func(g_free);
+            g_autofree gchar *suffix = NULL;
+            const gchar *const *paths;
+            gchar *kept;
             gsize i;
 
-            for (i = 0; i < G_N_ELEMENTS(paths); i++) {
+            /* Everything that goes by its id, or the next one has it. */
+            g_ptr_array_add(all, g_strdup(state_path));
+            if (workspace_path != NULL)
+                g_ptr_array_add(all, g_strdup(workspace_path));
+            for (i = 0; (kept = clawt_daemon_dup_agent_kept_path(
+                             self, (guint)i, agent_id)) != NULL; i++)
+                g_ptr_array_add(all, kept);
+
+            paths = (const gchar *const *)all->pdata;
+            suffix = discarded_suffix(paths, all->len);
+
+            /* Its browser has the profile open, and outlived the agent. */
+            if (self->browsers != NULL) {
+                g_autofree gchar *key = clawt_browser_manager_session_key(
+                    CLAWT_BROWSER_OWN, agent_id, NULL);
+                g_autoptr(ClawtBrowser) browser =
+                    clawt_browser_manager_lookup(self->browsers, key);
+
+                if (browser != NULL && clawt_browser_is_running(browser))
+                    return clawt_ipc_error_new(
+                        request, CLAWT_ERROR_FAILED,
+                        "its browser is still open; it closes after "
+                        "browser.idle_minutes, or when clawtillad restarts");
+            }
+
+            for (i = 0; i < all->len; i++) {
                 g_autofree gchar *aside = NULL;
 
-                if (paths[i] == NULL ||
-                    !g_file_test(paths[i], G_FILE_TEST_IS_DIR))
+                if (!g_file_test(paths[i], G_FILE_TEST_EXISTS))
                     continue;
 
                 aside = g_strconcat(paths[i], suffix, NULL);

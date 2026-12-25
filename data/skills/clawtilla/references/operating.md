@@ -147,7 +147,7 @@ systemctl --user start clawtilla
 
 - Event log rotates itself (`daemon.event_log_days`, 30; 0 keeps all). Transcripts are never rotated.
 - Prune: `clawtilla image vm list` / `image vm rm NAME`; superseded overlays in `$XDG_DATA_HOME/clawtilla/vms/*/overlay-superseded.qcow2`; orphan domains `virsh -c qemu:///session list --all | grep clawt-`.
-- Remove an agent: `agent rm <id>` (config entry only; `agent import <id>` brings it back), `--with-computer` (container, or domain and disk), `--purge` (workspace, state dir, transcripts: irreversible). `agent discover` / `agent forget <id>` (moves aside to `.discarded`).
+- Remove an agent: `agent rm <id>` (config entry only; `agent import <id>` brings it back), `--with-computer` (container, or domain and disk), `--purge` (workspace, state dir, transcripts, store, CLI login, browser profile, saved steps: irreversible; its exchange directory stays). `agent discover` / `agent forget <id>` (moves aside to `.discarded`).
 - Rotate an agent's link token: `agent stop`, delete `<state_dir>/agents/<id>/token`, `agent start`.
 - Decommission: `clawtilla connector revoke <name>` for each before deleting state.
 

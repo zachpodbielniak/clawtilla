@@ -1034,12 +1034,13 @@ not equally reversible.
 |---------+-----------|
 | ~agent rm <id>~ | the entry in ~config.yaml~.  Everything on disk stays |
 | ~agent rm <id> --with-computer~ | …and its container, or its domain and disk |
-| ~agent rm <id> --purge~ | …and its workspace, state directory and transcripts |
+| ~agent rm <id> --purge~ | …and its workspace, state directory, transcripts and all the daemon keeps for it |
 
 ~--purge~ is the irreversible one.  It removes the agent's workspace, its
 whole state directory -- mailbox, memories, token, credentials, sessions,
-rendered config -- and every transcript naming it.  What it does *not*
-touch: the exchange directory, the event log, anything under
+rendered config -- and every transcript naming it.  Since 0.106.0 also what the daemon keeps under its id elsewhere: its browser's profile (=browsers/agent.<id>=, the browser stopped first), its CLI login, its =launch/= and =displays/= directories, its memory review and its saved steps.  They used to stay, and the next agent of that name was signed in as this one.  What it does *not*
+touch: the exchange directory (its own ~<exchange>/<id>/~ too, since
+others were given what is in it), the event log, anything under
 ~secrets.dir~ (a connector belongs to the fleet, not to one agent), and a
 workspace that is a *symlink*, where only the link goes and the files stay
 exactly where you put them.  The CLI says which of those happened rather
@@ -1072,7 +1073,8 @@ and ~agent forget~ is what tidies one up.  It refuses anything still in
 the config -- it is the opposite of ~import~, not a second removal verb --
 and it moves the directory aside rather than deleting it (to
 ~<path>.2.discarded~ when an earlier one is still there).  Its state
-directory, its workspace, its store (~stores/<id>/~) and its CLI login all
+directory, its workspace, its store (~stores/<id>/~), its CLI login,
+its browser's profile and the rest of what the daemon keeps by its id all
 get the same suffix, so what belongs together still says so:
 
 #+begin_example
@@ -1081,7 +1083,7 @@ Nothing was deleted. Remove the .discarded directories yourself when you
 are sure.
 #+end_example
 
-Which is why ~agents/*.discarded/~ is in the ignore block, as all of ~stores/~, ~spent/~ and ~renames/~ are.  What it
+Which is why ~agents/*.discarded/~ is in the ignore block, as all of ~stores/~, ~launch/~, ~logins/~, ~browsers/~, ~displays/~, ~spent/~ and ~renames/~ are.  What it
 leaves holds a token, a mailbox and resolved credentials, and it must not
 arrive in history on the next ~git add~ of the state directory.
 

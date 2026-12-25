@@ -1126,6 +1126,7 @@ test_report_and_teardown(void)
 	g_autofree gchar *copy = NULL;
 	g_autofree gchar *text = NULL;
 	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *steps = NULL;
 	g_autofree gchar *report_path = NULL;
 	g_autoptr(JsonNode) got = NULL;
 	g_autoptr(JsonNode) listed = NULL;
@@ -1142,6 +1143,16 @@ test_report_and_teardown(void)
 	connect_agent(&fixture, copy);
 	workspace = clawt_agent_config_get_workspace(
 		clawt_config_get_agent(fixture.daemon->config, copy));
+
+	/* What the daemon keeps by its id, outside its own directories. */
+	steps = g_strdup_printf("%s/state/saved-steps/%s.yaml", fixture.dir,
+	                        copy);
+	{
+		g_autofree gchar *dir = g_path_get_dirname(steps);
+		g_autofree gchar *name = g_path_get_basename(steps);
+
+		write_file(dir, name, "x");
+	}
 
 	/* A stubbed call, a read, and the copy's conclusion. */
 	text = call_tool(&fixture, copy, NULL, "clawtilla_message_user",
@@ -1203,6 +1214,7 @@ test_report_and_teardown(void)
 	 */
 	clawt_store_writer_flush();
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(steps, G_FILE_TEST_EXISTS));
 	g_assert_null(clawt_config_get_agent(fixture.daemon->config, copy));
 	g_assert_cmpuint(events_of(&fixture, "rehearsal.finished"), ==, 1);
 
@@ -1433,6 +1445,7 @@ test_sweep(void)
 	g_autofree gchar *rdir = NULL;
 	g_autofree gchar *agent_state = NULL;
 	g_autofree gchar *agent_store = NULL;
+	g_autofree gchar *agent_launch = NULL;
 	g_autofree gchar *workspace = NULL;
 	g_autofree gchar *report_path = NULL;
 	g_autoptr(JsonParser) parser = json_parser_new();
@@ -1456,6 +1469,9 @@ test_sweep(void)
 	agent_store = g_build_filename(fixture.dir, "state", "stores",
 	                               "rh0badf00d-chief", NULL);
 	write_file(agent_store, "mailbox.db", "x");
+	agent_launch = g_build_filename(fixture.dir, "state", "launch",
+	                                "rh0badf00d-chief", NULL);
+	write_file(agent_launch, "relay.yaml", "x");
 	add_cost(agent_state, 30, g_get_real_time() / G_USEC_PER_SEC);
 	write_file(rdir, "report.json",
 	           "{\"id\":\"rh0badf00d\",\"state\":\"running\",\"created_at\":1,"
@@ -1470,6 +1486,7 @@ test_sweep(void)
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(agent_state, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(agent_store, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(agent_launch, G_FILE_TEST_EXISTS));
 	/* What the copy spent is still counted (VENTURE #1023). */
 	spent = clawt_usage_spent_list(fixture.daemon->state_dir, none, 0);
 	g_assert_cmpuint(spent->len, ==, 1);

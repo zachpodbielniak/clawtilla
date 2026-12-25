@@ -4168,6 +4168,13 @@ sweep(ClawtDaemon *self)
 					          unkept->message);
 				clawt_remove_tree(state, agents_root, NULL);
 				clawt_remove_tree(store, stores_root, NULL);
+				{
+					g_autofree gchar *launch = clawt_agent_launch_dir(state);
+					g_autofree gchar *launch_root =
+						g_path_get_dirname(launch);
+
+					clawt_remove_tree(launch, launch_root, NULL);
+				}
 				if (logins_root != NULL) {
 					g_autofree gchar *login = g_build_filename(logins_root,
 					                                           copy_id, NULL);

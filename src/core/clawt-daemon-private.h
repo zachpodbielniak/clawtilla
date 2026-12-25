@@ -1684,6 +1684,24 @@ JsonNode *clawt_daemon_stop_agent_answering(ClawtDaemon *self,
                                             gboolean     restart);
 
 /*
+ * clawt_daemon_dup_agent_kept_path:
+ * @self: the daemon
+ * @nth: which of them, from 0
+ * @agent_id: the agent
+ *
+ * What is kept under the state directory by an agent's id, outside its
+ * state directory, its workspace and the transcripts.  One list for the
+ * rename, which moves each, and the purge, which removes each: the next
+ * agent given the id would take over whatever either of them missed.
+ *
+ * Returns: (transfer full) (nullable): the path, which need not exist, or
+ *   %NULL past the last
+ */
+gchar *clawt_daemon_dup_agent_kept_path(ClawtDaemon *self,
+                                        guint        nth,
+                                        const gchar *agent_id);
+
+/*
  * clawt_daemon_agent_purge_begin:
  * @self: the daemon
  * @config: the agent, still in the configuration

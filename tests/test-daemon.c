@@ -6350,7 +6350,20 @@ test_the_refusal_reader_survives_an_object_that_is_not_there(void)
 static void
 test_removing_an_agent_can_take_its_files(void)
 {
+    static const struct {
+        const gchar *before;
+        const gchar *after;
+    } kept[] = {
+        { "browsers/agent.", "/profile/cookies" },
+        { "logins/", "/auth.json" },
+        { "stores/", "/memory.db" },
+        { "launch/", "/mcp.json" },
+        { "displays/", "/log" },
+        { "memory-review/", ".json" },
+        { "saved-steps/", ".yaml" }
+    };
     Fixture fixture = { 0 };
+    guint i;
     g_autoptr(JsonNode) created = NULL;
     g_autoptr(JsonNode) removed = NULL;
     g_autofree gchar *workspace = NULL;
@@ -6365,6 +6378,29 @@ test_removing_an_agent_can_take_its_files(void)
     workspace = g_build_filename(fixture.dir, "agents", "throwaway", NULL);
     g_assert_true(g_file_test(workspace, G_FILE_TEST_IS_DIR));
 
+    /*
+     * What the daemon keeps for it elsewhere goes by the same id, so the
+     * next agent of that name would be signed in as this one
+     * (VENTURE #1034).  A neighbour's is not touched.
+     */
+    for (i = 0; i < G_N_ELEMENTS(kept); i++) {
+        g_autofree gchar *name = g_strconcat(kept[i].before, "throwaway",
+                                             kept[i].after, NULL);
+        g_autofree gchar *near = g_strconcat(kept[i].before, "throwaway2",
+                                             kept[i].after, NULL);
+        g_autofree gchar *mine = g_build_filename(fixture.dir, "state", name,
+                                                  NULL);
+        g_autofree gchar *other = g_build_filename(fixture.dir, "state", near,
+                                                   NULL);
+        g_autofree gchar *dir = g_path_get_dirname(mine);
+        g_autofree gchar *near_dir = g_path_get_dirname(other);
+
+        g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+        g_assert_cmpint(g_mkdir_with_parents(near_dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(mine, "FAKE", -1, NULL));
+        g_assert_true(g_file_set_contents(other, "FAKE", -1, NULL));
+    }
+
     removed = request(&fixture, "agent.remove",
                       "{\"agent\":\"throwaway\",\"remove_files\":true}");
     g_assert_false(clawt_ipc_frame_is_error(removed));
@@ -6373,6 +6409,22 @@ test_removing_an_agent_can_take_its_files(void)
                         clawt_ipc_frame_get_payload(removed), "files"),
                     ==, "removed");
     g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+
+    clawt_store_writer_flush();
+    for (i = 0; i < G_N_ELEMENTS(kept); i++) {
+        g_autofree gchar *name = g_strconcat(kept[i].before, "throwaway",
+                                             kept[i].after, NULL);
+        g_autofree gchar *near = g_strconcat(kept[i].before, "throwaway2",
+                                             kept[i].after, NULL);
+        g_autofree gchar *mine = g_build_filename(fixture.dir, "state", name,
+                                                  NULL);
+        g_autofree gchar *other = g_build_filename(fixture.dir, "state", near,
+                                                   NULL);
+
+        if (g_file_test(mine, G_FILE_TEST_EXISTS))
+            g_error("%s outlived its agent", name);
+        g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
+    }
 
     fixture_teardown(&fixture);
 }

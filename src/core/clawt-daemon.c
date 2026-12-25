@@ -5333,6 +5333,9 @@ struct _ClawtAgentPurge {
     gchar              *login_root;
     gchar              *store_dir;        /* its mailbox and memories */
     gchar              *store_root;
+    GPtrArray          *kept;             /* the rest that goes by its id */
+    gchar              *kept_root;        /* the daemon's state directory */
+    ClawtBrowser       *browser;          /* its own, when it had one */
     gchar              *libreclaw;        /* configured, or NULL to find it */
     gchar              *what_workspace;   /* logged when set; else kept */
     gchar              *what_state;
@@ -5375,6 +5378,9 @@ clawt_agent_purge_free(gpointer data)
     g_free(purge->login_root);
     g_free(purge->store_dir);
     g_free(purge->store_root);
+    g_clear_pointer(&purge->kept, g_ptr_array_unref);
+    g_free(purge->kept_root);
+    g_clear_object(&purge->browser);
     g_free(purge->libreclaw);
     g_free(purge->what_workspace);
     g_free(purge->what_state);
@@ -5583,12 +5589,56 @@ purge_keep_spent(ClawtAgentPurge *purge)
                   error->message);
 }
 
+gchar *
+clawt_daemon_dup_agent_kept_path(ClawtDaemon *self,
+                                 guint        nth,
+                                 const gchar *agent_id)
+{
+    /*
+     * Its own browser's profile (clawt_browser_manager_obtain()); its
+     * box's own CLI login (clawt_login_private_root()), with which the
+     * next agent of the id would have started signed in; its mailbox and
+     * memories (clawt_agent_store_dir()); what its process is started
+     * from (clawt_agent_launch_dir()), with an MCP server's `env` in it;
+     * its virtual display's directory (clawt_config_display_dir()); the
+     * memory changes proposed to it, the desktop steps it saved and the
+     * look it was given in the office.
+     */
+    static const struct {
+        const gchar *directory;
+        const gchar *format;
+    } kept[] = {
+        { "browsers", "agent.%s" },
+        { "logins", "%s" },
+        { "stores", "%s" },
+        { "launch", "%s" },
+        { "displays", "%s" },
+        { "memory-review", "%s.json" },
+        { "saved-steps", "%s.yaml" },
+        { "office/characters", "%s" },
+    };
+    g_autoptr(GString) leaf = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    if (nth >= G_N_ELEMENTS(kept))
+        return NULL;
+
+    leaf = g_string_new(kept[nth].format);
+    g_string_replace(leaf, "%s", agent_id, 1);
+
+    return g_build_filename(self->state_dir, kept[nth].directory, leaf->str,
+                            NULL);
+}
+
 /* On the store writer.  The mailbox close was queued before this job. */
 static void
 purge_job(gpointer data)
 {
     ClawtAgentPurge *purge = data;
     PurgeUnskip *later;
+    guint i;
 
     clawt_daemon_render_quiesce_agent(purge->daemon, purge->agent_id);
 
@@ -5607,6 +5657,29 @@ purge_job(gpointer data)
                                  purge->agent_id);
     if (!purge_one_tree(purge, purge->login_dir, purge->login_root, NULL))
         purge->ok = FALSE;
+
+    /*
+     * Its own browser before the profile it holds open.  Not stopped on
+     * the loop: that waits for two processes to go.
+     */
+    if (purge->browser != NULL)
+        clawt_browser_stop(purge->browser);
+
+    /*
+     * And the rest of what goes by its id, whatever becomes of the
+     * others: the browser's profile is signed in to whatever it was, and
+     * the next agent of this id opened it.  The store waits for the state
+     * directory, below.
+     */
+    for (i = 0; purge->kept != NULL && i < purge->kept->len; i++) {
+        const gchar *path = g_ptr_array_index(purge->kept, i);
+
+        if (g_strcmp0(path, purge->store_dir) == 0)
+            continue;
+
+        if (!purge_one_tree(purge, path, purge->kept_root, NULL))
+            purge->ok = FALSE;
+    }
 
     /*
      * A linked workspace loses the link only.  Asked here, on the
@@ -5704,6 +5777,25 @@ purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
         purge->store_root = clawt_agent_store_root(self->state_dir);
         purge->store_dir = clawt_agent_store_dir(self->state_dir,
                                                  purge->agent_id);
+    }
+
+    if (purge->kept == NULL && self->state_dir != NULL) {
+        gchar *path;
+        guint i;
+
+        /* Not state_root: a copy's is the agents directory alone. */
+        purge->kept_root = g_strdup(self->state_dir);
+        purge->kept = g_ptr_array_new_with_free_func(g_free);
+        for (i = 0; (path = clawt_daemon_dup_agent_kept_path(
+                         self, i, purge->agent_id)) != NULL; i++)
+            g_ptr_array_add(purge->kept, path);
+    }
+
+    if (purge->browser == NULL && self->browsers != NULL) {
+        g_autofree gchar *key = clawt_browser_manager_session_key(
+            CLAWT_BROWSER_OWN, purge->agent_id, NULL);
+
+        purge->browser = clawt_browser_manager_lookup(self->browsers, key);
     }
 
     /*

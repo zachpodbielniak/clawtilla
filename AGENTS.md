@@ -1541,6 +1541,9 @@ Other VM facts:
   agent's `relay.yaml`. Ask `clawt_agent_launch_*_path()`, never build the
   path. A libreclaw without `ai.mcp_config` is refused for such an agent
   (`clawt_agent_launch_check_libreclaw()`), never started.
+- **What the daemon keeps for an agent by its id is one table.**
+  `clawt_daemon_dup_agent_kept_path()`: rename, purge and forget walk it. A
+  new place is a row there, or the next agent of that name inherits it.
 - **A protection with no failing check is not tested.** Adding one to
   `clawt_sandbox_wrap_argv()` means a `ClawtSandboxMutation` flag, a
   probe check, and a row in `tests/test-sandbox-probe.c`'s table.
