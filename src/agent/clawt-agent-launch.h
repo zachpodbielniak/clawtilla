@@ -156,9 +156,10 @@ gboolean clawt_agent_launch_make_git_dir(const gchar  *git_dir,
  *
  * `core.fsmonitor`, `core.hooksPath`, `GIT_TERMINAL_PROMPT` and
  * `GIT_OPTIONAL_LOCKS` are set too, for a git that is told of another
- * repository.  A libreclaw that reads `ai.environment` is given the same,
- * for a CLI that does not have its environment from the agent's process.  Whatever the agent's own `env:` says about any of these, or
- * about where a repository is, is dropped.
+ * repository.  libreclaw is given the same as `ai.environment`, for a CLI
+ * that does not have its environment from the agent's process.  Whatever
+ * the agent's own `env:` says about any of these, or about where a
+ * repository is, is dropped.
  *
  * Returns: how many of the agent's own variables were dropped
  *

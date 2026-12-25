@@ -2825,6 +2825,9 @@ or its configuration are not taken from here: the agent's CLI is given
 an empty repository of the daemon's, and its git work is done inside
 its computer.
 
+A claude-tmux CLI is a child of a tmux server that agents share: only
+the GIT_* variables set here are sure to reach it.
+
 ### `agents.credentials`
 
 - Type: mapping

@@ -6906,7 +6906,10 @@ static const ClawtSchemaEntry schema[] = {
   "With computer.confine_tools the GIT_* variables that name a repository\n"
   "or its configuration are not taken from here: the agent's CLI is given\n"
   "an empty repository of the daemon's, and its git work is done inside\n"
-  "its computer.", "0.1.0" },
+  "its computer.\n"
+  "\n"
+  "A claude-tmux CLI is a child of a tmux server that agents share: only\n"
+  "the GIT_* variables set here are sure to reach it.", "0.1.0" },
 
 { "agents.credentials", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Secret references for this agent, written to credential files at 0600.\n"
