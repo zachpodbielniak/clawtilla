@@ -14119,7 +14119,10 @@ daemon_start(ClawtDaemon *self, GError **error)
 	}
     configure_limits(self);
 
+    /* It works on the context it is made under, so that is named. */
+    g_main_context_push_thread_default(self->main_context);
     self->notifier = clawt_notifier_new(self->config);
+    g_main_context_pop_thread_default(self->main_context);
 
     clawt_daemon_hold_start(self);
 
