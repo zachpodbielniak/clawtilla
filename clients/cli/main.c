@@ -6993,6 +6993,9 @@ cmd_federation(int argc, char *argv[])
         g_print("Linked      %" G_GINT64_FORMAT " fleet(s), %" G_GINT64_FORMAT " open invite(s)\n",
                 json_object_get_int_member_with_default(o, "peers", 0),
                 json_object_get_int_member_with_default(o, "invites", 0));
+        if (json_object_has_member(o, "unsaved"))
+            g_print("! The list of linked fleets is not on disk (%s); a restart now would bring "
+                    "back the last one that is.\n", member_or(o, "unsaved", "?"));
         return EXIT_SUCCESS;
     }
 

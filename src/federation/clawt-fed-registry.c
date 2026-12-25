@@ -213,6 +213,9 @@ clawt_fed_peer_copy(
     copy->cert_pin = g_strdup(peer->cert_pin);
     copy->version = g_strdup(peer->version);
     copy->access_id = g_strdup(peer->access_id);
+    copy->alias_confirmed = peer->alias_confirmed;
+    copy->label_confirmed = peer->label_confirmed;
+    copy->owner_confirmed = peer->owner_confirmed;
     return copy;
 }
 
@@ -313,6 +316,9 @@ clawt_fed_peer_selector_json(
         json_object_set_string_member(o, "endpoint", peer->endpoint);
     if (peer->version != NULL)
         json_object_set_string_member(o, "version", peer->version);
+    json_object_set_boolean_member(o, "alias_confirmed", peer->alias_confirmed);
+    json_object_set_boolean_member(o, "label_confirmed", peer->label_confirmed);
+    json_object_set_boolean_member(o, "owner_confirmed", peer->owner_confirmed);
     return o;
 }
 
@@ -402,6 +408,9 @@ peer_to_json(
         json_object_set_string_member(o, "version", peer->version);
     if (peer->access_id != NULL)
         json_object_set_string_member(o, "access_id", peer->access_id);
+    json_object_set_boolean_member(o, "alias_confirmed", peer->alias_confirmed);
+    json_object_set_boolean_member(o, "label_confirmed", peer->label_confirmed);
+    json_object_set_boolean_member(o, "owner_confirmed", peer->owner_confirmed);
     return o;
 }
 
@@ -473,10 +482,22 @@ peer_from_json(
     peer->status = g_strdup(g_strcmp0(status, "pending") == 0 || g_strcmp0(status, "revoked") == 0
                             ? status : "active");
     peer->created_at = read_int(o, "created_at", 0);
-    peer->their_grant = read_object(o, "their_grant");
+    {
+        g_autoptr(JsonObject) raw = read_object(o, "their_grant");
+        g_autoptr(JsonObject) text = stringify_object(raw);
+
+        peer->their_grant = clawt_fed_grant_json_known(text);
+    }
     peer->cert_pin = g_strdup(read_str(o, "cert_pin"));
     peer->version = g_strdup(read_str(o, "version"));
     peer->access_id = g_strdup(read_str(o, "access_id"));
+    /*
+     * Absent in a file from before 0.106: nobody recorded whose word the
+     * names were, so they are taken as the other fleet's own.
+     */
+    peer->alias_confirmed = read_bool(o, "alias_confirmed");
+    peer->label_confirmed = read_bool(o, "label_confirmed");
+    peer->owner_confirmed = read_bool(o, "owner_confirmed");
     return g_steal_pointer(&peer);
 }
 

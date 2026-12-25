@@ -51,7 +51,9 @@ invites. Empty is the machine's host name.
 - Since: 0.66.0
 
 Who runs this fleet, as other fleets see it: a name, not an account.
-Their `owner:` filters and rules match it.
+Shown to them; their `owner:` rules go by the name their operator
+gives this fleet (`clawtilla federation set ALIAS --owner NAME`), not
+by this one.
 
 ### `federation.public_url`
 
@@ -206,4 +208,6 @@ order after the fleet's tier and before its own overrides, each
 `tier:`, `tag:`, `owner:`, `name:`, `online`, with `!`, `+` (and) and
 `,` (or): `tag:client-acme: reach=listed; agents=team:frontend;
 cap.exec=deny`. `clawtilla federation explain ALIAS` shows which rule
-set what. See docs/federation.org#rules.
+set what. `owner:` and `name:` give a fleet more only when you named it
+so yourself, never by what it calls itself: see
+docs/federation.org#rules.

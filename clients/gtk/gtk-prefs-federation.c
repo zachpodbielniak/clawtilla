@@ -520,6 +520,7 @@ peer_row(ClawtWindow *self, JsonObject *peer)
     GtkWidget *dropdown;
     GtkWidget *grant_entry;
     JsonArray *grant;
+    JsonArray *problems;
     guint i;
 
     adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
@@ -609,6 +610,19 @@ peer_row(ClawtWindow *self, JsonObject *peer)
         gtk_widget_add_css_class(value, "monospace");
         adw_action_row_add_suffix(ADW_ACTION_ROW(field), value);
         adw_expander_row_add_row(ADW_EXPANDER_ROW(row), field);
+    }
+    /* A rule that did not apply, and what would make it. */
+    problems = detail != NULL && json_object_has_member(detail, "problems")
+        ? json_object_get_array_member(detail, "problems") : NULL;
+    for (i = 0; problems != NULL && i < json_array_get_length(problems); i++) {
+        GtkWidget *problem = adw_action_row_new();
+
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(problem), FALSE);
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(problem), "Needs attention");
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(problem),
+                                    json_array_get_string_element(problems, i));
+        adw_action_row_set_subtitle_selectable(ADW_ACTION_ROW(problem), TRUE);
+        adw_expander_row_add_row(ADW_EXPANDER_ROW(row), problem);
     }
     grant_entry = adw_entry_row_new();
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(grant_entry),

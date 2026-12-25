@@ -651,13 +651,143 @@ clawt_fed_grant_to_json(
     return object;
 }
 
-/* Applies `field=value; field=value` to @grant, all or nothing. */
+/* The longest value kept of one field of a reported grant. */
+#define REPORTED_VALUE_MAX (1024)
+
+JsonObject *
+clawt_fed_grant_json_known(
+    JsonObject *reported
+){
+    g_autoptr(ClawtFedGrant) scratch = NULL;
+    JsonObject *out;
+    guint i;
+
+    if (reported == NULL)
+        return NULL;
+    scratch = clawt_fed_grant_preset(CLAWT_FED_TIER_UNTRUSTED);
+    out = json_object_new();
+    for (i = 0; i < clawt_fed_grant_field_count(); i++) {
+        const gchar *name = clawt_fed_grant_field_name(i);
+        JsonNode *node = json_object_get_member(reported, name);
+        g_autofree gchar *value = NULL;
+        const gchar *given;
+        const gchar *p;
+
+        if (node == NULL || !JSON_NODE_HOLDS_VALUE(node)
+            || json_node_get_value_type(node) != G_TYPE_STRING)
+            continue;
+        given = json_node_get_string(node);
+        if (strlen(given) > REPORTED_VALUE_MAX || !g_utf8_validate(given, -1, NULL))
+            continue;
+        for (p = given; *p != '\0' && !g_unichar_iscntrl(g_utf8_get_char(p)); )
+            p = g_utf8_next_char(p);
+        /* As the field itself reads it, so what is kept is one of its values. */
+        if (*p != '\0' || !clawt_fed_grant_set(scratch, name, given, NULL))
+            continue;
+        value = clawt_fed_grant_get(scratch, i);
+        json_object_set_string_member(out, name, value);
+    }
+    return out;
+}
+
+static gint strictness(ClawtPolicyMode mode);
+
+/* How much of the fleet a reach leaves out; no default, for the next one. */
+static gint
+reach_strictness(
+    ClawtFedReach reach
+){
+    switch (reach) {
+    case CLAWT_FED_REACH_ALL:    return 0;
+    case CLAWT_FED_REACH_LISTED: return 1;
+    case CLAWT_FED_REACH_INBOX:  return 2;
+    case CLAWT_FED_REACH_NONE:   return 3;
+    }
+    return 0;
+}
+
+static gint
+transcripts_strictness(
+    ClawtFedTranscripts transcripts
+){
+    switch (transcripts) {
+    case CLAWT_FED_TRANSCRIPTS_REACHABLE: return 0;
+    case CLAWT_FED_TRANSCRIPTS_OWN_TASKS: return 1;
+    case CLAWT_FED_TRANSCRIPTS_NONE:      return 2;
+    }
+    return 0;
+}
+
+/*
+ * Whether @wanted's list of agents gives nothing that @now's does not.
+ * Out of `all`, any list is less.  Between two lists only a subset is,
+ * and a list that is not in use is left as it stands, or a later rule
+ * that turns `listed` on would hand out what was put there.
+ */
+static gboolean
+agents_narrow(
+    const ClawtFedGrant *now,
+    const ClawtFedGrant *wanted
+){
+    guint i;
+
+    if (now->reach == CLAWT_FED_REACH_ALL && wanted->reach == CLAWT_FED_REACH_LISTED)
+        return TRUE;
+    for (i = 0; wanted->agents != NULL && wanted->agents[i] != NULL; i++)
+        if (now->agents == NULL
+            || !g_strv_contains((const gchar *const *)now->agents, wanted->agents[i]))
+            return FALSE;
+    return TRUE;
+}
+
+/* Whether field @n of @wanted allows no more than it does in @now. */
+static gboolean
+field_narrows(
+    const ClawtFedGrant *now,
+    const ClawtFedGrant *wanted,
+    guint                n
+){
+    gpointer a = field_slot(now, n);
+    gpointer b = field_slot(wanted, n);
+    GType type;
+
+    switch (clawt_fed_grant_field_kind(n)) {
+    case CLAWT_FED_FIELD_BOOL:
+        return !*(gboolean *)b || *(gboolean *)a;
+    case CLAWT_FED_FIELD_INT:
+        /* 0 is no limit at all */
+        if (*(gint *)a == 0)
+            return TRUE;
+        return *(gint *)b != 0 && *(gint *)b <= *(gint *)a;
+    case CLAWT_FED_FIELD_LIST:
+        return agents_narrow(now, wanted);
+    case CLAWT_FED_FIELD_ENUM:
+        type = clawt_fed_grant_field_enum_type(n);
+        if (type == CLAWT_TYPE_POLICY_MODE)
+            return strictness(*(ClawtPolicyMode *)b) >= strictness(*(ClawtPolicyMode *)a);
+        if (type == clawt_fed_reach_get_type())
+            return reach_strictness(*(ClawtFedReach *)b) >= reach_strictness(*(ClawtFedReach *)a);
+        if (type == clawt_fed_transcripts_get_type())
+            return transcripts_strictness(*(ClawtFedTranscripts *)b)
+                >= transcripts_strictness(*(ClawtFedTranscripts *)a);
+        /* An order nobody has written down is not one to take on trust. */
+        return *(gint *)a == *(gint *)b;
+    }
+    return FALSE;
+}
+
+/*
+ * Applies `field=value; field=value` to @grant, all or nothing.  With
+ * @skipped, only what takes something away is applied, and the fields
+ * that would have given something are added there.
+ */
 static gboolean
 apply_assignments(
     ClawtFedGrant  *grant,
     const gchar    *assignments,
     const gchar    *source,
     GHashTable     *explain,
+    GPtrArray      *skipped,
     GError        **error
 ){
     g_autoptr(ClawtFedGrant) trial = NULL;
@@ -686,6 +816,28 @@ apply_assignments(
         g_ptr_array_add(touched, g_ascii_strdown(item, -1));
     }
 
+    if (skipped != NULL) {
+        g_autoptr(ClawtFedGrant) kept = clawt_fed_grant_copy(grant);
+
+        for (i = 0; i < touched->len; ) {
+            const gchar *name = g_ptr_array_index(touched, i);
+            gint n = clawt_fed_grant_field_find(name);
+            g_autofree gchar *value = clawt_fed_grant_get(trial, (guint)n);
+
+            if (field_narrows(grant, trial, (guint)n)) {
+                if (!clawt_fed_grant_set(kept, name, value, error))
+                    return FALSE;
+                i++;
+                continue;
+            }
+            if (!g_ptr_array_find_with_equal_func(skipped, name, g_str_equal, NULL))
+                g_ptr_array_add(skipped, g_strdup(name));
+            g_ptr_array_remove_index(touched, i);
+        }
+        clawt_fed_grant_free(trial);
+        trial = g_steal_pointer(&kept);
+    }
+
     /* Commit. */
     g_strfreev(grant->agents);
     *grant = *trial;
@@ -695,6 +847,30 @@ apply_assignments(
             g_hash_table_replace(explain, g_strdup(g_ptr_array_index(touched, i)),
                                  g_strdup(source));
     return TRUE;
+}
+
+/* What `explain` says of a rule that waits for the operator's word. */
+static gchar *
+unconfirmed_text(
+    guint        rule,
+    const gchar *selector,
+    const gchar *fields_skipped,
+    JsonObject  *peer
+){
+    const gchar *alias = peer != NULL
+        ? json_object_get_string_member_with_default(peer, "alias", "ALIAS") : "ALIAS";
+    g_autofree gchar *lower = g_ascii_strdown(selector, -1);
+    gboolean owner = strstr(lower, "owner:") != NULL;
+    gboolean name = strstr(lower, "name:") != NULL;
+
+    return g_strdup_printf(
+        "rule %u: %s did not set %s: it goes by %s, which only the fleet itself has "
+        "said, so the rule may take away and not give.  If you know who runs it, say so: "
+        "clawtilla federation set %s%s%s",
+        rule, selector, fields_skipped,
+        owner && name ? "the fleet's name and owner" : owner ? "the fleet's owner"
+                                                             : "the fleet's name",
+        alias, name ? " --label NAME" : "", owner ? " --owner NAME" : "");
 }
 
 ClawtFedGrant *
@@ -725,6 +901,8 @@ clawt_fed_grant_resolve(
         g_autoptr(GError) error = NULL;
         g_autofree gchar *selector = NULL;
         g_autofree gchar *source = NULL;
+        g_autoptr(GPtrArray) skipped = NULL;
+        ClawtFedMatch match;
         const gchar *split;
 
         split = strstr(rules[i], ": ");
@@ -738,11 +916,25 @@ clawt_fed_grant_resolve(
             g_ptr_array_add(problems, g_strdup_printf("rule %u: %s", i + 1, error->message));
             continue;
         }
-        if (!clawt_fed_selector_matches(selector, peer))
+        match = clawt_fed_selector_judge(selector, peer);
+        if (match == CLAWT_FED_MATCH_NONE)
             continue;
-        source = g_strdup_printf("rule %u: %s", i + 1, selector);
-        if (!apply_assignments(grant, split + 2, source, explain, &error))
+        if (match == CLAWT_FED_MATCH_CLAIMED)
+            skipped = g_ptr_array_new_with_free_func(g_free);
+        source = g_strdup_printf("rule %u: %s%s", i + 1, selector,
+                                 match == CLAWT_FED_MATCH_CLAIMED
+                                 ? " (going by the fleet's own word)" : "");
+        if (!apply_assignments(grant, split + 2, source, explain, skipped, &error)) {
             g_ptr_array_add(problems, g_strdup_printf("rule %u: %s", i + 1, error->message));
+            continue;
+        }
+        if (skipped != NULL && skipped->len > 0) {
+            g_autofree gchar *names = NULL;
+
+            g_ptr_array_add(skipped, NULL);
+            names = g_strjoinv(", ", (gchar **)skipped->pdata);
+            g_ptr_array_add(problems, unconfirmed_text(i + 1, selector, names, peer));
+        }
     }
 
     /* The peer's own overrides, last. */
@@ -821,7 +1013,7 @@ clawt_fed_grant_reaches(
     /* The agent's own list can only narrow. */
     if (agent_reach != NULL && agent_reach[0] != NULL) {
         for (i = 0; agent_reach[i] != NULL; i++)
-            if (clawt_fed_selector_matches(agent_reach[i], peer))
+            if (clawt_fed_selector_judge(agent_reach[i], peer) == CLAWT_FED_MATCH_CERTAIN)
                 return TRUE;
         return FALSE;
     }
@@ -871,5 +1063,5 @@ clawt_fed_rule_check(
     selector = g_strstrip(g_strndup(rule, (gsize)(split - rule)));
     if (!clawt_fed_selector_check(selector, error))
         return FALSE;
-    return apply_assignments(trial, split + 2, "check", explain, error);
+    return apply_assignments(trial, split + 2, "check", explain, NULL, error);
 }

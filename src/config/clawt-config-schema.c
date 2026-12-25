@@ -4159,7 +4159,9 @@ static const ClawtSchemaEntry schema[] = {
 
 { "federation.owner", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Who runs this fleet, as other fleets see it: a name, not an account.\n"
-  "Their `owner:` filters and rules match it.", "0.66.0" },
+  "Shown to them; their `owner:` rules go by the name their operator\n"
+  "gives this fleet (`clawtilla federation set ALIAS --owner NAME`), not\n"
+  "by this one.", "0.66.0" },
 
 { "federation.public_url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED, NULL, NULL,
   "The endpoint invites tell other fleets to reach this one at:\n"
@@ -4244,7 +4246,9 @@ static const ClawtSchemaEntry schema[] = {
   "`tier:`, `tag:`, `owner:`, `name:`, `online`, with `!`, `+` (and) and\n"
   "`,` (or): `tag:client-acme: reach=listed; agents=team:frontend;\n"
   "cap.exec=deny`. `clawtilla federation explain ALIAS` shows which rule\n"
-  "set what. See docs/federation.org#rules.", "0.66.0" },
+  "set what. `owner:` and `name:` give a fleet more only when you named it\n"
+  "so yourself, never by what it calls itself: see\n"
+  "docs/federation.org#rules.", "0.66.0" },
 
 { "routines", CLAWT_SCHEMA_LIST_OF, CLAWT_SCHEMA_FLAG_COMMENTED, NULL, NULL,
   "Standing work: a prompt, an agent, and when to run it.\n"
@@ -7062,6 +7066,7 @@ static const ClawtSchemaEntry schema[] = {
   "(`tier:owned`, `tag:client-acme`, `name:lab`, `owner:Dana`, `*`; see\n"
   "docs/federation.org#selectors). A fleet must match one of them *and* be\n"
   "allowed by its own grant: this can only take reach away, never give it.\n"
+  "`owner:` and `name:` match a name you gave the fleet, not its own word.\n"
   "Unset, the grant alone decides. A conversation already under way is not\n"
   "cut off by a change here; a new one is.", "0.68.0" },
 
@@ -7069,7 +7074,8 @@ static const ClawtSchemaEntry schema[] = {
   NULL, NULL,
   "Which linked fleets this agent may write to and hand work to, as peer\n"
   "selectors (`tier:owned`, `tag:client-acme`, `name:lab`, `*`; see\n"
-  "docs/federation.org#selectors). Unset, an agent with tools.federation may\n"
+  "docs/federation.org#selectors; `owner:` and `name:` match a name you gave\n"
+  "the fleet). Unset, an agent with tools.federation may\n"
   "reach any linked fleet; set, only those that match -- and it sees only\n"
   "their agents in clawtilla_list_agents. The other fleet's grant still\n"
   "decides what lands there.", "0.72.0" },

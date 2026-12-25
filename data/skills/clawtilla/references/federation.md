@@ -60,6 +60,7 @@ How the grant is built: tier preset → `federation.rules` in order → the peer
 
 ## Selectors, tags and rules
 
+- **`owner:` and `name:` need a name the operator gave** (0.106.0): in `federation.rules`, `federation_reach` and `federation_may_reach` they match the alias chosen at the accept, or `clawtilla federation set ALIAS --label NAME --owner NAME`, not what the fleet calls itself. A rule matched only by the fleet's own word still takes away and gives nothing; `explain`/`show` name it under problems with the command to run. Never confirm a name on the fleet's say-so: ask the operator. `tag:` is the sure way to group fleets.
 - **Peer selector terms:** `*`, `name:GLOB`, `tier:T`, `owner:GLOB`, `tag:TAG`, `health:H`, `online`. Use `!` for not, `+` for and, `,` for or. Case-insensitive. A malformed selector is refused, naming the term.
 - **Agent selectors** (the `agents` field): an id glob, `team:NAME`, or `tag:TAG`.
 - **Tags** are yours, never sent to the peer: 1–64 characters, no spaces and no `, + ! :`.
@@ -115,6 +116,8 @@ clawtilla federation set acme cap.exec=          # remove the override
 clawtilla federation tag acme +billing -trial
 clawtilla federation hide acme / mute acme / unhide / unmute
 ```
+
+**"this holds while the daemon runs, but the list of linked fleets could not be written"** (0.106.0): the change (a revoke, a tier) is in force but not on disk, and a restart undoes it. Fix the disk under `<state_dir>/federation/`; it is retried each minute, and `federation status` says so until then.
 
 **End a link:** `clawtilla federation revoke ALIAS` tells the other fleet and closes its connections. Then `forget ALIAS` removes the record. Revoking ends open work on both sides: theirs here is cancelled (or finishes, with `clawtilla federation set ALIAS --on-revoke finish`), yours there fails with "the link between the fleets was revoked", and their held questions leave the inbox. An alias stays the fleet's it was even after `forget` -- its conversations are kept under it -- so another fleet gets `NAME-2`, and accepting its invite under that alias, given or suggested, is refused; pass another `--alias`.
 

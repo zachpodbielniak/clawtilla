@@ -17,6 +17,19 @@ typedef enum {
     SUBJECT_AGENT
 } Subject;
 
+/*
+ * Who is believed about a peer's name and owner.  SHOWN takes them as they
+ * stand.  Under PROVEN a term that rests on the other fleet's word fails,
+ * negated or not, so what matches matches whatever the truth is.  Under
+ * CONFIRMED an unconfirmed name is no name: a plain term fails and a
+ * negated one holds.
+ */
+typedef enum {
+    BELIEVE_SHOWN,
+    BELIEVE_PROVEN,
+    BELIEVE_CONFIRMED
+} Belief;
+
 typedef struct {
     const gchar  *agent_id;
     const gchar  *team;
@@ -55,6 +68,41 @@ peer_string(
 }
 
 static gboolean
+peer_confirmed(
+    JsonObject  *peer,
+    const gchar *name
+){
+    JsonNode *node = peer != NULL ? json_object_get_member(peer, name) : NULL;
+
+    return node != NULL && JSON_NODE_HOLDS_VALUE(node)
+        && json_node_get_value_type(node) == G_TYPE_BOOLEAN
+        && json_node_get_boolean(node);
+}
+
+/*
+ * `name:`.  Once the operator has named the fleet, by alias or by label,
+ * only what they named it counts, and it is known.  @out_known is FALSE
+ * while every name it has is its own word.
+ */
+static gboolean
+name_matches(
+    const gchar *pattern,
+    JsonObject  *peer,
+    Belief       belief,
+    gboolean    *out_known
+){
+    gboolean alias = peer_confirmed(peer, "alias_confirmed");
+    gboolean label = peer_confirmed(peer, "label_confirmed");
+
+    *out_known = alias || label;
+    if (belief == BELIEVE_SHOWN)
+        return glob_matches(pattern, peer_string(peer, "alias"))
+            || glob_matches(pattern, peer_string(peer, "label"));
+    return (alias && glob_matches(pattern, peer_string(peer, "alias")))
+        || (label && glob_matches(pattern, peer_string(peer, "label")));
+}
+
+static gboolean
 peer_has_tag(
     JsonObject  *peer,
     const gchar *tag
@@ -81,7 +129,8 @@ peer_has_tag(
 
 /*
  * One term, with its `!` already stripped.  Returns FALSE and sets
- * @error for a term that is not well formed; otherwise sets @out.
+ * @error for a term that is not well formed; otherwise sets @out, and
+ * @out_known to whether it rests on anything but the peer's own word.
  */
 static gboolean
 term_eval(
@@ -89,7 +138,9 @@ term_eval(
     const gchar      *term,
     JsonObject       *peer,
     const AgentFacts *agent,
+    Belief            belief,
     gboolean         *out,
+    gboolean         *out_known,
     GError          **error
 ){
     const gchar *colon;
@@ -97,6 +148,7 @@ term_eval(
     const gchar *value;
 
     *out = FALSE;
+    *out_known = TRUE;
     if (*term == '\0') {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "empty term");
@@ -153,12 +205,13 @@ term_eval(
     }
 
     if (strcmp(key, "name") == 0) {
-        *out = glob_matches(value, peer_string(peer, "alias"))
-            || glob_matches(value, peer_string(peer, "label"));
+        *out = name_matches(value, peer, belief, out_known);
         return TRUE;
     }
     if (strcmp(key, "owner") == 0) {
-        *out = glob_matches(value, peer_string(peer, "owner"));
+        *out_known = peer_confirmed(peer, "owner_confirmed");
+        *out = (belief == BELIEVE_SHOWN || *out_known)
+            && glob_matches(value, peer_string(peer, "owner"));
         return TRUE;
     }
     if (strcmp(key, "tag") == 0) {
@@ -199,6 +252,7 @@ selector_eval(
     const gchar      *selector,
     JsonObject       *peer,
     const AgentFacts *agent,
+    Belief            belief,
     gboolean         *out,
     GError          **error
 ){
@@ -224,15 +278,19 @@ selector_eval(
             const gchar *term = g_strstrip(terms[j]);
             gboolean negate = FALSE;
             gboolean hit;
+            gboolean known;
 
             if (*term == '!') {
                 negate = TRUE;
                 term++;
             }
-            if (!term_eval(subject, term, peer, agent, &hit, error))
+            if (!term_eval(subject, term, peer, agent, belief, &hit, &known, error))
                 return FALSE;
             if (negate)
                 hit = !hit;
+            /* After the `!`: not knowing who it is, is not knowing who it is not. */
+            if (!known && belief == BELIEVE_PROVEN)
+                hit = FALSE;
             if (!hit)
                 all = FALSE;
         }
@@ -250,7 +308,7 @@ clawt_fed_selector_check(
 ){
     gboolean ignored;
 
-    return selector_eval(SUBJECT_PEER, selector, NULL, NULL, &ignored, error);
+    return selector_eval(SUBJECT_PEER, selector, NULL, NULL, BELIEVE_SHOWN, &ignored, error);
 }
 
 gboolean
@@ -260,9 +318,31 @@ clawt_fed_selector_matches(
 ){
     gboolean hit = FALSE;
 
-    if (!selector_eval(SUBJECT_PEER, selector, peer, NULL, &hit, NULL))
+    if (!selector_eval(SUBJECT_PEER, selector, peer, NULL, BELIEVE_SHOWN, &hit, NULL))
         return FALSE;
     return hit;
+}
+
+ClawtFedMatch
+clawt_fed_selector_judge(
+    const gchar *selector,
+    JsonObject  *peer
+){
+    gboolean hit = FALSE;
+
+    if (!selector_eval(SUBJECT_PEER, selector, peer, NULL, BELIEVE_PROVEN, &hit, NULL))
+        return CLAWT_FED_MATCH_NONE;
+    if (hit)
+        return CLAWT_FED_MATCH_CERTAIN;
+    /*
+     * By what it says, or by what is left when its word is not taken at
+     * all: `!owner:friend` is still about a stranger that calls itself one.
+     */
+    if (selector_eval(SUBJECT_PEER, selector, peer, NULL, BELIEVE_SHOWN, &hit, NULL) && hit)
+        return CLAWT_FED_MATCH_CLAIMED;
+    if (selector_eval(SUBJECT_PEER, selector, peer, NULL, BELIEVE_CONFIRMED, &hit, NULL) && hit)
+        return CLAWT_FED_MATCH_CLAIMED;
+    return CLAWT_FED_MATCH_NONE;
 }
 
 gboolean
@@ -273,7 +353,7 @@ clawt_fed_agent_selector_check(
     AgentFacts none = { "", NULL, NULL };
     gboolean ignored;
 
-    return selector_eval(SUBJECT_AGENT, selector, NULL, &none, &ignored, error);
+    return selector_eval(SUBJECT_AGENT, selector, NULL, &none, BELIEVE_SHOWN, &ignored, error);
 }
 
 gboolean
@@ -289,7 +369,7 @@ clawt_fed_agent_selector_matches(
     facts.agent_id = agent_id;
     facts.team = team;
     facts.tags = tags;
-    if (!selector_eval(SUBJECT_AGENT, selector, NULL, &facts, &hit, NULL))
+    if (!selector_eval(SUBJECT_AGENT, selector, NULL, &facts, BELIEVE_SHOWN, &hit, NULL))
         return FALSE;
     return hit;
 }

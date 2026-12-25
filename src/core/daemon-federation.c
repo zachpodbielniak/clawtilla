@@ -899,7 +899,8 @@ typedef enum {
     FED_FILE_REGISTRY,
     FED_FILE_WRITE,
     FED_FILE_UNLINK,
-    FED_FILE_ROTATE
+    FED_FILE_ROTATE,
+    FED_FILE_ANSWER     /* writes nothing: an answer that waits its turn */
 } FedFileKind;
 
 /* An in-process federation.rotate_key's caller, turning the loop. */
@@ -925,6 +926,9 @@ typedef struct {
     JsonNode                 *request;
     ClawtIpcPending          *pending;   /* NULL: in-process, see @wait */
     RotateWait               *wait;
+
+    /* FED_FILE_ANSWER: @pending's answer, unless what it is about was lost */
+    JsonNode                 *reply;
 } FedFileJob;
 
 struct _ClawtFedFiles {
@@ -934,6 +938,9 @@ struct _ClawtFedFiles {
     guint         pending;   /* queued and not yet written */
     guint         delay_ms;  /* tests only */
     gboolean      stopping;  /* cuts a test delay short */
+    gchar        *unsaved;   /* why the last write of the peer list failed;
+                                NULL once one has worked (under lock) */
+    guint         saves;     /* writes of it asked for; the main context's */
 
     /* Rotations the worker finished, for the main context (under lock). */
     ClawtDaemon  *daemon;    /* not owned: the daemon owns this */
@@ -957,6 +964,7 @@ fed_file_job_free(
     g_clear_pointer(&job->fresh, clawt_fleet_key_unref);
     g_clear_error(&job->error);
     g_clear_pointer(&job->request, json_node_unref);
+    g_clear_pointer(&job->reply, json_node_unref);
     g_free(job);
 }
 
@@ -1038,6 +1046,38 @@ rotate_files(
 
 static void rotate_finish(ClawtDaemon *self, FedFileJob *job);
 
+/*
+ * What a request is told when the peer list it changed did not reach the
+ * disk.  The change stands while the daemon runs, so it is not undone; it
+ * is not a success either, since the next start would read the old file
+ * and trust again a fleet that was just revoked.
+ */
+static JsonNode *
+unsaved_reply(
+    JsonNode    *request,
+    const gchar *why
+){
+    g_autofree gchar *message = g_strdup_printf(
+        "this holds while the daemon runs, but the list of linked fleets could not be "
+        "written (%s): a restart now would bring back what was there before.  It is tried "
+        "again every minute; clawtilla federation status says when it is still not written",
+        why);
+
+    return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED, message);
+}
+
+/* An answer whose turn came: everything asked for before it is on disk, or not. */
+static void
+answer_finish(
+    FedFileJob *job
+){
+    JsonNode *reply = job->error != NULL ? unsaved_reply(job->request, job->error->message)
+                                         : g_steal_pointer(&job->reply);
+
+    clawt_ipc_pending_respond(g_steal_pointer(&job->pending), reply);
+    fed_file_job_free(job);
+}
+
 /* Takes @reply: to the deferred client, or to the in-process caller. */
 static void
 rotate_answer(
@@ -1057,7 +1097,7 @@ rotate_answer(
     json_node_unref(reply);
 }
 
-/* Finished rotations, on the main context. */
+/* Finished rotations and answers, on the main context. */
 static gboolean
 fed_files_deliver(
     gpointer user_data
@@ -1074,7 +1114,10 @@ fed_files_deliver(
         g_mutex_unlock(&files->lock);
         if (job == NULL)
             break;
-        rotate_finish(files->daemon, job);
+        if (job->kind == FED_FILE_ANSWER)
+            answer_finish(job);
+        else
+            rotate_finish(files->daemon, job);
     }
     return G_SOURCE_REMOVE;
 }
@@ -1090,7 +1133,7 @@ fed_files_worker(
 
     /* A test's slow disk; interruptible, since teardown joins this thread. */
     g_mutex_lock(&files->lock);
-    if (files->delay_ms > 0 && !files->stopping) {
+    if (files->delay_ms > 0 && !files->stopping && job->kind != FED_FILE_ANSWER) {
         gint64 until = g_get_monotonic_time() + (gint64)files->delay_ms * 1000;
 
         while (!files->stopping && g_cond_wait_until(&files->cond, &files->lock, until))
@@ -1100,8 +1143,17 @@ fed_files_worker(
 
     switch (job->kind) {
     case FED_FILE_REGISTRY:
-        if (!clawt_fed_registry_snapshot_write(job->snapshot, &error))
+        /* No snapshot: it could not even be rendered, and @error says why. */
+        if (job->snapshot == NULL)
+            g_propagate_error(&error, g_steal_pointer(&job->error));
+        else
+            clawt_fed_registry_snapshot_write(job->snapshot, &error);
+        if (error != NULL)
             g_warning("federation: the peer list was not saved: %s", error->message);
+        g_mutex_lock(&files->lock);
+        g_free(files->unsaved);
+        files->unsaved = error != NULL ? g_strdup(error->message) : NULL;
+        g_mutex_unlock(&files->lock);
         break;
     case FED_FILE_WRITE:
         if (!clawt_write_file_atomic(job->path, job->text, -1, 0600, FALSE, &error))
@@ -1114,10 +1166,16 @@ fed_files_worker(
     case FED_FILE_ROTATE:
         rotate_files(job);
         break;
+    case FED_FILE_ANSWER:
+        g_mutex_lock(&files->lock);
+        if (files->unsaved != NULL)
+            g_set_error_literal(&job->error, CLAWT_ERROR, CLAWT_ERROR_FAILED, files->unsaved);
+        g_mutex_unlock(&files->lock);
+        break;
     }
 
     g_mutex_lock(&files->lock);
-    if (job->kind == FED_FILE_ROTATE) {
+    if (job->kind == FED_FILE_ROTATE || job->kind == FED_FILE_ANSWER) {
         /* answered on the main context, which takes the job */
         g_queue_push_tail(&files->finished, job);
         job = NULL;
@@ -1180,6 +1238,10 @@ fed_files_free(
 
         if (job == NULL)
             break;
+        if (job->kind == FED_FILE_ANSWER) {
+            answer_finish(job);
+            continue;
+        }
         if (job->error == NULL)
             rotate_roll_back(job);
         files->daemon->fed_rotating = FALSE;
@@ -1192,6 +1254,7 @@ fed_files_free(
     g_main_context_unref(files->context);
     g_cond_clear(&files->cond);
     g_mutex_clear(&files->lock);
+    g_free(files->unsaved);
     g_free(files);
 }
 
@@ -1252,19 +1315,88 @@ static void
 save_registry(
     ClawtDaemon *self
 ){
-    g_autoptr(GError) error = NULL;
     FedFileJob *job;
-    ClawtFedRegistrySnapshot *snapshot;
 
-    snapshot = clawt_fed_registry_snapshot(self->fed_registry, &error);
-    if (snapshot == NULL) {
-        g_warning("federation: the peer list was not saved: %s", error->message);
+    job = g_new0(FedFileJob, 1);
+    job->kind = FED_FILE_REGISTRY;
+    /* One that could not be rendered is queued too: its error is an answer. */
+    job->snapshot = clawt_fed_registry_snapshot(self->fed_registry, &job->error);
+    if (self->fed_files != NULL)
+        self->fed_files->saves++;
+    fed_files_push(self, job);
+}
+
+/* Why the peer list is not on disk, or NULL while it is. */
+static gchar *
+registry_unsaved(
+    ClawtDaemon *self
+){
+    struct _ClawtFedFiles *files = self->fed_files;
+    gchar *why;
+
+    if (files == NULL)
+        return NULL;
+    g_mutex_lock(&files->lock);
+    why = g_strdup(files->unsaved);
+    g_mutex_unlock(&files->lock);
+    return why;
+}
+
+/*
+ * Answers @pending with @reply once every write queued so far is done, or
+ * says that the peer list was not written.  A revoke answered "ok" with
+ * only a warning in the log, and the next start trusted the fleet again.
+ */
+static void
+answer_when_saved(
+    ClawtDaemon     *self,
+    ClawtIpcPending *pending,
+    JsonNode        *reply
+){
+    FedFileJob *job;
+
+    if (self->fed_files == NULL) {
+        clawt_ipc_pending_respond(pending, reply);
         return;
     }
     job = g_new0(FedFileJob, 1);
-    job->kind = FED_FILE_REGISTRY;
-    job->snapshot = snapshot;
+    job->kind = FED_FILE_ANSWER;
+    job->pending = pending;
+    job->request = json_node_ref(clawt_ipc_pending_get_request(pending));
+    job->reply = reply;
     fed_files_push(self, job);
+}
+
+/* The longest an agent's tool call waits for the disk, on the main loop. */
+#define SAVE_WAIT_MS (2000)
+
+/*
+ * The same for a caller in this process, an agent's tool: it is answered
+ * where it asks, so it waits -- but only so long, since it is the daemon's
+ * loop that waits.
+ *
+ * Returns: (transfer full) (nullable): why it is not known to be written
+ */
+static gchar *
+wait_saved(
+    ClawtDaemon *self
+){
+    struct _ClawtFedFiles *files = self->fed_files;
+    gint64 until = g_get_monotonic_time() + (gint64)SAVE_WAIT_MS * 1000;
+    gchar *why = NULL;
+
+    if (files == NULL)
+        return NULL;
+    g_mutex_lock(&files->lock);
+    while (files->pending > 0)
+        if (!g_cond_wait_until(&files->cond, &files->lock, until))
+            break;
+    if (files->unsaved != NULL)
+        why = g_strdup(files->unsaved);
+    else if (files->pending > 0)
+        why = g_strdup("the disk has not taken it yet");
+    g_mutex_unlock(&files->lock);
+    return why;
 }
 
 /* A secret's bytes, wiped before they are freed. */
@@ -3335,12 +3467,13 @@ receive_hello(
         g_autofree gchar *version = bounded(obj_str(o, "version"), 32);
         const gchar *endpoint = obj_str(o, "endpoint");
 
-        if (label != NULL && g_strcmp0(label, peer->label) != 0) {
+        /* What our operator called it stays, whatever it calls itself. */
+        if (label != NULL && !peer->label_confirmed && g_strcmp0(label, peer->label) != 0) {
             g_free(peer->label);
             peer->label = g_steal_pointer(&label);
             changed = TRUE;
         }
-        if (owner != NULL && g_strcmp0(owner, peer->owner) != 0) {
+        if (owner != NULL && !peer->owner_confirmed && g_strcmp0(owner, peer->owner) != 0) {
             g_free(peer->owner);
             peer->owner = g_steal_pointer(&owner);
             changed = TRUE;
@@ -4682,6 +4815,35 @@ try_next_key(
     relink_peer(self, peer);
 }
 
+/*
+ * The allowance another fleet reports, member by member and as the types
+ * they are: it is drawn in clients and put in front of agents.
+ */
+static JsonObject *
+budget_known(
+    JsonObject *theirs
+){
+    static const gchar *const counts[] = {
+        "cents_per_day", "spent_cents", "running", "max_concurrent"
+    };
+    JsonObject *out = json_object_new();
+    gint mode = 0;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(counts); i++) {
+        JsonNode *node = json_object_get_member(theirs, counts[i]);
+
+        if (node != NULL && JSON_NODE_HOLDS_VALUE(node)
+            && json_node_get_value_type(node) == G_TYPE_INT64)
+            json_object_set_int_member(out, counts[i], MAX(json_node_get_int(node), 0));
+    }
+    if (obj_str(theirs, "delegate") != NULL
+        && clawt_enum_from_nick(CLAWT_TYPE_POLICY_MODE, obj_str(theirs, "delegate"), &mode))
+        json_object_set_string_member(out, "delegate",
+                                      clawt_enum_to_nick(CLAWT_TYPE_POLICY_MODE, mode));
+    return out;
+}
+
 static void
 on_ping(
     GObject      *source,
@@ -4747,7 +4909,7 @@ on_ping(
                 && JSON_NODE_HOLDS_OBJECT(json_object_get_member(o, "budget"))) {
                 if (ps->their_budget != NULL)
                     json_object_unref(ps->their_budget);
-                ps->their_budget = json_object_ref(json_object_get_object_member(o, "budget"));
+                ps->their_budget = budget_known(json_object_get_object_member(o, "budget"));
             }
             ps->they_hold_us = g_strcmp0(obj_str(o, "status"), "pending") == 0;
             ps->next_try = now + clawt_config_get_int(self->config, "federation.ping_seconds");
@@ -4766,13 +4928,14 @@ on_ping(
             flush_outbox(self, call->alias);
             /* What it allows us, shown on the peer page, never enforced here. */
             if (peer != NULL && grant != NULL && JSON_NODE_HOLDS_OBJECT(grant)) {
+                g_autoptr(JsonObject) known = clawt_fed_grant_json_known(json_node_get_object(grant));
                 g_autofree gchar *before = peer->their_grant != NULL
                     ? object_text(peer->their_grant) : NULL;
-                g_autofree gchar *after = object_text(json_node_get_object(grant));
+                g_autofree gchar *after = object_text(known);
                 if (g_strcmp0(before, after) != 0) {
                     if (peer->their_grant != NULL)
                         json_object_unref(peer->their_grant);
-                    peer->their_grant = json_object_ref(json_node_get_object(grant));
+                    peer->their_grant = g_steal_pointer(&known);
                     save_registry(self);
                 }
             }
@@ -4904,6 +5067,14 @@ on_tick(
         ping_peer(self, ps, NULL);
     }
     expire_outbox(self);
+
+    /* A peer list the disk refused is offered again: a restart must not lose it. */
+    if (ticks % 60 == 59) {
+        g_autofree gchar *unsaved = registry_unsaved(self);
+
+        if (unsaved != NULL)
+            save_registry(self);
+    }
 
     /* Housekeeping, about once an hour. */
     if (++ticks % 3600 == 1) {
@@ -6355,9 +6526,89 @@ agent_may_reach(
         return TRUE;
     facts = clawt_fed_peer_selector_json(peer, health_of(self, peer));
     for (i = 0; may[i] != NULL; i++)
-        if (clawt_fed_selector_matches(may[i], facts))
+        if (clawt_fed_selector_judge(may[i], facts) == CLAWT_FED_MATCH_CERTAIN)
             return TRUE;
     return FALSE;
+}
+
+/*
+ * Whether one of an agent's own peer selectors (its @key list) is about
+ * @peer only if the fleet is who it says it is, and none is for certain.
+ */
+static gboolean
+agent_list_unconfirmed(
+    ClawtAgent  *agent,
+    const gchar *key,
+    JsonObject  *facts
+){
+    g_auto(GStrv) list = clawt_agent_config_get_string_list(clawt_agent_get_config(agent), key);
+    gboolean claimed = FALSE;
+    guint i;
+
+    for (i = 0; list != NULL && list[i] != NULL; i++)
+        switch (clawt_fed_selector_judge(list[i], facts)) {
+        case CLAWT_FED_MATCH_CERTAIN:
+            return FALSE;
+        case CLAWT_FED_MATCH_CLAIMED:
+            claimed = TRUE;
+            break;
+        case CLAWT_FED_MATCH_NONE:
+            break;
+        }
+    return claimed;
+}
+
+/* The refusal of a write or a hand-over that agents.federation_may_reach bars. */
+static void
+refuse_may_reach(
+    ClawtDaemon   *self,
+    const gchar   *agent_id,
+    ClawtFedPeer  *peer,
+    const gchar   *what,
+    GError       **error
+){
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+    g_autoptr(JsonObject) facts = clawt_fed_peer_selector_json(peer, health_of(self, peer));
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                "%s may not %s the fleet %s (agents.federation_may_reach)%s",
+                agent_id, what, peer->alias,
+                agent != NULL && agent_list_unconfirmed(agent, "federation_may_reach", facts)
+                ? ": its list goes by a name or an owner that only that fleet has said it has; "
+                  "the operator can confirm it with clawtilla federation set --label or --owner"
+                : "");
+}
+
+/* What `explain` says of agents that wait for the operator to name @peer. */
+static void
+agents_unconfirmed(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    GPtrArray    *problems
+){
+    static const gchar *const keys[] = { "federation_reach", "federation_may_reach" };
+    GPtrArray *agents = clawt_agent_manager_list(self->agents);
+    g_autoptr(JsonObject) facts = clawt_fed_peer_selector_json(peer, health_of(self, peer));
+    guint i;
+    guint k;
+
+    for (k = 0; k < G_N_ELEMENTS(keys); k++) {
+        g_autoptr(GString) ids = g_string_new(NULL);
+
+        for (i = 0; agents != NULL && i < agents->len; i++) {
+            ClawtAgent *agent = g_ptr_array_index(agents, i);
+
+            if (agent_list_unconfirmed(agent, keys[k], facts))
+                g_string_append_printf(ids, "%s%s", ids->len > 0 ? ", " : "",
+                                       clawt_agent_get_id(agent));
+        }
+        if (ids->len > 0)
+            g_ptr_array_add(problems, g_strdup_printf(
+                "agents.%s of %s does not let this fleet through: it goes by a name or an owner "
+                "that only the fleet itself has said.  If you know who runs it, say so: "
+                "clawtilla federation set %s --label NAME --owner NAME",
+                keys[k], ids->str, peer->alias));
+    }
 }
 
 gchar *
@@ -6424,9 +6675,7 @@ clawt_daemon_federation_send_ref(
         if (clawt_fed_ref_parse(ref, NULL, &alias)
             && (peer = clawt_fed_registry_get(self->fed_registry, alias)) != NULL
             && !agent_may_reach(self, from, peer)) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-                        "%s may not write to the fleet %s (agents.federation_may_reach)",
-                        from, alias);
+            refuse_may_reach(self, from, peer, "write to", error);
             return FALSE;
         }
     }
@@ -7550,9 +7799,7 @@ clawt_daemon_federation_delegate(
             return NULL;
         }
         if (!agent_may_reach(self, from, peer)) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-                        "%s may not hand work to the fleet %s (agents.federation_may_reach)",
-                        from, alias);
+            refuse_may_reach(self, from, peer, "hand work to", error);
             return NULL;
         }
         /* The task the delegator is working on is the proxy's parent. */
@@ -9144,6 +9391,28 @@ hook_send(
 }
 
 /* An operator request run on an agent's behalf: its payload, or why not. */
+/*
+ * @reply as a caller in this process may have it: with the peer list on
+ * disk, when the handler asked for it to be written since @saves.
+ */
+static JsonNode *
+when_saved(
+    ClawtDaemon *self,
+    JsonNode    *request,
+    JsonNode    *reply,
+    guint        saves
+){
+    g_autofree gchar *why = NULL;
+
+    if (reply == NULL || self->fed_files == NULL || self->fed_files->saves == saves)
+        return reply;
+    why = wait_saved(self);
+    if (why == NULL)
+        return reply;
+    json_node_unref(reply);
+    return unsaved_reply(request, why);
+}
+
 static JsonObject *
 admin_call(
     ClawtDaemon *self,
@@ -9153,7 +9422,8 @@ admin_call(
     gchar      **out_error
 ){
     g_autoptr(JsonNode) request = clawt_ipc_request_new(kind, "agent");
-    g_autoptr(JsonNode) reply = handler(self, request, payload);
+    guint saves = self->fed_files != NULL ? self->fed_files->saves : 0;
+    g_autoptr(JsonNode) reply = when_saved(self, request, handler(self, request, payload), saves);
     JsonObject *frame = reply != NULL && JSON_NODE_HOLDS_OBJECT(reply)
         ? json_node_get_object(reply) : NULL;
 
@@ -9521,6 +9791,12 @@ handle_status(
             ? clawt_config_get_string(self->config, "federation.owner") : "");
     json_object_set_string_member(o, "safety_words", words);
     json_object_set_int_member(o, "key_index", self->fed_key_index);
+    {
+        g_autofree gchar *unsaved = registry_unsaved(self);
+
+        if (unsaved != NULL)
+            json_object_set_string_member(o, "unsaved", unsaved);
+    }
     if (endpoint != NULL)
         json_object_set_string_member(o, "endpoint", endpoint);
     json_object_set_boolean_member(o, "ipc", clawt_config_get_boolean(self->config, "federation.ipc"));
@@ -9702,6 +9978,7 @@ typedef struct {
     gchar          **tags;
     ClawtFedTier     tier;
     gint64           sent_at;
+    gboolean         named;     /* the operator chose the alias */
 } Accepting;
 
 static void
@@ -9782,6 +10059,7 @@ on_accepted(
     }
 
     peer = peer_with_keys(a->alias, a->invite->fleet_id, keys);
+    peer->alias_confirmed = a->named;
     peer->label = bounded(obj_str(o, "name"), 64);
     if (peer->label == NULL)
         peer->label = g_strdup(a->invite->name);
@@ -9823,7 +10101,7 @@ on_accepted(
         JsonObject *reply = peer_listing(self, added);
         json_object_set_string_member(reply, "their_status",
                                       obj_str(o, "status") != NULL ? obj_str(o, "status") : "active");
-        clawt_ipc_pending_respond(a->pending, reply_object(request, reply));
+        answer_when_saved(self, a->pending, reply_object(request, reply));
     }
     accepting_free(a);
 }
@@ -9842,6 +10120,7 @@ start_accept(
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonObject) body = NULL;
     g_autofree gchar *alias = NULL;
+    g_autofree gchar *suggested = NULL;
     g_autofree gchar *text = NULL;
     g_autofree gchar *proof = NULL;
     g_autoptr(JsonObject) me = NULL;
@@ -9867,8 +10146,13 @@ start_accept(
                                    invite->tls_pin != NULL, NULL, &error))
         return clawt_ipc_error_new(request, error->code, error->message);
 
-    alias = alias_in != NULL && *alias_in != '\0' ? g_strdup(alias_in)
-                                                  : clawt_fed_alias_suggest(invite->name);
+    /*
+     * An alias that is only what the invite's own name comes to is that
+     * fleet's word for who it is, typed or filled in for the operator by
+     * a form, and `name:` rules do not rest on it.
+     */
+    suggested = clawt_fed_alias_suggest(invite->name);
+    alias = g_strdup(alias_in != NULL && *alias_in != '\0' ? alias_in : suggested);
     if (!clawt_fed_alias_check(alias, &error))
         return clawt_ipc_error_new(request, error->code, error->message);
     /*
@@ -9902,6 +10186,7 @@ start_accept(
     clawt_fed_link_set_tls_pin(a->link, invite->tls_pin);
     a->invite = clawt_fed_invite_copy(invite);
     a->alias = g_steal_pointer(&alias);
+    a->named = g_strcmp0(a->alias, suggested) != 0;
     a->tags = g_strdupv(tags);
     a->tier = tier;
     a->pending = pending != NULL ? pending : clawt_ipc_server_defer(self->ipc_server, request);
@@ -10210,6 +10495,7 @@ handle_peer_show(
         json_array_add_object_element(fields, f);
     }
     json_object_set_array_member(o, "grant", fields);
+    agents_unconfirmed(self, peer, problems);
     notes = json_array_new();
     for (i = 0; i < problems->len; i++)
         json_array_add_string_element(notes, g_ptr_array_index(problems, i));
@@ -10280,13 +10566,19 @@ handle_peer_set(
         peer->endpoint = *endpoint != '\0' ? g_strdup(endpoint) : NULL;
         relink = TRUE;
     }
+    /*
+     * The operator's word for who this is: what `name:` and `owner:` rules
+     * may rest on.  Empty takes it back, to what the fleet says of itself.
+     */
     if (label != NULL) {
         g_free(peer->label);
-        peer->label = bounded(label, 64);
+        peer->label_confirmed = *label != '\0';
+        peer->label = peer->label_confirmed ? bounded(label, 64) : NULL;
     }
     if (owner != NULL) {
         g_free(peer->owner);
-        peer->owner = bounded(owner, 64);
+        peer->owner_confirmed = *owner != '\0';
+        peer->owner = peer->owner_confirmed ? bounded(owner, 64) : NULL;
     }
     if (on_revoke != NULL)
         peer->on_revoke = g_strcmp0(on_revoke, "finish") == 0 ? CLAWT_FED_ON_REVOKE_FINISH
@@ -10794,20 +11086,13 @@ handle_expose(
     return reply_object(request, o);
 }
 
-JsonNode *
-clawt_daemon_handle_federation(
+static JsonNode *
+handle_kind(
     ClawtDaemon *self,
     const gchar *kind,
     JsonNode    *request,
-    JsonObject  *payload,
-    gboolean    *handled
+    JsonObject  *payload
 ){
-    if (kind == NULL || !g_str_has_prefix(kind, "federation.")) {
-        *handled = FALSE;
-        return NULL;
-    }
-    *handled = TRUE;
-
     if (g_strcmp0(kind, "federation.status") == 0)
         return handle_status(self, request);
     if (g_strcmp0(kind, "federation.tiers") == 0) {
@@ -10967,6 +11252,44 @@ clawt_daemon_handle_federation(
         g_autofree gchar *message = g_strdup_printf("this daemon does not understand '%s'", kind);
         return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED, message);
     }
+}
+
+/*
+ * Every request here that changed the peer list is answered once the list
+ * is on disk, in this one place rather than in the handlers, so the next
+ * handler that saves cannot forget to.
+ */
+JsonNode *
+clawt_daemon_handle_federation(
+    ClawtDaemon *self,
+    const gchar *kind,
+    JsonNode    *request,
+    JsonObject  *payload,
+    gboolean    *handled
+){
+    guint saves = self->fed_files != NULL ? self->fed_files->saves : 0;
+    JsonNode *reply;
+    JsonObject *frame;
+    ClawtIpcPending *pending;
+
+    if (kind == NULL || !g_str_has_prefix(kind, "federation.")) {
+        *handled = FALSE;
+        return NULL;
+    }
+    *handled = TRUE;
+
+    reply = handle_kind(self, kind, request, payload);
+    frame = reply != NULL && JSON_NODE_HOLDS_OBJECT(reply) ? json_node_get_object(reply) : NULL;
+    if (frame == NULL || self->fed_files == NULL || self->fed_files->saves == saves
+        || !json_object_get_boolean_member_with_default(frame, "ok", FALSE))
+        return reply;
+    if (self->ipc_server == NULL || !clawt_ipc_server_can_defer(self->ipc_server))
+        return when_saved(self, request, reply, saves);
+    pending = clawt_ipc_server_defer(self->ipc_server, request);
+    if (pending == NULL)
+        return reply;
+    answer_when_saved(self, pending, reply);
+    return NULL;
 }
 
 /* ── agent.rename ────────────────────────────────────────────────── */

@@ -568,7 +568,7 @@ see security.md).
 | `federation` | section |  |  | Federation: this fleet linked with other clawtilla fleets -- yours on another machine, or other people's. |
 | `federation.enabled` | boolean | `false` |  | Whether this daemon links with other clawtilla fleets -- yours on another machine, or a colleague's. |
 | `federation.name` | string |  |  | What other fleets call this one: shown on their sidebar section and in invites. |
-| `federation.owner` | string |  |  | Who runs this fleet, as other fleets see it: a name, not an account. Their `owner:` filters and rules match it. |
+| `federation.owner` | string |  |  | Who runs this fleet, as other fleets see it: a name, not an account. Shown to them; their `owner:` rules go by the name their operator gives this fleet (`clawtilla federation set ALIAS --owner NAME`), not by this one. |
 | `federation.public_url` | string |  |  | The endpoint invites tell other fleets to reach this one at: `https://fleet.example.com` behind a Cloudflare tunnel or a TLS proxy, `http://100.64.0.7:7711` for the federation listener on a tailnet, or `clawtilla://100.64.0.7:8792` for this daemon's own IPC port. |
 | `federation.listen` | list of strings |  |  | Where the HTTPS/WebSocket federation listener answers, each `unix:PATH` or `HOST:PORT`. |
 | `federation.ipc` | boolean | `true` |  | Whether other fleets may also speak to this daemon over its own IPC port (daemon.tcp_address and the tailnet address) -- the simple daemon connection: `clawtilla://HOST:PORT`, no extra port, no HTTP. |
@@ -874,7 +874,7 @@ see security.md).
 | `agents.integrations.local` | boolean | `false` |  | libreclaw's stdin/stdout channel. |
 | `agents.integrations.cmacs` | boolean | `false` |  | libreclaw's in-process cmacs channel. |
 | `agents.federation_reach` | list of strings |  |  | Which linked fleets may reach this agent, as peer selectors (`tier:owned`, `tag:client-acme`, `name:lab`, `owner:Dana`, `*`; see docs/federation.org#selectors). |
-| `agents.federation_may_reach` | list of strings |  |  | Which linked fleets this agent may write to and hand work to, as peer selectors (`tier:owned`, `tag:client-acme`, `name:lab`, `*`; see docs/federation.org#selectors). |
+| `agents.federation_may_reach` | list of strings |  |  | Which linked fleets this agent may write to and hand work to, as peer selectors (`tier:owned`, `tag:client-acme`, `name:lab`, `*`; see docs/federation.org#selectors; `owner:` and `name:` match a name you gave the fleet). |
 | `agents.tools` | section |  |  | Which orchestration tools this agent may call. |
 | `agents.tools.allow` | list of strings |  |  | Tool names permitted. |
 | `agents.tools.deny` | list of strings |  |  | Tool names refused. |

@@ -308,6 +308,8 @@ One grammar names peers everywhere: ~federation list --filter~, =federation.rule
 
 Globs are =*= and =?=; everything is case-insensitive.  A malformed selector (an unknown key, a tier that does not exist) is refused with the term named, never treated as matching nothing.
 
+A fleet says its own name and owner in every hello, so those are *its word* until you make them yours (VENTURE #1032).  A name is yours when you chose the alias at the accept, or set a label or an owner: ~clawtilla federation set ALIAS --label NAME --owner NAME~, or the same fields on the fleet's page.  A label or an owner you set stays when the fleet calls itself something else; setting it empty goes back to what the fleet says.  A filter (=--filter=, the sidebar) goes by what is shown.  Where a match decides what a fleet *may do* -- =federation.rules=, =agents.federation_reach=, =agents.federation_may_reach= -- only a name that is yours counts: see [[#rules][Rules]].
+
 *Agent* selectors (the =agents= grant field) name your own agents: an id glob, =team:NAME=, =tag:TAG= (a tag on the agent's team), with =!= and =+=.
 
 ** Rules
@@ -326,6 +328,8 @@ federation:
 #+end_src
 
 Each is =SELECTOR: field=value; field=value=.  A rule that does not parse, or a value its field cannot hold, is skipped whole and reported on the peer's page and in ~federation show~ -- never half-applied.
+
+*A rule by =name:= or =owner:=* gives a fleet more only when that name is one you gave it ([[#selectors][Selectors]], VENTURE #1032).  When the match rests on the fleet's own word, the fields that would take something away still apply -- calling itself something else must not get it out of a rule -- and the ones that would give are left out.  Before 0.106.0 the fleet's own word was enough, so a linked fleet could take the grant of a rule written for somebody else.  Rules you have already keep working for fleets whose alias, label or owner you set; for any other, ~explain~, ~show~ and the Federation page say which rule did not set which fields and what to run: ~clawtilla federation set ALIAS --owner NAME~ once you know who it is.  No upgrade step confirms a name for you.
 
 ~clawtilla federation explain ALIAS~ prints every grant field with its value and its source: =tier trusted=, =rule 2: tier:trusted+tag:gpu=, =override=, or =fixed=.
 
@@ -347,7 +351,7 @@ Each override is checked against the field's kind before anything is stored; one
 :CUSTOM_ID: agent-reach
 :END:
 
-An agent may narrow which fleets reach it, never widen (0.68.0): =agents.federation_reach= is a list of peer [[#selectors][selectors]], and a fleet must match one of them as well as its grant.  It drops the agent from that fleet's roster and refuses that fleet's new conversations with it; one already under way carries on.
+An agent may narrow which fleets reach it, never widen (0.68.0): =agents.federation_reach= is a list of peer [[#selectors][selectors]], and a fleet must match one of them as well as its grant.  It drops the agent from that fleet's roster and refuses that fleet's new conversations with it; one already under way carries on.  An =owner:= or =name:= entry matches a name you gave the fleet, never its own word (VENTURE #1032).
 
 #+begin_src yaml
 agents:
@@ -355,7 +359,7 @@ agents:
     federation_reach: ["tier:owned", "tag:client-acme"]
 #+end_src
 
-And the other way (0.72.0): =agents.federation_may_reach= lists the peer selectors of the fleets an agent with =agents.tools.federation= may write to and hand work to.  Unset is every linked fleet; set, a message or delegation to any other is refused, naming the key, and ~clawtilla_list_agents~ shows that agent only the fleets it may reach.
+And the other way (0.72.0): =agents.federation_may_reach= lists the peer selectors of the fleets an agent with =agents.tools.federation= may write to and hand work to.  Unset is every linked fleet; set, a message or delegation to any other is refused, naming the key, and ~clawtilla_list_agents~ shows that agent only the fleets it may reach.  Here too =owner:= and =name:= need a name you gave the fleet; the refusal says so when that is all that is missing.
 
 ** Messages
 :PROPERTIES:
@@ -718,6 +722,8 @@ On the IPC port a connection whose ~fed.hello~ is still waiting is served ~fed.*
 An invite holds a one-use secret and, optionally, a Cloudflare Access token: treat it like a password.  The accepting fleet never sends the secret; it sends an HMAC of it over its own key, the inviter's fleet id and the time, inside a signed accept.  The inviter checks the proof, the signature, and that the accepter's key is the one its fleet id is the fingerprint of; the accepter checks the answer is signed by the key the invite's fingerprint names.  Either mismatch links nothing.  The secret is spent by one accept.
 
 Outstanding invites (with their secrets) live in =<secrets.dir>/federation/invites.yaml=; peers (public keys only) in =<state_dir>/federation/peers.yaml=.
+
+A change to the links is answered once it is on disk (VENTURE #1032).  When the file cannot be written -- a full or read-only disk -- the change holds in the running daemon, and the answer is an error that says a restart would undo it: a revoke answered "ok" used to be forgotten at the next start.  ~clawtilla federation status~ says the peer list is not saved, with the reason, until a write succeeds, and the daemon tries again about once a minute.  What another fleet reports of its grant and its budget is kept as those fields and nothing else, so nothing it sends can stop the file from being written.
 
 The daemon never writes these files on its main context (VENTURE #406).  A change to the links renders both files to text where the registry lives and hands them to one serial worker, which writes them in the order they were queued, so a save that is slow to reach the disk never holds up a client, a timer or an agent stream; stopping the daemon drains that queue first.  Each link's Cloudflare Access secret (=<alias>.cf-access=) is read once when federation starts and kept in memory -- building or rebuilding a link, which a revoke or any change to the links does for every peer, reads nothing from disk -- and a new or forgotten secret is written or removed by the same worker.  So a =.cf-access= file edited by hand is read at the next daemon start, not before.
 

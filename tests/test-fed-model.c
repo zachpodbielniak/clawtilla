@@ -263,6 +263,142 @@ test_resolve_layers(void)
     g_assert_cmpstr(g_hash_table_lookup(explain, "reach"), ==, "tier trusted");
 }
 
+/* What a claimed owner or name is worth to a rule: it narrows, never widens. */
+static ClawtFedGrant *
+resolve_one(
+    ClawtFedTier   tier,
+    const gchar   *rule,
+    JsonObject    *peer,
+    GPtrArray    **out_problems
+){
+    const gchar *rules[] = { rule, NULL };
+
+    return clawt_fed_grant_resolve(tier, (gchar **)rules, peer, NULL, NULL, out_problems);
+}
+
+/*
+ * VENTURE #1032.  `owner:` and `name:` compared what the other fleet says
+ * about itself, so calling itself by the right name earned it a rule's
+ * grant.  Until the operator has said who it is, a rule may only take
+ * away -- and it still does, from a fleet that lies either way.
+ */
+static void
+test_a_claimed_name_only_narrows(void)
+{
+    static const gchar *const widening[] = {
+        "owner:alice*: cap.exec=allow; delegate=allow; reach=all; budget_cents_per_day=0",
+        "!owner:bob: cap.exec=allow; delegate=allow; reach=all; budget_cents_per_day=0",
+        "name:lab: cap.exec=allow; delegate=allow; reach=all; budget_cents_per_day=0",
+        "tag:none,owner:alice*: cap.exec=allow; delegate=allow; reach=all; "
+        "budget_cents_per_day=0",
+    };
+    g_autoptr(JsonObject) lab = peer_json("lab", "limited", NULL);
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(widening); i++) {
+        g_autoptr(GPtrArray) problems = NULL;
+        g_autoptr(ClawtFedGrant) grant = resolve_one(CLAWT_FED_TIER_LIMITED, widening[i], lab,
+                                                     &problems);
+
+        g_test_message("%s", widening[i]);
+        g_assert_cmpint(grant->caps[CLAWT_ACTION_EXEC], ==, CLAWT_POLICY_DENY);
+        g_assert_cmpint(grant->delegate, ==, CLAWT_POLICY_ASK);
+        g_assert_cmpint(grant->reach, ==, CLAWT_FED_REACH_LISTED);
+        g_assert_cmpint(grant->budget_cents_per_day, ==, 500);
+        /* `explain` says it did not apply, and what would make it. */
+        g_assert_cmpuint(problems->len, ==, 1);
+        g_assert_nonnull(strstr(g_ptr_array_index(problems, 0), "cap.exec, delegate, reach"));
+        g_assert_nonnull(strstr(g_ptr_array_index(problems, 0), "clawtilla federation set lab"));
+    }
+
+    /* What takes something away applies, by its word and in spite of it. */
+    {
+        static const gchar *const narrowing[] = {
+            "owner:alice*: message=deny; messages_per_hour=1; see_roster=false; reach=inbox",
+            "!owner:bob: message=deny; messages_per_hour=1; see_roster=false; reach=inbox",
+        };
+
+        for (i = 0; i < G_N_ELEMENTS(narrowing); i++) {
+            g_autoptr(GPtrArray) problems = NULL;
+            g_autoptr(ClawtFedGrant) grant = resolve_one(CLAWT_FED_TIER_LIMITED, narrowing[i], lab,
+                                                         &problems);
+
+            g_assert_cmpint(grant->message, ==, CLAWT_POLICY_DENY);
+            g_assert_cmpint(grant->messages_per_hour, ==, 1);
+            g_assert_false(grant->see_roster);
+            g_assert_cmpint(grant->reach, ==, CLAWT_FED_REACH_INBOX);
+            g_assert_cmpuint(problems->len, ==, 0);
+        }
+    }
+    /* `!owner:alice` bites a stranger that calls itself Alice. */
+    {
+        g_autoptr(GPtrArray) problems = NULL;
+        g_autoptr(ClawtFedGrant) grant = resolve_one(CLAWT_FED_TIER_LIMITED,
+            "!owner:alice*: message=deny; cap.exec=allow", lab, &problems);
+
+        g_assert_cmpint(grant->message, ==, CLAWT_POLICY_DENY);
+        g_assert_cmpint(grant->caps[CLAWT_ACTION_EXEC], ==, CLAWT_POLICY_DENY);
+    }
+    /* From every agent to a few is less; from a few to another few is not. */
+    {
+        g_autoptr(ClawtFedGrant) fewer = resolve_one(CLAWT_FED_TIER_TRUSTED,
+            "owner:alice*: reach=listed; agents=atlas", lab, NULL);
+        g_autoptr(ClawtFedGrant) others = resolve_one(CLAWT_FED_TIER_LIMITED,
+            "owner:alice*: agents=atlas", lab, NULL);
+
+        g_assert_cmpint(fewer->reach, ==, CLAWT_FED_REACH_LISTED);
+        g_assert_cmpstr(fewer->agents[0], ==, "atlas");
+        g_assert_null(others->agents[0]);
+    }
+
+    /* The operator says who it is: the rule applies whole. */
+    json_object_set_boolean_member(lab, "owner_confirmed", TRUE);
+    {
+        g_autoptr(GPtrArray) problems = NULL;
+        g_autoptr(ClawtFedGrant) grant = resolve_one(CLAWT_FED_TIER_LIMITED, widening[0], lab,
+                                                     &problems);
+
+        g_assert_cmpint(grant->caps[CLAWT_ACTION_EXEC], ==, CLAWT_POLICY_ALLOW);
+        g_assert_cmpint(grant->reach, ==, CLAWT_FED_REACH_ALL);
+        g_assert_cmpint(grant->budget_cents_per_day, ==, 0);
+        g_assert_cmpuint(problems->len, ==, 0);
+    }
+    /*
+     * And of names, only the one the operator gave counts: an alias made
+     * from what the fleet called itself is not one.
+     */
+    json_object_set_string_member(lab, "label", "Mallory");
+    json_object_set_boolean_member(lab, "label_confirmed", TRUE);
+    g_assert_cmpint(clawt_fed_selector_judge("name:mallory", lab), ==, CLAWT_FED_MATCH_CERTAIN);
+    g_assert_cmpint(clawt_fed_selector_judge("!name:lab", lab), ==, CLAWT_FED_MATCH_CERTAIN);
+    g_assert_cmpint(clawt_fed_selector_judge("name:lab", lab), !=, CLAWT_FED_MATCH_CERTAIN);
+    /* What does not go by a name was never in doubt. */
+    g_assert_cmpint(clawt_fed_selector_judge("tier:limited+online", lab), ==,
+                    CLAWT_FED_MATCH_CERTAIN);
+    g_assert_cmpint(clawt_fed_selector_judge("tag:other", lab), ==, CLAWT_FED_MATCH_NONE);
+}
+
+/*
+ * What another fleet reports of its grant is kept field by field: nested,
+ * mistyped, unknown and overlong members never reach the peer list, which
+ * once could not be written for them.
+ */
+static void
+test_a_reported_grant_is_cleaned(void)
+{
+    g_autoptr(JsonNode) node = json_from_string(
+        "{\"reach\":\"all\",\"message\":\"allow\",\"delegate\":\"whatever\","
+        "\"see_roster\":{\"a\":{\"b\":1}},\"x\":{\"a\":[1,2]},\"max_hops_in\":7,"
+        "\"messages_per_hour\":\"30\",\"agents\":\"atlas\\nkudu\"}", NULL);
+    g_autoptr(JsonObject) known = clawt_fed_grant_json_known(json_node_get_object(node));
+
+    g_assert_cmpuint(json_object_get_size(known), ==, 3);
+    g_assert_cmpstr(json_object_get_string_member(known, "reach"), ==, "all");
+    g_assert_cmpstr(json_object_get_string_member(known, "message"), ==, "allow");
+    g_assert_cmpstr(json_object_get_string_member(known, "messages_per_hour"), ==, "30");
+    g_assert_null(clawt_fed_grant_json_known(NULL));
+}
+
 /*
  * An agent called something else is still the one a selector names, and
  * above all the one it keeps back; a tag or a team of the same name is
@@ -304,6 +440,7 @@ test_reach(void)
     gchar *tags[] = { "frontend", NULL };
     gchar *only_acme[] = { "tag:acme", NULL };
     gchar *only_other[] = { "tag:other", NULL };
+    gchar *only_alice[] = { "owner:alice*", NULL };
 
     g_assert_true(clawt_fed_grant_set(limited, "agents", "atlas, team:web", NULL));
     g_assert_true(clawt_fed_grant_reaches(limited, "atlas", NULL, NULL, "chief", NULL, lab));
@@ -316,6 +453,10 @@ test_reach(void)
 
     g_assert_true(clawt_fed_grant_reaches(owned, "oryx", "ops", tags, "chief", only_acme, lab));
     g_assert_false(clawt_fed_grant_reaches(owned, "oryx", "ops", tags, "chief", only_other, lab));
+    /* An agent kept for one owner is not opened by saying one is that owner. */
+    g_assert_false(clawt_fed_grant_reaches(owned, "oryx", "ops", tags, "chief", only_alice, lab));
+    json_object_set_boolean_member(lab, "owner_confirmed", TRUE);
+    g_assert_true(clawt_fed_grant_reaches(owned, "oryx", "ops", tags, "chief", only_alice, lab));
     /* Narrowing cannot widen: an agent listing a peer the grant shuts out. */
     g_assert_false(clawt_fed_grant_reaches(untrusted, "atlas", NULL, NULL, "chief", only_acme, lab));
 
@@ -389,6 +530,8 @@ test_registry(void)
     json_object_set_string_member(peer->overrides, "cap.exec", "allow");
     peer->endpoint = g_strdup("clawtilla://100.64.0.9:8792");
     peer->hidden = TRUE;
+    peer->owner = g_strdup("Alice");
+    peer->owner_confirmed = TRUE;
     g_assert_true(clawt_fed_registry_add(reg, peer, &error));
 
     /* The same fleet under another alias is refused. */
@@ -416,6 +559,10 @@ test_registry(void)
     g_assert_nonnull(loaded);
     g_assert_cmpint(loaded->tier, ==, CLAWT_FED_TIER_TRUSTED);
     g_assert_true(loaded->hidden);
+    /* Whose word each name is comes back too; what nobody confirmed is not. */
+    g_assert_true(loaded->owner_confirmed);
+    g_assert_false(loaded->label_confirmed);
+    g_assert_false(loaded->alias_confirmed);
     g_assert_cmpstr(loaded->tags[1], ==, "gpu");
     g_assert_cmpstr(json_object_get_string_member(loaded->overrides, "cap.exec"), ==, "allow");
     g_assert_cmpstr(loaded->endpoint, ==, "clawtilla://100.64.0.9:8792");
@@ -934,6 +1081,8 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-model/tier-matrix", test_tier_matrix);
     g_test_add_func("/fed-model/presets-keep-promises", test_presets_keep_promises);
     g_test_add_func("/fed-model/resolve-layers", test_resolve_layers);
+    g_test_add_func("/fed-model/a-claimed-name-only-narrows", test_a_claimed_name_only_narrows);
+    g_test_add_func("/fed-model/a-reported-grant-is-cleaned", test_a_reported_grant_is_cleaned);
     g_test_add_func("/fed-model/reach", test_reach);
     g_test_add_func("/fed-model/selectors", test_selectors);
     g_test_add_func("/fed-model/registry", test_registry);

@@ -3134,6 +3134,7 @@ Which linked fleets may reach this agent, as peer selectors
 (`tier:owned`, `tag:client-acme`, `name:lab`, `owner:Dana`, `*`; see
 docs/federation.org#selectors). A fleet must match one of them *and* be
 allowed by its own grant: this can only take reach away, never give it.
+`owner:` and `name:` match a name you gave the fleet, not its own word.
 Unset, the grant alone decides. A conversation already under way is not
 cut off by a change here; a new one is.
 
@@ -3145,7 +3146,8 @@ cut off by a change here; a new one is.
 
 Which linked fleets this agent may write to and hand work to, as peer
 selectors (`tier:owned`, `tag:client-acme`, `name:lab`, `*`; see
-docs/federation.org#selectors). Unset, an agent with tools.federation may
+docs/federation.org#selectors; `owner:` and `name:` match a name you gave
+the fleet). Unset, an agent with tools.federation may
 reach any linked fleet; set, only those that match -- and it sees only
 their agents in clawtilla_list_agents. The other fleet's grant still
 decides what lands there.
