@@ -45,7 +45,7 @@ They reach agents as two integration types, =meshy= and =pixellab=, with seven t
        token: {env: PIXELLAB_API_KEY}
    #+end_src
 
-   or from any client's Integrations page, or =clawtilla integration add=.  Both types are one per agent: two keys would be two accounts paying for one request, with nothing to say which.  A =url= is accepted for a proxy or a test server and must be https (or this machine's loopback).
+   or from any client's Integrations page, or =clawtilla integration add=.  Both types are one per agent: two keys would be two accounts paying for one request, with nothing to say which.  A =command:= key runs beside the daemon's loop when a call needs it, and one that cannot be resolved is that call's answer (since 0.105.1).  A =url= is accepted for a proxy or a test server and must be https (or this machine's loopback).
 
 4. Restart the agent (=clawtilla agent restart artist=): a tool list is read when a session starts.  Its =TOOLS.org= gains a paragraph on what the service makes and how to use it.
 

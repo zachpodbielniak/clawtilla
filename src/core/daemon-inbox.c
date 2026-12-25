@@ -222,16 +222,20 @@ inbox_session(
 	return self->inbox_session;
 }
 
-/* A credential, resolved.  Never logged. */
+/*
+ * A credential, read through the daemon's secrets.  Never logged, and
+ * never waited for: a `command:` one is asked for before this, on a
+ * worker (add_account(), handle_provision()).
+ */
 static gchar *
-resolve_ref(
+read_ref(
 	ClawtDaemon     *self,
 	ClawtSecretRef  *ref,
 	const gchar     *name,
 	const gchar     *key,
 	GError         **error
 ){
-	g_autofree gchar *secrets_dir = NULL;
+	g_autofree gchar *used_by = NULL;
 	gchar *value;
 
 	if (ref == NULL) {
@@ -240,11 +244,8 @@ resolve_ref(
 		return NULL;
 	}
 
-	secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-	value = clawt_secret_ref_resolve(ref, secrets_dir,
-		(guint)clawt_config_get_int(self->config,
-		                            "secrets.command_timeout_seconds"),
-		error);
+	used_by = g_strdup_printf("integration '%s'", name);
+	value = clawt_daemon_secret_read(self, ref, used_by, error);
 	if (value != NULL)
 		g_strstrip(value);
 	return value;
@@ -711,8 +712,8 @@ add_account(
 	}
 
 	g_hash_table_remove(pending_prints(self), key);
-	secret = resolve_ref(self, ref, clawt_integration_binding_get_name(binding),
-	                     "token", &error);
+	secret = read_ref(self, ref, clawt_integration_binding_get_name(binding),
+	                  "token", &error);
 	finish_account(self, agent_id, label, binding, print, secret, error);
 	if (clawt_inbox_service_get_backend(self->inbox_service, agent_id,
 	                                    label) == NULL)
@@ -1609,9 +1610,12 @@ handle_provision(
 	ClawtAgentConfig *agent = agent_id != NULL
 		? clawt_config_get_agent(self->config, agent_id) : NULL;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtSecretRef) admin_ref = NULL;
+	g_autofree gchar *used_by = NULL;
 	const gchar *existing;
 	const gchar *agent_name;
 	const gchar *type;
+	gboolean agentmail;
 	Provision *provision;
 
 	if (agent == NULL)
@@ -1638,6 +1642,19 @@ handle_provision(
 		                           "this agent already has an inbox there; "
 		                           "remove its address first to make another");
 
+	/*
+	 * The credential that makes the account, before anything is made: a
+	 * password manager that is locked is waited for off the loop.
+	 */
+	agentmail = g_strcmp0(type, "agentmail") == 0;
+	admin_ref = agentmail
+		? clawt_integration_config_get_secret(instance, agent_id, "admin_token")
+		: clawt_daemon_mailserver_admin_ref(self);
+	used_by = agentmail ? g_strdup_printf("integration '%s'", name)
+	                    : g_strdup("mailserver.admin");
+	if (clawt_daemon_secret_defer(self, request, admin_ref, used_by))
+		return NULL;
+
 	provision = g_new0(Provision, 1);
 	provision->daemon = self;
 	provision->agent_id = g_strdup(agent_id);
@@ -1651,7 +1668,7 @@ handle_provision(
 		                                          ? account : name);
 	}
 
-	if (g_strcmp0(type, "agentmail") == 0) {
+	if (agentmail) {
 		g_autofree gchar *api = NULL;
 		g_autofree gchar *ws = NULL;
 		g_autofree gchar *admin = NULL;
@@ -1659,12 +1676,7 @@ handle_provision(
 		const gchar *url = clawt_integration_config_get_string(instance, agent_id,
 		                                                       "url");
 
-		{
-			g_autoptr(ClawtSecretRef) ref = clawt_integration_config_get_secret(
-				instance, agent_id, "admin_token");
-
-			admin = resolve_ref(self, ref, name, "admin_token", &error);
-		}
+		admin = read_ref(self, admin_ref, name, "admin_token", &error);
 		if (admin == NULL) {
 			g_prefix_error(&error, "provisioning needs the organisation key: ");
 			provision_free(provision);

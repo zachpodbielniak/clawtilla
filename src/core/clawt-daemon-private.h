@@ -908,6 +908,7 @@ struct _ClawtDaemon {
      * stale client.
      */
     GHashTable        *search_clients;
+    ClawtSecretCache  *secrets;     /* daemon-secret.c; made on first use */
     GHashTable        *media_clients;    /* agent\x1fservice\x1furl\x1fkey -> AiMediaGenerator */
     JsonNode          *media_jobs;       /* "service:job" -> {agent, operation, prompt, created, saved} */
     SoupSession       *media_session;    /* fetches results: no credentials, bounded */
@@ -1283,6 +1284,14 @@ typedef struct {
 typedef struct {
     gchar           *name;
     ClawtIpcPending *pending;
+
+    /* The grant to withdraw, kept while the client secret is asked for. */
+    ClawtOauthToken *token;
+    gchar           *revoke_url;
+    gchar           *client_id;
+    ClawtSecretRef  *secret_ref;    /* nullable */
+    gchar           *client_secret; /* nullable: a registered client's */
+    gboolean         basic;
 } RevokeJob;
 
 /*
@@ -1824,15 +1833,35 @@ clawt_daemon_container_recreate_notes(ClawtDaemon *self);
 const gchar *
 clawt_daemon_container_recreate_note(ClawtAgent *agent);
 
+/*
+ * Called once a secret has answered, on the daemon's context, or at once
+ * when it needed no wait.  @stopped: the daemon was stopped meanwhile, so
+ * nothing may act.  @data is @func's to free either way.
+ */
+typedef void (*ClawtDaemonSecretFunc)(ClawtDaemon *self, gboolean stopped,
+                                      gpointer data);
+
 ClawtIntegrationBinding *
 clawt_daemon_connector_binding(ClawtDaemon               *self,
                                const gchar               *name,
                                const ClawtConnectorInfo **out_info,
                                GError                   **error);
 
-gchar *
-clawt_daemon_connector_client_secret(ClawtDaemon *self,
-                                     ClawtIntegrationBinding *binding);
+/*
+ * The reference to the client secret the configuration names for a
+ * connector, or %NULL when it names no client: a registered one has its
+ * own.  Asked for (clawt_daemon_secret_defer()) before the secret is
+ * read, which never waits.
+ */
+ClawtSecretRef *
+clawt_daemon_connector_secret_ref(ClawtIntegrationBinding *binding);
+
+/* %FALSE with @error when it is named and cannot be had. */
+gboolean
+clawt_daemon_connector_client_secret(ClawtDaemon              *self,
+                                     ClawtIntegrationBinding  *binding,
+                                     gchar                   **out_secret,
+                                     GError                  **error);
 
 gchar *
 clawt_daemon_connector_remote_url(ClawtIntegrationBinding  *binding,
@@ -1850,7 +1879,8 @@ clawt_daemon_connector_endpoints(ClawtDaemon               *self,
                                  gchar                    **out_client_secret,
                                  gchar                    **out_resource,
                                  gchar                    **out_revoke_url,
-                                 gboolean                  *out_basic);
+                                 gboolean                  *out_basic,
+                                 GError                   **error);
 
 GPtrArray *
 clawt_daemon_catalog(ClawtDaemon *self);
@@ -3894,6 +3924,12 @@ clawt_daemon_handle_inbox(
 void clawt_daemon_mailserver_sync(ClawtDaemon *self, gboolean reread);
 void clawt_daemon_mailserver_stop(ClawtDaemon *self);
 void clawt_daemon_mailserver_release(ClawtDaemon *self);
+/*
+ * The administrator's password for an external server, or %NULL when there
+ * is none to ask for.  Whoever is about to provision, or to ask the server
+ * anything, asks for it first: neither waits for it.
+ */
+ClawtSecretRef *clawt_daemon_mailserver_admin_ref(ClawtDaemon *self);
 void clawt_daemon_mailserver_provision_async(ClawtDaemon         *self,
                                              const gchar         *name,
                                              const gchar         *domain,
@@ -3923,6 +3959,22 @@ void clawt_daemon_media_rename_agent(ClawtDaemon *self, const gchar *from,
 struct _AiMediaGenerator *clawt_daemon_media_office_client(ClawtDaemon  *self,
                                                            const gchar  *service,
                                                            GError      **error);
+
+/*
+ * Whether the office has a key for @service, for a question somebody is
+ * being asked now: %FALSE with why not.  One a `command:` answers counts
+ * as there, since asking it may wait.
+ */
+gboolean clawt_daemon_media_office_check(ClawtDaemon *self, const gchar *service,
+                                         GError **error);
+
+/*
+ * %TRUE when clawt_daemon_media_office_client() has to wait for a key:
+ * @func is called once it answered and makes the client then.  %FALSE,
+ * with @func not called, when it can be made now.
+ */
+gboolean clawt_daemon_media_office_wait(ClawtDaemon *self, const gchar *service,
+                                        ClawtDaemonSecretFunc func, gpointer data);
 void clawt_daemon_media_fetch_async(ClawtDaemon               *self,
                                     struct _AiMediaGenerator  *client,
                                     const gchar               *url,
@@ -6052,6 +6104,36 @@ void clawt_daemon_reads_teardown(ClawtDaemon *self);
  */
 guint clawt_daemon_room_unread(ClawtDaemon *self, ClawtRoom *room);
 void clawt_daemon_search_setup(ClawtDaemon *self);
+
+/* ── Secrets the daemon's doors read (daemon-secret.c) ───────────── */
+
+/* Whether @ref (nullable) can be read now: no program has to run first. */
+gboolean clawt_daemon_secret_is_ready(ClawtDaemon *self, ClawtSecretRef *ref);
+
+/*
+ * The value, the one that last worked if it cannot be had now, or %NULL
+ * and @error.  Never waits; ask first.  @used_by is for the log.
+ */
+gchar *clawt_daemon_secret_read(ClawtDaemon *self, ClawtSecretRef *ref,
+                                const gchar *used_by, GError **error);
+
+/* A reload somebody asked for: every program is run again when next needed. */
+void clawt_daemon_secret_expire(ClawtDaemon *self);
+
+/* The same for the triggers', which are kept apart (daemon-trigger.c). */
+void clawt_daemon_trigger_secrets_expire(ClawtDaemon *self);
+
+void clawt_daemon_secret_ask(ClawtDaemon *self, ClawtSecretRef *ref,
+                             const gchar *used_by, ClawtDaemonSecretFunc func,
+                             gpointer data);
+
+/*
+ * For a request handler, before it does anything: %TRUE when @request was
+ * deferred until @ref (nullable) answers, when it is served again from
+ * the top; the handler returns %NULL.  %FALSE when it can go on.
+ */
+gboolean clawt_daemon_secret_defer(ClawtDaemon *self, JsonNode *request,
+                                   ClawtSecretRef *ref, const gchar *used_by);
 const gchar *clawt_daemon_shared_computer_id(ClawtDaemon *self, const gchar *agent_id);
 GPtrArray *clawt_daemon_shared_users(ClawtDaemon *self, const gchar *computer_id,
                                      gboolean running_only, const gchar *except);

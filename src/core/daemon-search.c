@@ -7,15 +7,16 @@
  * This file is part of clawtilla.
  *
  * An agent's `libresearch` integration names a server; the clawtilla_web_*
- * tools reach it through the client built here.  The tools ask this one
- * hook both whether to offer themselves and what to call, so "offered"
- * and "works" cannot disagree about which agents have a server.
+ * tools reach it through the client built here.  The tools ask this file
+ * both whether to offer themselves and what to call, so "offered" and
+ * "works" cannot disagree about which agents have a server.
  */
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
 
 #include <ai-glib.h>
+#include <string.h>
 
 /* set on a client whose token came from a `command:` reference */
 #define TOKEN_FROM_COMMAND "clawt-token-from-command"
@@ -45,63 +46,180 @@ libresearch_binding(ClawtDaemon *self, const gchar *agent_id)
     return NULL;
 }
 
+/* What the agent's libresearch token is read from; %NULL for no token. */
+static ClawtSecretRef *
+token_ref(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_autoptr(ClawtIntegrationBinding) binding = libresearch_binding(self,
+                                                                     agent_id);
+
+    return binding != NULL
+        ? clawt_integration_binding_get_secret(binding, "token") : NULL;
+}
+
+/* The name a client is kept under: whose, which server, which secret. */
+static gchar *
+client_key(ClawtIntegrationBinding *binding, const gchar *agent_id,
+           ClawtSecretRef *ref)
+{
+    const gchar *url = clawt_integration_binding_get_string(binding, "url");
+
+    return g_strdup_printf("%s\x1f%s\x1f%s", agent_id,
+                           url != NULL ? url : "",
+                           ref != NULL ? clawt_secret_ref_get_locator(ref)
+                                       : "");
+}
+
 AiLibresearchSearch *
 clawt_daemon_search_client(ClawtDaemon *self, const gchar *agent_id,
                            GError **error)
 {
-    ClawtIntegrationBinding *binding = NULL;
+    g_autoptr(ClawtIntegrationBinding) binding = NULL;
     g_autoptr(ClawtSecretRef) ref = NULL;
     g_autofree gchar *key = NULL;
     g_autofree gchar *token = NULL;
-    const gchar *url;
     AiLibresearchSearch *client;
 
     binding = libresearch_binding(self, agent_id);
     if (binding == NULL)
         return NULL;
 
-    url = clawt_integration_binding_get_string(binding, "url");
     ref = clawt_integration_binding_get_secret(binding, "token");
-    key = g_strdup_printf("%s\x1f%s\x1f%s", agent_id, url != NULL ? url : "",
-                          ref != NULL ? clawt_secret_ref_get_locator(ref) : "");
+    key = client_key(binding, agent_id, ref);
 
     client = g_hash_table_lookup(self->search_clients, key);
-    if (client != NULL) {
-        clawt_integration_binding_unref(binding);
+    if (client != NULL)
         return g_object_ref(client);
-    }
 
     if (ref != NULL) {
-        g_autofree gchar *secrets_dir =
-            clawt_config_get_path_value(self->config, "secrets.dir");
+        g_autofree gchar *used_by = g_strdup_printf(
+            "integration '%s'", clawt_integration_binding_get_name(binding));
 
-        token = clawt_secret_ref_resolve(
-            ref, secrets_dir,
-            (guint)clawt_config_get_int(self->config, "secrets.command_timeout_seconds"),
-            error);
+        token = clawt_daemon_secret_read(self, ref, used_by, error);
         if (token == NULL) {
             g_prefix_error(error, "the libresearch token for integration '%s': ",
                            clawt_integration_binding_get_name(binding));
-            clawt_integration_binding_unref(binding);
             return NULL;
         }
     }
 
-    client = ai_libresearch_search_new(url, token);
+    /*
+     * On the daemon's context: libsoup binds a session to the one it was
+     * made on, and a client made on another sends a request whose answer
+     * nothing ever reads.
+     */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    client = ai_libresearch_search_new(
+        clawt_integration_binding_get_string(binding, "url"), token);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    if (token != NULL)
+        memset(token, 0, strlen(token));
     if (ref != NULL &&
         clawt_secret_ref_get_backend(ref) == CLAWT_SECRET_BACKEND_COMMAND)
         g_object_set_data(G_OBJECT(client), TOKEN_FROM_COMMAND,
                           GINT_TO_POINTER(1));
     g_hash_table_insert(self->search_clients, g_steal_pointer(&key), g_object_ref(client));
-    clawt_integration_binding_unref(binding);
 
     return client;
 }
 
-static AiLibresearchSearch *
-search_for_agent(const gchar *agent_id, gpointer user_data, GError **error)
+/* A call waiting for its agent's token. */
+typedef struct {
+    gchar               *agent_id;
+    ClawtMcpSearchReply  reply;
+    gpointer             reply_data;
+} ClientWait;
+
+static void
+answer_client(ClawtDaemon *self, const gchar *agent_id,
+              ClawtMcpSearchReply reply, gpointer reply_data)
 {
-    return clawt_daemon_search_client(user_data, agent_id, error);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(AiLibresearchSearch) client =
+        clawt_daemon_search_client(self, agent_id, &error);
+
+    reply(client, error, reply_data);
+}
+
+static void
+on_search_token(ClawtDaemon *self, gboolean stopped, gpointer data)
+{
+    ClientWait *wait = data;
+
+    /* A stop took the clients with it, and the agent that was asking. */
+    if (stopped || self->search_clients == NULL)
+        wait->reply(NULL, NULL, wait->reply_data);
+    else
+        answer_client(self, wait->agent_id, wait->reply, wait->reply_data);
+
+    g_free(wait->agent_id);
+    g_free(wait);
+}
+
+static gboolean
+has_client(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_autoptr(ClawtIntegrationBinding) binding = libresearch_binding(self,
+                                                                     agent_id);
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *key = NULL;
+
+    if (binding == NULL)
+        return FALSE;
+
+    ref = clawt_integration_binding_get_secret(binding, "token");
+    key = client_key(binding, agent_id, ref);
+
+    return g_hash_table_contains(self->search_clients, key);
+}
+
+static void
+search_for_agent(const gchar *agent_id, ClawtMcpSearchReply reply,
+                 gpointer reply_data, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    g_autoptr(ClawtSecretRef) ref = token_ref(self, agent_id);
+    ClientWait *wait;
+
+    if (has_client(self, agent_id) || clawt_daemon_secret_is_ready(self, ref)) {
+        answer_client(self, agent_id, reply, reply_data);
+        return;
+    }
+
+    wait = g_new0(ClientWait, 1);
+    wait->agent_id = g_strdup(agent_id);
+    wait->reply = reply;
+    wait->reply_data = reply_data;
+    clawt_daemon_secret_ask(self, ref, "libresearch", on_search_token, wait);
+}
+
+/*
+ * Whether the tools are offered: a server is named, and its token can be
+ * had.  A `command:` one is taken at its word, since finding out is what
+ * may wait; a call says when it could not be read.
+ */
+static gboolean
+search_available(const gchar *agent_id, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    g_autoptr(ClawtIntegrationBinding) binding = libresearch_binding(self,
+                                                                     agent_id);
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autoptr(AiLibresearchSearch) client = NULL;
+
+    if (binding == NULL)
+        return FALSE;
+
+    ref = clawt_integration_binding_get_secret(binding, "token");
+    if (ref != NULL &&
+        clawt_secret_ref_get_backend(ref) == CLAWT_SECRET_BACKEND_COMMAND)
+        return TRUE;
+
+    client = clawt_daemon_search_client(self, agent_id, NULL);
+    return client != NULL;
 }
 
 /*
@@ -110,10 +228,10 @@ search_for_agent(const gchar *agent_id, gpointer user_data, GError **error)
  * Every client is made again at its next search after a reload; one in
  * use holds its own reference.
  *
- * Except, without @commands, one whose token a command answered.  That
- * runs on the loop at the next search, so after every setting saved a
- * locked password manager would hold the whole daemon; a reload somebody
- * asked for runs it again.
+ * Except, without @commands, one whose token a command answered: every
+ * setting saved would otherwise run it at the next search, and a password
+ * manager that prompts would prompt for each.  A reload somebody asked
+ * for runs it again.
  */
 static gboolean
 client_is_stale(gpointer key, gpointer client, gpointer commands)
@@ -137,6 +255,9 @@ clawt_daemon_search_forget(ClawtDaemon *self, gboolean commands)
 void
 clawt_daemon_search_setup(ClawtDaemon *self)
 {
+    static const ClawtMcpSearchHooks hooks = { search_available,
+                                               search_for_agent };
+
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
     if (self->search_clients == NULL)
@@ -144,7 +265,7 @@ clawt_daemon_search_setup(ClawtDaemon *self)
                                                      g_free, g_object_unref);
 
     if (self->mcp_tools != NULL)
-        clawt_mcp_tools_set_search_func(self->mcp_tools, search_for_agent, self, NULL);
+        clawt_mcp_tools_set_search_hooks(self->mcp_tools, &hooks, self);
 }
 
 void
@@ -154,6 +275,6 @@ clawt_daemon_search_teardown(ClawtDaemon *self)
 
     /* The tools lose the hook before the clients it hands out go. */
     if (self->mcp_tools != NULL)
-        clawt_mcp_tools_set_search_func(self->mcp_tools, NULL, NULL, NULL);
+        clawt_mcp_tools_set_search_hooks(self->mcp_tools, NULL, NULL);
     g_clear_pointer(&self->search_clients, g_hash_table_unref);
 }

@@ -95,8 +95,9 @@ wipe_token(
 }
 
 /*
- * The key @binding names, resolved from the daemon's secrets -- never
- * from anything an agent sent.  The one spelling both the client and
+ * The key @binding names, read from the daemon's secrets -- never from
+ * anything an agent sent, and never waited for: whoever needs it asks for
+ * it first (key_ref()).  The one spelling both the client and
  * the keyed fetch use (fetch_keyed()), so they cannot read two keys.
  */
 static gchar *
@@ -108,7 +109,7 @@ binding_token(
 ){
 	g_autoptr(ClawtSecretRef) ref = clawt_integration_binding_get_secret(binding,
 	                                                                     "token");
-	g_autofree gchar *secrets_dir = NULL;
+	g_autofree gchar *used_by = NULL;
 	gchar *token;
 
 	if (ref == NULL) {
@@ -119,16 +120,89 @@ binding_token(
 		return NULL;
 	}
 
-	secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-	token = clawt_secret_ref_resolve(ref, secrets_dir,
-		(guint)clawt_config_get_int(self->config,
-		                            "secrets.command_timeout_seconds"),
-		error);
+	used_by = g_strdup_printf("integration '%s'",
+	                          clawt_integration_binding_get_name(binding));
+	token = clawt_daemon_secret_read(self, ref, used_by, error);
 	if (token == NULL)
 		g_prefix_error(error, "the %s key for integration '%s': ",
 		               clawt_media_service_label(service),
 		               clawt_integration_binding_get_name(binding));
 	return token;
+}
+
+/* The key stored with `clawtilla office api-key`, or %NULL. */
+static gchar *
+office_stored_key(
+	ClawtDaemon *self,
+	const gchar *service
+){
+	g_autofree gchar *secrets_dir = clawt_config_get_path_value(self->config,
+	                                                            "secrets.dir");
+	g_autofree gchar *file = secrets_dir != NULL
+		? g_strdup_printf("%s/office/%s.key", secrets_dir, service) : NULL;
+	gchar *key = NULL;
+
+	if (file == NULL || !g_file_get_contents(file, &key, NULL, NULL))
+		return NULL;
+
+	g_strstrip(key);
+	if (*key != '\0')
+		return key;
+	wipe_token(key);
+	return NULL;
+}
+
+/* The first agent with @service bound, whose key the office uses. */
+static const gchar *
+office_lender(
+	ClawtDaemon *self,
+	const gchar *service
+){
+	GPtrArray *agents = clawt_config_get_agents(self->config);
+	guint i;
+
+	for (i = 0; agents != NULL && i < agents->len; i++) {
+		const gchar *id = clawt_agent_config_get_id(
+			g_ptr_array_index(agents, i));
+
+		if (media_available(id, service, self))
+			return id;
+	}
+	return NULL;
+}
+
+/*
+ * What @agent_id's key for @service (the office's, for %NULL) is read
+ * from, to be asked for before it is read; %NULL when nothing has to be:
+ * no such binding, or the office's own stored key.
+ */
+static ClawtSecretRef *
+key_ref(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	const gchar *service
+){
+	ClawtIntegrationBinding *binding;
+	ClawtSecretRef *ref;
+
+	if (agent_id == NULL) {
+		gchar *stored = office_stored_key(self, service);
+
+		if (stored != NULL) {
+			wipe_token(stored);
+			return NULL;
+		}
+		agent_id = office_lender(self, service);
+		if (agent_id == NULL)
+			return NULL;
+	}
+
+	binding = media_binding(self, agent_id, service);
+	if (binding == NULL)
+		return NULL;
+	ref = clawt_integration_binding_get_secret(binding, "token");
+	clawt_integration_binding_unref(binding);
+	return ref;
 }
 
 /*
@@ -147,29 +221,15 @@ media_token(
 	gchar *token;
 
 	if (agent_id == NULL) {
-		g_autofree gchar *secrets_dir = clawt_config_get_path_value(self->config,
-		                                                            "secrets.dir");
-		g_autofree gchar *file = secrets_dir != NULL
-			? g_strdup_printf("%s/office/%s.key", secrets_dir, service) : NULL;
-		gchar *key = NULL;
-		GPtrArray *agents;
-		guint i;
+		const gchar *lender;
 
-		if (file != NULL && g_file_get_contents(file, &key, NULL, NULL)) {
-			g_strstrip(key);
-			if (*key != '\0')
-				return key;
-			wipe_token(key);
-		}
+		token = office_stored_key(self, service);
+		if (token != NULL)
+			return token;
 
-		agents = clawt_config_get_agents(self->config);
-		for (i = 0; agents != NULL && i < agents->len; i++) {
-			const gchar *id = clawt_agent_config_get_id(
-				g_ptr_array_index(agents, i));
-
-			if (media_available(id, service, self))
-				return media_token(self, id, service, error);
-		}
+		lender = office_lender(self, service);
+		if (lender != NULL)
+			return media_token(self, lender, service, error);
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 		            "no %s key for the office", clawt_media_service_label(service));
 		return NULL;
@@ -185,6 +245,41 @@ media_token(
 	token = binding_token(self, binding, service, error);
 	clawt_integration_binding_unref(binding);
 	return token;
+}
+
+/* The name a client is kept under. */
+static gchar *
+client_key(
+	const gchar    *agent_id,
+	const gchar    *service,
+	const gchar    *url,
+	ClawtSecretRef *ref
+){
+	return g_strdup_printf("%s\x1f%s\x1f%s\x1f%s", agent_id, service,
+	                       url != NULL ? url : "",
+	                       ref != NULL ? clawt_secret_ref_get_locator(ref) : "");
+}
+
+/* Whether media_client() has one already, and so reads no key. */
+static gboolean
+has_client(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	const gchar *service
+){
+	ClawtIntegrationBinding *binding = media_binding(self, agent_id, service);
+	g_autoptr(ClawtSecretRef) ref = NULL;
+	g_autofree gchar *key = NULL;
+
+	if (self->media_client_factory != NULL || binding == NULL) {
+		g_clear_pointer(&binding, clawt_integration_binding_unref);
+		return TRUE;
+	}
+	ref = clawt_integration_binding_get_secret(binding, "token");
+	key = client_key(agent_id, service,
+	                 clawt_integration_binding_get_string(binding, "url"), ref);
+	clawt_integration_binding_unref(binding);
+	return g_hash_table_contains(self->media_clients, key);
 }
 
 /*
@@ -223,9 +318,7 @@ media_client(
 
 	url = clawt_integration_binding_get_string(binding, "url");
 	ref = clawt_integration_binding_get_secret(binding, "token");
-	key = g_strdup_printf("%s\x1f%s\x1f%s\x1f%s", agent_id, service,
-	                      url != NULL ? url : "",
-	                      ref != NULL ? clawt_secret_ref_get_locator(ref) : "");
+	key = client_key(agent_id, service, url, ref);
 
 	client = g_hash_table_lookup(self->media_clients, key);
 	if (client != NULL) {
@@ -1165,6 +1258,18 @@ url_is_loopback_http(
 	return address != NULL && g_inet_address_get_is_loopback(address);
 }
 
+/* Whether only the account's key opens the result at @url. */
+static gboolean
+result_needs_key(
+	AiMediaGenerator *client,
+	const gchar      *service,
+	const gchar      *url
+){
+	g_autofree gchar *base_url = client_base_url(client);
+
+	return clawt_media_result_needs_key(service, base_url, url);
+}
+
 /*
  * The request for one result, or %NULL with why not.
  *
@@ -1192,8 +1297,7 @@ result_message(
 	const gchar       *url,
 	GError           **error
 ){
-	g_autofree gchar *base_url = client_base_url(client);
-	gboolean keyed = clawt_media_result_needs_key(service, base_url, url);
+	gboolean keyed = result_needs_key(client, service, url);
 	SoupMessage *message;
 	gchar *token;
 	gchar *header;
@@ -1238,6 +1342,29 @@ result_message(
 static void
 fetch_next(
 	MediaCall *call
+);
+
+/* The key a result needs has answered; a stop leaves it to say why not. */
+static void
+on_result_key(
+	ClawtDaemon *self,
+	gboolean     stopped,
+	gpointer     data
+){
+	MediaCall *call = data;
+
+	(void)self;
+
+	if (stopped) {
+		answer(call, "The daemon was stopped.", TRUE);
+		return;
+	}
+	fetch_next(call);
+}
+
+static void
+fetch_next(
+	MediaCall *call
 ){
 	ClawtDaemon *self = call->daemon;
 	const gchar *name;
@@ -1259,6 +1386,17 @@ fetch_next(
 		call->at++;
 		fetch_next(call);
 		return;
+	}
+
+	if (result_needs_key(call->client, call->service, url)) {
+		g_autoptr(ClawtSecretRef) ref = key_ref(self, call->agent_id,
+		                                        call->service);
+
+		if (!clawt_daemon_secret_is_ready(self, ref)) {
+			clawt_daemon_secret_ask(self, ref, call->service, on_result_key,
+			                        call);
+			return;
+		}
 	}
 
 	g_main_context_push_thread_default(self->main_context);
@@ -1637,7 +1775,7 @@ start_generate(
 }
 
 static void
-media_call(
+run_call(
 	const gchar        *agent_id,
 	const gchar        *tool,
 	JsonObject         *arguments,
@@ -1714,6 +1852,65 @@ media_call(
 	}
 }
 
+/* A call waiting for its agent's key. */
+typedef struct {
+	gchar              *agent_id;
+	gchar              *tool;
+	JsonObject         *arguments;   /* owned, nullable */
+	ClawtMcpMediaReply  reply;
+	gpointer            reply_data;
+} CallWait;
+
+static void
+on_call_key(
+	ClawtDaemon *self,
+	gboolean     stopped,
+	gpointer     data
+){
+	CallWait *wait = data;
+
+	if (stopped)
+		wait->reply("The daemon was stopped.", NULL, TRUE, wait->reply_data);
+	else
+		run_call(wait->agent_id, wait->tool, wait->arguments, wait->reply,
+		         wait->reply_data, self);
+
+	g_free(wait->agent_id);
+	g_free(wait->tool);
+	g_clear_pointer(&wait->arguments, json_object_unref);
+	g_free(wait);
+}
+
+/* The hook: the key first, when a program has to be run for it. */
+static void
+media_call(
+	const gchar        *agent_id,
+	const gchar        *tool,
+	JsonObject         *arguments,
+	ClawtMcpMediaReply  reply,
+	gpointer            reply_data,
+	gpointer            user_data
+){
+	ClawtDaemon *self = user_data;
+	const gchar *service = clawt_media_service_for_tool(tool);
+	g_autoptr(ClawtSecretRef) ref = key_ref(self, agent_id, service);
+	CallWait *wait;
+
+	if (has_client(self, agent_id, service) ||
+	    clawt_daemon_secret_is_ready(self, ref)) {
+		run_call(agent_id, tool, arguments, reply, reply_data, user_data);
+		return;
+	}
+
+	wait = g_new0(CallWait, 1);
+	wait->agent_id = g_strdup(agent_id);
+	wait->tool = g_strdup(tool);
+	wait->arguments = arguments != NULL ? json_object_ref(arguments) : NULL;
+	wait->reply = reply;
+	wait->reply_data = reply_data;
+	clawt_daemon_secret_ask(self, ref, service, on_call_key, wait);
+}
+
 /* ── For the office ──────────────────────────────────────────────── */
 
 /*
@@ -1728,44 +1925,30 @@ clawt_daemon_media_office_client(
 	const gchar  *service,
 	GError      **error
 ){
-	g_autofree gchar *secrets_dir = NULL;
-	g_autofree gchar *path = NULL;
-	g_autofree gchar *key = NULL;
-	GPtrArray *agents;
-	AiMediaGenerator *client = NULL;
-	guint i;
+	const gchar *lender;
+	gchar *key;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
 
 	if (self->media_client_factory != NULL)
 		return self->media_client_factory(self, service);
 
-	secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-	path = secrets_dir != NULL
-		? g_build_filename(secrets_dir, "office", service, NULL) : NULL;
-	if (path != NULL) {
-		g_autofree gchar *file = g_strconcat(path, ".key", NULL);
+	key = office_stored_key(self, service);
+	if (key != NULL) {
+		AiMediaGenerator *client;
 
-		if (g_file_get_contents(file, &key, NULL, NULL))
-			g_strstrip(key);
-	}
-
-	if (key != NULL && *key != '\0') {
 		g_main_context_push_thread_default(self->main_context);
 		client = g_strcmp0(service, "meshy") == 0
 			? AI_MEDIA_GENERATOR(ai_meshy_client_new_with_api_key(key))
 			: AI_MEDIA_GENERATOR(ai_pixellab_client_new_with_api_key(key));
 		g_main_context_pop_thread_default(self->main_context);
+		wipe_token(key);
 		return client;
 	}
 
-	agents = clawt_config_get_agents(self->config);
-	for (i = 0; agents != NULL && i < agents->len; i++) {
-		const gchar *id = clawt_agent_config_get_id(g_ptr_array_index(agents, i));
-
-		if (media_available(id, service, self))
-			return media_client(self, id, service, error);
-	}
+	lender = office_lender(self, service);
+	if (lender != NULL)
+		return media_client(self, lender, service, error);
 
 	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
 	            "no %s key: store one with `clawtilla office api-key %s`, or "
@@ -1774,10 +1957,75 @@ clawt_daemon_media_office_client(
 	return NULL;
 }
 
+/* What the office's key for @service has to be asked for, or %NULL. */
+static ClawtSecretRef *
+office_wait_ref(
+	ClawtDaemon *self,
+	const gchar *service
+){
+	g_autoptr(ClawtSecretRef) ref = NULL;
+	const gchar *lender;
+
+	if (self->media_client_factory != NULL)
+		return NULL;
+
+	ref = key_ref(self, NULL, service);
+	lender = ref != NULL ? office_lender(self, service) : NULL;
+	if (lender == NULL || has_client(self, lender, service) ||
+	    clawt_daemon_secret_is_ready(self, ref))
+		return NULL;
+	return g_steal_pointer(&ref);
+}
+
+gboolean
+clawt_daemon_media_office_check(
+	ClawtDaemon  *self,
+	const gchar  *service,
+	GError      **error
+){
+	g_autoptr(ClawtSecretRef) ref = NULL;
+	g_autoptr(AiMediaGenerator) client = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	/*
+	 * A `command:` key is taken at its word: finding out is what may wait,
+	 * and the person is being asked a question now.  It is read when the
+	 * work starts, and one that cannot be had is what that work reports.
+	 */
+	ref = office_wait_ref(self, service);
+	if (ref != NULL)
+		return TRUE;
+
+	client = clawt_daemon_media_office_client(self, service, error);
+	return client != NULL;
+}
+
+gboolean
+clawt_daemon_media_office_wait(
+	ClawtDaemon           *self,
+	const gchar           *service,
+	ClawtDaemonSecretFunc  func,
+	gpointer               data
+){
+	g_autoptr(ClawtSecretRef) ref = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+	ref = office_wait_ref(self, service);
+	if (ref == NULL)
+		return FALSE;
+
+	clawt_daemon_secret_ask(self, ref, service, func, data);
+	return TRUE;
+}
+
 /* An office fetch: its cap, and its request for the status. */
 typedef struct {
-	gsize        cap;
-	SoupMessage *message;   /* nullable: a data: URL has none */
+	gsize             cap;
+	SoupMessage      *message;   /* nullable: a data: URL has none */
+	AiMediaGenerator *client;
+	gchar            *url;
 } OfficeFetch;
 
 static void
@@ -1787,6 +2035,8 @@ office_fetch_free(
 	OfficeFetch *fetch = data;
 
 	g_clear_object(&fetch->message);
+	g_clear_object(&fetch->client);
+	g_free(fetch->url);
 	g_free(fetch);
 }
 
@@ -1823,6 +2073,68 @@ on_office_fetched(
 	g_object_unref(task);
 }
 
+static const gchar *
+service_of(
+	AiMediaGenerator *client
+){
+	return AI_IS_PIXELLAB_CLIENT(client) ? "pixellab" : "meshy";
+}
+
+/* Starts the fetch @task (full) describes. */
+static void
+office_fetch_start(
+	ClawtDaemon *self,
+	GTask       *task
+){
+	OfficeFetch *fetch = g_task_get_task_data(task);
+	g_autoptr(GError) error = NULL;
+
+	g_main_context_push_thread_default(self->main_context);
+
+	/*
+	 * The same rules as an agent's results (result_message()): data:
+	 * decoded, else https with no credential -- or the key, for the one
+	 * kind only it opens, read as the office's client reads it -- and
+	 * bounded while it is read.
+	 */
+	if (fetch->url != NULL && g_str_has_prefix(fetch->url, "data:")) {
+		ai_media_generator_download_async(fetch->client, fetch->url, NULL,
+		                                  on_office_fetched, task);
+	} else if (fetch->url == NULL ||
+	           (fetch->message = result_message(self, fetch->client,
+	                service_of(fetch->client), NULL, fetch->url,
+	                &error)) == NULL) {
+		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		                        "the result is not fetched: %s",
+		                        error != NULL ? error->message : "no link");
+		g_object_unref(task);
+	} else {
+		if (self->media_session == NULL)
+			self->media_session = clawt_http_session_new();
+		clawt_mcp_http_send_bounded_async(self->media_session, fetch->message,
+		                                  fetch->cap, NULL, on_office_fetched,
+		                                  task);
+	}
+	g_main_context_pop_thread_default(self->main_context);
+}
+
+static void
+on_office_fetch_key(
+	ClawtDaemon *self,
+	gboolean     stopped,
+	gpointer     data
+){
+	GTask *task = data;
+
+	if (stopped) {
+		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED,
+		                        "the daemon was stopped");
+		g_object_unref(task);
+		return;
+	}
+	office_fetch_start(self, task);
+}
+
 void
 clawt_daemon_media_fetch_async(
 	ClawtDaemon         *self,
@@ -1834,38 +2146,26 @@ clawt_daemon_media_fetch_async(
 ){
 	GTask *task;
 	OfficeFetch *fetch = g_new0(OfficeFetch, 1);
-	g_autoptr(GError) error = NULL;
 
 	g_main_context_push_thread_default(self->main_context);
 	task = g_task_new(NULL, NULL, callback, user_data);
+	g_main_context_pop_thread_default(self->main_context);
 	fetch->cap = max_bytes;
+	fetch->client = g_object_ref(client);
+	fetch->url = g_strdup(url);
 	g_task_set_task_data(task, fetch, office_fetch_free);
 
-	/*
-	 * The same rules as an agent's results (result_message()): data:
-	 * decoded, else https with no credential -- or the key, for the one
-	 * kind only it opens, read as the office's client reads it -- and
-	 * bounded while it is read.
-	 */
-	if (url != NULL && g_str_has_prefix(url, "data:")) {
-		ai_media_generator_download_async(client, url, NULL, on_office_fetched,
-		                                  task);
-	} else if (url == NULL ||
-	           (fetch->message = result_message(self, client,
-	                AI_IS_PIXELLAB_CLIENT(client) ? "pixellab" : "meshy",
-	                NULL, url, &error)) == NULL) {
-		g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-		                        "the result is not fetched: %s",
-		                        error != NULL ? error->message : "no link");
-		g_object_unref(task);
-	} else {
-		if (self->media_session == NULL)
-			self->media_session = clawt_http_session_new();
-		clawt_mcp_http_send_bounded_async(self->media_session, fetch->message,
-		                                  max_bytes, NULL, on_office_fetched,
-		                                  task);
+	if (url != NULL && result_needs_key(client, service_of(client), url)) {
+		g_autoptr(ClawtSecretRef) ref = key_ref(self, NULL,
+		                                        service_of(client));
+
+		if (!clawt_daemon_secret_is_ready(self, ref)) {
+			clawt_daemon_secret_ask(self, ref, service_of(client),
+			                        on_office_fetch_key, task);
+			return;
+		}
 	}
-	g_main_context_pop_thread_default(self->main_context);
+	office_fetch_start(self, task);
 }
 
 GBytes *

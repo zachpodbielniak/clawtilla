@@ -18816,6 +18816,30 @@ reload_with_edit(Fixture *fixture, const gchar *from, const gchar *to)
     g_assert_no_error(error);
 }
 
+static void
+on_search_token(ClawtDaemon *daemon, gboolean stopped, gpointer user_data)
+{
+    (void)daemon;
+    g_assert_false(stopped);
+    *(gboolean *)user_data = TRUE;
+}
+
+/* A `command:` token is answered beside the loop; a call waits for it so. */
+static void
+let_the_search_token_answer(Fixture *fixture)
+{
+    g_autoptr(ClawtSecretRef) ref =
+        clawt_secret_ref_new(CLAWT_SECRET_BACKEND_COMMAND, "echo fake");
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    gboolean answered = FALSE;
+
+    clawt_daemon_secret_ask(fixture->daemon, ref, "a test", on_search_token,
+                            &answered);
+    while (!answered && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(fixture->context, FALSE);
+    g_assert_true(answered);
+}
+
 /*
  * What is kept for a server follows the configuration (#1002): an inbox
  * that reads the fleet's mail server moves with `mailserver.url`, and a
@@ -18872,12 +18896,13 @@ test_a_reload_moves_what_is_kept_for_a_server(void)
 
     /*
      * One whose token a command answered stays through the reload after a
-     * saved setting: the command runs on the loop.
+     * saved setting: nobody's token changed by it.
      */
     reload_with_edit(&fixture, "url: http://127.0.0.1:1\n"
                                "    token: {env: CLAWT_TEST_INBOX_TOKEN}",
                      "url: http://127.0.0.1:1\n"
                      "    token: {command: \"echo fake\"}");
+    let_the_search_token_answer(&fixture);
     by_command = clawt_daemon_search_client(fixture.daemon, "scout", &error);
     g_assert_no_error(error);
     g_assert_nonnull(by_command);
@@ -18885,6 +18910,7 @@ test_a_reload_moves_what_is_kept_for_a_server(void)
     kept = clawt_daemon_search_client(fixture.daemon, "scout", &error);
     g_assert_true(kept == by_command);
     clawt_daemon_search_forget(fixture.daemon, TRUE);
+    let_the_search_token_answer(&fixture);
     reread = clawt_daemon_search_client(fixture.daemon, "scout", &error);
     g_assert_nonnull(reread);
     g_assert_true(reread != by_command);

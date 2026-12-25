@@ -618,6 +618,18 @@ credentials:
   secret nobody asked for, and it outlives the rotation meant to retire it
 - the command backend has a timeout, because a locked password manager
   blocks rather than fails and would otherwise block daemon startup
+- nothing that answers other people waits for one.  Everything of the
+  daemon's own that needs a credential -- a notifier, a connector's
+  client secret, the mail server's administrator, an inbox, the web
+  search, a media service, a trigger -- has its =command:= run beside the
+  main loop, and the answer is kept in memory for a minute (since
+  0.105.1).  A request that needs it is answered when it is in; a file or
+  an environment variable is read in place.  When a command fails, the
+  value that last worked stays in use and the log warns, naming the
+  reference; with none, the request is refused saying why, and nothing
+  is sent without the secret it was told to use.  It is tried again at
+  the next use at least 15 seconds later, and ~clawtilla config reload~
+  has every one run again
 - successful command stdout has trailing CR/LF removed, while nonzero exits, empty output and output that is not UTF-8 fail resolution
 - a command runs in its own process group, which is killed on timeout (and the command itself, should it have left the group); its stdout is then closed rather than drained, so even a descendant that leaves the group cannot hold startup open through an inherited stdout pipe
 - the group is never signalled by a number that may no longer be ours.  Once a group's leader is reaped and the group is empty, the kernel may give that pid -- and so that pgid -- to an unrelated process, and a deadline that signalled it would kill a stranger's group.  So the command is watched through a pidfd of its own: on exit its status is read with ~WNOWAIT~, which leaves it a zombie, and a zombie's pid cannot be reused.  The deadline's kills therefore stay safe however long ago the command exited, and still reach a background descendant in its group (~bash -c 'sleep 4 & exit 0'~); the command is reaped only after the last kill.  A descendant that moved to a session of its own (~setsid sleep 4~) is out of the group's reach and is left running; only its hold on stdout is cut.  On a kernel without ~pidfd_open(2)~ (before 5.3) a GLib child watch is used instead, which reaps at exit, so the group is not signalled once the command has exited: there a background descendant of an exited command survives the deadline

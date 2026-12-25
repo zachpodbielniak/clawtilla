@@ -476,17 +476,9 @@ clawt_daemon_office_restyle_ask(
 	}
 
 	/* a service with no key is refused now, not after the yes */
-	{
-		g_autoptr(AiMediaGenerator) pixellab = NULL;
-		g_autoptr(AiMediaGenerator) meshy = NULL;
-
-		if (two_d && (pixellab = clawt_daemon_media_office_client(self, "pixellab",
-		                                                          error)) == NULL)
-			return NULL;
-		if (three_d && (meshy = clawt_daemon_media_office_client(self, "meshy",
-		                                                         error)) == NULL)
-			return NULL;
-	}
+	if ((two_d && !clawt_daemon_media_office_check(self, "pixellab", error)) ||
+	    (three_d && !clawt_daemon_media_office_check(self, "meshy", error)))
+		return NULL;
 
 	dir = work_dir(self, name);
 	for (i = 0; i < json_array_get_length(steps); i++) {
@@ -830,6 +822,25 @@ on_step_submitted(
 
 static void assemble(Run *run);
 
+/* The step's key answered, one way or the other: the step, again. */
+static void
+on_step_key(
+	ClawtDaemon *self,
+	gboolean     stopped,
+	gpointer     data
+){
+	Run *run = data;
+
+	(void)self;
+
+	/* The parts already made are kept, and asking again goes on. */
+	if (stopped) {
+		run_free(run);
+		return;
+	}
+	step_next(run);
+}
+
 static void
 step_next(
 	Run *run
@@ -859,6 +870,8 @@ step_next(
 	step = json_array_get_object_element(run->steps, run->at);
 	kind = json_object_get_object_member(step, "kind");
 	service = json_object_get_string_member(step, "service");
+	if (clawt_daemon_media_office_wait(run->self, service, on_step_key, run))
+		return;
 	run->client = clawt_daemon_media_office_client(run->self, service, &error);
 	if (run->client == NULL) {
 		step_trouble(run, step, "no key", error);

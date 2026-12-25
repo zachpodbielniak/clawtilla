@@ -440,9 +440,14 @@ begin_discovered(ClawtDaemon              *self,
     sign_in->client_id =
         g_strdup(clawt_integration_binding_get_string(binding, "client_id"));
 
-    if (sign_in->client_id != NULL)
-        sign_in->client_secret =
-            clawt_daemon_connector_client_secret(self, binding);
+    /* Looking up where a server signs people in needs no client. */
+    if (!discover_only &&
+        !clawt_daemon_connector_client_secret(self, binding,
+                                              &sign_in->client_secret,
+                                              &error)) {
+        sign_in_free(sign_in);
+        return clawt_ipc_error_new(request, error->code, error->message);
+    }
 
     path = clawt_daemon_connector_auth_path(self, name);
 
@@ -481,6 +486,47 @@ begin_discovered(ClawtDaemon              *self,
 
     sign_in_continue(sign_in);
     return NULL;
+}
+
+/* ── Withdrawing a grant ─────────────────────────────────────────── */
+
+/*
+ * With the client secret, the way this provider takes it: a confidential
+ * client is told apart from anybody else holding its id only by it, and a
+ * provider that wants one refused the revocation -- after our copy was
+ * already gone (VENTURE #828).  And the refresh token with the access
+ * token, or the grant outlives the revocation.
+ */
+static void
+revoke_at_provider(RevokeJob *job)
+{
+    clawt_oauth_revoke_grant_async(
+        job->revoke_url, job->client_id, job->client_secret,
+        job->basic && job->client_secret != NULL, job->token->refresh_token,
+        job->token->access_token, NULL, clawt_daemon_on_connector_revoked,
+        job);
+}
+
+/*
+ * The client secret answered.  Sent without one that cannot be had: the
+ * credential is already gone from here, and what the provider says to it
+ * is what the reply says.
+ */
+static void
+on_revoke_secret(ClawtDaemon *self, gboolean stopped, gpointer data)
+{
+    RevokeJob *job = data;
+
+    if (!stopped) {
+        g_autofree gchar *used_by = g_strdup_printf("connector '%s'",
+                                                    job->name);
+
+        job->client_secret = clawt_daemon_secret_read(self, job->secret_ref,
+                                                      used_by, NULL);
+    }
+
+    /* Though the daemon has stopped: nothing here holds the grant now. */
+    revoke_at_provider(job);
 }
 
 /*
@@ -1087,8 +1133,11 @@ clawt_daemon_handle_connector(
         const gchar *name = clawt_ipc_payload_string(payload, "name");
         const ClawtConnectorInfo *connector = NULL;
         g_autoptr(ClawtIntegrationBinding) binding = NULL;
+        g_autoptr(ClawtSecretRef) secret_ref = NULL;
+        g_autofree gchar *used_by = NULL;
         g_autofree gchar *auth_url = NULL;
         g_autofree gchar *token_url = NULL;
+        g_autofree gchar *client_secret = NULL;
         const gchar *client_id;
         const gchar *instance_url;
         const gchar *scopes;
@@ -1108,6 +1157,12 @@ clawt_daemon_handle_connector(
                                        "this connector takes a key rather "
                                        "than an authorization; use "
                                        "`clawtilla connector key`");
+
+        secret_ref = clawt_daemon_connector_secret_ref(binding);
+        used_by = g_strdup_printf("connector '%s'", name);
+
+        if (clawt_daemon_secret_defer(self, request, secret_ref, used_by))
+            return NULL;
 
         /*
          * A catalogue entry that names its endpoints is a decision
@@ -1152,6 +1207,10 @@ clawt_daemon_handle_connector(
         if (scopes == NULL)
             scopes = connector->scopes;
 
+        if (!clawt_daemon_connector_client_secret(self, binding,
+                                                  &client_secret, &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
+
         flow = g_new0(ConnectorFlow, 1);
         flow->daemon = self;
         flow->id = g_uuid_string_random();
@@ -1159,8 +1218,7 @@ clawt_daemon_handle_connector(
         flow->server = clawt_connector_server_id(binding);
         flow->token_url = g_steal_pointer(&token_url);
         flow->client_id = g_strdup(client_id);
-        flow->client_secret =
-            clawt_daemon_connector_client_secret(self, binding);
+        flow->client_secret = g_steal_pointer(&client_secret);
 
         g_hash_table_insert(self->connector_flows, g_strdup(flow->id), flow);
 
@@ -1413,6 +1471,8 @@ clawt_daemon_handle_connector(
         g_autofree gchar *secret = NULL;
         g_autofree gchar *resource = NULL;
         g_autofree gchar *revoke_url = NULL;
+        g_autoptr(ClawtSecretRef) secret_ref = NULL;
+        g_autofree gchar *used_by = NULL;
         gboolean basic = FALSE;
         ClawtIpcPending *pending;
         RefreshJob *job;
@@ -1435,9 +1495,17 @@ clawt_daemon_handle_connector(
                                        "the provider issued nothing to renew "
                                        "with; connect again instead");
 
-        clawt_daemon_connector_endpoints(self, binding, connector,
-                                         &token_url, &client_id, &secret,
-                                         &resource, &revoke_url, &basic);
+        secret_ref = clawt_daemon_connector_secret_ref(binding);
+        used_by = g_strdup_printf("connector '%s'", name);
+
+        if (clawt_daemon_secret_defer(self, request, secret_ref, used_by))
+            return NULL;
+
+        if (!clawt_daemon_connector_endpoints(self, binding, connector,
+                                              &token_url, &client_id, &secret,
+                                              &resource, &revoke_url, &basic,
+                                              &error))
+            return clawt_ipc_error_new(request, error->code, error->message);
 
         if (client_id == NULL || token_url == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_CONFIG_INVALID,
@@ -1472,8 +1540,9 @@ clawt_daemon_handle_connector(
         g_autofree gchar *revoke_url = NULL;
         g_autofree gchar *token_url = NULL;
         g_autofree gchar *client_id = NULL;
-        g_autofree gchar *secret = NULL;
+        g_autofree gchar *registered_secret = NULL;
         g_autofree gchar *resource = NULL;
+        g_autoptr(ClawtSecretRef) secret_ref = NULL;
         gboolean basic = FALSE;
         gboolean elsewhere = FALSE;
 
@@ -1492,9 +1561,16 @@ clawt_daemon_handle_connector(
         elsewhere = g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_AUTH);
         g_clear_error(&error);
 
-        clawt_daemon_connector_endpoints(self, binding, connector,
-                                         &token_url, &client_id, &secret,
-                                         &resource, &revoke_url, &basic);
+        /*
+         * A client secret the configuration names is read further down,
+         * once the copy here has gone: its command may have to wait.  A
+         * registered client's is in the file these come from.
+         */
+        secret_ref = clawt_daemon_connector_secret_ref(binding);
+        clawt_daemon_connector_endpoints(
+            self, binding, connector, &token_url, &client_id,
+            secret_ref == NULL ? &registered_secret : NULL, &resource,
+            &revoke_url, &basic, NULL);
 
         /*
          * The local copy goes whatever the provider says.  Somebody who
@@ -1514,19 +1590,22 @@ clawt_daemon_handle_connector(
 
             if (job->pending != NULL) {
                 job->name = g_strdup(name);
+                job->token = g_steal_pointer(&token);
+                job->revoke_url = g_steal_pointer(&revoke_url);
+                job->client_id = g_steal_pointer(&client_id);
+                job->client_secret = g_steal_pointer(&registered_secret);
+                job->basic = basic;
+                job->secret_ref = g_steal_pointer(&secret_ref);
 
-                /*
-                 * With the client secret, the way this provider takes it:
-                 * a confidential client is told apart from anybody else
-                 * holding its id only by it, and a provider that wants one
-                 * refused the revocation -- after our copy was already
-                 * gone (VENTURE #828).  And the refresh token with the
-                 * access token, or the grant outlives the revocation.
-                 */
-                clawt_oauth_revoke_grant_async(
-                    revoke_url, client_id, secret, basic,
-                    token->refresh_token, token->access_token, NULL,
-                    clawt_daemon_on_connector_revoked, job);
+                if (job->secret_ref != NULL) {
+                    g_autofree gchar *used_by =
+                        g_strdup_printf("connector '%s'", name);
+
+                    clawt_daemon_secret_ask(self, job->secret_ref, used_by,
+                                            on_revoke_secret, job);
+                } else {
+                    revoke_at_provider(job);
+                }
 
                 return NULL;
             }

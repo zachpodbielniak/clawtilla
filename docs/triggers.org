@@ -1035,6 +1035,14 @@ delivery to another trigger, which GitHub does not retry (VENTURE
 #858).  A changed reference is noticed at once; a rotated value behind
 the same reference within the minute.
 
+When it cannot be resolved -- the password manager is locked -- the
+secret that last worked *from that same reference* goes on checking
+signatures, with a warning in the log that names the reference (since
+0.105.1).  With none to fall back on, every delivery is refused with a
+401: a signature nobody can check is never taken for a good one.  A
+~clawtilla config reload~ has every trigger's command run again at its
+next delivery.
+
 There is deliberately no way to supply your own:
 
 #+begin_src bash

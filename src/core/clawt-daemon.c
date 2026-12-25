@@ -11449,6 +11449,7 @@ release_components(ClawtDaemon *self)
     g_clear_object(&self->pod_bridge);
     g_clear_object(&self->router);
     g_clear_object(&self->notifier);
+    g_clear_object(&self->secrets);
     g_clear_object(&self->guard);
     g_clear_object(&self->usage);
     g_clear_object(&self->task_sources);
@@ -11936,24 +11937,43 @@ clawt_daemon_connector_binding(ClawtDaemon               *self,
  * resolved rather than read: somebody who put theirs in `pass` should
  * not have to make an exception for this one field.
  */
-gchar *
-clawt_daemon_connector_client_secret(ClawtDaemon *self,
-                                     ClawtIntegrationBinding *binding)
+ClawtSecretRef *
+clawt_daemon_connector_secret_ref(ClawtIntegrationBinding *binding)
 {
-    g_autoptr(ClawtSecretRef) ref =
-        clawt_integration_binding_get_secret(binding, "client_secret");
-    g_autofree gchar *secrets_dir = NULL;
-
-    if (ref == NULL)
+    if (clawt_integration_binding_get_string(binding, "client_id") == NULL)
         return NULL;
 
-    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
+    return clawt_integration_binding_get_secret(binding, "client_secret");
+}
 
-    return clawt_secret_ref_resolve(
-        ref, secrets_dir,
-        (guint)clawt_config_get_int(self->config,
-                                    "secrets.command_timeout_seconds"),
-        NULL);
+/*
+ * One that is named and cannot be had is a refusal.  It was taken for a
+ * client with no secret, so a person signed in at the provider and was
+ * turned away at the last step, for a reason that named neither.
+ */
+gboolean
+clawt_daemon_connector_client_secret(ClawtDaemon              *self,
+                                     ClawtIntegrationBinding  *binding,
+                                     gchar                   **out_secret,
+                                     GError                  **error)
+{
+    g_autoptr(ClawtSecretRef) ref = clawt_daemon_connector_secret_ref(binding);
+    g_autofree gchar *used_by = NULL;
+
+    *out_secret = NULL;
+
+    if (ref == NULL)
+        return TRUE;
+
+    used_by = g_strdup_printf("connector '%s'",
+                              clawt_integration_binding_get_name(binding));
+    *out_secret = clawt_daemon_secret_read(self, ref, used_by, error);
+
+    if (*out_secret != NULL)
+        return TRUE;
+
+    g_prefix_error(error, "its client_secret could not be resolved: ");
+    return FALSE;
 }
 
 /*
@@ -12011,6 +12031,11 @@ clawt_daemon_connector_auth_path(ClawtDaemon *self, const gchar *name)
  * A client id from the configuration wins over a registered one, and
  * takes its own secret with it -- a configured id with a registered
  * secret would be somebody else's secret.
+ *
+ * %FALSE with @error when the client secret is named and cannot be had;
+ * a token URL or a client id that is missing is left for the caller to
+ * see.  @out_client_secret may be %NULL for a caller that has something
+ * to do before it asks for it (`connector.revoke`).
  */
 gboolean
 clawt_daemon_connector_endpoints(ClawtDaemon               *self,
@@ -12021,7 +12046,8 @@ clawt_daemon_connector_endpoints(ClawtDaemon               *self,
                                  gchar                    **out_client_secret,
                                  gchar                    **out_resource,
                                  gchar                    **out_revoke_url,
-                                 gboolean                  *out_basic)
+                                 gboolean                  *out_basic,
+                                 GError                   **error)
 {
     const gchar *instance = clawt_integration_binding_get_string(binding,
                                                                  "instance");
@@ -12033,7 +12059,8 @@ clawt_daemon_connector_endpoints(ClawtDaemon               *self,
 
     *out_token_url = NULL;
     *out_client_id = NULL;
-    *out_client_secret = NULL;
+    if (out_client_secret != NULL)
+        *out_client_secret = NULL;
     *out_resource = NULL;
     *out_revoke_url = NULL;
     *out_basic = FALSE;
@@ -12046,9 +12073,9 @@ clawt_daemon_connector_endpoints(ClawtDaemon               *self,
                                                       connector->revoke_url,
                                                       instance);
         *out_client_id = g_strdup(client_id);
-        *out_client_secret = clawt_daemon_connector_client_secret(self,
-                                                                  binding);
-        return *out_token_url != NULL;
+        return out_client_secret == NULL ||
+               clawt_daemon_connector_client_secret(self, binding,
+                                                    out_client_secret, error);
     }
 
     path = clawt_daemon_connector_auth_path(
@@ -12064,9 +12091,9 @@ clawt_daemon_connector_endpoints(ClawtDaemon               *self,
                                                       connector->revoke_url,
                                                       instance);
         *out_client_id = g_strdup(client_id);
-        *out_client_secret = clawt_daemon_connector_client_secret(self,
-                                                                  binding);
-        return *out_token_url != NULL;
+        return out_client_secret == NULL ||
+               clawt_daemon_connector_client_secret(self, binding,
+                                                    out_client_secret, error);
     }
 
     *out_token_url = g_strdup(metadata->token_endpoint);
@@ -12075,18 +12102,22 @@ clawt_daemon_connector_endpoints(ClawtDaemon               *self,
 
     if (client_id != NULL) {
         *out_client_id = g_strdup(client_id);
-        *out_client_secret = clawt_daemon_connector_client_secret(self,
-                                                                  binding);
+        if (out_client_secret != NULL &&
+            !clawt_daemon_connector_client_secret(self, binding,
+                                                  out_client_secret, error))
+            return FALSE;
     } else if (registered != NULL) {
         *out_client_id = g_strdup(registered->client_id);
-        *out_client_secret = g_strdup(registered->client_secret);
+        if (out_client_secret != NULL)
+            *out_client_secret = g_strdup(registered->client_secret);
     }
 
     /*
      * HTTP Basic only with a secret to send: a public client has none,
-     * and Basic with an empty password is a different client.
+     * and Basic with an empty password is a different client.  A caller
+     * that reads the secret itself applies that half itself.
      */
-    *out_basic = *out_client_secret != NULL &&
+    *out_basic = (out_client_secret == NULL || *out_client_secret != NULL) &&
                  clawt_mcp_auth_uses_basic(metadata,
                                            client_id != NULL ? NULL
                                                              : registered);
@@ -12347,6 +12378,13 @@ clawt_daemon_on_connector_revoked(GObject *source, GAsyncResult *result,
         clawt_ipc_response_new(clawt_ipc_pending_get_request(job->pending),
                                json_builder_get_root(builder)));
 
+    clawt_oauth_token_free(job->token);
+    if (job->client_secret != NULL)
+        memset(job->client_secret, 0, strlen(job->client_secret));
+    g_free(job->client_secret);
+    clawt_secret_ref_free(job->secret_ref);
+    g_free(job->revoke_url);
+    g_free(job->client_id);
     g_free(job->name);
     g_free(job);
 }
@@ -12719,10 +12757,29 @@ clawt_daemon_connector_renew(ClawtDaemon *self, const gchar *name,
     return job;
 }
 
+static void refresh_connector(ClawtDaemon *self,
+                              ClawtIntegrationConfig *instance,
+                              gint64 margin);
+
+/* Its client secret answered: the renewal that asked, looked at afresh. */
+static void
+on_refresh_secret(ClawtDaemon *self, gboolean stopped, gpointer data)
+{
+    g_autofree gchar *name = data;
+    ClawtIntegrationConfig *instance = (!stopped && self->config != NULL)
+        ? clawt_config_get_integration(self->config, name) : NULL;
+
+    if (instance != NULL && clawt_integration_config_get_enabled(instance))
+        refresh_connector(self, instance,
+                          clawt_config_get_int(self->config,
+                              "connectors.refresh_margin_seconds"));
+}
+
 static void
 refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
                   gint64 margin)
 {
+    g_autoptr(ClawtSecretRef) secret_ref = NULL;
     const gchar *name = clawt_integration_config_get_name(instance);
     const ClawtConnectorInfo *connector;
     g_autoptr(ClawtOauthToken) token = NULL;
@@ -12749,11 +12806,26 @@ refresh_connector(ClawtDaemon *self, ClawtIntegrationConfig *instance,
     if (binding == NULL)
         return;
 
-    clawt_daemon_connector_endpoints(self, binding, connector, &token_url,
-                                     &client_id, &secret, &resource,
-                                     &revoke_url, &basic);
+    secret_ref = clawt_daemon_connector_secret_ref(binding);
 
-    if (token_url == NULL || client_id == NULL)
+    if (!clawt_daemon_secret_is_ready(self, secret_ref)) {
+        g_autofree gchar *used_by = g_strdup_printf("connector '%s'", name);
+
+        clawt_daemon_secret_ask(self, secret_ref, used_by,
+                                on_refresh_secret, g_strdup(name));
+        return;
+    }
+
+    /*
+     * Not without the secret it needs: the provider refuses that, and one
+     * that rotates refresh tokens may count it as a use.  The failure was
+     * logged where it was found; the next tick tries again.
+     */
+    if (!clawt_daemon_connector_endpoints(self, binding, connector,
+                                          &token_url, &client_id, &secret,
+                                          &resource, &revoke_url, &basic,
+                                          NULL) ||
+        token_url == NULL || client_id == NULL)
         return;
 
     clawt_daemon_connector_renew(self, name, g_steal_pointer(&token),
@@ -15481,6 +15553,10 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
      */
     clawt_agent_manager_set_config(self->agents, self->config);
     clawt_daemon_search_forget(self, asked);
+    if (asked) {
+        clawt_daemon_secret_expire(self);
+        clawt_daemon_trigger_secrets_expire(self);
+    }
     /* office.enabled may have changed */
     clawt_daemon_office_reconfigure(self);
     clawt_agent_manager_load(self->agents, NULL);
@@ -20110,6 +20186,7 @@ clawt_daemon_finalize(GObject *object)
     g_clear_pointer(&self->held_wakes, g_hash_table_unref);
     g_clear_pointer(&self->held_accounts, g_hash_table_unref);
     g_clear_object(&self->notifier);
+    g_clear_object(&self->secrets);
     g_clear_object(&self->routines);
     g_clear_object(&self->updates);
     g_clear_object(&self->hold);

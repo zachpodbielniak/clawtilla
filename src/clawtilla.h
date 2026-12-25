@@ -43,6 +43,7 @@
 #include "config/clawt-choices.h"
 #include "config/clawt-appearance.h"
 #include "config/clawt-secret-ref.h"
+#include "config/clawt-secret-cache.h"
 #include "computer/clawt-mount.h"
 #include "computer/clawt-exchange.h"
 #include "computer/clawt-image-catalog.h"

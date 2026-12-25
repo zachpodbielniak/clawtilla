@@ -28,10 +28,23 @@
 
 /* ── The administrator ───────────────────────────────────────────── */
 
+ClawtSecretRef *
+clawt_daemon_mailserver_admin_ref(
+	ClawtDaemon *self
+){
+	g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
+
+	if (clawt_mailserver_get_mode(self->config) != CLAWT_MAIL_SERVER_EXTERNAL)
+		return NULL;
+
+	return clawt_config_get_secret(self->config, "mailserver.admin");
+}
+
 /*
  * An administrator's Authorization for whichever server the fleet has.
  * Managed: the recovery administrator clawtilla generated.  External:
- * mailserver.admin_user with mailserver.admin.
+ * mailserver.admin_user with mailserver.admin, which a request asks for
+ * first (clawt_daemon_secret_defer()): it is only read here.
  */
 static gchar *
 admin_authorization(
@@ -58,9 +71,8 @@ admin_authorization(
 		break;
 
 	case CLAWT_MAIL_SERVER_EXTERNAL: {
-		g_autoptr(ClawtSecretRef) ref = clawt_config_get_secret(
-			self->config, "mailserver.admin");
-		g_autofree gchar *secrets_dir = NULL;
+		g_autoptr(ClawtSecretRef) ref =
+			clawt_daemon_mailserver_admin_ref(self);
 		const gchar *named = clawt_config_get_string(self->config,
 		                                             "mailserver.admin_user");
 
@@ -71,13 +83,12 @@ admin_authorization(
 			            "stalwart integration its own username and token");
 			return NULL;
 		}
-		secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-		password = clawt_secret_ref_resolve(ref, secrets_dir,
-			(guint)clawt_config_get_int(self->config,
-			                            "secrets.command_timeout_seconds"),
-			error);
-		if (password == NULL)
+		password = clawt_daemon_secret_read(self, ref, "mailserver.admin",
+		                                    error);
+		if (password == NULL) {
+			g_prefix_error(error, "mailserver.admin: ");
 			return NULL;
+		}
 		g_strstrip(password);
 		if (named != NULL && *named != '\0')
 			user = named;
@@ -633,11 +644,19 @@ clawt_daemon_handle_mailserver(
 	/* the records to publish: asked of Stalwart, so deferred */
 	if (g_strcmp0(kind, "mailserver.dns") == 0) {
 		g_autoptr(GError) error = NULL;
-		g_autofree gchar *authorization = admin_authorization(self, &error);
-		g_autofree gchar *base = authorization != NULL
-			? clawt_daemon_mailserver_jmap_url(self, &error) : NULL;
+		g_autoptr(ClawtSecretRef) admin =
+			clawt_daemon_mailserver_admin_ref(self);
+		g_autofree gchar *authorization = NULL;
+		g_autofree gchar *base = NULL;
 		Job *job;
 
+		if (clawt_daemon_secret_defer(self, request, admin,
+		                              "mailserver.admin"))
+			return NULL;
+
+		authorization = admin_authorization(self, &error);
+		base = authorization != NULL
+			? clawt_daemon_mailserver_jmap_url(self, &error) : NULL;
 		if (base == NULL)
 			return clawt_ipc_error_new(request, error->code, error->message);
 
