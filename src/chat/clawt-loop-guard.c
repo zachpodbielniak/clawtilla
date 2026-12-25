@@ -535,6 +535,23 @@ check_cycle(ClawtLoopGuard *self, ClawtMessage *message, GError **error)
     cutoff = now - (gint64)G_USEC_PER_SEC * (gint64)self->cycle_seconds;
 
     fingerprint = clawt_message_body_fingerprint(message);
+
+    /*
+     * Handing a task on is worded by clawtilla, and in the task's own room
+     * it is the delegator who says it, so a task that went on twice for
+     * the same reason was the delegator repeating itself: the second was
+     * refused and the task stayed where it was, and a third ended the
+     * room (#1033).  Each opens another round of having the task, and that
+     * is what tells them apart.  The near match below still counts them,
+     * so a task that is only passed back and forth stops.
+     */
+    if (clawt_message_get_brief(message) > 1) {
+        gchar *round = g_strdup_printf("%s round %u", fingerprint,
+                                       clawt_message_get_brief(message));
+
+        g_free(fingerprint);
+        fingerprint = round;
+    }
     near = near_fingerprint(message);
 
     history = g_hash_table_lookup(self->recent, room);

@@ -980,7 +980,8 @@ declare -A AFFORDANCES=(
     #
     ["problems to look at section"]="\"Problems to look at\"|\"Problems to look at\"|\"Problems to look at\""
     ["retry an incident"]="retry_button(self, \"incident\"|/incidents/%s/retry|retry_button(\"incident\""
-    ["retry a failed task"]="clawt_task_state_is_retryable|clawt_task_state_is_retryable|clawt_task_state_is_retryable"
+    ["a task whose agent is missing"]="missing_note|missing_note|missing_note"
+    ["retry a failed task"]="clawt_task_json_retryable|clawt_task_json_retryable|clawt_task_json_retryable"
     #
     # Another agent's long request folds to one line in a peer
     # conversation, opens in place with "Show less", and "View exchange"

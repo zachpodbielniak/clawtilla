@@ -950,6 +950,9 @@ ephemeral_reap(ClawtDaemon         *self,
     if (!clawt_daemon_ephemeral_save(self, error)) {
         clawt_daemon_agent_purge_cancel(self, purge);
         clawt_daemon_teardown_forget(self, agent_id);
+        /* Still in the file, so a later reload may only miss it. */
+        if (self->gone_for_good != NULL)
+            g_hash_table_remove(self->gone_for_good, agent_id);
         return FALSE;
     }
     /* agent.removed: on_agent_removed_announce(), for every removal */

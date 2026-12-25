@@ -496,6 +496,33 @@ gint64 clawt_message_get_stuck_since(ClawtMessage *self);
 void clawt_message_set_stuck_since(ClawtMessage *self, gint64 stuck_since);
 
 /**
+ * clawt_message_get_brief:
+ * @self: a #ClawtMessage
+ *
+ * Whether this is a task's brief -- the work itself, handed to whoever is
+ * to do it -- and which one: the task's clawt_task_get_owner_round() it
+ * was written for.
+ *
+ * Returns: the round, or 0 for anything else
+ *
+ * Since: 0.106.0
+ */
+guint clawt_message_get_brief(ClawtMessage *self);
+
+/**
+ * clawt_message_set_brief:
+ * @self: a #ClawtMessage
+ * @brief: the round, or 0
+ *
+ * Marks the message as its task's brief.  The router carries it onto the
+ * mailbox item, so a brief that waits is taken back when the task is given
+ * to somebody else or ends, whatever its text says (VENTURE #1033).
+ *
+ * Since: 0.106.0
+ */
+void clawt_message_set_brief(ClawtMessage *self, guint brief);
+
+/**
  * clawt_message_get_review_of:
  * @self: a #ClawtMessage
  *

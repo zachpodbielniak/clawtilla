@@ -717,6 +717,15 @@ db_get(ClawtTaskStore *self, const gchar *task_id)
     return task;
 }
 
+/*
+ * The best-of groups nobody has decided.  Looked for in the stored object,
+ * which has no column for it: a quote inside a prompt is stored escaped,
+ * so this is the member and never somebody's words.
+ */
+#define UNDECIDED_GROUPS \
+    "SELECT id FROM tasks WHERE finished_at = 0" \
+    " AND instr(data, '\"best_of\":true') > 0"
+
 static GPtrArray *
 db_load_live(ClawtTaskStore  *self,
                            gint64           finished_since,
@@ -743,6 +752,10 @@ db_load_live(ClawtTaskStore  *self,
      * And every task an open one waits for: a blocker that failed still
      * holds what is after it, and one the manager does not have reads as
      * one that holds nothing (VENTURE #998).
+     *
+     * And every attempt of a best-of group still undecided: the group is
+     * ranked from its attempts, and one that finished two days before the
+     * last was not among them after a restart (#1034).
      */
     if (sqlite3_prepare_v2(self->db,
             "WITH RECURSIVE up(id) AS ("
@@ -757,6 +770,7 @@ db_load_live(ClawtTaskStore  *self,
             "   OR id IN (SELECT l.blocker FROM task_links l"
             "              JOIN tasks b ON b.id = l.blocked"
             "             WHERE b.finished_at = 0) "
+            "   OR parent_id IN (" UNDECIDED_GROUPS ") "
             "ORDER BY created_at ASC, rowid ASC", -1, &stmt,
             NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "reading the live tasks");
@@ -1123,6 +1137,8 @@ db_prune(ClawtTaskStore  *self,
      * than the retention.  It stays until they drain.  With the mirror
      * off nothing will drain them, so they go, and the log says how
      * many.
+     *
+     * Nor an attempt of a best-of group still undecided (#1034).
      */
     if (sqlite3_prepare_v2(self->db,
             "INSERT INTO temp.pruned (id) "
@@ -1137,7 +1153,9 @@ db_prune(ClawtTaskStore  *self,
             "    UNION"
             "    SELECT t.parent_id FROM tasks t JOIN kept k ON t.id = k.id"
             "     WHERE t.parent_id IS NOT NULL)"
-            "  SELECT id FROM kept)",
+            "  SELECT id FROM kept) "
+            "AND (parent_id IS NULL OR parent_id NOT IN ("
+            UNDECIDED_GROUPS "))",
             -1, &stmt, NULL) != SQLITE_OK ||
         (sqlite3_bind_int64(stmt, 1, finished_before),
          sqlite3_bind_int(stmt, 2, self->mirror ? 1 : 0),

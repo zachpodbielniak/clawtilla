@@ -743,6 +743,11 @@ clawt_web_tasks_body(ClawtWebApp *app, const gchar *agent_id)
                 clawt_web_add(row, clawt_web_text(chip, "small muted"));
             }
 
+            /* Nobody can go on with it until that agent is back. */
+            if (clawt_web_member(task, "missing_note", NULL) != NULL)
+                clawt_web_add(row, clawt_web_notice(
+                    clawt_web_member(task, "missing_note", ""), "warn"));
+
             /* A held task says what it is waiting for. */
             {
                 JsonArray *waiting = clawt_web_member_array(task,
@@ -854,23 +859,17 @@ clawt_web_tasks_body(ClawtWebApp *app, const gchar *agent_id)
              * Retry where the daemon would accept it -- the library's
              * rule, so the button and the refusal cannot disagree.
              */
-            {
-                gint value = 0;
+            if (clawt_task_json_retryable(task)) {
+                g_autoptr(HtmxDiv) actions = htmx_div_new();
+                g_autofree gchar *escaped = g_uri_escape_string(
+                    id, NULL, FALSE);
+                g_autofree gchar *action = g_strdup_printf(
+                    "/tasks/%s/retry", escaped);
 
-                if (clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, state,
-                                         &value) &&
-                    clawt_task_state_is_retryable((ClawtTaskState)value)) {
-                    g_autoptr(HtmxDiv) actions = htmx_div_new();
-                    g_autofree gchar *escaped = g_uri_escape_string(
-                        id, NULL, FALSE);
-                    g_autofree gchar *action = g_strdup_printf(
-                        "/tasks/%s/retry", escaped);
-
-                    htmx_element_add_class(HTMX_ELEMENT(actions), "btn-row");
-                    clawt_web_add(actions, clawt_web_post_button(
-                        "Retry", action, "default", NULL));
-                    htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(actions));
-                }
+                htmx_element_add_class(HTMX_ELEMENT(actions), "btn-row");
+                clawt_web_add(actions, clawt_web_post_button(
+                    "Retry", action, "default", NULL));
+                htmx_node_add_child(HTMX_NODE(row), HTMX_NODE(actions));
             }
 
             htmx_node_add_child(HTMX_NODE(list), HTMX_NODE(row));

@@ -588,6 +588,24 @@ gboolean clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
                                               ClawtTaskPhase    phase);
 
 /**
+ * clawt_task_manager_can_retry:
+ * @self: a #ClawtTaskManager
+ * @task_id: the task
+ * @error: (out) (optional): why it cannot be
+ *
+ * Whether clawt_task_manager_retry() would take @task_id now.  Asked by
+ * whatever offers a Retry, because the state alone does not say: a failed
+ * best-of group cannot be retried, nor an attempt whose group is decided.
+ *
+ * Returns: %TRUE when it can be retried
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_task_manager_can_retry(ClawtTaskManager  *self,
+                                      const gchar       *task_id,
+                                      GError           **error);
+
+/**
  * clawt_task_manager_retry:
  * @self: a #ClawtTaskManager
  * @task_id: the task
@@ -598,7 +616,8 @@ gboolean clawt_task_manager_complete_in_phase(ClawtTaskManager *self,
  * be handed the work again.  The one way a finished task becomes
  * unfinished, and deliberately narrow: a completed task would be redone,
  * a cancelled one was stopped on purpose, and a pending or running one
- * has nothing to retry.  Emits ::task-changed.
+ * has nothing to retry.  Nor is a best-of group retried, which would start
+ * none of its attempts: the work is delegated again.  Emits ::task-changed.
  *
  * Returns: %TRUE if the task was reopened
  */
@@ -797,9 +816,10 @@ gboolean clawt_task_manager_requeue_stopped(ClawtTaskManager *self,
  * @agent_id: the assignee
  * @reason: why they fail
  *
- * Fails every active task @agent_id is assigned, with @reason: for an
- * agent that was removed, or stayed stopped past
- * orchestration.stopped_assignee_hours.
+ * Fails every unfinished task @agent_id is assigned, with @reason: for an
+ * agent that is not coming back.  A task in review is left, because its
+ * work is done and its reviewer can still accept it, and so is a best-of
+ * group, which its attempts carry.
  *
  * Returns: how many were failed
  */

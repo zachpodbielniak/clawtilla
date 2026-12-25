@@ -1589,6 +1589,8 @@ A task object carries ~retries~ and ~retried_by~ once it has been retried, and n
 
 A task object carries ~stuck_since~ (Unix seconds, when the stall began) while the task is reported stuck and has not moved since, and not otherwise.  It carries ~stuck_nudges~ (since 0.87.0), how many times the daemon has nudged its assignee about a stall, when that is above 0.  ~task.board~ cards and chips carry the same member under the same rule.  See [[file:tasks.org][tasks.org]], "Stuck tasks".
 
+It carries ~missing_agent~ (an id), ~missing_since~ (Unix seconds) and ~missing_note~ (the sentence every client shows) while an agent it needs is not in the fleet though nobody removed it.  See [[file:tasks.org][tasks.org]], "What a stop does with an agent's tasks".
+
 ~task.create~ (since 0.36.0) takes ~prompt~ (required), ~title~ and ~agent~.  Without ~agent~ the task goes on the backlog as ~unassigned~; with one it is created ~pending~ and sent to that agent as the operator's.  An unknown agent is =NOT_FOUND=; no prompt is =INVALID_ARGUMENT=.  It answers ~task~, the task object.
 
 ~task.assign~ (since 0.36.0) takes ~task~ and ~agent~: an ~unassigned~ task becomes ~pending~ with that assignee and is sent to them.  Any other state is =INVALID_ARGUMENT= (a task somebody has moves with a handoff).  It answers ~task~.
@@ -1788,8 +1790,9 @@ The daemon's answer when the daemon itself cannot be reached is the CLI's, not t
 
 **** What else changed
 
+- A task object that is ~failed~ or ~stalled~ carries ~retryable~, a boolean: whether ~task.retry~ would take it.  A best-of group is ~false~.  Read it with =clawt_task_json_retryable()=, which goes by the state for a daemon that does not send it (VENTURE #1034).
 - A task object (~task.list~, ~task.show~, ~task.changed~'s re-read) carries ~request_message~: the room message id that asked for it, in its ~room~.
-- ~turn.cost~ carries ~turn~ beside ~task~: the turn the spend was drained on.
+- ~turn.cost~ carries ~turn~ beside ~task~: the turn the spend was drained on.  Since VENTURE #1034 it is the turn that spent it, by the room and time of its usage row, not the turn whose reply found the row; a reply that finds several turns' rows publishes one event for each.
 - ~computer.exec~ from a client's own ~computer.exec~ carries ~by~ = =user=, so it is put in no agent's turn.
 - On the agent socket, ~provenance.why~ and ~provenance.steps~ are refused: an answer quotes requests from any conversation.  An agent asks through ~clawtilla_why~, which reads only the checkouts of the agent's own tasks (and =provenance.agent_repos=) and withholds a task, a step or the text of a request from a room the agent is not in (docs/provenance.org, "What an agent may ask, and see").  A git failure's error carries what git printed on this door, and never on the agent's.
 

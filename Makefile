@@ -413,6 +413,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-activity.c \
 	$(SRCDIR)/core/daemon-mailbox.c \
 	$(SRCDIR)/core/daemon-task.c \
+	$(SRCDIR)/core/daemon-missing.c \
 	$(SRCDIR)/core/daemon-read-ahead.c \
 	$(SRCDIR)/core/daemon-task-scope.c \
 	$(SRCDIR)/core/daemon-best-of.c \

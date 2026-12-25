@@ -57,11 +57,34 @@ typedef void (*ClawtUsageDrainedFunc)(ClawtUsage  *usage,
                                       gpointer     user_data);
 
 /*
+ * ClawtUsageRowFunc:
+ * @agent_id: whose turn
+ * @room: (nullable): the room libreclaw recorded it in
+ * @channel: (nullable): the channel it came in on
+ * @recorded_at: when the turn ended, in unix seconds.  Not when the row
+ *   was written, which may be after the turn's reply went out
+ * @cost_micros: what it cost; 0 when the provider did not say
+ * @user_data: as given to clawt_usage_drain_tagged_async()
+ *
+ * As #ClawtUsageOriginFunc, told which turn as well: a drain finds every
+ * turn since the last one, and they need not be the replying one's.
+ *
+ * Returns: (transfer full) (nullable): the turn's origin, or %NULL to
+ *   write no tag for it
+ */
+typedef ClawtUsageOrigin *(*ClawtUsageRowFunc)(const gchar *agent_id,
+                                               const gchar *room,
+                                               const gchar *channel,
+                                               gint64       recorded_at,
+                                               gint64       cost_micros,
+                                               gpointer     user_data);
+
+/*
  * clawt_usage_drain_tagged_async:
  * @self: a #ClawtUsage
  * @agent_id: whose usage to read
  * @db_path: that agent's libreclaw database
- * @origin: (nullable): tags each new turn, as for clawt_usage_drain_tagged()
+ * @origin: (nullable): told of each new turn, oldest first, and tags it
  * @done: (nullable): called with the cost once the new turns are tagged
  * @user_data: for @origin and @done
  * @destroy: (nullable): frees @user_data after @done
@@ -74,7 +97,7 @@ typedef void (*ClawtUsageDrainedFunc)(ClawtUsage  *usage,
 void clawt_usage_drain_tagged_async(ClawtUsage            *self,
                                     const gchar           *agent_id,
                                     const gchar           *db_path,
-                                    ClawtUsageOriginFunc   origin,
+                                    ClawtUsageRowFunc      origin,
                                     ClawtUsageDrainedFunc  done,
                                     gpointer               user_data,
                                     GDestroyNotify         destroy);

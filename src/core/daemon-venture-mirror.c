@@ -446,9 +446,8 @@ clawt_daemon_venture_mirror_intake(ClawtDaemon *self, const gchar *agent_id,
             return g_strdup(clawt_task_get_id(task));
         }
 
-        if (clawt_mailbox_router_send_to(self->router, from_agent, target,
-                                         sent, clawt_task_get_id(task), 0,
-                                         &error) < 0) {
+        if (clawt_mailbox_router_send_brief(self->router, from_agent, target,
+                                            sent, task, &error) < 0) {
             g_autofree gchar *reason = g_strdup_printf(
                 "%s handed it over through VENTURE and the loop limits "
                 "refused it: %s", from_agent, error->message);

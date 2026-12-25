@@ -1415,6 +1415,30 @@ clawt_daemon_best_of_on_changed(
 	maybe_rank(self, group);
 }
 
+/* Whether every attempt @group asked for was made, with its own room. */
+static gboolean
+fully_opened(
+	ClawtDaemon *self,
+	ClawtTask   *group
+){
+	g_autoptr(GPtrArray) kids = clawt_task_manager_list_children(
+		self->tasks, clawt_task_get_id(group));
+	guint made = 0;
+	guint i;
+
+	for (i = 0; kids != NULL && i < kids->len; i++) {
+		ClawtTask *child = g_ptr_array_index(kids, i);
+
+		if (!clawt_task_is_best_of_candidate(child))
+			continue;
+		if (clawt_task_get_thread_room(child) == NULL)
+			return FALSE;
+		made++;
+	}
+
+	return made > 0 && made >= (guint)clawt_task_get_best_of_count(group);
+}
+
 static void
 resume_one(
 	ClawtDaemon *self,
@@ -1447,19 +1471,37 @@ resume_one(
 		return;
 	}
 
-	if (state == CLAWT_TASK_RUNNING) {
-		if (children_settled(self, group, &live)) {
+	/*
+	 * Still pending, so the daemon stopped while the group was being
+	 * opened.  It starts once each attempt has its checkout and its room,
+	 * and before any is handed over; nothing else starts it, so it waited
+	 * for ever, and so did whoever asked for it.
+	 */
+	if (state == CLAWT_TASK_PENDING) {
+		const gchar *why = "the daemon stopped while the attempts were "
+		                   "being opened";
+
+		if (!fully_opened(self, group)) {
+			cancel_stragglers(self, group, why);
 			clawt_task_manager_best_of_set(
 				self->tasks, clawt_task_get_id(group),
-				CLAWT_TASK_RANKING, NULL, NULL);
+				CLAWT_TASK_FAILED, NULL, why);
 			return;
 		}
 
-		if (live == 0 && clawt_task_get_best_of_count(group) == 0) {
-			clawt_task_manager_best_of_set(
-				self->tasks, clawt_task_get_id(group),
-				CLAWT_TASK_FAILED, NULL,
-				"best-of group has no candidates");
+		clawt_task_manager_start(self->tasks, clawt_task_get_id(group));
+		state = clawt_task_get_state(group);
+	}
+
+	if (state == CLAWT_TASK_RUNNING) {
+		/*
+		 * The live path's own decision, not a copy of half of it: this
+		 * went straight to ranking, and a group whose attempts had all
+		 * failed asked the operator to pick among none (#1035).
+		 */
+		if (children_settled(self, group, &live) ||
+		    (live == 0 && clawt_task_get_best_of_count(group) == 0)) {
+			maybe_rank(self, group);
 			return;
 		}
 
@@ -1495,6 +1537,21 @@ resume_one(
 
 	if (state == CLAWT_TASK_AWAITING_PICK)
 		post_card(self, group);
+}
+
+void
+clawt_daemon_best_of_reviewer_changed(
+	ClawtDaemon *self,
+	ClawtTask   *group
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (group == NULL || !clawt_task_is_best_of_group(group) ||
+	    clawt_task_get_state(group) != CLAWT_TASK_RANKING)
+		return;
+
+	clawt_task_set_rank_sent(group, FALSE);
+	begin_review(self, group);
 }
 
 void

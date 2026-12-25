@@ -245,6 +245,9 @@ typedef struct {
 	 * and has no typing entry.
 	 */
 	gboolean  running;
+
+	/* wall-clock usec its turn began, 0 for one not begun (#1034) */
+	gint64 began_at;
 } TurnSetup;
 
 
@@ -2504,6 +2507,24 @@ clawt_agent_get_turn_origin_in(ClawtAgent *self, const gchar *room_id)
 }
 
 gboolean
+clawt_agent_awaits_turn_in(ClawtAgent *self, const gchar *room_id)
+{
+    GList *l;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+    for (l = self->pending->head; l != NULL; l = l->next) {
+        TurnSetup *setup = l->data;
+
+        if (setup->delivered_at > 0 && setup->room != NULL &&
+            g_strcmp0(setup->room, room_id) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+gboolean
 clawt_agent_is_typing_in(ClawtAgent *self, const gchar *room_id)
 {
     g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
@@ -2629,6 +2650,17 @@ clawt_agent_dup_running_rooms(ClawtAgent *self)
     g_ptr_array_sort_with_data(out, compare_started, self->typing_rooms);
 
     return out;
+}
+
+gint64
+clawt_agent_get_turn_began_in(ClawtAgent *self, const gchar *room_id)
+{
+    TurnSetup *setup;
+
+    g_return_val_if_fail(CLAWT_IS_AGENT(self), 0);
+
+    setup = turn_in(self, room_id);
+    return setup != NULL ? setup->began_at : 0;
 }
 
 gint64
@@ -2895,6 +2927,7 @@ clawt_agent_begin_turn(ClawtAgent *self, const gchar *room_id)
 
     /* Running until its falling edge (VENTURE #459). */
     setup->running = TRUE;
+    setup->began_at = g_get_real_time();
 
     g_hash_table_replace(self->turns, g_strdup(key), setup);
     trim_turn_history(self);

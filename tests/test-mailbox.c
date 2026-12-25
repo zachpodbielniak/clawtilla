@@ -990,6 +990,8 @@ test_a_mailbox_from_before_model_keeps_its_queue(void)
     g_assert_nonnull(queued);
     g_assert_cmpstr(clawt_mailbox_item_get_body(queued), ==, "still here");
     g_assert_null(clawt_mailbox_item_get_model(queued));
+    g_assert_cmpuint(clawt_mailbox_item_get_brief(queued), ==, 0);
+    g_assert_false(clawt_mailbox_item_get_to_forward(queued));
 
     g_clear_object(&mailbox);
     clawt_test_remove_tree(dir);

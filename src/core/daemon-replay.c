@@ -269,6 +269,8 @@ post_resume_note(
 	clawt_mailbox_item_set_round_chain(note,
 		clawt_mailbox_item_get_round(first),
 		clawt_mailbox_item_get_chain(first));
+	/* The same work, so it is taken back when that is. */
+	clawt_mailbox_item_set_brief(note, clawt_mailbox_item_get_brief(first));
 	clawt_mailbox_item_set_composed(note, TRUE);
 	clawt_mailbox_item_set_subject(note, CLAWT_MAILBOX_RESUME_SUBJECT);
 	clawt_mailbox_item_set_replays(note, record->replays + 1);
@@ -339,6 +341,14 @@ veto_settled_task(
 		 */
 		if (task != NULL && clawt_task_is_finished(task))
 			return "the task it was working on had already ended";
+
+		/*
+		 * The work itself, which was handed on.  Anything else goes back
+		 * to the queue, and from there to whoever has the task now.
+		 */
+		if (task != NULL && clawt_mailbox_router_item_moved(item, task,
+				clawt_mailbox_get_agent_id(mailbox)))
+			return "the task it was working on had been handed on";
 	}
 
 	return NULL;

@@ -3072,8 +3072,8 @@ rehearsal_launch(ClawtDaemon  *self,
 	 * would be a rehearsal of a different agent.
 	 */
 	if (!self->rehearsal_no_start &&
-	    clawt_mailbox_router_send_to(self->router, REHEARSAL_SENDER, r->room,
-	                                 r->prompt, r->root_task, 0, error) < 0) {
+	    clawt_mailbox_router_send_brief(self->router, REHEARSAL_SENDER,
+	                                    r->room, r->prompt, task, error) < 0) {
 		rehearsal_finish(self, r, "failed",
 		                 (error != NULL && *error != NULL) ? (*error)->message
 		                                                   : "not delivered");

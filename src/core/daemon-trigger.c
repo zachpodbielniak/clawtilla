@@ -187,9 +187,9 @@ on_trigger_checkout(ClawtDaemon *self, ClawtTask *task,
         g_autofree gchar *body = g_strconcat(g_strchug(where), "\n\n",
                                              job->prompt, NULL);
 
-        if (clawt_mailbox_router_send_to(self->router, job->sender,
-                                         job->target, body, job->task_id, 0,
-                                         &deliver_error) < 0)
+        if (clawt_mailbox_router_send_brief(self->router, job->sender,
+                                            job->target, body, task,
+                                            &deliver_error) < 0)
             clawt_task_manager_fail(
                 self->tasks, job->task_id,
                 (deliver_error != NULL) ? deliver_error->message
@@ -289,8 +289,8 @@ run_trigger(const gchar *trigger_id, const gchar *agent_id,
         }
     }
 
-    if (clawt_mailbox_router_send_to(self->router, sender, target, prompt,
-                                     clawt_task_get_id(task), 0, error) < 0) {
+    if (clawt_mailbox_router_send_brief(self->router, sender, target, prompt,
+                                        task, error) < 0) {
         clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
                                 (error != NULL && *error != NULL)
                                     ? (*error)->message

@@ -188,8 +188,8 @@ States are ~pending~ → ~running~ → ~completed~ / ~failed~ / ~cancelled~
 line; ~clawtilla task cancel <id>~ cancels everything that task spawned
 as well as the task itself.  Stopping an agent puts its tasks back in
 its queue, still assigned to it, and hands them back when it starts
-again; one stopped longer than ~orchestration.stopped_assignee_hours~,
-or removed, fails them (docs/tasks.org, "What a stop does with an
+again; one stopped, or missing from ~clawtilla.yaml~, longer than
+~orchestration.stopped_assignee_hours~, or removed, fails them (docs/tasks.org, "What a stop does with an
 agent's tasks").
 
 An agent that reaches a genuine fork --- one where the branches produce

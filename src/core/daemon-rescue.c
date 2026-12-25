@@ -267,6 +267,9 @@ switch_model(
 		: NULL;
 	g_autofree gchar *choices = choices_for(self, agent_id, NULL);
 	g_auto(GStrv) allowed = g_strsplit(choices, ",", -1);
+	ClawtMailboxItem *input;
+	const gchar *task_id;
+	ClawtTask *task;
 
 	if (model == NULL || *model == '\0' ||
 		!g_strv_contains((const gchar * const *)allowed, model)) {
@@ -281,6 +284,25 @@ switch_model(
 	if (mailbox == NULL) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
 			"%s has no mailbox to run the message from again", agent_id);
+		return FALSE;
+	}
+
+	/* Handed back, the work would only be taken out of the queue again. */
+	input = clawt_agent_get_turn_input_in(agent, room_id);
+	task_id = (input != NULL) ? clawt_mailbox_item_get_task_id(input) : NULL;
+	task = (task_id != NULL && self->tasks != NULL)
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+	if (task != NULL &&
+		clawt_mailbox_router_item_moved(input, task, agent_id)) {
+		if (g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0)
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+				"%s's turn is on task %s as it was given it before, and it "
+				"has been given it again since: stop it instead",
+				agent_id, task_id);
+		else
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+				"%s's turn is on task %s, which is %s's now: stop it instead",
+				agent_id, task_id, clawt_task_get_assignee(task));
 		return FALSE;
 	}
 

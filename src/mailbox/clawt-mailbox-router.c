@@ -87,6 +87,9 @@ struct _ClawtMailboxRouter {
 	ClawtMailboxRouterCapture *capture;
 	GHashTable *held;           /* agent -> HeldItem, waiting on its dir */
 	GHashTable *renaming;       /* agents whose rooms are to be renamed */
+	/* item id -> the agent it waits at: for a new owner that cannot take
+	 * it for now (withdraw_moved()) */
+	GHashTable *stranded;
 	ClawtMailboxRouterPrefaceFunc preface_func;
 	gpointer preface_data;
 	ClawtMailboxRouterFenceFunc fence_func;     /* a rehearsal's edge */
@@ -1967,6 +1970,27 @@ pair_request_sender(ClawtMailboxRouter *self, ClawtRoom *room,
 	return clawt_agent_manager_get(self->agents, sender);
 }
 
+/*
+ * The round @message briefs @member for.  Written into a room of several,
+ * it is the work of the one that has the task, and to the others something
+ * said there; but a handoff's notice comes before its new owner is one.
+ */
+static guint
+brief_for(ClawtMailboxRouter *self, ClawtMessage *message,
+          const gchar *member)
+{
+	const gchar *task_id = clawt_message_get_task_id(message);
+	guint brief = clawt_message_get_brief(message);
+	ClawtTask *task = (brief > 0 && task_id != NULL && self->tasks != NULL)
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+	if (task != NULL && brief <= clawt_task_get_owner_round(task) &&
+	    g_strcmp0(clawt_task_get_assignee(task), member) != 0)
+		return 0;
+
+	return brief;
+}
+
 gint
 clawt_mailbox_router_send(ClawtMailboxRouter  *self,
                           ClawtMessage        *message,
@@ -2395,6 +2419,7 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 			clawt_message_get_stuck_since(message));
 		clawt_mailbox_item_set_review_of(item,
 			clawt_message_get_review_of(message));
+		clawt_mailbox_item_set_brief(item, brief_for(self, message, member));
 		/*
 		 * Only the question.  An answer is marked for the clients and
 		 * nothing else: carried onto the asker's item it would make the
@@ -2537,6 +2562,29 @@ clawt_mailbox_router_send_to(ClawtMailboxRouter  *self,
     return clawt_mailbox_router_send_to_full(self, from, target, body,
                                              task_id, depth,
                                              CLAWT_PRIORITY_NORMAL, error);
+}
+
+gint
+clawt_mailbox_router_send_brief(ClawtMailboxRouter  *self,
+                                const gchar         *from,
+                                const gchar         *target,
+                                const gchar         *body,
+                                ClawtTask           *task,
+                                GError             **error)
+{
+    g_autoptr(ClawtMessage) message = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), -1);
+    g_return_val_if_fail(from != NULL, -1);
+    g_return_val_if_fail(target != NULL, -1);
+    g_return_val_if_fail(body != NULL, -1);
+    g_return_val_if_fail(task != NULL, -1);
+
+    message = clawt_message_new(target, from, body);
+    clawt_message_set_task_id(message, clawt_task_get_id(task));
+    clawt_message_set_brief(message, clawt_task_get_owner_round(task));
+
+    return clawt_mailbox_router_send(self, message, error);
 }
 
 gint
@@ -3189,7 +3237,8 @@ clawt_mailbox_router_set_renaming(ClawtMailboxRouter *self,
 
 /*
  * Whether @item is a result for a room @agent has a turn running in, or
- * anything at all for a room that is being renamed.
+ * anything at all for a room that is being renamed, or that waits to be
+ * passed on to another agent (withdraw_moved()).
  *
  * Held in the mailbox until that turn ends, rather than handed over.
  * A connected agent takes deliveries at the socket, and libreclaw runs
@@ -3208,7 +3257,9 @@ result_is_held(ClawtMailboxRouter *self, ClawtAgent *agent,
 {
 	const gchar *room_id = clawt_mailbox_item_get_room(item);
 
-	if (room_is_renamed(self, room_id))
+	if (room_is_renamed(self, room_id) ||
+	    g_hash_table_contains(self->stranded,
+	                          clawt_mailbox_item_get_id(item)))
 		return TRUE;
 
 	return room_id != NULL && clawt_agent_is_typing_in(agent, room_id) &&
@@ -3759,7 +3810,8 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 	if (!one_session_busy && !checkout_busy &&
 	    clawt_agent_get_typing_rooms(agent) == 0 && window == 0 &&
 	    !fresh_enabled && !overdue &&
-	    g_hash_table_size(self->renaming) == 0)
+	    g_hash_table_size(self->renaming) == 0 &&
+	    g_hash_table_size(self->stranded) == 0)
 		return clawt_mailbox_lease(mailbox, 0);
 
 	waiting = clawt_mailbox_list(mailbox, NULL);
@@ -4025,8 +4077,10 @@ collect_results(ClawtMailboxRouter *self, ClawtMailbox *mailbox,
 		if (!item_is_result(self, candidate))
 			break;
 
-		/* Dropped, not delivered, when it reaches the head. */
-		if (notice_is_over(self, candidate) != NULL)
+		/* Dropped, not delivered, when it reaches the head; or not its. */
+		if (notice_is_over(self, candidate) != NULL ||
+		    g_hash_table_contains(self->stranded,
+		                          clawt_mailbox_item_get_id(candidate)))
 			continue;
 
 		/*
@@ -4909,11 +4963,16 @@ notice_is_over(ClawtMailboxRouter *self, ClawtMailboxItem *item)
 }
 
 /*
- * Whether @item is @task's own assignment: the brief its delegator sent,
- * recognised by the closing contract clawt_task_assignment_guidance()
- * writes -- the whole closing text, or the bare contract from a caller
- * that composed without the task in hand.  That is work for the task and
- * nothing else, so it ends with the task.
+ * Whether @item is @task's own assignment, which is work for the task and
+ * nothing else, so it ends with the task.  It is marked as one where it is
+ * made (clawt_message_set_brief()): a routine's, a trigger's and a retry's
+ * have no closing contract to know them by, and went to the new owner as
+ * something said about the work, or stayed behind (VENTURE #1033).
+ *
+ * One queued by an older version has no mark, and is still recognised by
+ * the contract clawt_task_assignment_guidance() writes -- the whole closing
+ * text, or the bare contract from a caller that composed without the task
+ * in hand.
  */
 static gboolean
 item_is_assignment(ClawtMailboxItem *item, ClawtTask *task)
@@ -4921,6 +4980,9 @@ item_is_assignment(ClawtMailboxItem *item, ClawtTask *task)
 	const gchar *body = clawt_mailbox_item_get_body(item);
 	g_autofree gchar *full = NULL;
 	g_autofree gchar *bare = NULL;
+
+	if (clawt_mailbox_item_get_brief(item) > 0)
+		return TRUE;
 
 	if (body == NULL)
 		return FALSE;
@@ -5089,6 +5151,394 @@ drop_settled_assignee_items(ClawtMailboxRouter *self,
 	}
 }
 
+/* The line above what is passed on: whom it was for goes in between. */
+#define PASSED_ON_OPENING "[clawtilla] This was for "
+#define PASSED_ON_ABOUT " about task %s, before the task was yours:"
+
+/* What becomes of an item about a task its agent no longer has. */
+typedef enum {
+	MOVED_KEEP,     /* the agent's to read all the same */
+	MOVED_DROP,     /* the work itself, which is somebody else's now */
+	MOVED_FORWARD   /* said about the work: for whoever does it */
+} MovedItem;
+
+/*
+ * Whether @item, waiting for @agent_id, is a brief of @task's that has been
+ * overtaken.  One from before a handoff is, though the agent may have the
+ * task again, with the brief that came back with it: given both, it did the
+ * work twice.  And so is one that would have made @agent_id the task's
+ * owner, when somebody else became that instead or the task ended first: it
+ * never had the task, so nothing else says that this is not its work.
+ */
+static gboolean
+is_old_brief(ClawtMailboxItem *item, ClawtTask *task, const gchar *agent_id)
+{
+	guint brief = clawt_mailbox_item_get_brief(item);
+	guint round = clawt_task_get_owner_round(task);
+
+	if (brief == 0 || brief < round)
+		return brief > 0;
+
+	return g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0 &&
+	       (brief == round || clawt_task_is_finished(task));
+}
+
+/*
+ * Judges @item, waiting for @agent_id, by @task, which was handed on from
+ * it.  @moving is the moment of the move, when all that waits was written
+ * to the agent as the task's owner; afterwards somebody may write to it
+ * about the task knowing that it is not, and only what is plainly the work
+ * -- the assignment, or anything in the task's own room, where it is no
+ * longer a member -- is taken away.
+ */
+static MovedItem
+judge_moved(ClawtMailboxItem *item, ClawtTask *task, const gchar *agent_id,
+            gboolean moving)
+{
+	const gchar *from = clawt_mailbox_item_get_from(item);
+	g_autofree gchar *own_room =
+		clawt_room_manager_task_room_id(clawt_task_get_id(task));
+
+	/*
+	 * The notice that gives the task back to it, sent before the task
+	 * moves: taken for the brief it had the first time, it was withdrawn
+	 * as it arrived, and the task was moved to an agent told nothing.
+	 */
+	if (clawt_mailbox_item_get_brief(item) > clawt_task_get_owner_round(task))
+		return MOVED_KEEP;
+
+	/* The new owner has its own; and nobody else resumes a cut turn. */
+	if (item_is_assignment(item, task))
+		return MOVED_DROP;
+
+	/* Its delegator stays in the task's room, and is written to there. */
+	if (g_strcmp0(clawt_mailbox_item_get_room(item), own_room) == 0 &&
+	    g_strcmp0(clawt_task_get_origin(task), agent_id) != 0)
+		return clawt_mailbox_item_is_resume(item) ? MOVED_DROP
+		                                          : MOVED_FORWARD;
+
+	if (!moving || g_strcmp0(from, "user") == 0 ||
+	    clawt_mailbox_item_is_resume(item) ||
+	    clawt_mailbox_item_get_consult(item) ||
+	    clawt_mailbox_item_get_review_of(item) != 0 ||
+	    clawt_mailbox_item_get_stuck_since(item) != 0 ||
+	    clawt_mailbox_item_get_request_room(item) != NULL)
+		return MOVED_KEEP;
+
+	return MOVED_FORWARD;
+}
+
+gboolean
+clawt_mailbox_router_item_moved(ClawtMailboxItem *item, ClawtTask *task,
+                                const gchar *agent_id)
+{
+	g_return_val_if_fail(item != NULL, FALSE);
+	g_return_val_if_fail(task != NULL, FALSE);
+
+	return is_old_brief(item, task, agent_id) ||
+	       (clawt_task_has_left(task, agent_id) &&
+	        judge_moved(item, task, agent_id, FALSE) == MOVED_DROP);
+}
+
+/*
+ * Whether @item has been passed on already and says so itself.  Its task
+ * went on again before it was read, and wrapped once more it was a letter
+ * in a letter in a letter: whom it was for first is what there is to know.
+ */
+static gboolean
+is_passed_on(ClawtMailboxItem *item, ClawtTask *task)
+{
+	const gchar *body = clawt_mailbox_item_get_body(item);
+	const gchar *end = (body != NULL) ? strchr(body, '\n') : NULL;
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *about = NULL;
+
+	if (end == NULL || !clawt_mailbox_item_get_composed(item) ||
+	    !g_str_has_prefix(body, PASSED_ON_OPENING))
+		return FALSE;
+
+	line = g_strndup(body, (gsize)(end - body));
+	about = g_strdup_printf(PASSED_ON_ABOUT, clawt_task_get_id(task));
+
+	return g_str_has_suffix(line, about);
+}
+
+/*
+ * Queues @item for the agent that has @task now, saying whom it was for.
+ * %FALSE, with @error, when that agent cannot be given anything for now --
+ * it is out of the fleet, or its mailbox did not open or is full -- and
+ * the item is to stay where it is until it can.
+ */
+static gboolean
+forward_moved(ClawtMailboxRouter *self, ClawtMailboxItem *item,
+              ClawtTask *task, const gchar *agent_id, GError **error)
+{
+	const gchar *owner = clawt_task_get_assignee(task);
+	const gchar *thread = clawt_task_get_thread_room(task);
+	const gchar *from = clawt_mailbox_item_get_from(item);
+	ClawtAgent *agent = clawt_agent_manager_get(self->agents, owner);
+	ClawtMailbox *mailbox = (agent != NULL)
+		? clawt_agent_get_mailbox(agent) : NULL;
+	ClawtRoom *room = (thread != NULL)
+		? clawt_room_manager_get(self->rooms, thread) : NULL;
+	g_autoptr(ClawtMailboxItem) copy = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *id = NULL;
+
+	if (agent == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "%s, who has task %s now, is not in the fleet",
+		            owner != NULL ? owner : "nobody",
+		            clawt_task_get_id(task));
+		return FALSE;
+	}
+
+	/* Its file would not open: there is nowhere to put this for now. */
+	if (mailbox == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+		            "%s, who has task %s now, has no mailbox", owner,
+		            clawt_task_get_id(task));
+		return FALSE;
+	}
+
+	if (room == NULL || !clawt_room_has_member(room, owner)) {
+		const gchar *with = from;
+
+		/* clawtilla has no conversations: the delegator's, or the
+		 * operator's for one back with its delegator. */
+		if (g_strcmp0(from, CLAWT_SYSTEM_SENDER) == 0)
+			with = clawt_task_get_origin(task);
+		if (with == NULL || g_strcmp0(with, owner) == 0)
+			with = "user";
+		room = clawt_room_manager_get_direct(self->rooms, with, owner);
+	}
+
+	/* Its sender's words escaped here, since the line above is genuine. */
+	said = clawt_mailbox_item_dup_delivered_body(item);
+	if (is_passed_on(item, task))
+		body = g_steal_pointer(&said);
+	else
+		body = g_strdup_printf(PASSED_ON_OPENING "%s" PASSED_ON_ABOUT
+		                       "\n\n%s", agent_id, clawt_task_get_id(task),
+		                       said);
+
+	copy = clawt_mailbox_item_new(from, owner, body);
+	clawt_mailbox_item_set_composed(copy, TRUE);
+	clawt_mailbox_item_set_room(copy, clawt_room_get_id(room));
+	clawt_mailbox_item_set_task_id(copy, clawt_task_get_id(task));
+	clawt_mailbox_item_set_priority(copy,
+	                                clawt_mailbox_item_get_priority(item));
+	clawt_mailbox_item_set_depth(copy, clawt_mailbox_item_get_depth(item));
+	clawt_mailbox_item_set_invites_reply(copy,
+		clawt_mailbox_item_get_invites_reply(item));
+	clawt_mailbox_item_set_one_way(copy,
+	                               clawt_mailbox_item_get_one_way(item));
+	clawt_mailbox_item_set_operator_typed(copy,
+		clawt_mailbox_item_get_operator_typed(item));
+	clawt_mailbox_item_set_message_id(copy,
+		clawt_mailbox_item_get_message_id(item));
+	clawt_mailbox_item_set_expires_at(copy,
+		clawt_mailbox_item_get_expires_at(item));
+
+	id = clawt_mailbox_post(mailbox, copy, error);
+	if (id == NULL && error != NULL && *error == NULL)
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s's mailbox did not take it", owner);
+	return id != NULL;
+}
+
+/*
+ * Takes the work on tasks that were handed on from @agent_id out of its
+ * mailbox: on @moved alone as it moves, or, with none, on any task before
+ * a delivery.
+ *
+ * Left there, both agents were told to do the task; and the one that had
+ * given it away was no longer in the task's room, so the turn it began on
+ * it was refused, and in agent mode it took no other mail again
+ * (VENTURE #1033).
+ */
+static guint
+withdraw_moved(ClawtMailboxRouter *self, const gchar *agent_id,
+               ClawtMailbox *mailbox, ClawtTask *moved)
+{
+	static const ClawtMailboxState states[] = {
+		CLAWT_MAILBOX_PENDING,
+		CLAWT_MAILBOX_LEASED
+	};
+	g_autoptr(GHashTable) told = g_hash_table_new_full(g_str_hash,
+		g_str_equal, g_free, NULL);
+	g_autoptr(GHashTable) waited = NULL;
+	GHashTableIter iter;
+	gpointer item_key;
+	gpointer owner;
+	guint taken = 0;
+	guint s;
+	guint i;
+
+	if (self->tasks == NULL || mailbox == NULL)
+		return 0;
+
+	/* What waits here to be passed on, asked about again below. */
+	waited = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	g_hash_table_iter_init(&iter, self->stranded);
+	while (moved == NULL &&
+	       g_hash_table_iter_next(&iter, &item_key, &owner)) {
+		if (g_strcmp0(owner, agent_id) != 0)
+			continue;
+		g_hash_table_add(waited, g_strdup(item_key));
+		g_hash_table_iter_remove(&iter);
+	}
+
+	for (s = 0; s < G_N_ELEMENTS(states); s++) {
+		ClawtMailboxFilter filter;
+		g_autoptr(GPtrArray) items = NULL;
+
+		filter.state = states[s];
+		filter.limit = 0;
+		filter.include_future = TRUE;
+		items = clawt_mailbox_list(mailbox, &filter);
+
+		for (i = 0; items != NULL && i < items->len; i++) {
+			ClawtMailboxItem *item = g_ptr_array_index(items, i);
+			const gchar *item_id = clawt_mailbox_item_get_id(item);
+			const gchar *room = clawt_mailbox_item_get_room(item);
+			const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+			const gchar *from = clawt_mailbox_item_get_from(item);
+			ClawtTask *task;
+			MovedItem what;
+			g_autofree gchar *reason = NULL;
+			g_autoptr(GError) error = NULL;
+
+			/* An answer in a task's own room need not name the task. */
+			if (task_id == NULL && room != NULL &&
+			    g_str_has_prefix(room, "task:"))
+				task_id = room + strlen("task:");
+
+			task = (task_id != NULL)
+				? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+			if (task == NULL || (moved != NULL && task != moved))
+				continue;
+
+			if (is_old_brief(item, task, agent_id))
+				what = MOVED_DROP;
+			else if (clawt_task_has_left(task, agent_id))
+				what = judge_moved(item, task, agent_id, moved != NULL ||
+				                   clawt_mailbox_item_get_to_forward(item) ||
+				                   g_hash_table_contains(waited, item_id));
+			else
+				what = MOVED_KEEP;
+			if (what == MOVED_KEEP)
+				continue;
+
+			reason = clawt_task_is_finished(task)
+				? g_strdup("its task has ended")
+				: g_strdup_printf("its task has been handed over to %s",
+				                  clawt_task_get_assignee(task));
+
+			/*
+			 * Queued there first: cut in between, it is said twice.  Not
+			 * the new owner's own words, which it need not be told.
+			 */
+			if (what == MOVED_FORWARD && from != NULL &&
+			    g_strcmp0(from, clawt_task_get_assignee(task)) != 0) {
+				if (forward_moved(self, item, task, agent_id, &error)) {
+					g_hash_table_add(told,
+						g_strdup(clawt_task_get_assignee(task)));
+				} else if (!clawt_task_is_finished(task)) {
+					/*
+					 * Kept, and given to nobody: not to the one it was
+					 * for, who is no longer in the room it was said in.
+					 * Tried again at each drain and sweep, and said once.
+					 * Marked in its file too: after a restart nothing else
+					 * tells it from mail that is the agent's to read.
+					 */
+					if (!clawt_mailbox_item_get_to_forward(item) &&
+					    !g_hash_table_contains(waited, item_id))
+						g_message("mailbox %s: message %s about task %s waits "
+					          "to be passed on: %s", agent_id, item_id,
+					          task_id, error->message);
+					g_clear_error(&error);
+					if (!clawt_mailbox_item_get_to_forward(item) &&
+					    !clawt_mailbox_keep_to_forward(mailbox, item_id,
+					                                   &error))
+						g_warning("mailbox %s: message %s is kept to pass on, "
+						          "but not over a restart: %s", agent_id,
+						          item_id, error->message);
+					g_hash_table_insert(self->stranded, g_strdup(item_id),
+					                    g_strdup(agent_id));
+					continue;
+				}
+				g_clear_error(&error);
+			}
+
+			g_message("mailbox %s: message %s from %s taken out: %s",
+			          agent_id, item_id, from != NULL ? from : "nobody",
+			          reason);
+
+			if (clawt_mailbox_drop(mailbox, item_id, reason, &error))
+				taken++;
+			else
+				g_warning("mailbox %s: message %s stayed queued after its "
+				          "task was handed on: %s", agent_id, item_id,
+				          error->message);
+		}
+	}
+
+	g_hash_table_iter_init(&iter, told);
+	while (g_hash_table_iter_next(&iter, &owner, NULL))
+		clawt_mailbox_router_drain(self, owner);
+
+	return taken;
+}
+
+guint
+clawt_mailbox_router_task_moved(ClawtMailboxRouter *self, ClawtTask *task,
+                                const gchar *from)
+{
+	ClawtAgent *agent;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), 0);
+	g_return_val_if_fail(task != NULL, 0);
+
+	agent = (from != NULL) ? clawt_agent_manager_get(self->agents, from)
+	                       : NULL;
+
+	return (agent != NULL)
+		? withdraw_moved(self, from, clawt_agent_get_mailbox(agent), task)
+		: 0;
+}
+
+/*
+ * What an earlier daemon kept in @agent's mailbox to pass on, looked for
+ * once.  A drain finds it by itself; this is for an agent that is not
+ * started, whose mail would have stayed there until it was.
+ */
+static void
+recall_stranded(ClawtMailboxRouter *self, ClawtAgent *agent)
+{
+	ClawtMailbox *mailbox = clawt_agent_get_mailbox(agent);
+	g_autoptr(GPtrArray) waiting = NULL;
+	guint i;
+
+	if (mailbox == NULL || clawt_mailbox_is_loading(mailbox) ||
+	    g_object_get_data(G_OBJECT(mailbox), "clawt-router-recalled") == self)
+		return;
+
+	g_object_set_data(G_OBJECT(mailbox), "clawt-router-recalled", self);
+	waiting = clawt_mailbox_list(mailbox, NULL);
+
+	for (i = 0; waiting != NULL && i < waiting->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(waiting, i);
+
+		if (clawt_mailbox_item_get_to_forward(item))
+			g_hash_table_insert(self->stranded,
+				g_strdup(clawt_mailbox_item_get_id(item)),
+				g_strdup(clawt_agent_get_id(agent)));
+	}
+}
+
 /* An item in @mailbox fell due: its agent is drained (VENTURE #755). */
 static void
 on_items_due(ClawtMailbox *mailbox, gpointer user_data)
@@ -5163,6 +5613,7 @@ clawt_mailbox_router_drain(ClawtMailboxRouter *self, const gchar *agent_id)
     if (clawt_agent_is_withheld(agent, g_get_real_time() / G_USEC_PER_SEC))
         return 0;
 
+    withdraw_moved(self, agent_id, mailbox, NULL);
     drop_settled_assignee_items(self, agent_id, mailbox);
 
     for (;;) {
@@ -5402,6 +5853,9 @@ clawt_mailbox_router_drain_all(ClawtMailboxRouter *self)
 guint
 clawt_mailbox_router_sweep(ClawtMailboxRouter *self)
 {
+    g_autoptr(GHashTable) holders = NULL;
+    GHashTableIter iter;
+    gpointer holder;
     GPtrArray *agents;
     guint affected = 0;
     guint i;
@@ -5409,6 +5863,23 @@ clawt_mailbox_router_sweep(ClawtMailboxRouter *self)
     g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), 0);
 
     agents = clawt_agent_manager_list(self->agents);
+
+	for (i = 0; i < agents->len; i++)
+		recall_stranded(self, g_ptr_array_index(agents, i));
+
+	/* What waits to be passed on, though whoever has it is stopped. */
+	holders = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	g_hash_table_iter_init(&iter, self->stranded);
+	while (g_hash_table_iter_next(&iter, NULL, &holder))
+		g_hash_table_add(holders, g_strdup(holder));
+	g_hash_table_iter_init(&iter, holders);
+	while (g_hash_table_iter_next(&iter, &holder, NULL)) {
+		ClawtAgent *agent = clawt_agent_manager_get(self->agents, holder);
+
+		if (agent != NULL)
+			affected += withdraw_moved(self, holder,
+			                           clawt_agent_get_mailbox(agent), NULL);
+	}
 
     for (i = 0; i < agents->len; i++) {
         ClawtAgent *agent = g_ptr_array_index(agents, i);
@@ -5452,6 +5923,7 @@ clawt_mailbox_router_dispose(GObject *object)
 	g_clear_pointer(&self->brief_pending, g_hash_table_unref);
 	g_clear_pointer(&self->held, g_hash_table_unref);
 	g_clear_pointer(&self->renaming, g_hash_table_unref);
+	g_clear_pointer(&self->stranded, g_hash_table_unref);
 	g_clear_pointer(&self->session_age, g_hash_table_unref);
 
     G_OBJECT_CLASS(clawt_mailbox_router_parent_class)->dispose(object);
@@ -5482,6 +5954,8 @@ clawt_mailbox_router_init(ClawtMailboxRouter *self)
 		g_free, NULL);
 	self->held = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 		held_item_free);
+	self->stranded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                       g_free);
 	self->renaming = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 		NULL);
 	self->session_age = g_hash_table_new_full(g_str_hash, g_str_equal,

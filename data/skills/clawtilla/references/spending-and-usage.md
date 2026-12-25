@@ -52,6 +52,7 @@ clawtilla why FILE --cost           # priced total; an unpriced turn is left out
 | project budget | `projects[].monthly_budget_usd` + `budget_warn_percent` (80) + `budget_hard_stop` (false) | 0 (no budget) | USD | tasks made this calendar month in the project | warn once a month (`budget` notification); with hard stop, NEW work in the project refused `LOOP_LIMIT` ([tasks-and-projects.md](tasks-and-projects.md)) |
 
 Task budget facts:
+- Each usage row is charged to the turn that spent it (room and time), so a row libreclaw writes after its reply still lands on its own task (never on a turn that began after the row was recorded); it is looked for again 1, 3 and 10 s after the reply.
 - Test is spend >= budget (fires AT the figure). 0 disables it. `config show` prints the file as written: no `task_budget_usd` line means the $5 default applies.
 - Charged when the agent answers (each reply drains what that agent spent since its previous turn), on the task and on every task above it (since 0.65.2). One budget covers a whole fan-out: a chief's assignment that grows into ten subtasks has $5 between all of them, so a fleet doing large delegated work should raise it. A restart reseeds every figure the same way, finished subtasks included. `orchestration.tree_message_budget` bounds the same tree in messages ([orchestration.md](orchestration.md)).
 - Ordinary chat has no task id and is outside the task budget; the daily caps cover it.

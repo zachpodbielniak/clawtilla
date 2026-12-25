@@ -438,6 +438,20 @@ not when the drain lands, so a turn that started in between is not
 mistaken for it.  A drain that lands after the daemon has gone charges
 nothing.
 
+What a drain finds is not always the replying turn's.  libreclaw queues a
+turn's row as the turn ends, and it can be written after the reply is
+out; another room's turn may have ended too.  Each row is therefore
+charged to its own turn and task (VENTURE #1034): the first turn to have
+replied in the row's room since the row's time, or, when none has, the
+turn that room is on.  A row in a room no turn of the agent is known from
+is the replying turn's.  A turn may write more than one row, and a row
+recorded before a turn began is never that turn's: a second one that is
+late goes to the turn before.  When the machine's clock is set back, the
+turns from before are no longer matched.  When a reply finds no row of its own the drain
+is asked for again 1, 3 and 10 seconds later, and after that the row
+waits for the agent's next reply, still charged to its own task.  Before,
+a late row was charged to whichever task the agent replied about next.
+
 *** The budget at delivery
 :PROPERTIES:
 :CUSTOM_ID: delivery-check

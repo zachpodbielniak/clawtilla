@@ -185,6 +185,13 @@ struct _ClawtDaemon {
     GHashTable         *stop_requeued;
     /* agent id -> gint64 (monotonic us) of its last "is degraded" notice */
     GHashTable         *degraded_said;
+    /* agent ids the daemon removed that the manager still has (#1034) */
+    GHashTable         *gone_for_good;
+    /* agent id -> the tasks that missed it, now it is back (daemon-missing.c) */
+    GHashTable         *missing_back;
+    /* agent ids a reload added, until they are given what they missed */
+    GHashTable         *missing_added;
+    GSource            *missing_soon;
     /* agent ids whose agent.import is copying on a worker (VENTURE #441) */
     GHashTable         *importing;
     /* agent ids an agent.rename is moving on the store writer (0.92.0) */
@@ -287,6 +294,12 @@ struct _ClawtDaemon {
     ClawtMailboxRouter *router;
     ClawtLoopGuard     *guard;
     ClawtUsage         *usage;
+
+    /*
+     * agent id -> its last turns that replied, for the usage rows that
+     * turn up after the reply (charge_turn_to_task()); NULL until one has.
+     */
+    GHashTable         *turn_replies;
     /*
      * Task id -> the routine or trigger run that created it, as a
      * ClawtUsageOrigin.  The task itself only knows its sender, which
@@ -815,6 +828,9 @@ struct _ClawtDaemon {
     gulong             notices_bus_handler;
     GSource           *notices_lapse;
     gint64             notices_clock;
+
+    /* Seconds a test puts the clock turns are charged by off by. */
+    gint64             usage_clock_skew;
     GHashTable        *notices_mutes;
 
     /*
@@ -4869,6 +4885,18 @@ gint64 clawt_daemon_tasks_send_rate_held(ClawtDaemon *self);
 void clawt_daemon_tasks_blocker_settled(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_tasks_review_requested(ClawtDaemon *self, ClawtTask *task);
 /*
+ * clawt_daemon_tasks_agent_gone:
+ * What an agent that is not coming back leaves in other people's hands
+ * (#1034).  Its own unfinished tasks fail, saying @why; a task that waited
+ * on it goes on without its answer; and what it was to review is the
+ * operator's.  Its results already in review stay there, to be accepted.
+ * Called as it stops and again once it has left the fleet, when an open
+ * review card can say that the work cannot be sent back.
+ */
+void clawt_daemon_tasks_agent_gone(ClawtDaemon *self,
+                                   const gchar *agent_id,
+                                   const gchar *why);
+/*
  * ClawtDaemonCheckoutRemoved:
  * Told on the daemon's context when a checkout removal ends: @error is
  * NULL when it was removed (and its history line written).
@@ -4936,6 +4964,53 @@ void clawt_daemon_tasks_set_checkout_cap_bytes(ClawtDaemon *self,
  * Run from the periodic sweep.  Returns: how many failed.
  */
 guint clawt_daemon_stopped_tasks_expire(ClawtDaemon *self, gint64 now);
+
+/* Whether @agent_id's mailbox still holds an undelivered item for @task_id. */
+gboolean clawt_daemon_task_still_queued(ClawtDaemon *self,
+                                        const gchar *agent_id,
+                                        const gchar *task_id);
+
+/* Every active task of @agent_id's, back to pending and handed back. */
+guint clawt_daemon_tasks_requeue_for_stop(ClawtDaemon *self,
+                                          const gchar *agent_id);
+
+/* ── Agents that are missing (daemon-missing.c) ──────────────────── */
+
+/*
+ * clawt_daemon_agent_is_gone:
+ * Whether @who is an agent this fleet does not have.  Not for nobody, the
+ * operator, something outside (`external:NAME`), another fleet's agent, or
+ * either name of an agent being renamed.
+ */
+gboolean clawt_daemon_agent_is_gone(ClawtDaemon *self, const gchar *who);
+
+/*
+ * clawt_daemon_missing_check:
+ * Marks each open task that needs an agent the fleet does not have, with
+ * since when; settles those whose agent has been missing for
+ * orchestration.stopped_assignee_hours, as a removal would; and gives an
+ * agent that was added again (clawt_daemon_missing_added()) its work.  @starting: at daemon start, where
+ * the restart's own reconcile hands work on.
+ */
+void clawt_daemon_missing_check(ClawtDaemon *self, gint64 now,
+                                gboolean starting);
+
+/*
+ * clawt_daemon_missing_added:
+ * @agent_id was not in the fleet and is now, so whatever it was working on
+ * ended with it and is handed back at the next check.  Nothing else says
+ * so: a task's own mark can be older than the agent's return.
+ */
+void clawt_daemon_missing_added(ClawtDaemon *self, const gchar *agent_id);
+
+/* @agent_id has left again before that. */
+void clawt_daemon_missing_removed(ClawtDaemon *self, const gchar *agent_id);
+
+/* The check from an idle: a reload is adding agents one at a time. */
+void clawt_daemon_missing_check_soon(ClawtDaemon *self);
+
+/* What it holds, dropped. */
+void clawt_daemon_missing_stop(ClawtDaemon *self);
 
 /*
  * clawt_daemon_agent_resolve_cli:
@@ -5007,6 +5082,9 @@ void clawt_daemon_tasks_withdraw_review(ClawtDaemon *self,
 
 void clawt_daemon_best_of_on_changed(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_best_of_resume(ClawtDaemon *self);
+/* @group's reviewer was replaced: whoever it is now is asked to rank. */
+void clawt_daemon_best_of_reviewer_changed(ClawtDaemon *self,
+                                           ClawtTask   *group);
 void clawt_daemon_best_of_stop(ClawtDaemon *self);
 gboolean clawt_daemon_best_of_describe_settle(ClawtDaemon *self,
                                               ClawtTask   *task,

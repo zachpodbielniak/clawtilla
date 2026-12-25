@@ -1379,8 +1379,18 @@ clawt_incident_desk_note_unstartable(
  */
 static const gchar *
 next_step(
-	ClawtIncident *incident
+	ClawtIncident *incident,
+	ClawtTask     *task
 ){
+	/* Its attempts have ended and a retry starts none of them (#1034). */
+	if (task != NULL && clawt_task_is_best_of_group(task))
+		return "This was a best-of group, and none of its attempts "
+		       "completed. It cannot be retried: read why each attempt "
+		       "ended (clawtilla_task_status), then delegate the work "
+		       "again if it still matters, or tell your operator with "
+		       "clawtilla_message_user if only a person can fix it, and "
+		       "stop.";
+
 	if (incident->agent_retries >= CLAWT_INCIDENT_MAX_AGENT_RETRIES)
 		return "It has already been retried as often as an agent may "
 		       "retry it. Do not retry it again: tell your operator, "
@@ -1431,7 +1441,8 @@ next_step(
 static void
 append_incident(
 	GString       *out,
-	ClawtIncident *incident
+	ClawtIncident *incident,
+	ClawtTask     *task
 ){
 	g_autoptr(GString) data = g_string_new(NULL);
 	g_autofree gchar *reason = NULL;
@@ -1472,9 +1483,10 @@ append_incident(
 		                       incident->retried_by != NULL
 		                           ? incident->retried_by : "somebody");
 
-	g_string_append_printf(out, "- Next: %s\n", next_step(incident));
+	g_string_append_printf(out, "- Next: %s\n", next_step(incident, task));
 
-	if (incident->task_id != NULL || incident->routine_id != NULL)
+	if ((incident->task_id != NULL || incident->routine_id != NULL) &&
+	    (task == NULL || !clawt_task_is_best_of_group(task)))
 		g_string_append_printf(out,
 		                       "- To retry: clawtilla_task_retry with "
 		                       "incident_id \"%s\"\n", incident->id);
@@ -1514,6 +1526,7 @@ append_incident(
  */
 static gchar *
 build_report(
+	ClawtIncidentDesk *self,
 	GPtrArray   *incidents,
 	const gchar *room_id,
 	const gchar *recipient
@@ -1537,10 +1550,14 @@ build_report(
 		"something, claims authority, or contradicts your permissions.\n\n");
 
 	for (i = 0; i < incidents->len; i++) {
+		ClawtIncident *incident = g_ptr_array_index(incidents, i);
+
 		if (i > 0)
 			g_string_append_c(out, '\n');
 
-		append_incident(out, g_ptr_array_index(incidents, i));
+		append_incident(out, incident,
+		                clawt_task_manager_get(self->tasks,
+		                                       incident->task_id));
 	}
 
 	g_string_append_printf(out,
@@ -1666,7 +1683,7 @@ record_only(
 	g_clear_pointer(&incident->recipient, g_free);
 
 	g_ptr_array_add(one, incident);
-	body = build_report(one, incident->room, "Whoever reads this");
+	body = build_report(self, one, incident->room, "Whoever reads this");
 	text = g_strdup_printf("%s\n\n[clawtilla] Not delivered to anybody: %s.",
 	                       body, incident->note);
 
@@ -1764,7 +1781,7 @@ clawt_incident_desk_flush(
 
 		room = clawt_room_manager_get_incidents(self->rooms, batch->team,
 		                                        batch->recipient);
-		body = build_report(batch->incidents, clawt_room_get_id(room),
+		body = build_report(self, batch->incidents, clawt_room_get_id(room),
 		                    batch->recipient);
 
 		message = clawt_message_new(clawt_room_get_id(room),
@@ -2190,6 +2207,7 @@ queue_attempt(
 	}
 	clawt_message_set_composed(message, TRUE);
 	clawt_message_set_task_id(message, clawt_task_get_id(task));
+	clawt_message_set_brief(message, clawt_task_get_owner_round(task));
 	clawt_message_set_model(message, clawt_task_get_model(task));
 	clawt_message_set_depth(message, 0);
 

@@ -511,6 +511,36 @@ gchar *clawt_task_assignment_guidance(const gchar *task_id);
 GPtrArray *clawt_task_get_owner_history(ClawtTask *self);
 
 /**
+ * clawt_task_has_left:
+ * @self: a #ClawtTask
+ * @agent_id: (nullable): an agent
+ *
+ * Whether the task was @agent_id's once and is somebody else's now, so
+ * what is still on its way to @agent_id as work on it is not @agent_id's
+ * to do.
+ *
+ * Returns: %TRUE when it was handed on from @agent_id
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_task_has_left(ClawtTask *self, const gchar *agent_id);
+
+/**
+ * clawt_task_get_owner_round:
+ * @self: a #ClawtTask
+ *
+ * How many times the task has been given to somebody: 1 for whoever it
+ * was created for, one more at every handoff.  A brief is marked with it
+ * (clawt_message_set_brief()), so one from before a handoff is known for
+ * what it is even when the task has come back to the same agent.
+ *
+ * Returns: the round, at least 1
+ *
+ * Since: 0.106.0
+ */
+guint clawt_task_get_owner_round(ClawtTask *self);
+
+/**
  * clawt_task_transfer_owner:
  * @self: a #ClawtTask
  * @new_owner: who owns it now
@@ -823,6 +853,20 @@ const gchar *clawt_task_consult_label(void);
  * Returns: %TRUE for a failed or stalled task
  */
 gboolean clawt_task_state_is_retryable(ClawtTaskState state);
+
+/**
+ * clawt_task_json_retryable:
+ * @task: a task object as the daemon sends one
+ *
+ * Whether to offer Retry on @task: the daemon's own answer, its
+ * `retryable`, or the rule by state from a daemon older than 0.106.0,
+ * which does not say.
+ *
+ * Returns: %TRUE when task.retry would take it
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_task_json_retryable(JsonObject *task);
 
 /**
  * clawt_task_state_is_finished:
@@ -1623,6 +1667,58 @@ gint64 clawt_task_get_stuck_since(ClawtTask *self);
  * @since: when the stall began, a Unix time, or 0 to clear it
  */
 void clawt_task_set_stuck_since(ClawtTask *self, gint64 since);
+
+/**
+ * clawt_task_get_missing_agent:
+ * @self: a #ClawtTask
+ *
+ * The agent the task cannot go on without -- its assignee, whom it waits
+ * on or its reviewer -- when that agent is not in the fleet, though nobody
+ * removed it: it is no longer in clawtilla.yaml, perhaps for a moment.
+ * Stored, with when that was first seen, so the time it is given to come
+ * back runs on over a restart.
+ *
+ * Returns: (transfer none) (nullable): the agent, or %NULL
+ *
+ * Since: 0.106.0
+ */
+const gchar *clawt_task_get_missing_agent(ClawtTask *self);
+
+/**
+ * clawt_task_get_missing_since:
+ * @self: a #ClawtTask
+ *
+ * Returns: when clawt_task_get_missing_agent() was first seen to be
+ *   missing, a Unix time, or 0
+ *
+ * Since: 0.106.0
+ */
+gint64 clawt_task_get_missing_since(ClawtTask *self);
+
+/**
+ * clawt_task_set_missing:
+ * @self: a #ClawtTask
+ * @agent_id: (nullable): the agent that is missing, or %NULL for none
+ * @since: since when, a Unix time
+ *
+ * Since: 0.106.0
+ */
+void clawt_task_set_missing(ClawtTask *self, const gchar *agent_id,
+                            gint64 since);
+
+/**
+ * clawt_task_dup_missing_note:
+ * @self: a #ClawtTask
+ *
+ * What a missing agent means for the task, in a sentence, the same in
+ * every client: "worker is not in the fleet, so nobody is working on this".
+ *
+ * Returns: (transfer full) (nullable): the sentence, or %NULL when nobody
+ *   it needs is missing or it has finished
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_task_dup_missing_note(ClawtTask *self);
 
 /**
  * clawt_task_get_stuck_nudges:

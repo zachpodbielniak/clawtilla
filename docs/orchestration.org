@@ -3055,6 +3055,10 @@ reach than it has sends you to the wrong layer when something goes wrong.
 
 *** A stalled exchange, and how it restarts
 
+The notice that hands a task on is clawtilla's wording, so the same
+reason given twice is not a repeat: each time the task moves is a new
+one.  A task only passed back and forth meets the near-repeat count.
+
 A stalled room refuses every message an agent sends into it, immediately
 and without a turn.  That is the point: the refusal an agent would
 otherwise get arrives *after* it has written the message, so a pair that

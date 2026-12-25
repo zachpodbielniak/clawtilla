@@ -180,7 +180,7 @@ see security.md).
 | `orchestration.checkout_clean_on_finish` | boolean | `true` |  | Whether a finished task's checkout loses its build output. |
 | `orchestration.checkout_release_submodules` | boolean | `true` |  | Whether a finished task's checkout gives back its submodules. |
 | `orchestration.checkout_max_total_gb` | integer | `0` |  | A ceiling on the disk all task checkouts take together, in GiB. |
-| `orchestration.stopped_assignee_hours` | integer | `24` |  | How long a task waits for an agent that was stopped, in hours. |
+| `orchestration.stopped_assignee_hours` | integer | `24` |  | How long a task waits for a stopped or missing agent, in hours. |
 | `orchestration.task_retention_days` | integer | `180` |  | How long a finished task is kept, in days. |
 | `orchestration.task_amend_minutes` | integer | `60` |  | How long after a task was closed by its assignee's turn ending the assignee may still replace the result, in minutes. |
 | `orchestration.turn_reply_settle_ms` | integer | `1500` |  | How long the daemon waits for more of a turn's reply, when it cannot tell whether the part it has is the last, in milliseconds. |

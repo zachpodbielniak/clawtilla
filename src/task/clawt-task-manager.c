@@ -605,6 +605,25 @@ is_awaited(ClawtTaskManager *self, const gchar *task_id)
     return FALSE;
 }
 
+/*
+ * Whether @task is a finished attempt of a best-of group that has not
+ * been decided.  The group counts and ranks its attempts from memory, so
+ * one forgotten because the others took over a day was no attempt at all:
+ * the group failed with a good result on the disk (#1034).
+ */
+static gboolean
+is_undecided_attempt(ClawtTaskManager *self, ClawtTask *task)
+{
+    ClawtTask *group;
+
+    if (!clawt_task_is_best_of_candidate(task))
+        return FALSE;
+
+    group = g_hash_table_lookup(self->tasks, clawt_task_get_parent_id(task));
+
+    return group != NULL && !clawt_task_is_finished(group);
+}
+
 guint
 clawt_task_manager_forget_finished(ClawtTaskManager *self,
                                    gint64            finished_before)
@@ -649,6 +668,9 @@ clawt_task_manager_forget_finished(ClawtTaskManager *self,
          * never succeeded (VENTURE #998).
          */
         if (is_awaited(self, clawt_task_get_id(task)))
+            continue;
+
+        if (is_undecided_attempt(self, task))
             continue;
 
         g_ptr_array_add(gone, g_strdup(clawt_task_get_id(task)));
@@ -2424,25 +2446,21 @@ clawt_task_manager_fail(ClawtTaskManager *self,
     return TRUE;
 }
 
-gboolean
-clawt_task_manager_retry(ClawtTaskManager  *self,
-                         const gchar       *task_id,
-                         const gchar       *who,
-                         GError           **error)
+/* The task @task_id names, when it can be sent round again; else why not. */
+static ClawtTask *
+retryable_task(ClawtTaskManager  *self,
+               const gchar       *task_id,
+               GError           **error)
 {
-    ClawtTask *task;
+    ClawtTask *task = clawt_task_manager_get(self, task_id);
     ClawtTaskState state;
-
-    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
-
-    task = clawt_task_manager_get(self, task_id);
 
     if (task == NULL) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
                     "there is no task %s; it may have been removed after "
                     "tasks.retention_days, or the id is mistyped",
                     task_id != NULL ? task_id : "(none)");
-        return FALSE;
+        return NULL;
     }
 
     state = clawt_task_get_state(task);
@@ -2470,7 +2488,7 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
                     clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE, state),
                     clawt_task_get_assignee(task) != NULL
                         ? clawt_task_get_assignee(task) : "its assignee");
-        return FALSE;
+        return NULL;
 
     case CLAWT_TASK_COMPLETED:
     case CLAWT_TASK_CHOSEN:
@@ -2479,7 +2497,7 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
                     "task %s already completed; retrying it would redo "
                     "finished work. Delegate anything further as new work.",
                     task_id);
-        return FALSE;
+        return NULL;
 
     case CLAWT_TASK_CANCELLED:
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
@@ -2489,7 +2507,7 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
                     clawt_task_get_cancelled_by(task) != NULL ? " by " : "",
                     clawt_task_get_cancelled_by(task) != NULL
                         ? clawt_task_get_cancelled_by(task) : "");
-        return FALSE;
+        return NULL;
     }
 
     /*
@@ -2508,9 +2526,50 @@ clawt_task_manager_retry(ClawtTaskManager  *self,
                         "task %s is a candidate of a best-of that is no "
                         "longer running; retrying it would orphan the work",
                         task_id);
-            return FALSE;
+            return NULL;
         }
     }
+
+    /*
+     * And the group itself is nobody's work.  Reopened, its delegator was
+     * handed the prompt as an ordinary assignment, which it could not
+     * complete, and no attempt was started again (#1034).
+     */
+    if (clawt_task_is_best_of_group(task)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is a best-of group, which has ended with its "
+                    "attempts: none of them would start again. Delegate the "
+                    "work again (clawtilla_delegate with candidates or n) if it is "
+                    "still wanted", task_id);
+        return NULL;
+    }
+
+    return task;
+}
+
+gboolean
+clawt_task_manager_can_retry(ClawtTaskManager  *self,
+                             const gchar       *task_id,
+                             GError           **error)
+{
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    return retryable_task(self, task_id, error) != NULL;
+}
+
+gboolean
+clawt_task_manager_retry(ClawtTaskManager  *self,
+                         const gchar       *task_id,
+                         const gchar       *who,
+                         GError           **error)
+{
+    ClawtTask *task;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+
+    task = retryable_task(self, task_id, error);
+    if (task == NULL)
+        return FALSE;
 
     clawt_task_reopen(task, who);
 
@@ -2555,6 +2614,14 @@ clawt_task_manager_requeue_cut(ClawtTaskManager  *self,
                     "it was cut", task_id,
                     clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
                                        clawt_task_get_state(task)));
+        return FALSE;
+    }
+
+    /* A group has no turn of its own: its attempts have them. */
+    if (clawt_task_is_best_of_group(task)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is a best-of group, so no turn of it was cut",
+                    task_id);
         return FALSE;
     }
 
@@ -3618,7 +3685,7 @@ clawt_task_manager_requeue_stopped(ClawtTaskManager *self,
 
     task = clawt_task_manager_get(self, task_id);
 
-    if (task == NULL ||
+    if (task == NULL || clawt_task_is_best_of_group(task) ||
         !clawt_task_state_is_active(clawt_task_get_state(task)))
         return FALSE;
 
@@ -3636,6 +3703,7 @@ clawt_task_manager_fail_agent_tasks(ClawtTaskManager *self,
                                     const gchar      *agent_id,
                                     const gchar      *reason)
 {
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
     guint failed = 0;
     guint i;
 
@@ -3643,16 +3711,26 @@ clawt_task_manager_fail_agent_tasks(ClawtTaskManager *self,
     g_return_val_if_fail(agent_id != NULL, 0);
     g_return_val_if_fail(reason != NULL, 0);
 
+    /*
+     * Every state but review, not only the active ones: a task blocked on
+     * an answer or on other tasks is still work this agent was to do, and
+     * nobody else will (#1034).  Collected first, since a settled task
+     * can release or make others.
+     */
     for (i = 0; i < self->order->len; i++) {
         const gchar *task_id = g_ptr_array_index(self->order, i);
         ClawtTask *task = g_hash_table_lookup(self->tasks, task_id);
 
-        if (task == NULL ||
-            !clawt_task_state_is_active(clawt_task_get_state(task)) ||
+        if (task == NULL || clawt_task_is_finished(task) ||
+            clawt_task_get_state(task) == CLAWT_TASK_REVIEW ||
             g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
             continue;
 
-        if (clawt_task_manager_fail(self, task_id, reason))
+        g_ptr_array_add(ids, g_strdup(task_id));
+    }
+
+    for (i = 0; i < ids->len; i++) {
+        if (clawt_task_manager_fail(self, g_ptr_array_index(ids, i), reason))
             failed++;
     }
 

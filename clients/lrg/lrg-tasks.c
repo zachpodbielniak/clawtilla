@@ -1653,15 +1653,9 @@ task_card(JsonObject *task, guint depth)
      * Retry where the daemon would accept it -- the library's rule, so
      * the button and the refusal cannot disagree.
      */
-    {
-        gint value = 0;
-
-        if (clawt_enum_from_nick(CLAWT_TYPE_TASK_STATE, state, &value) &&
-            clawt_task_state_is_retryable((ClawtTaskState)value))
-            clawt_lrg_row_add_suffix(
-                row, retry_button("task",
-                                  clawt_ipc_payload_string(task, "id")));
-    }
+    if (clawt_task_json_retryable(task))
+        clawt_lrg_row_add_suffix(
+            row, retry_button("task", clawt_ipc_payload_string(task, "id")));
 
     clawt_lrg_take(body, row);
 
@@ -1681,6 +1675,11 @@ task_card(JsonObject *task, guint depth)
 
         clawt_lrg_take(body, clawt_lrg_paragraph(chip, "muted"));
     }
+
+    /* Nobody can go on with it until that agent is back. */
+    if (clawt_ipc_payload_string(task, "missing_note") != NULL)
+        clawt_lrg_take(body, clawt_lrg_paragraph(
+            clawt_ipc_payload_string(task, "missing_note"), "caption"));
 
     /* A held task says what it is waiting for. */
     if (json_object_has_member(task, "waiting_on") &&

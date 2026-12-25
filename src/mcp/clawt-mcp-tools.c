@@ -12816,6 +12816,12 @@ append_task_line(GString *out, ClawtTask *task, const gchar *counterpart,
 
     g_autofree gchar *stuck = clawt_task_stuck_label(
         clawt_task_get_stuck_since(task), now / G_USEC_PER_SEC);
+    g_autofree gchar *missing = clawt_task_dup_missing_note(task);
+
+    if (missing != NULL) {
+        g_free(stuck);
+        stuck = g_steal_pointer(&missing);
+    }
 
     g_string_append_printf(out, "  %s  %s  %s%s%s%s  %s  %s\n",
                            clawt_task_get_id(task),
@@ -13514,6 +13520,14 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
         g_string_append_printf(out, "\nLatest from %s: %s",
                                clawt_task_get_assignee(task),
                                clawt_task_get_progress_note(task));
+    }
+
+    /* Out of the file, perhaps for a moment: nobody else has its work. */
+    {
+        g_autofree gchar *missing = clawt_task_dup_missing_note(task);
+
+        if (missing != NULL)
+            g_string_append_printf(out, "\nNot moving: %s.", missing);
     }
 
     if (clawt_task_get_waiting_on(task) != NULL)

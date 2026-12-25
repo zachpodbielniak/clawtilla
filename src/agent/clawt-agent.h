@@ -1032,6 +1032,21 @@ GPtrArray *clawt_agent_take_untaken_overdue(ClawtAgent *self,
                                             gint64     *next_due);
 
 /**
+ * clawt_agent_get_turn_began_in:
+ * @self: a #ClawtAgent
+ * @room_id: a room
+ *
+ * When the last turn in @room_id began, whether it is still running or
+ * has ended: its reply comes after the typing indicator has dropped, and
+ * by then clawt_agent_get_turn_started_in() has forgotten.
+ *
+ * Returns: wall-clock microseconds, or 0 when no turn is known there
+ *
+ * Since: 0.106.0
+ */
+gint64 clawt_agent_get_turn_began_in(ClawtAgent *self, const gchar *room_id);
+
+/**
  * clawt_agent_get_turn_started_in:
  * @self: a #ClawtAgent
  * @room_id: (nullable): a room
@@ -1269,6 +1284,21 @@ gboolean clawt_agent_get_turn_replies_in(ClawtAgent  *self,
  */
 const gchar *clawt_agent_get_turn_origin_in(ClawtAgent  *self,
                                             const gchar *room_id);
+
+/**
+ * clawt_agent_awaits_turn_in:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): the room being asked about
+ *
+ * Whether the agent was handed something in @room_id that no turn has
+ * taken yet.  The turn that takes it is one clawtilla started, whatever
+ * has become of the room's membership since.
+ *
+ * Returns: %TRUE when a delivery there waits for its turn
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_agent_awaits_turn_in(ClawtAgent *self, const gchar *room_id);
 
 /**
  * clawt_agent_is_typing_in:

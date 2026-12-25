@@ -3187,6 +3187,339 @@ test_r2_resume_finished_group_sweeps_live_candidates(void)
 	daemon_teardown(&fixture);
 }
 
+/* A group of two on beta that the operator picks from; its id. */
+static gchar *
+operators_group(Daemon *fixture)
+{
+	g_autofree gchar *text = NULL;
+	gboolean is_error = TRUE;
+
+	text = delegate_best(
+		fixture, NULL,
+		"{\"task\":\"write it twice\",\"n\":2,\"agent_id\":\"beta\","
+		"\"review\":\"none\"}",
+		&is_error);
+	g_assert_false(is_error);
+
+	return group_id_from_reply(text);
+}
+
+/*
+ * #1034.  An attempt that finished long before the last one is still one
+ * of the attempts: the hourly forgetting, the store's pruning and a
+ * restart each used to take it out of the pick.
+ */
+static void
+test_an_early_attempt_is_still_picked_from(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *early_id = NULL;
+	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+	ClawtTaskManager *tasks;
+	ClawtTask *early;
+	ClawtTask *group;
+
+	daemon_setup(&fixture);
+	group_id = operators_group(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	early = child_at(&fixture, group_id, 0);
+	early_id = g_strdup(clawt_task_get_id(early));
+	g_assert_true(clawt_task_manager_complete(tasks, early_id, "a good one"));
+	clawt_task_set_finished_at(early, now - 90 * 24 * 60 * 60);
+	clawt_task_manager_save(tasks, early, "three months ago");
+
+	g_assert_cmpuint(clawt_task_manager_forget_finished(
+		tasks, now - 24 * 60 * 60), ==, 0);
+	g_assert_cmpuint(clawt_task_store_prune(
+		fixture.daemon->task_store, now - 24 * 60 * 60, NULL), ==, 0);
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	g_assert_true(clawt_task_manager_has_in_memory(tasks, early_id));
+	g_assert_true(clawt_task_manager_fail(
+		tasks, clawt_task_get_id(child_at(&fixture, group_id, 1)),
+		"it broke"));
+	group = group_of(&fixture, group_id);
+	g_assert_cmpint(clawt_task_get_state(group), ==,
+	                CLAWT_TASK_AWAITING_PICK);
+
+	/* Decided, the group and its attempts age out like anything else. */
+	{
+		g_autoptr(JsonNode) picked = frame(
+			&fixture, "task.rank",
+			clawt_ipc_payload_new("task", group_id, "pick", early_id,
+			                      NULL));
+
+		g_assert_cmpstr(frame_error(picked), ==, "");
+	}
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(
+		tasks, early_id)), ==, CLAWT_TASK_CHOSEN);
+	g_assert_cmpuint(clawt_task_manager_forget_finished(tasks, now + 60), ==,
+	                 3);
+
+	daemon_teardown(&fixture);
+}
+
+/* The object with @id in @list, a member of @reply's payload. */
+static JsonObject *
+listed(JsonNode *reply, const gchar *list, const gchar *member,
+       const gchar *id)
+{
+	JsonArray *items = json_object_get_array_member(
+		clawt_ipc_frame_get_payload(reply), list);
+	guint i;
+
+	for (i = 0; i < json_array_get_length(items); i++) {
+		JsonObject *item = json_array_get_object_element(items, i);
+
+		if (g_strcmp0(clawt_ipc_payload_string(item, member), id) == 0)
+			return item;
+	}
+
+	return NULL;
+}
+
+/*
+ * #1034.  A failed group is not work to send round again: nobody offers
+ * it, the refusal says what to do instead, and its delegator is not told
+ * to retry it.
+ */
+static void
+test_a_group_is_not_retried(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *group_id = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *group;
+	guint i;
+
+	daemon_setup(&fixture);
+	group_id = operators_group(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	for (i = 0; i < 2; i++)
+		g_assert_true(clawt_task_manager_fail(
+			tasks, clawt_task_get_id(child_at(&fixture, group_id, i)),
+			"it broke"));
+	group = group_of(&fixture, group_id);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_FAILED);
+
+	{
+		g_autoptr(JsonNode) list = frame(&fixture, "task.list",
+		                                 clawt_ipc_payload_new(NULL, NULL));
+		g_autoptr(JsonNode) incidents = frame(
+			&fixture, "incident.list", clawt_ipc_payload_new(NULL, NULL));
+		JsonObject *task = listed(list, "tasks", "id", group_id);
+		JsonObject *incident = listed(incidents, "incidents", "task",
+		                              group_id);
+
+		g_assert_nonnull(task);
+		g_assert_false(clawt_task_json_retryable(task));
+		g_assert_nonnull(incident);
+		g_assert_false(json_object_get_boolean_member(incident,
+		                                              "retryable"));
+	}
+
+	{
+		g_autoptr(JsonNode) refused = frame(
+			&fixture, "task.retry",
+			clawt_ipc_payload_new("task", group_id, NULL));
+
+		g_assert_nonnull(strstr(frame_error(refused), "best-of group"));
+		g_assert_nonnull(strstr(frame_error(refused),
+		                        "Delegate the work again"));
+	}
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_FAILED);
+
+	daemon_teardown(&fixture);
+}
+
+/* What an older daemon sends has no `retryable`: the state decides. */
+static void
+test_retryable_without_the_daemons_word(void)
+{
+	g_autoptr(JsonObject) task = json_object_new();
+
+	json_object_set_string_member(task, "state", "failed");
+	g_assert_true(clawt_task_json_retryable(task));
+	json_object_set_string_member(task, "state", "running");
+	g_assert_false(clawt_task_json_retryable(task));
+	json_object_remove_member(task, "state");
+	g_assert_false(clawt_task_json_retryable(task));
+}
+
+/*
+ * #1034.  Its delegator stopped, a group goes on: its attempts carry it.
+ * It was put back to pending and handed to the delegator as work.
+ */
+static void
+test_a_group_outlives_its_delegators_stop(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *group_id = NULL;
+	ClawtTaskManager *tasks;
+
+	daemon_setup(&fixture);
+	group_id = operators_group(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+
+	clawt_daemon_stop_agent(fixture.daemon, "chief", FALSE);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)), ==,
+	                CLAWT_TASK_RUNNING);
+	g_assert_false(clawt_task_manager_requeue_stopped(tasks, group_id,
+	                                                  "stopped"));
+	g_assert_false(clawt_task_manager_requeue_cut(tasks, group_id, "cut",
+	                                              NULL));
+
+	finish_children(&fixture, group_id, "either is fine");
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)), ==,
+	                CLAWT_TASK_AWAITING_PICK);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * #1035.  A crash between the last attempt's failure and the group's own
+ * leaves a running group of failed attempts.  Resumed, it fails as it
+ * would have, rather than ask the operator to pick from nothing.
+ */
+static void
+test_resume_with_none_completed_fails(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *group_id = NULL;
+	g_autofree gchar *decision_id = NULL;
+	g_autoptr(ClawtDecision) card = NULL;
+	ClawtTask *group;
+	guint i;
+
+	daemon_setup(&fixture);
+	group_id = operators_group(&fixture);
+
+	/* set_state does not emit, so nothing tells the group. */
+	for (i = 0; i < 2; i++)
+		clawt_task_set_state(child_at(&fixture, group_id, i),
+		                     CLAWT_TASK_FAILED);
+	clawt_daemon_best_of_resume(fixture.daemon);
+
+	group = group_of(&fixture, group_id);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_FAILED);
+	g_assert_nonnull(strstr(clawt_task_get_reason(group),
+	                        "no candidate completed"));
+	decision_id = g_strconcat("best-of-", group_id, NULL);
+	card = clawt_decision_store_get(
+		clawt_daemon_get_decisions(fixture.daemon), decision_id);
+	g_assert_null(card);
+
+	daemon_teardown(&fixture);
+}
+
+/* Two restarts: what the first start did, the second must leave. */
+static void
+restart_twice(Daemon *fixture)
+{
+	guint i;
+
+	for (i = 0; i < 2; i++) {
+		daemon_stop(fixture);
+		daemon_start(fixture);
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+	}
+}
+
+/*
+ * #1035.  A group that was opened and is pending: an older daemon left it
+ * so when its delegator was stopped, and this one can be cut there too,
+ * between the last attempt's room and the start.  Its attempts settled and
+ * nobody was ever asked to pick.
+ */
+static void
+test_a_pending_group_goes_on(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *group_id = NULL;
+	ClawtTask *group;
+
+	daemon_setup(&fixture);
+	group_id = operators_group(&fixture);
+	group = group_of(&fixture, group_id);
+	clawt_task_set_state(group, CLAWT_TASK_PENDING);
+	clawt_task_manager_save(clawt_daemon_get_tasks(fixture.daemon), group,
+	                        "handed back");
+	restart_twice(&fixture);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)), ==,
+	                CLAWT_TASK_RUNNING);
+
+	group = group_of(&fixture, group_id);
+	clawt_task_set_state(group, CLAWT_TASK_PENDING);
+	clawt_task_manager_save(clawt_daemon_get_tasks(fixture.daemon), group,
+	                        "handed back");
+	finish_children(&fixture, group_id, "fine");
+	restart_twice(&fixture);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)), ==,
+	                CLAWT_TASK_AWAITING_PICK);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * And one the daemon stopped in the middle of opening, its attempts' git
+ * still on a worker: it cannot go on, so it fails, and whoever is told of
+ * failures is told of this one though it happens during a start.
+ */
+static void
+test_a_group_cut_while_opening_fails(gconstpointer data)
+{
+	guint made = GPOINTER_TO_UINT(data);
+	Daemon fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autoptr(GPtrArray) kids = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *group;
+	guint i;
+
+	daemon_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	group = clawt_task_manager_create(tasks, "chief", "chief",
+	                                  "write it twice", NULL, &error);
+	g_assert_no_error(error);
+	group_id = g_strdup(clawt_task_get_id(group));
+	clawt_task_set_best_of(group, TRUE);
+	clawt_task_set_best_of_count(group, 2);
+	clawt_task_manager_save(tasks, group, "best-of opened");
+
+	for (i = 0; i < made; i++) {
+		ClawtTask *child = clawt_task_manager_create(tasks, "chief", "beta",
+			"write it twice", group_id, &error);
+
+		g_assert_no_error(error);
+		clawt_task_set_group_id(child, group_id);
+		clawt_task_set_candidate_index(child, (gint)i);
+		/* All but the last had their checkout and room. */
+		if (i + 1 < made)
+			clawt_task_set_thread_room(child, "task:one:beta:chief");
+		clawt_task_manager_save(tasks, child, NULL);
+	}
+
+	restart_twice(&fixture);
+
+	group = group_of(&fixture, group_id);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_FAILED);
+	g_assert_nonnull(strstr(clawt_task_get_reason(group), "being opened"));
+	kids = children_of(&fixture, group_id);
+	g_assert_cmpuint(kids->len, ==, made);
+	for (i = 0; i < kids->len; i++)
+		g_assert_cmpint(clawt_task_get_state(g_ptr_array_index(kids, i)),
+		                ==, CLAWT_TASK_CANCELLED);
+	g_assert_nonnull(clawt_incident_desk_find_for_task(
+		fixture.daemon->incidents, group_id));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3267,6 +3600,28 @@ main(int argc, char *argv[])
 	                test_r2_review_assignee_is_reviewer_goes_to_operator);
 	g_test_add_func("/best-of/r2-resume/finished-group-sweeps-live-candidates",
 	                test_r2_resume_finished_group_sweeps_live_candidates);
+
+	g_test_add_func("/best-of/early-attempt-is-kept",
+	                test_an_early_attempt_is_still_picked_from);
+	g_test_add_func("/best-of/group-is-not-retried",
+	                test_a_group_is_not_retried);
+	g_test_add_func("/best-of/retryable-by-state",
+	                test_retryable_without_the_daemons_word);
+	g_test_add_func("/best-of/delegator-stopped",
+	                test_a_group_outlives_its_delegators_stop);
+	g_test_add_func("/best-of/resume-none-completed",
+	                test_resume_with_none_completed_fails);
+
+	g_test_add_func("/best-of/resume/pending", test_a_pending_group_goes_on);
+	g_test_add_data_func("/best-of/resume/cut-with-none",
+	                     GUINT_TO_POINTER(0),
+	                     test_a_group_cut_while_opening_fails);
+	g_test_add_data_func("/best-of/resume/cut-with-one",
+	                     GUINT_TO_POINTER(1),
+	                     test_a_group_cut_while_opening_fails);
+	g_test_add_data_func("/best-of/resume/cut-in-the-second",
+	                     GUINT_TO_POINTER(2),
+	                     test_a_group_cut_while_opening_fails);
 
 	return g_test_run();
 }

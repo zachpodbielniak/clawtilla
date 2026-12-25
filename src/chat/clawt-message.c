@@ -44,6 +44,7 @@ struct _ClawtMessage {
 	gboolean      operator_typed;
 	gint64        stuck_since;
 	guint         review_of;
+	guint         brief;    /* the owner round a brief is for, or 0 */
 	gboolean      acknowledged;
 	guint         merged;
 	ClawtConsultRole consult;
@@ -166,6 +167,7 @@ clawt_message_copy(ClawtMessage *self)
 	copy->operator_typed = self->operator_typed;
 	copy->stuck_since = self->stuck_since;
 	copy->review_of = self->review_of;
+	copy->brief = self->brief;
 	copy->acknowledged = self->acknowledged;
 	copy->merged = self->merged;
 	copy->consult = self->consult;
@@ -786,6 +788,25 @@ clawt_message_set_operator_typed(
 	g_return_if_fail(self != NULL);
 
 	self->operator_typed = operator_typed;
+}
+
+guint
+clawt_message_get_brief(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+
+	return self->brief;
+}
+
+void
+clawt_message_set_brief(
+	ClawtMessage *self,
+	guint brief
+){
+	g_return_if_fail(self != NULL);
+
+	self->brief = brief;
 }
 
 /*

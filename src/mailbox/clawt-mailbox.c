@@ -234,6 +234,8 @@ static const gchar *SCHEMA_SQL =
 	"  operator_typed INTEGER NOT NULL DEFAULT 0,"
 	"  stuck_since INTEGER NOT NULL DEFAULT 0,"
 	"  review_of INTEGER NOT NULL DEFAULT 0,"
+	"  brief INTEGER NOT NULL DEFAULT 0,"
+	"  to_forward INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL,"
     "  not_before INTEGER NOT NULL DEFAULT 0,"
     "  expires_at INTEGER NOT NULL DEFAULT 0,"
@@ -507,6 +509,30 @@ apply_schema(sqlite3 *db, GError **error)
 	}
 
 	/*
+	 * Since 0.106.0 (VENTURE #1033): that an item is its task's brief,
+	 * and for which owner.  Absent means unknown, and such an item is
+	 * still judged by its text.
+	 */
+	if (!has_column(db, "items", "brief") &&
+		sqlite3_exec(db,
+			"ALTER TABLE items ADD COLUMN brief"
+			" INTEGER NOT NULL DEFAULT 0",
+			NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "adding brief to the mailbox");
+		return FALSE;
+	}
+
+	/* And that it waits for its task's new owner.  Absent means no. */
+	if (!has_column(db, "items", "to_forward") &&
+		sqlite3_exec(db,
+			"ALTER TABLE items ADD COLUMN to_forward"
+			" INTEGER NOT NULL DEFAULT 0",
+			NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "adding to_forward to the mailbox");
+		return FALSE;
+	}
+
+	/*
 	 * Since VENTURE #230: the CLI session a turn ran in, as its agent
 	 * reported it, so a restart can resume that session rather than
 	 * hand the message over again.  Absent means unknown, which is a
@@ -588,6 +614,10 @@ item_from_row(sqlite3_stmt *stmt)
 	clawt_mailbox_item_set_stuck_since(item, sqlite3_column_int64(stmt, 30));
 	clawt_mailbox_item_set_review_of(item,
 		(guint)MAX(sqlite3_column_int(stmt, 31), 0));
+	clawt_mailbox_item_set_brief(item,
+		(guint)MAX(sqlite3_column_int(stmt, 32), 0));
+	clawt_mailbox_item_set_to_forward(item,
+		sqlite3_column_int(stmt, 33) != 0);
 
     return item;
 }
@@ -598,7 +628,7 @@ item_from_row(sqlite3_stmt *stmt)
     "created_at, not_before, expires_at, invites_reply, " \
 	"request_room, request_origin, request_task, model, composed, one_way, " \
 	"consult, room_round, chain, replays, message_id, operator_typed, " \
-	"stuck_since, review_of"
+	"stuck_since, review_of, brief, to_forward"
 
 /* ── Depth ───────────────────────────────────────────────────────── */
 
@@ -2324,9 +2354,9 @@ post_item(ClawtMailbox      *self,
             " attempts, created_at, not_before, expires_at, invites_reply,"
 			" request_room, request_origin, request_task, model, composed,"
 			" one_way, consult, room_round, chain, message_id,"
-			" operator_typed, replays, stuck_since, review_of)"
+			" operator_typed, replays, stuck_since, review_of, brief)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-            "?,?)",
+            "?,?,?)",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "queueing a message");
         return NULL;
@@ -2384,6 +2414,7 @@ post_item(ClawtMailbox      *self,
 	sqlite3_bind_int(stmt, 29, (gint)clawt_mailbox_item_get_replays(item));
 	sqlite3_bind_int64(stmt, 30, clawt_mailbox_item_get_stuck_since(item));
 	sqlite3_bind_int(stmt, 31, (gint)clawt_mailbox_item_get_review_of(item));
+	sqlite3_bind_int(stmt, 32, (gint)clawt_mailbox_item_get_brief(item));
 
 	/*
 	 * Held: in temp.held and in the table first.  An id already held is
@@ -2979,6 +3010,73 @@ clawt_mailbox_unlease(ClawtMailbox *self, const gchar *id, GError **error)
     }
 
     return TRUE;
+}
+
+gboolean
+clawt_mailbox_keep_to_forward(ClawtMailbox  *self,
+                              const gchar   *id,
+                              GError       **error)
+{
+	sqlite3_stmt *stmt = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+	g_return_val_if_fail(id != NULL, FALSE);
+
+	if (sqlite3_prepare_v2(self->db,
+			"UPDATE items SET to_forward = 1 WHERE id = ? AND state IN (?, ?)",
+			-1, &stmt, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, self->db, "keeping a message to pass on");
+		return FALSE;
+	}
+
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int(stmt, 2, CLAWT_MAILBOX_PENDING);
+	sqlite3_bind_int(stmt, 3, CLAWT_MAILBOX_LEASED);
+
+	if (!step_write(self, stmt, "keeping a message to pass on", error))
+		return FALSE;
+
+	if (sqlite3_changes(self->db) == 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+		            "message %s is not waiting, so it cannot be kept to pass "
+		            "on", id);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+gboolean
+clawt_mailbox_set_item_brief(ClawtMailbox  *self,
+                             const gchar   *id,
+                             guint          brief,
+                             GError       **error)
+{
+	sqlite3_stmt *stmt = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+	g_return_val_if_fail(id != NULL, FALSE);
+
+	if (sqlite3_prepare_v2(self->db,
+			"UPDATE items SET brief = ? WHERE id = ?",
+			-1, &stmt, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, self->db, "changing a message's brief");
+		return FALSE;
+	}
+
+	sqlite3_bind_int(stmt, 1, (gint)brief);
+	sqlite3_bind_text(stmt, 2, id, -1, SQLITE_TRANSIENT);
+
+	if (!step_write(self, stmt, "changing a message's brief", error))
+		return FALSE;
+
+	if (sqlite3_changes(self->db) == 0) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_MAILBOX_STATE,
+		            "there is no message %s", id);
+		return FALSE;
+	}
+
+	return TRUE;
 }
 
 gboolean
