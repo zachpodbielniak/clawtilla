@@ -39,16 +39,9 @@ preview_text(JsonObject *preview)
 
     for (i = 0; items != NULL && i < json_array_get_length(items); i++) {
         JsonObject *item = json_array_get_object_element(items, i);
-        JsonArray *dangerous = json_object_get_array_member(item,
-                                                            "dangerous");
+        g_autofree gchar *line = clawt_fleet_pack_preview_line(item);
 
-        g_string_append_printf(out, "%s %s: %s%s\n",
-            clawt_json_string(item, "kind", ""),
-            clawt_json_string(item, "id", ""),
-            json_object_get_boolean_member(item, "exists")
-                ? "exists, skipped unless replaced or renamed" : "new",
-            json_array_get_length(dangerous) > 0
-                ? " -- turns on a dangerous setting" : "");
+        g_string_append_printf(out, "%s\n", line);
     }
 
     if (to_fill != NULL && json_array_get_length(to_fill) > 0)
@@ -107,6 +100,7 @@ on_import_clicked(GtkButton *button, gpointer user_data)
 {
     PackPage *pack = user_data;
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *said = NULL;
     const gchar *resolutions =
         gtk_editable_get_text(GTK_EDITABLE(pack->resolutions));
 
@@ -124,8 +118,10 @@ on_import_clicked(GtkButton *button, gpointer user_data)
     if (reply == NULL)
         return;
 
-    clawt_window_toast(pack->window, "Imported. Agents are held and skills "
-                                    "disabled until you start and read them.");
+    /* Where the preview was: a list is more than a toast holds. */
+    said = clawt_fleet_pack_import_text(clawt_payload_of(reply));
+    gtk_label_set_text(GTK_LABEL(pack->preview), said);
+    clawt_window_toast(pack->window, "Imported; what came in is listed below");
     clawt_gtk_refresh_agents(pack->window);
 }
 
@@ -153,9 +149,10 @@ clawt_gtk_build_pack_page(ClawtWindow *self)
         "Export writes the agents, teams, routines, triggers, projects, "
         "persona files and skills -- never a secret or this machine's "
         "paths. Import shows what it would do first; what exists is "
-        "skipped unless you say replace or rename, agents arrive held, "
-        "skills disabled, and nothing that turns on a dangerous setting "
-        "comes in unless you allow it.");
+        "skipped unless you say replace or rename; agents, routines and "
+        "triggers arrive held, skills disabled, and nothing that turns on "
+        "a dangerous setting or runs a command comes in unless you allow "
+        "it.");
 
     pack->directory = clawt_gtk_add_entry(group,
         "Directory (absolute path on the daemon's machine)", "");

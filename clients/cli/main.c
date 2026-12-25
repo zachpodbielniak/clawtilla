@@ -4939,21 +4939,9 @@ print_fleet_preview(JsonObject *preview)
 
     for (i = 0; i < json_array_get_length(items); i++) {
         JsonObject *item = json_array_get_object_element(items, i);
-        JsonArray *dangerous = json_object_get_array_member(item,
-                                                            "dangerous");
-        g_autoptr(GString) flags = g_string_new(NULL);
-        guint d;
+        g_autofree gchar *line = clawt_fleet_pack_preview_line(item);
 
-        for (d = 0; d < json_array_get_length(dangerous); d++)
-            g_string_append_printf(flags, "%s%s", d > 0 ? ", " : "",
-                                   json_array_get_string_element(dangerous,
-                                                                 d));
-
-        g_print("%-8s %-24s %-8s %s%s\n", member_or(item, "kind", ""),
-                member_or(item, "id", ""),
-                json_object_get_boolean_member(item, "exists")
-                    ? "exists" : "new",
-                flags->len > 0 ? "dangerous: " : "", flags->str);
+        g_print("%s\n", line);
     }
 
     if (json_array_get_length(to_fill) > 0)
@@ -4985,9 +4973,11 @@ cmd_fleet(int argc, char *argv[])
                 "skills. Secrets and\nthis machine's paths are left out "
                 "and listed as to fill in.\n"
                 "An import adds what is new and skips what exists unless "
-                "told;\nagents arrive held, skills disabled, and nothing "
-                "that turns on\na dangerous setting comes in without "
-                "--allow-dangerous.\n\n"
+                "told;\nagents, routines and triggers arrive held, skills "
+                "disabled, and nothing\nthat turns on a dangerous setting "
+                "or runs a command comes in without\n--allow-dangerous. "
+                "KIND:ID is as --preview lists it (routine:nightly);\n"
+                "one that is not in the pack is refused.\n\n"
                 "Examples:\n"
                 "  clawtilla fleet export ~/fleet-pack\n"
                 "  clawtilla fleet import ~/fleet-pack --preview\n"
@@ -5085,7 +5075,9 @@ cmd_fleet(int argc, char *argv[])
 
         if (preview) {
             reply = call(client, "fleet.import_preview",
-                         build_payload("dir", dir, NULL));
+                         build_payload("dir", dir,
+                                       "resolutions", resolutions->len > 0
+                                           ? resolutions->str : NULL, NULL));
             if (reply == NULL)
                 return EXIT_FAILURE;
             print_fleet_preview(json_node_get_object(reply));
@@ -5102,14 +5094,22 @@ cmd_fleet(int argc, char *argv[])
             return EXIT_FAILURE;
 
         {
-            JsonArray *taken = json_object_get_array_member(
-                json_node_get_object(reply), "taken");
+            JsonObject *said = json_node_get_object(reply);
+            JsonArray *taken = json_object_get_array_member(said, "taken");
+            JsonArray *skipped = json_object_has_member(said, "skipped")
+                ? json_object_get_array_member(said, "skipped") : NULL;
             guint i;
 
-            g_print("Taken in (agents are held: start them when they are "
-                    "ready; skills are disabled until read):\n");
+            g_print("Taken in (agents, routines and triggers are held: start "
+                    "or enable them when they are ready; skills are disabled "
+                    "until read):\n");
             for (i = 0; i < json_array_get_length(taken); i++)
                 g_print("  %s\n", json_array_get_string_element(taken, i));
+            if (skipped != NULL && json_array_get_length(skipped) > 0)
+                g_print("Skipped:\n");
+            for (i = 0; skipped != NULL && i < json_array_get_length(skipped);
+                 i++)
+                g_print("  %s\n", json_array_get_string_element(skipped, i));
         }
         return EXIT_SUCCESS;
     }

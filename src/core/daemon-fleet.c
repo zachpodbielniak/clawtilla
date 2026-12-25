@@ -19,39 +19,89 @@
 /*
  * What to do with each item: an object of `"<kind>:<id>": "skip" |
  * "replace" | "rename:<id>"`, or -- from a client whose payloads are
- * strings -- the same as `kind:id=what,kind:id=what`.
+ * strings -- the same as `kind:id=what`, separated by commas or lines.
+ *
+ * FALSE with @error for one that cannot be read: an entry passed over is
+ * an item imported that somebody asked to leave out.
  */
-static JsonObject *
-resolutions_of(JsonObject *payload)
+static gboolean
+resolutions_of(JsonObject *payload, JsonObject **out, GError **error)
 {
 	JsonNode *node;
-	JsonObject *out;
+	g_autoptr(JsonObject) read = NULL;
 	g_auto(GStrv) pairs = NULL;
 	guint i;
 
+	*out = NULL;
+
 	if (payload == NULL || !json_object_has_member(payload, "resolutions"))
-		return NULL;
+		return TRUE;
 
 	node = json_object_get_member(payload, "resolutions");
 
-	if (JSON_NODE_HOLDS_OBJECT(node))
-		return json_object_ref(json_node_get_object(node));
+	if (JSON_NODE_HOLDS_NULL(node))
+		return TRUE;
 
-	if (json_node_get_value_type(node) != G_TYPE_STRING)
-		return NULL;
-
-	out = json_object_new();
-	pairs = g_strsplit(json_node_get_string(node), ",", -1);
-
-	for (i = 0; pairs[i] != NULL; i++) {
-		g_auto(GStrv) halves = g_strsplit(g_strstrip(pairs[i]), "=", 2);
-
-		if (g_strv_length(halves) == 2 && *halves[0] != '\0')
-			json_object_set_string_member(out, g_strstrip(halves[0]),
-			                              g_strstrip(halves[1]));
+	if (JSON_NODE_HOLDS_OBJECT(node)) {
+		*out = json_object_ref(json_node_get_object(node));
+		return TRUE;
 	}
 
-	return out;
+	if (!JSON_NODE_HOLDS_VALUE(node) ||
+	    json_node_get_value_type(node) != G_TYPE_STRING) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "resolutions is an object, or KIND:ID=WHAT "
+		                    "separated by commas");
+		return FALSE;
+	}
+
+	read = json_object_new();
+	pairs = g_strsplit_set(json_node_get_string(node), ",\r\n", -1);
+
+	for (i = 0; pairs[i] != NULL; i++) {
+		g_auto(GStrv) halves = NULL;
+
+		if (*g_strstrip(pairs[i]) == '\0')
+			continue;
+
+		halves = g_strsplit(pairs[i], "=", 2);
+
+		if (g_strv_length(halves) != 2 || *g_strstrip(halves[0]) == '\0' ||
+		    *g_strstrip(halves[1]) == '\0') {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "'%s' does not say what to do with an item: write "
+			            "KIND:ID=skip, =replace or =rename:<id>", pairs[i]);
+			return FALSE;
+		}
+
+		if (json_object_has_member(read, halves[0]) &&
+		    g_strcmp0(json_object_get_string_member(read, halves[0]),
+		              halves[1]) != 0) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s is given two answers: %s and %s", halves[0],
+			            json_object_get_string_member(read, halves[0]),
+			            halves[1]);
+			return FALSE;
+		}
+
+		json_object_set_string_member(read, halves[0], halves[1]);
+	}
+
+	*out = g_steal_pointer(&read);
+	return TRUE;
+}
+
+/* @items as the list @name. */
+static void
+add_strings(JsonBuilder *builder, const gchar *name, GPtrArray *items)
+{
+	guint i;
+
+	json_builder_set_member_name(builder, name);
+	json_builder_begin_array(builder);
+	for (i = 0; i < items->len; i++)
+		json_builder_add_string_value(builder, g_ptr_array_index(items, i));
+	json_builder_end_array(builder);
 }
 
 /* A directory named over the wire must be absolute: the daemon's cwd is
@@ -80,6 +130,7 @@ clawt_daemon_handle_fleet(
 	gboolean     *handled
 ){
 	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) resolutions = NULL;
 	const gchar *dir;
 
 	if (!g_str_has_prefix(kind, "fleet.")) {
@@ -110,10 +161,17 @@ clawt_daemon_handle_fleet(
 		return clawt_ipc_response_new(request, report);
 	}
 
+	if (!resolutions_of(payload, &resolutions, &error))
+		return clawt_ipc_error_new(request, error->code, error->message);
+
 	if (g_strcmp0(kind, "fleet.import_preview") == 0) {
-		JsonNode *preview = clawt_fleet_pack_preview(self->config,
-		                                             self->skills, dir,
-		                                             &error);
+		JsonNode *preview;
+
+		if (!clawt_fleet_pack_check_resolutions(dir, resolutions, &error))
+			return clawt_ipc_error_new(request, error->code, error->message);
+
+		preview = clawt_fleet_pack_preview(self->config, self->skills, dir,
+		                                   &error);
 
 		if (preview == NULL)
 			return clawt_ipc_error_new(request, error->code, error->message);
@@ -123,11 +181,10 @@ clawt_daemon_handle_fleet(
 
 	/* fleet.import */
 	{
-		g_autoptr(JsonObject) resolutions = resolutions_of(payload);
 		g_autoptr(GPtrArray) taken = NULL;
+		g_autoptr(GPtrArray) skipped = NULL;
 		g_autoptr(JsonBuilder) builder = json_builder_new();
 		g_autofree gchar *text = NULL;
-		guint i;
 
 		text = clawt_fleet_pack_merge(self->config, dir, resolutions,
 		    clawt_ipc_payload_boolean(payload, "allow_dangerous", FALSE),
@@ -135,6 +192,10 @@ clawt_daemon_handle_fleet(
 
 		if (text == NULL)
 			return clawt_ipc_error_new(request, error->code, error->message);
+
+		/* Before anything lands, or everything would be there already. */
+		skipped = clawt_fleet_pack_skipped(self->config, self->skills, dir,
+		                                   resolutions);
 
 		/*
 		 * The persona files first, into the workspaces the merged config
@@ -183,12 +244,8 @@ clawt_daemon_handle_fleet(
 		}
 
 		json_builder_begin_object(builder);
-		json_builder_set_member_name(builder, "taken");
-		json_builder_begin_array(builder);
-		for (i = 0; i < taken->len; i++)
-			json_builder_add_string_value(builder, g_ptr_array_index(taken,
-			                                                         i));
-		json_builder_end_array(builder);
+		add_strings(builder, "taken", taken);
+		add_strings(builder, "skipped", skipped);
 		json_builder_end_object(builder);
 
 		return clawt_ipc_response_new(request, json_builder_get_root(builder));

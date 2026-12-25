@@ -13,6 +13,7 @@
 #include "clawtilla.h"
 #include "config/clawt-config-private.h"
 #include "config/clawt-fleet-pack.h"
+#include "wait/clawt-condition-private.h"
 
 /* The config sections a pack carries, each a list of items with an id. */
 static const gchar *const SECTIONS[] = {
@@ -80,6 +81,79 @@ member_names(YamlMapping *mapping)
 }
 
 /*
+ * Whether the scalar @node is a credential for its shape, whatever its key
+ * is called: a token under `env: {GH: ...}`, a password in a database's
+ * address, a key among a program's arguments (#1035).  A version kept in
+ * the history has been judged this way since 0.93; a pack goes further
+ * from home and was judged by the key's name alone.
+ *
+ * In a text of several words -- instructions, a command line -- only the
+ * credential goes, and @node keeps the rest.
+ */
+static gboolean
+strip_scalar(YamlNode *node, const gchar *label, const gchar *at,
+             GPtrArray *to_fill)
+{
+	const gchar *text = yaml_node_get_string(node);
+	g_autofree gchar *clean = clawt_redact_secrets(text);
+
+	if (text == NULL || g_strcmp0(text, clean) == 0)
+		return FALSE;
+
+	if (strpbrk(text, " \t\n") == NULL) {
+		g_ptr_array_add(to_fill, g_strdup_printf("%s: %s", label, at));
+		return TRUE;
+	}
+
+	g_ptr_array_add(to_fill, g_strdup_printf(
+		"%s: %s (what stands as [REDACTED] in it)", label, at));
+	yaml_node_set_string(node, clean);
+	return FALSE;
+}
+
+static void
+strip_item(YamlMapping *mapping, const gchar *path, const gchar *label,
+           GPtrArray *to_fill);
+
+/*
+ * A list: its mappings hold keys, its scalars may be credentials.  @path
+ * is the schema's, which has no positions in it, and @at what is said.
+ */
+static void
+strip_list(YamlSequence *list, const gchar *path, const gchar *at,
+           const gchar *label, GPtrArray *to_fill)
+{
+	guint length = yaml_sequence_get_length(list);
+	guint position;
+	guint i = 0;
+
+	for (position = 0; position < length; position++) {
+		YamlNode *element = yaml_sequence_get_element(list, i);
+		g_autofree gchar *here = g_strdup_printf("%s[%u]", at, position);
+
+		i++;
+		if (element == NULL)
+			continue;
+
+		switch (yaml_node_get_node_type(element)) {
+		case YAML_NODE_MAPPING:
+			strip_item(yaml_node_get_mapping(element), path, label, to_fill);
+			break;
+		case YAML_NODE_SEQUENCE:
+			strip_list(yaml_node_get_sequence(element), path, here, label,
+			           to_fill);
+			break;
+		case YAML_NODE_SCALAR:
+			if (strip_scalar(element, label, here, to_fill))
+				yaml_sequence_remove_element(list, --i);
+			break;
+		case YAML_NODE_NULL:
+			break;
+		}
+	}
+}
+
+/*
  * Walks an item, removing credentials and machine-specific keys, and
  * says each one in @to_fill as `<kind> <id>: <key path>`.
  */
@@ -104,24 +178,23 @@ strip_item(YamlMapping *mapping,
 			continue;
 		}
 
-		if (node != NULL && yaml_node_get_node_type(node) ==
-		                    YAML_NODE_MAPPING)
+		if (node == NULL)
+			continue;
+
+		switch (yaml_node_get_node_type(node)) {
+		case YAML_NODE_MAPPING:
 			strip_item(yaml_node_get_mapping(node), child, label, to_fill);
-
-		/* A list of mappings holds keys too. */
-		if (node != NULL && yaml_node_get_node_type(node) ==
-		                    YAML_NODE_SEQUENCE) {
-			YamlSequence *list = yaml_node_get_sequence(node);
-			guint i;
-
-			for (i = 0; i < yaml_sequence_get_length(list); i++) {
-				YamlNode *element = yaml_sequence_get_element(list, i);
-
-				if (element != NULL && yaml_node_get_node_type(element) ==
-				                       YAML_NODE_MAPPING)
-					strip_item(yaml_node_get_mapping(element), child,
-					           label, to_fill);
-			}
+			break;
+		case YAML_NODE_SEQUENCE:
+			strip_list(yaml_node_get_sequence(node), child, inner, label,
+			           to_fill);
+			break;
+		case YAML_NODE_SCALAR:
+			if (strip_scalar(node, label, inner, to_fill))
+				yaml_mapping_remove_member(mapping, key);
+			break;
+		case YAML_NODE_NULL:
+			break;
 		}
 	}
 }
@@ -142,6 +215,68 @@ truthy(YamlNode *node)
 	return text != NULL && *text != '\0' &&
 	       g_ascii_strcasecmp(text, "false") != 0 &&
 	       g_ascii_strcasecmp(text, "no") != 0 && g_strcmp0(text, "0") != 0;
+}
+
+/*
+ * @text from a stranger's pack as one line that hides nothing: every
+ * break, control and non-ASCII character escaped, and a cut said.
+ */
+static gchar *
+plain_line(const gchar *text)
+{
+	g_autofree gchar *escaped = g_strescape(text != NULL ? text : "", NULL);
+	gsize length = strlen(escaped);
+
+	if (length <= 400)
+		return g_steal_pointer(&escaped);
+
+	return g_strdup_printf("%.400s [... %" G_GSIZE_FORMAT " more bytes]",
+	                       escaped, length - 400);
+}
+
+/*
+ * The leaves of a routine's condition at @node that start a program on its
+ * agent's computer, each with what it would run.  The daemon runs them on
+ * a clock with nobody asked, so a pack that brings one is a pack that runs
+ * a command (#1034).
+ */
+static void
+find_programs(YamlNode *node, GPtrArray *found)
+{
+	guint i;
+
+	if (node == NULL)
+		return;
+
+	if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+		YamlSequence *list = yaml_node_get_sequence(node);
+
+		for (i = 0; i < yaml_sequence_get_length(list); i++)
+			find_programs(yaml_sequence_get_element(list, i), found);
+	} else if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
+		YamlMapping *mapping = yaml_node_get_mapping(node);
+		YamlNode *kind = yaml_mapping_get_member(mapping, "kind");
+		const gchar *named = (kind != NULL &&
+		                      yaml_node_get_node_type(kind) ==
+		                          YAML_NODE_SCALAR)
+			? yaml_node_get_string(kind) : NULL;
+
+		if (clawt_condition_kind_starts_process(named)) {
+			YamlNode *what = yaml_mapping_get_member(mapping, named);
+			g_autofree gchar *text = NULL;
+
+			if (what != NULL && yaml_node_get_node_type(what) ==
+			                    YAML_NODE_SCALAR)
+				text = plain_line(yaml_node_get_string(what));
+
+			g_ptr_array_add(found, text != NULL
+				? g_strdup_printf("when: runs %s: %s", named, text)
+				: g_strdup_printf("when: runs %s", named));
+		}
+
+		for (i = 0; i < yaml_mapping_get_size(mapping); i++)
+			find_programs(yaml_mapping_get_value(mapping, i), found);
+	}
 }
 
 /* The dangerous settings an item turns on, as key paths. */
@@ -179,6 +314,79 @@ find_dangerous(YamlMapping *mapping,
 		              "host") == 0)
 			g_ptr_array_add(found, g_strdup("computer.type: host"));
 	}
+
+	if (g_strcmp0(path, "routines") == 0)
+		find_programs(yaml_mapping_get_member(mapping, "when"), found);
+}
+
+/* A scalar member of @mapping, or %NULL when it is not one or is empty. */
+static const gchar *
+scalar_member(YamlMapping *mapping, const gchar *name)
+{
+	YamlNode *node = yaml_mapping_get_member(mapping, name);
+	const gchar *text = (node != NULL && yaml_node_get_node_type(node) ==
+	                                     YAML_NODE_SCALAR)
+		? yaml_node_get_string(node) : NULL;
+
+	return (text != NULL && *text != '\0') ? text : NULL;
+}
+
+/*
+ * Whom a routine or a trigger wakes and when, for the preview; %NULL for
+ * the other kinds.
+ */
+static gchar *
+item_about(const gchar *section, YamlMapping *mapping)
+{
+	static const gchar *const when[] = {
+		"every", "schedule", "at", "weekday", "cron", NULL
+	};
+	YamlNode *others = yaml_mapping_get_member(mapping, "agents");
+	g_autoptr(GString) named = g_string_new(scalar_member(mapping, "agent"));
+	g_autofree gchar *agent = NULL;
+	GString *about;
+	guint i;
+
+	/* A trigger may spread its deliveries over several. */
+	if (others != NULL &&
+	    yaml_node_get_node_type(others) == YAML_NODE_SEQUENCE) {
+		YamlSequence *list = yaml_node_get_sequence(others);
+
+		for (i = 0; i < yaml_sequence_get_length(list); i++) {
+			YamlNode *one = yaml_sequence_get_element(list, i);
+
+			if (one != NULL &&
+			    yaml_node_get_node_type(one) == YAML_NODE_SCALAR)
+				g_string_append_printf(named, "%s%s",
+				                       named->len > 0 ? ", " : "",
+				                       yaml_node_get_string(one));
+		}
+	}
+	agent = plain_line(named->len > 0 ? named->str : "(no agent)");
+
+	if (g_strcmp0(section, "triggers") == 0) {
+		g_autofree gchar *provider =
+			plain_line(scalar_member(mapping, "provider"));
+
+		return g_strdup_printf("wakes %s when a %s%sdelivery arrives", agent,
+		                       provider, *provider != '\0' ? " " : "");
+	}
+	if (g_strcmp0(section, "routines") != 0)
+		return NULL;
+
+	about = g_string_new(NULL);
+	g_string_printf(about, "wakes %s", agent);
+	for (i = 0; when[i] != NULL; i++) {
+		const gchar *value = scalar_member(mapping, when[i]);
+
+		if (value != NULL) {
+			g_autofree gchar *line = plain_line(value);
+
+			g_string_append_printf(about, ", %s %s", when[i], line);
+		}
+	}
+
+	return g_string_free(about, FALSE);
 }
 
 /* A text as a fresh, writable YAML tree. */
@@ -583,6 +791,7 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 			YamlNode *item = yaml_sequence_get_element(items, i);
 			const gchar *id = item_id(item);
 			g_autoptr(GPtrArray) dangerous = NULL;
+			g_autofree gchar *about = NULL;
 			guint d;
 
 			if (id == NULL)
@@ -600,6 +809,11 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 			json_builder_set_member_name(builder, "exists");
 			json_builder_add_boolean_value(builder,
 				item_exists(config, SECTIONS[s], id));
+			about = item_about(SECTIONS[s], yaml_node_get_mapping(item));
+			if (about != NULL) {
+				json_builder_set_member_name(builder, "about");
+				json_builder_add_string_value(builder, about);
+			}
 			json_builder_set_member_name(builder, "dangerous");
 			json_builder_begin_array(builder);
 			for (d = 0; d < dangerous->len; d++)
@@ -672,6 +886,290 @@ resolution_for(JsonObject  *resolutions,
 	return exists ? "skip" : "add";
 }
 
+/* Whether the pack at @source holds the item @id of @kind. */
+static gboolean
+pack_has(YamlNode *manifest, const gchar *source, const gchar *kind,
+         const gchar *id)
+{
+	guint s;
+	guint i;
+
+	if (g_strcmp0(kind, "skill") == 0) {
+		g_autofree gchar *dir = g_build_filename(source, "skills", id, NULL);
+
+		return *id != '\0' && strchr(id, '/') == NULL && *id != '.' &&
+		       g_file_test(dir, G_FILE_TEST_IS_DIR);
+	}
+
+	for (s = 0; SECTIONS[s] != NULL; s++) {
+		YamlSequence *items = section_of(manifest, SECTIONS[s]);
+
+		if (g_strcmp0(kind, kind_of(SECTIONS[s])) != 0)
+			continue;
+		for (i = 0; items != NULL && i < yaml_sequence_get_length(items); i++)
+			if (g_strcmp0(item_id(yaml_sequence_get_element(items, i)),
+			              id) == 0)
+				return TRUE;
+	}
+
+	return FALSE;
+}
+
+/* The items called @id, as KIND:ID, for a resolution that named no kind. */
+static gchar *
+pack_items_called(YamlNode *manifest, const gchar *source, const gchar *id)
+{
+	g_autoptr(GStrvBuilder) found = g_strv_builder_new();
+	g_auto(GStrv) list = NULL;
+	guint s;
+
+	for (s = 0; SECTIONS[s] != NULL; s++)
+		if (pack_has(manifest, source, kind_of(SECTIONS[s]), id))
+			g_strv_builder_take(found, g_strconcat(kind_of(SECTIONS[s]), ":",
+			                                       id, NULL));
+	if (pack_has(manifest, source, "skill", id))
+		g_strv_builder_take(found, g_strconcat("skill:", id, NULL));
+
+	list = g_strv_builder_end(found);
+	return list[0] != NULL ? g_strjoinv(" or ", list) : NULL;
+}
+
+/*
+ * Whether every resolution is about something in the pack and says
+ * something that can be done with it.
+ *
+ * One that did not was dropped: `--skip nightly`, with no kind, imported
+ * the routine it was written to leave out, and said nothing (#1034).
+ */
+static gboolean
+resolutions_fit(YamlNode *manifest, const gchar *source,
+                JsonObject *resolutions, GError **error)
+{
+	g_autoptr(GList) keys = NULL;
+	GList *l;
+
+	if (resolutions == NULL)
+		return TRUE;
+
+	keys = json_object_get_members(resolutions);
+
+	for (l = keys; l != NULL; l = l->next) {
+		const gchar *key = l->data;
+		JsonNode *node = json_object_get_member(resolutions, key);
+		const gchar *what = (JSON_NODE_HOLDS_VALUE(node) &&
+		                     json_node_get_value_type(node) == G_TYPE_STRING)
+			? json_node_get_string(node) : NULL;
+		const gchar *colon = strchr(key, ':');
+		g_autofree gchar *kind = (colon != NULL)
+			? g_strndup(key, (gsize)(colon - key)) : NULL;
+
+		if (colon == NULL || !pack_has(manifest, source, kind, colon + 1)) {
+			g_autofree gchar *meant = pack_items_called(manifest, source,
+				colon != NULL ? colon + 1 : key);
+
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "there is no '%s' in this pack to %s, so nothing was "
+			            "taken in; %s%s", key,
+			            what == NULL ? "resolve"
+			                : g_str_has_prefix(what, "rename:") ? "rename"
+			                                                    : what,
+			            meant != NULL ? "did you mean "
+			                : "name an item as KIND:ID, as the preview "
+			                  "lists them",
+			            meant != NULL ? meant : "");
+			return FALSE;
+		}
+
+		if (g_strcmp0(what, "skip") != 0 && g_strcmp0(what, "replace") != 0 &&
+		    g_strcmp0(what, "add") != 0 &&
+		    (what == NULL || !g_str_has_prefix(what, "rename:"))) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s: '%s' is not skip, replace, add or rename:<id>",
+			            key, what != NULL ? what : "");
+			return FALSE;
+		}
+
+		if (g_strcmp0(kind, "skill") == 0 &&
+		    g_str_has_prefix(what, "rename:")) {
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+			            "%s: a skill's name is written in it, so it cannot "
+			            "be renamed on the way in; skip it or replace yours",
+			            key);
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+gboolean
+clawt_fleet_pack_check_resolutions(const gchar  *source,
+                                   JsonObject   *resolutions,
+                                   GError      **error)
+{
+	g_autoptr(YamlNode) manifest = NULL;
+
+	g_return_val_if_fail(source != NULL, FALSE);
+
+	manifest = read_manifest(source, error);
+
+	return manifest != NULL &&
+	       resolutions_fit(manifest, source, resolutions, error);
+}
+
+GPtrArray *
+clawt_fleet_pack_skipped(ClawtConfig        *config,
+                         ClawtSkillLibrary  *skills,
+                         const gchar        *source,
+                         JsonObject         *resolutions)
+{
+	g_autoptr(YamlNode) manifest = NULL;
+	GPtrArray *skipped = g_ptr_array_new_with_free_func(g_free);
+	g_autofree gchar *dir = NULL;
+	g_autoptr(GDir) listing = NULL;
+	const gchar *name;
+	guint s;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_CONFIG(config), skipped);
+	g_return_val_if_fail(source != NULL, skipped);
+
+	manifest = read_manifest(source, NULL);
+
+	for (s = 0; manifest != NULL && SECTIONS[s] != NULL; s++) {
+		YamlSequence *items = section_of(manifest, SECTIONS[s]);
+		const gchar *kind = kind_of(SECTIONS[s]);
+
+		for (i = 0; items != NULL && i < yaml_sequence_get_length(items);
+		     i++) {
+			const gchar *id = item_id(yaml_sequence_get_element(items, i));
+
+			if (id != NULL &&
+			    g_strcmp0(resolution_for(resolutions, kind, id,
+			                  item_exists(config, SECTIONS[s], id)),
+			              "skip") == 0)
+				g_ptr_array_add(skipped, g_strdup_printf("%s:%s", kind, id));
+		}
+	}
+
+	dir = g_build_filename(source, "skills", NULL);
+	listing = (skills != NULL) ? g_dir_open(dir, 0, NULL) : NULL;
+	while (listing != NULL && (name = g_dir_read_name(listing)) != NULL)
+		if (g_strcmp0(resolution_for(resolutions, "skill", name,
+		                  clawt_skill_library_lookup(skills, name) != NULL),
+		              "skip") == 0)
+			g_ptr_array_add(skipped, g_strdup_printf("skill:%s", name));
+
+	return skipped;
+}
+
+/*
+ * Every @member of a routine's condition at @node that is @from, made @to:
+ * a leaf names a project, a team or another routine by its id.
+ */
+static void
+rename_in_when(YamlNode *node, const gchar *member, const gchar *from,
+               const gchar *to)
+{
+	guint i;
+
+	if (node == NULL)
+		return;
+
+	if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+		YamlSequence *list = yaml_node_get_sequence(node);
+
+		for (i = 0; i < yaml_sequence_get_length(list); i++)
+			rename_in_when(yaml_sequence_get_element(list, i), member, from,
+			               to);
+	} else if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
+		YamlMapping *mapping = yaml_node_get_mapping(node);
+
+		if (g_strcmp0(scalar_member(mapping, member), from) == 0)
+			yaml_mapping_set_string_member(mapping, member, to);
+		for (i = 0; i < yaml_mapping_get_size(mapping); i++)
+			rename_in_when(yaml_mapping_get_value(mapping, i), member, from,
+			               to);
+	}
+}
+
+/* Every item of @section whose own @member is @from, made to say @to. */
+static void
+rename_member_of(YamlNode *manifest, const gchar *section,
+                 const gchar *member, const gchar *from, const gchar *to)
+{
+	YamlSequence *items = section_of(manifest, section);
+	guint i;
+
+	for (i = 0; items != NULL && i < yaml_sequence_get_length(items); i++) {
+		YamlNode *item = yaml_sequence_get_element(items, i);
+
+		if (item_id(item) != NULL &&
+		    g_strcmp0(scalar_member(yaml_node_get_mapping(item), member),
+		              from) == 0)
+			yaml_mapping_set_string_member(yaml_node_get_mapping(item),
+			                               member, to);
+	}
+}
+
+/*
+ * What in the pack names an item that is renamed on its way in, made to
+ * name it as it will be.
+ *
+ * Only the item's own `id` was changed, so a routine or a project of the
+ * pack kept the old name -- which, a rename being for an id that is taken,
+ * is the operator's own agent (#1034).  Renamed in two steps, through a
+ * name nobody has, so `a` to `b` beside `b` to `c` does not make both `c`.
+ */
+static void
+rename_references(YamlNode *manifest, JsonObject *resolutions)
+{
+	g_autoptr(GList) keys = (resolutions != NULL)
+		? json_object_get_members(resolutions) : NULL;
+	guint step;
+
+	for (step = 0; step < 2; step++) {
+		guint n = 0;
+		GList *l;
+
+		for (l = keys; l != NULL; l = l->next, n++) {
+			const gchar *key = l->data;
+			const gchar *what = json_object_get_string_member(resolutions,
+			                                                  key);
+			g_autofree gchar *between = g_strdup_printf("clawt-renaming-%u",
+			                                            n);
+			const gchar *id = strchr(key, ':') + 1;
+			const gchar *from = (step == 0) ? id : between;
+			const gchar *to;
+
+			if (!g_str_has_prefix(what, "rename:"))
+				continue;
+			to = (step == 0) ? between : what + strlen("rename:");
+
+			if (g_str_has_prefix(key, "agent:")) {
+				clawt_config_rename_references(manifest, from, to);
+			} else {
+				g_autofree gchar *kind = g_strndup(key, id - key - 1);
+				YamlSequence *routines = section_of(manifest, "routines");
+				guint i;
+
+				if (g_strcmp0(kind, "team") == 0)
+					rename_member_of(manifest, "agents", "team", from, to);
+
+				for (i = 0; routines != NULL &&
+				            i < yaml_sequence_get_length(routines); i++) {
+					YamlNode *item = yaml_sequence_get_element(routines, i);
+
+					if (item_id(item) != NULL)
+						rename_in_when(yaml_mapping_get_member(
+							yaml_node_get_mapping(item), "when"),
+							kind, from, to);
+				}
+			}
+		}
+	}
+}
+
 /* Removes @id's item, leaving the comment above it to @successor. */
 static void
 take_out_item(YamlSequence *items, const gchar *id, YamlNode *successor)
@@ -711,6 +1209,22 @@ hold_agent(YamlNode *item)
 	                                "autostart", FALSE);
 }
 
+/*
+ * An item that would act by itself, stopped until somebody says so.  An
+ * agent was held and a routine was not, so one for an agent the fleet
+ * already had was live as soon as the import was (#1034).
+ */
+static void
+hold_item(const gchar *section, YamlNode *item)
+{
+	if (g_strcmp0(section, "agents") == 0)
+		hold_agent(item);
+	else if (g_strcmp0(section, "routines") == 0 ||
+	         g_strcmp0(section, "triggers") == 0)
+		yaml_mapping_set_boolean_member(yaml_node_get_mapping(item),
+		                                "enabled", FALSE);
+}
+
 gchar *
 clawt_fleet_pack_merge(ClawtConfig  *config,
                        const gchar  *source,
@@ -734,6 +1248,10 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 	manifest = read_manifest(source, error);
 	if (manifest == NULL)
 		return NULL;
+
+	if (!resolutions_fit(manifest, source, resolutions, error))
+		return NULL;
+	rename_references(manifest, resolutions);
 
 	current = clawt_config_to_string(config);
 	/* This becomes clawtilla.yaml, so what somebody wrote in it stays. */
@@ -808,8 +1326,7 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 				return NULL;
 			}
 
-			if (g_strcmp0(SECTIONS[s], "agents") == 0)
-				hold_agent(copy);
+			hold_item(SECTIONS[s], copy);
 
 			if (!clawt_config_list_add(merged, SECTIONS[s], copy, error))
 				return NULL;
@@ -823,7 +1340,7 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 		g_ptr_array_add(refused, NULL);
 		list = g_strjoinv("; ", (gchar **)refused->pdata);
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-		            "these would turn on dangerous settings, so nothing was "
+		            "these would turn on dangerous settings or run programs, so nothing was "
 		            "taken in: %s. Import with allow_dangerous to take them "
 		            "anyway, or skip them", list);
 		return NULL;
@@ -964,4 +1481,61 @@ clawt_fleet_pack_install_files(ClawtConfig        *config,
 	}
 
 	return TRUE;
+}
+
+/* ── What a client says of it ────────────────────────────────────── */
+
+/* The strings of @object's list @name after @before, or nothing. */
+static void
+append_list(GString *out, JsonObject *object, const gchar *name,
+            const gchar *before)
+{
+	JsonNode *node = json_object_get_member(object, name);
+	JsonArray *list = (node != NULL && JSON_NODE_HOLDS_ARRAY(node))
+		? json_node_get_array(node) : NULL;
+	guint i;
+
+	for (i = 0; list != NULL && i < json_array_get_length(list); i++)
+		g_string_append_printf(out, "%s%s", i == 0 ? before : ", ",
+		                       json_array_get_string_element(list, i));
+}
+
+gchar *
+clawt_fleet_pack_preview_line(JsonObject *item)
+{
+	GString *out = g_string_new(NULL);
+	const gchar *about;
+
+	g_return_val_if_fail(item != NULL, NULL);
+
+	g_string_printf(out, "%s %s: %s",
+		json_object_get_string_member_with_default(item, "kind", ""),
+		json_object_get_string_member_with_default(item, "id", ""),
+		json_object_get_boolean_member_with_default(item, "exists", FALSE)
+			? "exists, skipped unless replaced or renamed" : "new");
+
+	about = json_object_get_string_member_with_default(item, "about", NULL);
+	if (about != NULL)
+		g_string_append_printf(out, "; %s", about);
+	append_list(out, item, "dangerous", "; dangerous: ");
+
+	return g_string_free(out, FALSE);
+}
+
+gchar *
+clawt_fleet_pack_import_text(JsonObject *reply)
+{
+	GString *out = g_string_new(NULL);
+
+	g_return_val_if_fail(reply != NULL, NULL);
+
+	append_list(out, reply, "taken", "Taken in: ");
+	if (out->len == 0)
+		g_string_append(out, "Nothing new was taken in");
+	g_string_append(out, ".");
+	append_list(out, reply, "skipped", " Skipped: ");
+	g_string_append(out, " Agents, routines and triggers are held and skills "
+	                     "disabled until you turn them on.");
+
+	return g_string_free(out, FALSE);
 }

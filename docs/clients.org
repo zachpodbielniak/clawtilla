@@ -1091,7 +1091,7 @@ where a team is changed as part of a wider edit.
 
 *** Export & import
 
-The Export & import page in Settings (since 0.42.0) takes a directory on the daemon's machine and offers *Export*, *Preview import* -- each item, new or existing, and any dangerous setting it would turn on, then what is to fill in -- and *Import*, with resolutions (=agent:scout=rename:scout2=, =team:crew=replace=) and *Allow dangerous settings*.  See [[file:maintenance.org::#fleet-pack][fleet packs]].
+The Export & import page in Settings (since 0.42.0) takes a directory on the daemon's machine and offers *Export*, *Preview import* -- each item, new or existing, whom a routine or trigger wakes and when, and anything dangerous in it, then what is to fill in -- and *Import*, with resolutions (=agent:scout=rename:scout2=, =team:crew=replace=) and *Allow dangerous settings*.  Once it is done the page lists what was taken in and what was skipped.  See [[file:maintenance.org::#fleet-pack][fleet packs]].
 
 *** History
 

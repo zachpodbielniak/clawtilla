@@ -151,7 +151,7 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 | `clawtilla history [list] [config\|persona\|skill] [SUBJECT]` | versions of config, persona files (`<agent>/<file>`), skills |
 | `clawtilla history show <id>` / `diff <id> [<newer>]` / `restore <id>` | inspect, compare (one id = against now), restore (a new save) |
 | `clawtilla fleet export <dir>` | write a pack: agents, teams, routines, triggers, projects, personas, skills; secrets and paths listed to fill |
-| `clawtilla fleet import <dir> [--preview] [--skip K:ID] [--replace K:ID] [--rename K:ID=NEW] [--allow-dangerous]` | import; agents arrive held, skills disabled |
+| `clawtilla fleet import <dir> [--preview] [--skip K:ID] [--replace K:ID] [--rename K:ID=NEW] [--allow-dangerous]` | import; agents, routines and triggers arrive held, skills disabled; a K:ID not in the pack is refused |
 
 See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](tasks-and-projects.md).
 

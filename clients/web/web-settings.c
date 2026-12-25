@@ -408,7 +408,8 @@ pack_content(const gchar *preview)
             "absolute path on the daemon's machine"));
         if (i == 2) {
             clawt_web_add(form, clawt_web_field("Resolutions", "resolutions",
-                NULL, "agent:scout=rename:scout2, team:crew=replace"));
+                NULL, "agent:scout=rename:scout2, team:crew=replace, "
+                      "routine:nightly=skip"));
             clawt_web_add(form, clawt_web_switch_field(
                 "Allow dangerous settings", "allow_dangerous",
                 "Items that turn on host control, sudo, scripts ...", FALSE));
@@ -440,6 +441,7 @@ on_pack_action(HtmxRequest *request, GHashTable *params, gpointer user_data)
     g_autoptr(HtmxElement) content = NULL;
     g_autofree gchar *failure = NULL;
     g_autofree gchar *preview = NULL;
+    g_autofree gchar *imported = NULL;
     const gchar *path = htmx_request_get_path(request);
     const gchar *resolutions = clawt_web_form_value(request, "resolutions");
 
@@ -467,14 +469,9 @@ on_pack_action(HtmxRequest *request, GHashTable *params, gpointer user_data)
             for (i = 0; items != NULL && i < json_array_get_length(items);
                  i++) {
                 JsonObject *item = json_array_get_object_element(items, i);
+                g_autofree gchar *line = clawt_fleet_pack_preview_line(item);
 
-                g_string_append_printf(text, "%s %s: %s%s\n",
-                    clawt_web_member(item, "kind", ""),
-                    clawt_web_member(item, "id", ""),
-                    clawt_web_member_bool(item, "exists", FALSE)
-                        ? "exists" : "new",
-                    json_array_get_length(clawt_web_member_array(item,
-                        "dangerous")) > 0 ? " -- dangerous" : "");
+                g_string_append_printf(text, "%s\n", line);
             }
             for (i = 0; to_fill != NULL && i < json_array_get_length(to_fill);
                  i++)
@@ -490,6 +487,9 @@ on_pack_action(HtmxRequest *request, GHashTable *params, gpointer user_data)
         reply = clawt_web_app_call(app, "fleet.import",
                                    clawt_web_payload_take(
                                        g_steal_pointer(&payload)));
+        /* "Done." said nothing of an item that was not taken in. */
+        if (reply != NULL && clawt_web_root(reply) != NULL)
+            imported = clawt_fleet_pack_import_text(clawt_web_root(reply));
     }
 
     if (reply == NULL)
@@ -500,7 +500,7 @@ on_pack_action(HtmxRequest *request, GHashTable *params, gpointer user_data)
     return settings_response(app, request, "pack", content,
         failure != NULL ? failure
                         : (preview != NULL ? "Previewed; nothing changed."
-                                           : "Done."),
+                           : (imported != NULL ? imported : "Done.")),
         failure != NULL);
 }
 

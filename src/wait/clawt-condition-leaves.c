@@ -2206,8 +2206,8 @@ eval_connector(
  * routines hold.  A git leaf is one of them: rev-parse and tag --list
  * are processes, the same as a command leaf.
  */
-static gboolean
-kind_starts_a_process(
+gboolean
+clawt_condition_kind_starts_process(
 	const gchar *kind
 ){
 	return g_strcmp0(kind, "command") == 0 ||
@@ -2227,7 +2227,7 @@ clawt_condition_count_exec_leaves(
 		return 0;
 
 	if (self->op == CLAWT_CONDITION_OP_LEAF)
-		return kind_starts_a_process(self->kind) ? 1 : 0;
+		return clawt_condition_kind_starts_process(self->kind) ? 1 : 0;
 
 	for (i = 0; self->children != NULL && i < self->children->len; i++)
 		count += clawt_condition_count_exec_leaves(
@@ -2247,7 +2247,7 @@ static gboolean
 kind_is_process_leaf(
 	const gchar *kind
 ){
-	return kind_starts_a_process(kind);
+	return clawt_condition_kind_starts_process(kind);
 }
 
 guint

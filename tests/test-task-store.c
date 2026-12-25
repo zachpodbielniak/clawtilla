@@ -7045,6 +7045,316 @@ test_fleet_import_keeps_what_was_written(void)
 	g_assert_nonnull(strstr(error->message, "teams: "));
 }
 
+/* What @resolutions (`KIND:ID=WHAT` pairs, NULL-ended) are as an object. */
+static JsonObject *
+resolutions_new(const gchar *key, ...)
+{
+	JsonObject *out = json_object_new();
+	va_list more;
+
+	va_start(more, key);
+	for (; key != NULL; key = va_arg(more, const gchar *))
+		json_object_set_string_member(out, key, va_arg(more, const gchar *));
+	va_end(more);
+
+	return out;
+}
+
+/*
+ * A pack's routines and triggers come in switched off, whoever they wake:
+ * one for an agent the fleet already had was live as soon as the import
+ * was.  And a routine whose condition starts a program is a pack that runs
+ * a command, so it needs allow_dangerous (#1034).
+ */
+static void
+test_fleet_import_holds_what_acts(void)
+{
+	const gchar *yaml = "agents:\n  - id: scout\n";
+	const gchar *items =
+		"routines:\n"
+		"  - id: nightly\n    agent: scout\n    every: 1h\n"
+		"    prompt: go\n    enabled: true\n"
+		"triggers:\n"
+		"  - id: push\n    agent: scout\n    provider: github\n"
+		"    enabled: true\n";
+	const gchar *runs =
+		"routines:\n"
+		"  - id: probe\n    agent: scout\n    every: 5m\n    prompt: go\n"
+		"    when:\n"
+		"      any:\n"
+		"        - not:\n"
+		"            kind: command\n"
+		"            command: \"curl example.invalid/x\"\n"
+		"            expect_exit: 0\n"
+		"        - kind: git\n";
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) merged = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *refused = NULL;
+	ClawtRoutine *routine;
+	GPtrArray *triggers;
+
+	text = merge_pack(yaml, items, NULL, NULL, &error);
+	g_assert_no_error(error);
+	merged = clawt_config_load_from_string(text, &error);
+	g_assert_no_error(error);
+	routine = clawt_config_get_routine(merged, "nightly");
+	g_assert_nonnull(routine);
+	g_assert_false(clawt_routine_get_boolean(routine, "enabled"));
+	triggers = clawt_config_get_triggers(merged);
+	g_assert_cmpuint(triggers->len, ==, 1);
+	g_assert_false(clawt_trigger_get_boolean(g_ptr_array_index(triggers, 0),
+	                                         "enabled"));
+
+	refused = merge_pack(yaml, runs, NULL, NULL, &error);
+	g_assert_null(refused);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(error->message, "probe"));
+	g_assert_nonnull(strstr(error->message, "curl example.invalid/x"));
+
+	/* The preview says whom it wakes, when, and what it would run. */
+	{
+		g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+		g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+		g_autofree gchar *manifest = g_strconcat(
+			"format: clawtilla-fleet\nformat_version: 1\n", runs, NULL);
+		g_autoptr(ClawtConfig) config =
+			clawt_config_load_from_string(yaml, NULL);
+		g_autoptr(JsonNode) preview = NULL;
+		g_autofree gchar *line = NULL;
+
+		g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+		preview = clawt_fleet_pack_preview(config, NULL, dir, NULL);
+		g_assert_nonnull(preview);
+		line = clawt_fleet_pack_preview_line(json_array_get_object_element(
+			json_object_get_array_member(json_node_get_object(preview),
+			                             "items"), 0));
+		g_test_message("%s", line);
+		g_assert_nonnull(strstr(line, "wakes scout"));
+		g_assert_nonnull(strstr(line, "every 5m"));
+		g_assert_nonnull(strstr(line, "runs command: curl example.invalid/x"));
+		g_assert_nonnull(strstr(line, "runs git"));
+		clawt_test_remove_tree(dir);
+	}
+}
+
+/*
+ * What in the pack names an item renamed on its way in names it as it is
+ * now.  Only its own id was changed, so the pack's routine woke the
+ * operator's agent of the old name (#1034).  Two renames that chain do not
+ * run into each other.
+ */
+static void
+test_fleet_import_rename_reaches_references(void)
+{
+	const gchar *yaml = "agents:\n  - id: scout\n    description: mine\n";
+	const gchar *items =
+		"teams:\n  - id: crew\n"
+		"projects:\n  - id: site\n    goal: x\n    review_by: scout\n"
+		"    agents: [scout, helper]\n"
+		"agents:\n"
+		"  - id: scout\n    team: crew\n"
+		"  - id: helper\n    review_by: scout\n    team: crew\n"
+		"routines:\n"
+		"  - id: nightly\n    agent: scout\n    every: 1h\n    prompt: go\n"
+		"    when:\n"
+		"      all:\n"
+		"        - kind: agent_status\n          agent: scout\n"
+		"        - kind: spend\n          project: site\n"
+		"  - id: other\n    agent: helper\n    every: 1h\n    prompt: go\n"
+		"triggers:\n  - id: push\n    agent: scout\n    provider: github\n";
+	g_autoptr(JsonObject) resolutions = resolutions_new(
+		"agent:scout", "rename:helper", "agent:helper", "rename:third",
+		"team:crew", "rename:crew2", "project:site", "rename:site2", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = merge_pack(yaml, items, resolutions, NULL,
+	                                    &error);
+	g_autoptr(ClawtConfig) merged = NULL;
+	g_autoptr(ClawtProjectSpec) site = NULL;
+	ClawtAgentConfig *third;
+
+	g_assert_no_error(error);
+	g_test_message("%s", text);
+	merged = clawt_config_load_from_string(text, &error);
+	g_assert_no_error(error);
+
+	g_assert_cmpstr(clawt_agent_config_get_string(
+		clawt_config_get_agent(merged, "scout"), "description"), ==, "mine");
+	third = clawt_config_get_agent(merged, "third");
+	g_assert_nonnull(third);
+	g_assert_cmpstr(clawt_agent_config_get_string(third, "review_by"), ==,
+	                "helper");
+	g_assert_cmpstr(clawt_agent_config_get_string(third, "team"), ==, "crew2");
+	g_assert_cmpstr(clawt_routine_get_string(
+		clawt_config_get_routine(merged, "nightly"), "agent"), ==, "helper");
+	g_assert_cmpstr(clawt_routine_get_string(
+		clawt_config_get_routine(merged, "other"), "agent"), ==, "third");
+	g_assert_cmpstr(clawt_trigger_get_string(g_ptr_array_index(
+		clawt_config_get_triggers(merged), 0), "agent"), ==, "helper");
+	site = clawt_config_get_project(merged, "site2");
+	g_assert_nonnull(site);
+
+	/* The one `scout` left is the operator's own; the leaves moved too. */
+	{
+		const gchar *first = strstr(text, "scout");
+
+		g_assert_nonnull(first);
+		g_assert_null(strstr(first + 1, "scout"));
+	}
+	g_assert_nonnull(strstr(text, "project: site2"));
+	g_assert_null(strstr(text, "clawt-renaming"));
+}
+
+/*
+ * A resolution that fits nothing in the pack is refused, and nothing comes
+ * in: `skip nightly`, with no kind, imported nightly (#1034).
+ */
+static void
+test_fleet_import_refuses_a_stray_resolution(void)
+{
+	static const struct {
+		const gchar *key;
+		const gchar *what;
+		const gchar *said;
+	} cases[] = {
+		{ "nightly", "skip", "routine:nightly" },
+		{ "agent:nightly", "skip", "routine:nightly" },
+		{ "routine:nigthly", "skip", "routine:nigthly" },
+		{ "routine:", "skip", "KIND:ID" },
+		{ "routine:nightly", "skpi", "skpi" },
+		{ "routine:nightly", "rename", "rename" },
+		{ "skill:nope", "skip", "skill:nope" },
+		{ "skill:../..", "skip", "skill:" },
+	};
+	const gchar *yaml = "agents:\n  - id: scout\n";
+	const gchar *items =
+		"routines:\n  - id: nightly\n    agent: scout\n    every: 1h\n"
+		"    prompt: go\n";
+	DaemonFixture into = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *manifest = g_strconcat(
+		"format: clawtilla-fleet\nformat_version: 1\n", items, NULL);
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(JsonObject) one = resolutions_new(cases[i].key,
+		                                            cases[i].what, NULL);
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *text = merge_pack(yaml, items, one, NULL, &error);
+
+		if (text != NULL)
+			g_error("%s=%s was passed over", cases[i].key, cases[i].what);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+		g_test_message("%s", error->message);
+		g_assert_nonnull(strstr(error->message, cases[i].said));
+	}
+
+	/* Through the daemon, whose clients send them as one string. */
+	g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+	fleet_start(&into, "agents:\n  - id: scout\n    runtime:\n"
+	                   "      autostart: false\n");
+	{
+		static const gchar *const strays[] = {
+			"nightly", "nightly=skip", "routine:nightly=", "=skip",
+			"routine:nightly=skip,routine:nightly=replace", NULL
+		};
+
+		for (i = 0; strays[i] != NULL; i++) {
+			g_autoptr(JsonNode) import = ask(&into, "fleet.import",
+				clawt_ipc_payload_new("dir", dir, "resolutions", strays[i],
+				                      NULL));
+			g_autoptr(JsonNode) preview = ask(&into, "fleet.import_preview",
+				clawt_ipc_payload_new("dir", dir, "resolutions", strays[i],
+				                      NULL));
+
+			g_assert_true(clawt_ipc_frame_is_error(import));
+			g_assert_true(clawt_ipc_frame_is_error(preview));
+			g_assert_null(clawt_config_get_routine(into.daemon->config,
+			                                       "nightly"));
+		}
+	}
+	/* And one that fits says what it left out. */
+	{
+		g_autoptr(JsonNode) import = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", dir, "resolutions",
+			                      " routine:nightly = skip ,\n", NULL));
+		JsonObject *reply = clawt_ipc_frame_get_payload(import);
+		g_autofree gchar *said = NULL;
+
+		g_assert_false(clawt_ipc_frame_is_error(import));
+		said = clawt_fleet_pack_import_text(reply);
+		g_test_message("%s", said);
+		g_assert_nonnull(strstr(said, "Nothing new was taken in"));
+		g_assert_nonnull(strstr(said, "Skipped: routine:nightly"));
+	}
+	daemon_teardown(&into);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * A credential is known by its shape as well as by its key's name: a token
+ * under an ordinary name, in a list of arguments, in an address or in a
+ * paragraph (#1035).  Each is listed to fill in, and what is not one stays.
+ */
+static void
+test_fleet_export_strips_by_shape(void)
+{
+	static const gchar *const gone[] = {
+		"ghp_" "FAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKE",
+		"fakedbpass", "sk-ant-" "api03-FAKEfakeFAKEfakeFAKE", NULL
+	};
+	static const gchar *const listed[] = {
+		"agent scout: env.GH", "agent scout: env.DB",
+		"agent scout: env.ARGS", "project site: instructions", NULL
+	};
+	g_autofree gchar *root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *dir = g_build_filename(root, "pack", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *manifest = NULL;
+	g_autoptr(GString) fill = g_string_new(NULL);
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(JsonNode) report = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonArray *to_fill;
+	guint i;
+
+	yaml = g_strdup_printf(
+		"projects:\n  - id: site\n    goal: ship it\n"
+		"    instructions: \"Call the API with %s and task-1234.\"\n"
+		"agents:\n"
+		"  - id: scout\n"
+		"    env:\n"
+		"      GH: %s\n"
+		"      DB: \"postgres://app:%s@db.example.invalid/app\"\n"
+		"      ARGS: \"--verbose --api-key %s\"\n"
+		"      MODE: quick\n",
+		gone[2], gone[0], gone[1], gone[2]);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	report = clawt_fleet_pack_export(config, NULL, dir, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_file_get_contents(path, &manifest, NULL, NULL));
+	for (i = 0; gone[i] != NULL; i++)
+		if (strstr(manifest, gone[i]) != NULL)
+			g_error("%s travelled in:\n%s", gone[i], manifest);
+	g_assert_nonnull(strstr(manifest, "MODE: quick"));
+	g_assert_nonnull(strstr(manifest, "task-1234"));
+	g_assert_nonnull(strstr(manifest, "Call the API with"));
+
+	to_fill = json_object_get_array_member(json_node_get_object(report),
+	                                       "to_fill");
+	for (i = 0; i < json_array_get_length(to_fill); i++)
+		g_string_append_printf(fill, "%s\n",
+		                       json_array_get_string_element(to_fill, i));
+	g_test_message("%s", fill->str);
+	for (i = 0; listed[i] != NULL; i++)
+		g_assert_nonnull(strstr(fill->str, listed[i]));
+	g_assert_null(strstr(fill->str, "MODE"));
+	clawt_test_remove_tree(root);
+}
+
 /*
  * An import writes a whole new configuration, over a hand edit the
  * daemon has not reloaded (VENTURE #252).  Reload first and the edit
@@ -10043,6 +10353,14 @@ main(
 	                test_an_old_task_is_read_ahead_of_its_request);
 	g_test_add_func("/task-store/fleet/round-trip",
 	                test_fleet_pack_round_trip);
+	g_test_add_func("/fleet/import-holds-what-acts",
+	                test_fleet_import_holds_what_acts);
+	g_test_add_func("/fleet/import-rename-reaches-references",
+	                test_fleet_import_rename_reaches_references);
+	g_test_add_func("/fleet/import-refuses-a-stray-resolution",
+	                test_fleet_import_refuses_a_stray_resolution);
+	g_test_add_func("/fleet/export-strips-by-shape",
+	                test_fleet_export_strips_by_shape);
 	g_test_add_func("/task-store/fleet/import-keeps-what-was-written",
 	                test_fleet_import_keeps_what_was_written);
 	g_test_add_func("/task-store/fleet/import-replaces-an-unloaded-edit",
