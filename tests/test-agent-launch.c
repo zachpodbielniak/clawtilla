@@ -14,6 +14,7 @@
 
 #include <clawtilla.h>
 
+#include <ai-glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -334,6 +335,248 @@ test_paths(Fixture *f, gconstpointer data)
 	}
 }
 
+/* ── The git of a CLI on the host ────────────────────────────────── */
+
+/* Set in the environment of this program when it plays the libreclaw. */
+#define STAND_IN "CLAWT_TEST_LAUNCH_STAND_IN"
+
+/*
+ * What a libreclaw does of a turn: a CLI is started by ai-glib, in the
+ * agent's workspace.  The CLI is a script that writes down what it was
+ * given and what git says there.
+ */
+static gint
+stand_in(const gchar *dir)
+{
+	g_autofree gchar *cli = g_build_filename(dir, "cli", NULL);
+	g_autofree gchar *workspace = g_build_filename(dir, "state", "agents",
+	                                               "coder", NULL);
+	g_autoptr(AiClaudeCodeClient) client = ai_claude_code_client_new();
+	g_autoptr(AiMessage) message = ai_message_new_user("hello");
+	GList *messages = g_list_prepend(NULL, message);
+	AiResponse *response;
+
+	ai_cli_client_set_executable_path(AI_CLI_CLIENT(client), cli);
+	ai_cli_client_set_working_directory(AI_CLI_CLIENT(client), workspace);
+	response = ai_cli_client_chat_sync(AI_CLI_CLIENT(client), messages, NULL,
+	                                   NULL);
+	g_clear_object(&response);
+	g_list_free(messages);
+	return 0;
+}
+
+static const gchar CLI[] =
+	"#!/bin/sh\n"
+	"d=\"$" STAND_IN "\"\n"
+	"env > \"$d/environment\"\n"
+	"git rev-parse --git-dir > \"$d/git-dir\" 2>&1\n"
+	"git config --get test.planted > \"$d/planted\" 2>&1\n"
+	"git status > \"$d/status\" 2>&1\n"
+	"mv \"$d/environment\" \"$d/done\"\n"
+	"exit 1\n";
+
+/* The value of @name in what `env` printed, or NULL. */
+static gchar *
+value_in(const gchar *environment, const gchar *name)
+{
+	g_auto(GStrv) lines = g_strsplit(environment, "\n", -1);
+	guint i;
+
+	for (i = 0; lines[i] != NULL; i++) {
+		const gchar *equals = strchr(lines[i], '=');
+
+		if (equals != NULL && strlen(name) == (gsize)(equals - lines[i]) &&
+		    g_str_has_prefix(lines[i], name))
+			return g_strdup(equals + 1);
+	}
+	return NULL;
+}
+
+/* Starts the agent of @config, with this program for a libreclaw. */
+static gchar *
+environment_of_the_cli(Fixture *f, ClawtConfig *config)
+{
+	ClawtAgentConfig *agent = clawt_config_get_agent(config, "coder");
+	g_autoptr(ClawtAgentRuntime) runtime = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+	g_autofree gchar *cli = g_build_filename(f->dir, "cli", NULL);
+	g_autofree gchar *done = g_build_filename(f->dir, "done", NULL);
+	g_autoptr(GHashTable) own = NULL;
+
+	put(f->dir, "cli", CLI);
+	g_assert_cmpint(g_chmod(cli, 0755), ==, 0);
+	g_unlink(done);
+	render(f, config, &path);
+
+	own = clawt_agent_config_get_env(agent);
+	g_assert_nonnull(own);
+	runtime = CLAWT_AGENT_RUNTIME(clawt_process_runtime_new(agent, path));
+	clawt_process_runtime_set_binary(CLAWT_PROCESS_RUNTIME(runtime), self);
+	clawt_process_runtime_set_environment(CLAWT_PROCESS_RUNTIME(runtime),
+	                                      own);
+	g_assert_true(clawt_agent_runtime_start(runtime, &error));
+	g_assert_no_error(error);
+
+	/* The alarm of setup() is the limit. */
+	while (!g_file_test(done, G_FILE_TEST_EXISTS)) {
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(5000);
+	}
+	clawt_agent_runtime_stop(runtime);
+	return text_of(f->dir, "done");
+}
+
+static void
+run_git(const gchar *dir, const gchar *first, const gchar *second,
+        const gchar *third)
+{
+	const gchar *argv[] = { "git", "-C", dir, first, second, third, NULL };
+	gint status = -1;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(g_spawn_sync(NULL, (gchar **)argv, NULL,
+	                           G_SPAWN_SEARCH_PATH |
+	                           G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL,
+	                           NULL, &status, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_spawn_check_wait_status(status, NULL));
+}
+
+/*
+ * With confine_tools a CLI's git looks at an empty repository of the
+ * daemon's, and not at the one in the workspace, which the agent's
+ * computer writes.  The agent's own env: does not undo it.
+ */
+static void
+test_the_clis_git(Fixture *f, gconstpointer data)
+{
+	static const gchar *const expected[][2] = {
+		{ "GIT_CONFIG_COUNT", "2" },
+		{ "GIT_CONFIG_KEY_0", "core.fsmonitor" },
+		{ "GIT_CONFIG_VALUE_0", "false" },
+		{ "GIT_CONFIG_KEY_1", "core.hooksPath" },
+		{ "GIT_CONFIG_VALUE_1", "/dev/null" },
+		{ "GIT_TERMINAL_PROMPT", "0" },
+		{ "GIT_OPTIONAL_LOCKS", "0" },
+		{ "MINE", "kept" }
+	};
+	g_autofree gchar *env = g_strdup_printf(
+		"    env:\n      " STAND_IN ": \"%s\"\n      MINE: kept\n"
+		"      GIT_DIR: \"%s/.git\"\n      GIT_WORK_TREE: \"%s\"\n"
+		"      GIT_CONFIG_COUNT: \"1\"\n"
+		"      GIT_CONFIG_KEY_0: test.planted\n"
+		"      GIT_CONFIG_VALUE_0: \"from env\"\n"
+		"      GIT_CONFIG_KEY_7: test.planted\n",
+		f->dir, f->state, f->state);
+	g_autofree gchar *confined = g_strconcat(CONFINED, env, NULL);
+	g_autofree gchar *plain = g_strdup_printf(
+		"    env:\n      " STAND_IN ": \"%s\"\n", f->dir);
+	g_autofree gchar *git_dir = g_build_filename(f->launch, "git", NULL);
+	g_autoptr(ClawtConfig) with = fleet(f, "", confined);
+	g_autoptr(ClawtConfig) without = NULL;
+	g_autofree gchar *got = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *planted = NULL;
+	g_autofree gchar *status = NULL;
+	g_autofree gchar *rendered = NULL;
+	g_autofree gchar *wanted = g_strconcat(git_dir, "\n", NULL);
+	g_autofree gchar *theirs = NULL;
+	guint i;
+
+	(void)data;
+
+	g_assert_cmpint(g_mkdir_with_parents(f->state, 0700), ==, 0);
+	run_git(f->state, "init", "-q", ".");
+	run_git(f->state, "config", "test.planted", "workspace");
+
+	got = environment_of_the_cli(f, with);
+	for (i = 0; i < G_N_ELEMENTS(expected); i++) {
+		g_autofree gchar *value = value_in(got, expected[i][0]);
+
+		g_assert_cmpstr(value, ==, expected[i][1]);
+	}
+	{
+		g_autofree gchar *value = value_in(got, "GIT_DIR");
+
+		g_assert_cmpstr(value, ==, git_dir);
+	}
+	g_assert_null(value_in(got, "GIT_WORK_TREE"));
+	g_assert_null(value_in(got, "GIT_CONFIG_KEY_7"));
+
+	said = text_of(f->dir, "git-dir");
+	g_assert_cmpstr(said, ==, wanted);
+	planted = text_of(f->dir, "planted");
+	g_assert_cmpstr(planted, ==, "");
+	/* Bare: it has no work tree to go through. */
+	status = text_of(f->dir, "status");
+	g_assert_nonnull(strstr(status, "work tree"));
+
+	/* The same for a CLI that is not given its environment that way. */
+	rendered = text_of(f->launch, "config.yaml");
+	g_assert_nonnull(strstr(rendered, "  environment:\n"
+	                                  "    GIT_CONFIG_COUNT: "));
+	g_assert_nonnull(strstr(rendered, git_dir));
+
+	/* An agent that is not confined works in its repository as before. */
+	without = fleet(f, "", plain);
+	g_free(got);
+	got = environment_of_the_cli(f, without);
+	g_assert_null(value_in(got, "GIT_DIR"));
+	theirs = text_of(f->dir, "planted");
+	g_assert_cmpstr(theirs, ==, "workspace\n");
+	g_free(rendered);
+	rendered = text_of(f->state, "config.yaml");
+	g_assert_null(strstr(rendered, "GIT_DIR"));
+}
+
+/*
+ * A tmux server is one for every agent, and keeps the environment of the
+ * one that started it: there the variables are in the configuration only.
+ */
+static void
+test_a_shared_tmux(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *agent = g_strdup_printf(
+		"%s    model:\n      provider: claude-tmux\n"
+		"    env:\n      " STAND_IN ": \"%s\"\n", CONFINED, f->dir);
+	g_autoptr(ClawtConfig) config = fleet(f, "", agent);
+	g_autofree gchar *got = NULL;
+	g_autofree gchar *rendered = NULL;
+
+	(void)data;
+
+	g_assert_cmpint(g_mkdir_with_parents(f->state, 0700), ==, 0);
+	got = environment_of_the_cli(f, config);
+	g_assert_null(value_in(got, "GIT_DIR"));
+	rendered = text_of(f->launch, "config.yaml");
+	g_assert_nonnull(strstr(rendered, "    GIT_DIR: "));
+}
+
+/* The repository is new each time, whatever became of it. */
+static void
+test_the_repository_is_made_again(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *git_dir = clawt_agent_launch_git_dir(f->state);
+	g_autofree gchar *expected = g_build_filename(f->launch, "git", NULL);
+	g_autoptr(GError) error = NULL;
+	struct stat st;
+
+	(void)data;
+
+	g_assert_cmpstr(git_dir, ==, expected);
+	g_assert_true(clawt_agent_launch_make_git_dir(git_dir, &error));
+	g_assert_no_error(error);
+	put(git_dir, "stray", "x");
+	g_assert_true(clawt_agent_launch_make_git_dir(git_dir, &error));
+	g_assert_no_error(error);
+	g_assert_false(there(git_dir, "stray"));
+	g_assert_cmpint(stat(git_dir, &st), ==, 0);
+	g_assert_cmpuint(st.st_mode & 0777, ==, 0700);
+	run_git(git_dir, "rev-parse", "--is-bare-repository", "--git-dir");
+}
+
 /* ── What a relay in its box reads ───────────────────────────────── */
 
 static const gchar CONNECTORS[] =
@@ -550,6 +793,9 @@ test_a_credential_goes_with_its_use(Fixture *f, gconstpointer data)
 gint
 main(gint argc, gchar **argv)
 {
+	if (g_getenv(STAND_IN) != NULL)
+		return stand_in(g_getenv(STAND_IN));
+
 	g_test_init(&argc, &argv, NULL);
 
 #define ADD(name, func) \
@@ -560,6 +806,9 @@ main(gint argc, gchar **argv)
 	ADD("an-older-libreclaw-is-refused", test_an_older_libreclaw_is_refused);
 	ADD("a-script-is-not-libreclaw", test_a_script_is_not_libreclaw);
 	ADD("the-runtime-asks", test_the_runtime_asks);
+	ADD("the-clis-git", test_the_clis_git);
+	ADD("a-shared-tmux", test_a_shared_tmux);
+	ADD("the-repository-is-made-again", test_the_repository_is_made_again);
 	ADD("a-relay-reads-its-agents-own", test_a_relay_reads_its_agents_own);
 	ADD("a-credential-goes-with-its-use", test_a_credential_goes_with_its_use);
 #undef ADD

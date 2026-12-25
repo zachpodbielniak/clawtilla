@@ -622,6 +622,7 @@ What changes for the agent:
 
 - *Its CLI is started without its shell and file tools.* libreclaw's ~ai.confine_tools~ sets ai-glib's =confine-tools= on every client it builds (primary, fallbacks, per-room overrides, prompt jobs). For claude-code and claude-tmux that is =--tools ToolSearch,TodoWrite=, a long =--disallowedTools= and deny rules merged into its settings, plus =--strict-mcp-config= and no project or local settings, so only clawtilla's MCP servers (and relayed connectors) load, from a file its computer cannot write ([[file:security.org][security.org]]); until 0.106.0 it was the workspace's =.mcp.json=. For grok-build it is =--tools todo_write=, path-scoped =--deny= rules and =--no-subagents=; for opencode a confined agent of ai-glib's own. Measured on claude 2.1.346 and grok 1.0.106: the shell and file tools are *hidden* from the model's tool list, not merely refused per call. ai-glib's =docs/confine-tools.org= has the flags.
 - *It gets the computer's file tools.* ~clawtilla_computer_read~ (line numbers, paged), ~clawtilla_computer_write~ (the content on the command's stdin, never in argv), ~clawtilla_computer_edit~ (exact text, unique or ~replace_all~), ~clawtilla_computer_glob~ (bash globstar, or =find=) and ~clawtilla_computer_grep~ (ripgrep when the computer has it, =grep -r= otherwise; when some files cannot be read it returns the matches it did find and says that the search was not complete, and it fails only when it found nothing). They are commands the backend runs, so they go through the same confinement, mounts and =deny_paths= as ~clawtilla_computer_exec~ by the same code, and the same action rules: read for read, glob and grep, write for write and edit. Each runs on a worker; the daemon's loop never waits on one. Offered only to a confined agent.
+- *Its CLI's git sees no repository* (since 0.106.0, VENTURE #1030). A CLI asks git about the directory it runs in, on the host, and that directory's =.git= is the agent's computer's to write. So =GIT_DIR= names an empty repository of the daemon's, =<state_dir>/launch/<id>/git=, new at each start; the agent does its own git work with ~clawtilla_computer_exec~, inside the computer, as before. The agent's =env:= cannot change it. What it covers, and which CLIs need a libreclaw that reads ~ai.environment~ for it, is in [[file:security.org][security.org]].
 - *Its prompt says so.* The prompt suffix and the computer region of =TOOLS.org= (rewritten on every start) replace "your own tools run on the host" with which tools to use and where its workspace, a task's checkout (=<workspace>/tasks/<id>=) and its conversation's directory are *inside* the computer. =$CLAWT_SESSION_DIR= still holds the host spelling.
 
 What a confined agent can reach is exactly what its computer can: for a container or VM, the workspace mount -- which holds its task checkouts and conversation directories, mounted read-write at =/mnt/clawtilla/workspace= (or =/mnt/clawtilla/workspaces/<id>= on a shared machine) -- and its declared mounts. Nothing new is mounted for it.
@@ -3512,10 +3513,15 @@ turns it off.  Every agent's computer writes a directory in here, so the
 sweep opens each directory from the one above it, never through a link, and
 removes a file only while it is still the one it measured.
 
-A directory more than 64 levels down counts as one entry, as big as
-everything in it and as old as the newest thing in it, and is removed
-whole: files put deep are still inside the limit.  The daemon's log says
-how many there were.
+Two more bounds go with it, because a directory costs no bytes and the
+sweep has to end (since 0.106.0, VENTURE #1030).  Nothing more than 64
+levels down is looked at: a directory there counts as over the limit
+whatever is in it, and is removed whole, also when it holds nothing but
+more directories.  And one agent's directory, like ~shared/~, may hold
+500000 files and directories: past that the entries in it with the most in
+them are removed until half of that is left, and no other agent's are
+touched.  The log says how much of either there was.  Both apply only while
+the size limit is on; with ~exchange_max_bytes: 0~ nothing is removed.
 
 ** Desktop control
 

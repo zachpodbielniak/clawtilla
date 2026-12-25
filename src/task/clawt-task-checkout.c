@@ -145,6 +145,21 @@ set_config(
 	}
 }
 
+GSubprocessLauncher *
+clawt_git_launcher_new(
+	GSubprocessFlags flags
+){
+	GSubprocessLauncher *launcher = base_launcher(flags, FALSE);
+	g_autoptr(GPtrArray) config = g_ptr_array_new();
+	guint i;
+
+	for (i = 0; HARDENED_CONFIG[i] != NULL; i++)
+		g_ptr_array_add(config, (gpointer)HARDENED_CONFIG[i]);
+	set_config(launcher, config);
+
+	return launcher;
+}
+
 /*
  * The wait for one git, bounded (VENTURE #213).
  *

@@ -88,6 +88,16 @@ embedded_runtime_start(ClawtAgentRuntime *runtime, GError **error)
             !clawt_agent_launch_check_libreclaw(
                 clawt_agent_confine_tools_wanted(config), NULL, error))
             return FALSE;
+
+        /* What ai.environment names in the configuration it reads. */
+        if (config != NULL && clawt_agent_confine_tools_wanted(config)) {
+            g_autofree gchar *state_dir =
+                clawt_agent_launch_state_dir(self->config_path);
+            g_autofree gchar *git_dir = clawt_agent_launch_git_dir(state_dir);
+
+            if (!clawt_agent_launch_make_git_dir(git_dir, error))
+                return FALSE;
+        }
     }
 
     /*

@@ -2814,6 +2814,11 @@ environment is not inherited: a stray ANTHROPIC_API_KEY leaking into a
 subscription CLI would quietly move it onto pay-as-you-go billing
 nobody agreed to.
 
+With computer.confine_tools the GIT_* variables that name a repository
+or its configuration are not taken from here: the agent's CLI is given
+an empty repository of the daemon's, and its git work is done inside
+its computer.
+
 ### `agents.credentials`
 
 - Type: mapping

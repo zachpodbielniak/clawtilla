@@ -14,6 +14,7 @@
 #include "agent/clawt-matrix-state.h"
 
 #include <string.h>
+#include <libreclaw.h>
 
 /* A stop that answers later (process_runtime_stop_async()). */
 typedef struct {
@@ -642,6 +643,7 @@ typedef struct {
     gchar               *config_path;
     gboolean             wants_matrix_glib;
     gboolean             confine_tools;
+    gboolean             shares_tmux;     /* a CLI in tmux, and no box */
     ClawtRuntimeNetwork  network;
     gchar               *gate_socket;
     gchar               *relay;           /* the override, or NULL */
@@ -692,6 +694,29 @@ start_plan_free(gpointer data)
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(StartPlan, start_plan_free)
 
+/* Whether any CLI the agent may be on is driven through tmux. */
+static gboolean
+runs_in_tmux(ClawtAgentConfig *config)
+{
+    g_autoptr(GPtrArray) fallbacks = clawt_agent_config_get_fallbacks(config);
+    guint i;
+
+    if (g_strcmp0(lc_provider_type_normalize(
+                      clawt_agent_config_get_string(config, "model.provider"),
+                      "agent"), "claude-tmux") == 0)
+        return TRUE;
+
+    for (i = 0; i < fallbacks->len; i++) {
+        const ClawtModelFallback *entry = g_ptr_array_index(fallbacks, i);
+
+        if (g_strcmp0(lc_provider_type_normalize(entry->provider, "agent"),
+                      "claude-tmux") == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 /* The copy, on the thread that owns the runtime.  Reads no file. */
 static StartPlan *
 start_plan_new(ClawtProcessRuntime *self)
@@ -714,6 +739,7 @@ start_plan_new(ClawtProcessRuntime *self)
         plan->provider = g_strdup(
             clawt_agent_config_get_string(config, "model.provider"));
         plan->confine_tools = clawt_agent_confine_tools_wanted(config);
+        plan->shares_tmux = self->sandbox == NULL && runs_in_tmux(config);
     }
     if (self->environment != NULL)
         plan->environment = g_hash_table_ref(self->environment);
@@ -947,28 +973,58 @@ start_plan_run(StartPlan *plan, GError **error)
     {
         GHashTable *base = network_environment != NULL ? network_environment
                                                        : plan->environment;
-        g_autoptr(GHashTable) merged = NULL;
+        GHashTable *from[] = { base, plan->display };
+        g_autoptr(GHashTable) merged =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+        guint n;
 
-        if (plan->display != NULL) {
+        for (n = 0; n < G_N_ELEMENTS(from); n++) {
             GHashTableIter iter;
             gpointer key;
             gpointer value;
 
-            merged = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                           g_free);
-            if (base != NULL) {
-                g_hash_table_iter_init(&iter, base);
-                while (g_hash_table_iter_next(&iter, &key, &value))
-                    g_hash_table_insert(merged, g_strdup(key),
-                                        g_strdup(value));
-            }
-            g_hash_table_iter_init(&iter, plan->display);
+            if (from[n] == NULL)
+                continue;
+            g_hash_table_iter_init(&iter, from[n]);
             while (g_hash_table_iter_next(&iter, &key, &value))
-                g_hash_table_insert(merged, g_strdup(key), g_strdup(value));
-            base = merged;
+                g_hash_table_replace(merged, g_strdup(key), g_strdup(value));
         }
 
-        environment = clawt_build_child_environment(base);
+        /*
+         * Every tool of this agent runs in its computer, but its CLI runs
+         * here, in a workspace that computer writes, and asks git about
+         * it.  Last, so that neither env: nor anything above undoes it.
+         */
+        if (plan->confine_tools) {
+            g_autofree gchar *state_dir =
+                clawt_agent_launch_state_dir(plan->config_path);
+            g_autofree gchar *git_dir = clawt_agent_launch_git_dir(state_dir);
+            guint dropped;
+
+            if (!clawt_agent_launch_make_git_dir(git_dir, error))
+                return FALSE;
+
+            /*
+             * Not where a CLI runs in tmux: the server is one for every
+             * agent and keeps the environment of whichever started it, so
+             * the others would lose their repositories.  There it is
+             * ai.environment in the rendered configuration alone.
+             */
+            dropped = plan->shares_tmux
+                ? 0 : clawt_agent_launch_git_environment(merged, git_dir);
+            if (dropped > 0)
+                g_message("agent %s: %u GIT_* variable%s of its env: %s not "
+                          "used: with computer.confine_tools its CLI has no "
+                          "repository on the host", plan->agent_id, dropped,
+                          dropped == 1 ? "" : "s",
+                          dropped == 1 ? "is" : "are");
+
+            /* The rest of that directory is libreclaw's to write. */
+            if (plan->sandbox != NULL)
+                clawt_sandbox_add_mount_path(plan->sandbox, git_dir, FALSE);
+        }
+
+        environment = clawt_build_child_environment(merged);
     }
 
     if (plan->sandbox == NULL) {

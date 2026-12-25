@@ -231,6 +231,26 @@ append_key_int(GString *out, guint indent, const gchar *key, gint64 value)
     g_string_append_printf(out, "%s: %" G_GINT64_FORMAT "\n", key, value);
 }
 
+/* ai.environment, by clawt_agent_launch_git_environment(). */
+static void
+append_git_environment(GString *out, const gchar *state_dir)
+{
+    g_autoptr(GHashTable) variables =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    g_autofree gchar *git_dir = clawt_agent_launch_git_dir(state_dir);
+    g_autoptr(GList) names = NULL;
+    GList *at;
+
+    clawt_agent_launch_git_environment(variables, git_dir);
+    names = g_list_sort(g_hash_table_get_keys(variables),
+                        (GCompareFunc)g_strcmp0);
+
+    g_string_append(out, "  environment:\n");
+    for (at = names; at != NULL; at = at->next)
+        append_key_value(out, 4, at->data,
+                         g_hash_table_lookup(variables, at->data));
+}
+
 static void
 append_string_list(GString *out, guint indent, const gchar *key, GStrv list)
 {
@@ -1631,6 +1651,14 @@ render_agent(ClawtConfig       *config,
                 clawt_agent_launch_mcp_path(state_dir);
 
             append_key_value(out, 2, "mcp_config", servers);
+
+            /*
+             * What its CLI's own git is told.  The process of an agent
+             * has it in its environment already; this is for the CLIs
+             * that do not take theirs from there: one of an embedded
+             * agent, and one in the tmux server that agents share.
+             */
+            append_git_environment(out, state_dir);
         }
     }
     /*

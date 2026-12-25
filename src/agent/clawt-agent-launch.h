@@ -113,6 +113,61 @@ gchar *clawt_agent_launch_settings_path(ClawtAgentConfig *agent,
 gchar *clawt_agent_launch_mcp_path(const gchar *agent_state_dir);
 
 /**
+ * clawt_agent_launch_git_dir:
+ * @agent_state_dir: an agent's state directory
+ *
+ * The empty repository the CLI of an agent with computer.confine_tools is
+ * told is its own (clawt_agent_launch_git_environment()).
+ *
+ * Returns: (transfer full): the path
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_agent_launch_git_dir(const gchar *agent_state_dir);
+
+/**
+ * clawt_agent_launch_make_git_dir:
+ * @git_dir: clawt_agent_launch_git_dir()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Makes that repository, new each time: bare, with no commit, no hook and
+ * no configuration but what makes it one.  Blocking.
+ *
+ * Returns: %TRUE when it is there
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_agent_launch_make_git_dir(const gchar  *git_dir,
+                                         GError      **error);
+
+/**
+ * clawt_agent_launch_git_environment:
+ * @environment: (element-type utf8 utf8): what the agent's process is
+ *   given, changed here
+ * @git_dir: clawt_agent_launch_git_dir()
+ *
+ * Keeps git off the repository in the agent's workspace, for whatever the
+ * CLI runs git for.  The agent's computer writes that directory, and git
+ * runs what a repository's configuration names -- on the host, for an
+ * agent whose every tool is meant to run in its computer.  Which settings
+ * those are is the agent's to choose (a filter, diff or merge driver has
+ * any name), so they are not overridden one by one: `GIT_DIR` names
+ * @git_dir, and git looks for no other.
+ *
+ * `core.fsmonitor`, `core.hooksPath`, `GIT_TERMINAL_PROMPT` and
+ * `GIT_OPTIONAL_LOCKS` are set too, for a git that is told of another
+ * repository.  A libreclaw that reads `ai.environment` is given the same,
+ * for a CLI that does not have its environment from the agent's process.  Whatever the agent's own `env:` says about any of these, or
+ * about where a repository is, is dropped.
+ *
+ * Returns: how many of the agent's own variables were dropped
+ *
+ * Since: 0.106.0
+ */
+guint clawt_agent_launch_git_environment(GHashTable  *environment,
+                                         const gchar *git_dir);
+
+/**
  * clawt_agent_launch_relay_path:
  * @agent_state_dir: an agent's state directory
  *

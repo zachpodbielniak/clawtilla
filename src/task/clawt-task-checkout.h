@@ -46,6 +46,24 @@ G_BEGIN_DECLS
 gchar *clawt_task_checkout_branch_for(const gchar *task_id);
 
 /**
+ * clawt_git_launcher_new: (skip)
+ * @flags: for the #GSubprocess
+ *
+ * A launcher for a git that is run in, or about, a directory an agent can
+ * write, for a command that needs none of what a repository can name: no
+ * hook, no fsmonitor, no external diff and no pager is started, nothing is
+ * asked at a terminal, and no variable of this process names another
+ * repository.  It does not override the filter and textconv drivers of
+ * the repository, whose names are not known: a command that reads a work
+ * tree goes through the checkout functions, which ask for them.
+ *
+ * Returns: (transfer full): the launcher
+ *
+ * Since: 0.106.0
+ */
+GSubprocessLauncher *clawt_git_launcher_new(GSubprocessFlags flags);
+
+/**
  * clawt_task_checkout_create:
  * @repository: a host path inside the repository to check out
  * @base: (nullable): the ref to start from; %NULL for the repository's

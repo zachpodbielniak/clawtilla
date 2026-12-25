@@ -594,7 +594,11 @@ static const ClawtSchemaEntry schema[] = {
   "cap: whenever the exchange is opened for use -- when an agent starts,\n"
   "and before a file is put into it -- and again on the daemon's sweep,\n"
   "which is what catches an agent writing through the mount from inside\n"
-  "its computer, where nothing on the host sees the write happen.",
+  "its computer, where nothing on the host sees the write happen.\n"
+  "\n"
+  "With a cap on, directories nested more than 64 levels deep are removed\n"
+  "too, and one agent's directory is thinned out when it holds more than\n"
+  "500000 files and directories: neither has a size to go by.",
   "0.1.0" },
 
 { "defaults.libreclaw_binary", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_COMMENTED,
@@ -6889,7 +6893,12 @@ static const ClawtSchemaEntry schema[] = {
   "Only these and a small fixed set are passed through. The daemon's own\n"
   "environment is not inherited: a stray ANTHROPIC_API_KEY leaking into a\n"
   "subscription CLI would quietly move it onto pay-as-you-go billing\n"
-  "nobody agreed to.", "0.1.0" },
+  "nobody agreed to.\n"
+  "\n"
+  "With computer.confine_tools the GIT_* variables that name a repository\n"
+  "or its configuration are not taken from here: the agent's CLI is given\n"
+  "an empty repository of the daemon's, and its git work is done inside\n"
+  "its computer.", "0.1.0" },
 
 { "agents.credentials", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Secret references for this agent, written to credential files at 0600.\n"

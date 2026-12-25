@@ -213,6 +213,49 @@ scratch_repository(
 	return repo;
 }
 
+/*
+ * A git run about a directory an agent can write takes neither the
+ * repository this process is told of nor what that directory's own
+ * configuration says to start.
+ */
+static void
+test_a_plain_git(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-git-XXXXXX", NULL);
+	g_autofree gchar *repo = scratch_repository(dir);
+	g_autofree gchar *expected = g_strconcat(repo, "\n/dev/null\nfalse\n",
+	                                         NULL);
+	g_autoptr(GString) all = g_string_new(NULL);
+	static const gchar *const asks[][4] = {
+		{ "rev-parse", "--show-toplevel", NULL, NULL },
+		{ "config", "--get", "core.hooksPath", NULL },
+		{ "config", "--get", "core.fsmonitor", NULL }
+	};
+	guint i;
+
+	git_in(repo, "config core.hooksPath hooks-of-its-own");
+	git_in(repo, "config core.fsmonitor a-program-of-its-own");
+	g_setenv("GIT_DIR", "/nonexistent", TRUE);
+
+	for (i = 0; i < G_N_ELEMENTS(asks); i++) {
+		g_autoptr(GSubprocessLauncher) launcher =
+			clawt_git_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE);
+		g_autoptr(GSubprocess) git = g_subprocess_launcher_spawn(
+			launcher, NULL, "git", "-C", repo, asks[i][0], asks[i][1],
+			asks[i][2], NULL);
+		g_autofree gchar *out = NULL;
+
+		g_assert_nonnull(git);
+		g_assert_true(g_subprocess_communicate_utf8(git, NULL, NULL, &out,
+		                                            NULL, NULL));
+		g_string_append(all, out);
+	}
+	g_unsetenv("GIT_DIR");
+	g_assert_cmpstr(all->str, ==, expected);
+
+	clawt_test_remove_tree(dir);
+}
+
 typedef struct {
 	GMainLoop *loop;
 	gchar     *diff;
@@ -1559,6 +1602,7 @@ main(
 
 	g_test_add_func("/git-remote/canonical", test_canonical_table);
 	g_test_add_func("/git-remote/parse", test_remotes_parse);
+	g_test_add_func("/task-checkout/a-plain-git", test_a_plain_git);
 	g_test_add_func("/task-checkout/mode-for-agent", test_mode_for_agent);
 	g_test_add_func("/task-checkout/worktree", test_worktree);
 	g_test_add_func("/task-checkout/clone", test_clone);

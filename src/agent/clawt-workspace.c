@@ -3748,9 +3748,8 @@ clawt_workspace_git_toplevel(const gchar *path)
 {
     g_autofree gchar *out = NULL;
     g_autofree gchar *existing = NULL;
-    const gchar *argv[] = { "git", "-C", NULL, "rev-parse",
-                            "--show-toplevel", NULL };
-    gint status = 0;
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    g_autoptr(GSubprocess) git = NULL;
 
     g_return_val_if_fail(path != NULL, NULL);
 
@@ -3771,14 +3770,14 @@ clawt_workspace_git_toplevel(const gchar *path)
         existing = g_steal_pointer(&parent);
     }
 
-    argv[2] = existing;
+    launcher = clawt_git_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                                      G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    git = g_subprocess_launcher_spawn(launcher, NULL, "git", "-C", existing,
+                                      "rev-parse", "--show-toplevel", NULL);
 
-    if (!g_spawn_sync(NULL, (gchar **)argv, NULL,
-                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                      NULL, NULL, &out, NULL, &status, NULL))
-        return NULL;
-
-    if (!g_spawn_check_wait_status(status, NULL) || out == NULL)
+    if (git == NULL ||
+        !g_subprocess_communicate_utf8(git, NULL, NULL, &out, NULL, NULL) ||
+        !g_subprocess_get_successful(git) || out == NULL)
         return NULL;
 
     g_strstrip(out);

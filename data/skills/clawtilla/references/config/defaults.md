@@ -383,6 +383,10 @@ and before a file is put into it -- and again on the daemon's sweep,
 which is what catches an agent writing through the mount from inside
 its computer, where nothing on the host sees the write happen.
 
+With a cap on, directories nested more than 64 levels deep are removed
+too, and one agent's directory is thinned out when it holds more than
+500000 files and directories: neither has a size to go by.
+
 ### `defaults.libreclaw_binary`
 
 - Type: path

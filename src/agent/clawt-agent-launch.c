@@ -159,6 +159,111 @@ clawt_agent_launch_relay_path(
 	return g_build_filename(dir, "relay.yaml", NULL);
 }
 
+/* ── The git of a CLI whose tools are its computer's ─────────────── */
+
+gchar *
+clawt_agent_launch_git_dir(
+	const gchar *agent_state_dir
+){
+	g_autofree gchar *dir = NULL;
+
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+
+	dir = clawt_agent_launch_dir(agent_state_dir);
+	return g_build_filename(dir, "git", NULL);
+}
+
+gboolean
+clawt_agent_launch_make_git_dir(
+	const gchar  *git_dir,
+	GError      **error
+){
+	/* Bare: with a work tree, a status would list the whole workspace. */
+	static const gchar config[] =
+		"[core]\n\trepositoryformatversion = 0\n\tbare = true\n";
+	g_autofree gchar *launch = NULL;
+	g_autofree gchar *objects = NULL;
+	g_autofree gchar *refs = NULL;
+	g_autofree gchar *head = NULL;
+	g_autofree gchar *settings = NULL;
+
+	g_return_val_if_fail(git_dir != NULL, FALSE);
+
+	launch = g_path_get_dirname(git_dir);
+	objects = g_build_filename(git_dir, "objects", NULL);
+	refs = g_build_filename(git_dir, "refs", NULL);
+	head = g_build_filename(git_dir, "HEAD", NULL);
+	settings = g_build_filename(git_dir, "config", NULL);
+
+	/* HEAD last: git takes a directory for a repository by it. */
+	return clawt_ensure_dir(launch, 0700, error) &&
+	       clawt_remove_tree(git_dir, launch, error) &&
+	       clawt_ensure_dir(git_dir, 0700, error) &&
+	       clawt_ensure_dir(objects, 0700, error) &&
+	       clawt_ensure_dir(refs, 0700, error) &&
+	       clawt_write_file_atomic(settings, config, -1, 0600, FALSE,
+	                               error) &&
+	       clawt_write_file_atomic(head, "ref: refs/heads/main\n", -1, 0600,
+	                               FALSE, error);
+}
+
+/* Whether @name says where a repository is or what it is configured as. */
+static gboolean
+git_variable_is_ours(
+	const gchar *name
+){
+	static const gchar *const names[] = {
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS",
+		NULL
+	};
+
+	return g_strv_contains(names, name) ||
+	       g_str_has_prefix(name, "GIT_CONFIG_KEY_") ||
+	       g_str_has_prefix(name, "GIT_CONFIG_VALUE_");
+}
+
+guint
+clawt_agent_launch_git_environment(
+	GHashTable  *environment,
+	const gchar *git_dir
+){
+	static const gchar *const ours[][2] = {
+		{ "GIT_CONFIG_COUNT", "2" },
+		{ "GIT_CONFIG_KEY_0", "core.fsmonitor" },
+		{ "GIT_CONFIG_VALUE_0", "false" },
+		{ "GIT_CONFIG_KEY_1", "core.hooksPath" },
+		{ "GIT_CONFIG_VALUE_1", "/dev/null" },
+		{ "GIT_TERMINAL_PROMPT", "0" },
+		{ "GIT_OPTIONAL_LOCKS", "0" }
+	};
+	GHashTableIter iter;
+	gpointer key;
+	guint dropped = 0;
+	guint i;
+
+	g_return_val_if_fail(environment != NULL, 0);
+	g_return_val_if_fail(git_dir != NULL, 0);
+
+	g_hash_table_iter_init(&iter, environment);
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		if (!git_variable_is_ours((const gchar *)key))
+			continue;
+		g_hash_table_iter_remove(&iter);
+		dropped++;
+	}
+
+	g_hash_table_replace(environment, g_strdup("GIT_DIR"),
+	                     g_strdup(git_dir));
+	for (i = 0; i < G_N_ELEMENTS(ours); i++)
+		g_hash_table_replace(environment, g_strdup(ours[i][0]),
+		                     g_strdup(ours[i][1]));
+
+	return dropped;
+}
+
 /* ── What a libreclaw can do ─────────────────────────────────────── */
 
 /* One file's answer, and what the file was when it was given. */
