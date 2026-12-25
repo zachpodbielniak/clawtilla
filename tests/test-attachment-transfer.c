@@ -277,6 +277,36 @@ assert_holds(const gchar *path, const gchar *text)
     g_assert_cmpstr(held, ==, text);
 }
 
+/* A drop-box nobody tidies: past the numbers, a file still gets a name. */
+static void
+test_a_thousand_of_one_name(Fixture *f, gconstpointer data)
+{
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *next = NULL;
+    g_autofree gchar *after = NULL;
+    g_autofree gchar *folder = NULL;
+    guint i;
+
+    (void)data;
+
+    g_free(put_small(f, "image.png", "FIRST", &first));
+    folder = g_path_get_dirname(first);
+    for (i = 2; i <= 1000; i++) {
+        g_autofree gchar *name = g_strdup_printf("image-%u.png", i);
+        g_autofree gchar *path = g_build_filename(folder, name, NULL);
+
+        g_assert_true(g_file_set_contents(path, "", -1, NULL));
+    }
+
+    g_free(put_small(f, "image.png", "NEXT", &next));
+    g_free(put_small(f, "image.png", "AFTER", &after));
+    g_assert_cmpstr(next, !=, after);
+    g_assert_true(g_str_has_suffix(next, ".png"));
+    assert_holds(first, "FIRST");
+    assert_holds(next, "NEXT");
+    assert_holds(after, "AFTER");
+}
+
 /*
  * Files of one name do not replace each other, nor one the agent left in
  * its drop-box, nor what a link it left there leads to: each gets a name
@@ -954,6 +984,7 @@ main(int argc, char *argv[])
     ADD("a-wrong-piece-drops-the-upload",
         test_a_wrong_piece_drops_the_upload);
     ADD("a-cancelled-send-is-forgotten", test_a_cancelled_send_is_forgotten);
+    ADD("a-thousand-of-one-name", test_a_thousand_of_one_name);
     ADD("files-of-one-name-are-kept-apart",
         test_files_of_one_name_are_kept_apart);
     ADD("a-removed-file-is-removed-everywhere",

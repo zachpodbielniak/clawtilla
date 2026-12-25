@@ -2987,7 +2987,7 @@ leaves nothing behind for the agent to find.  In GTK, a message the daemon refus
 
 On send, each one goes to the daemon over ~attachment.put~, which writes
 it into that agent's exchange directory under a name nothing there has:
-a second ~image.png~ becomes ~image-2.png~ (since 0.105.1; before, it
+a second ~image.png~ becomes ~image-2.png~, and past a thousand of them the number is a random one (since 0.106.0; before, it
 replaced the first, and the agent read one picture under both messages).
 The message body then names
 them, with *both* paths:

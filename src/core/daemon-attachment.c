@@ -66,13 +66,20 @@ save_job_free(gpointer data)
     g_free(job);
 }
 
-/* How many files of one name an agent's drop-box takes. */
+/*
+ * How many files of one name are counted up; after that the number is a
+ * random one.  Every pasted picture is image.png, so an agent whose
+ * drop-box nobody tidies gets there, and was then sent no more.
+ */
 #define SAME_NAME_MAX (1000)
+#define RANDOM_NAME_TRIES (8)
 
 /* @name as it is, or its @nth: "shot.png", "shot-2.png", "shot-3.png". */
 static gchar *
 nth_name(const gchar *name, guint nth)
 {
+    g_autofree gchar *suffix = nth <= SAME_NAME_MAX
+        ? g_strdup_printf("%u", nth) : g_uuid_string_random();
     const gchar *dot = strrchr(name, '.');
 
     if (nth <= 1)
@@ -80,9 +87,10 @@ nth_name(const gchar *name, guint nth)
 
     /* ".bashrc" has no extension */
     if (dot == NULL || dot == name)
-        return g_strdup_printf("%s-%u", name, nth);
+        return g_strdup_printf("%s-%s", name, suffix);
 
-    return g_strdup_printf("%.*s-%u%s", (gint)(dot - name), name, nth, dot);
+    return g_strdup_printf("%.*s-%s%s", (gint)(dot - name), name, suffix,
+                           dot);
 }
 
 /*
@@ -99,7 +107,7 @@ save_job_place(SaveJob *job, const gchar *dir, const gchar *data,
     const gchar *root = clawt_exchange_get_root(job->exchange);
     guint nth;
 
-    for (nth = 1; nth <= SAME_NAME_MAX; nth++) {
+    for (nth = 1; nth <= SAME_NAME_MAX + RANDOM_NAME_TRIES; nth++) {
         g_autofree gchar *name = nth_name(job->safe, nth);
         g_autofree gchar *path = g_build_filename(dir, name, NULL);
         g_autoptr(GError) error = NULL;
@@ -123,9 +131,8 @@ save_job_place(SaveJob *job, const gchar *dir, const gchar *data,
     }
 
     g_set_error(&job->error, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
-                "%s already has %d files called %s; remove some, or send it "
-                "under another name", job->agent_id, SAME_NAME_MAX,
-                job->safe);
+                "%s has no free name like %s; send it under another name",
+                job->agent_id, job->safe);
     return FALSE;
 }
 
