@@ -231,7 +231,8 @@ void clawt_device_store_cancel_pairing(ClawtDeviceStore *self);
  * @self: a #ClawtDeviceStore
  * @code: what the device was given
  * @name: (nullable): what the device calls itself; used when the code
- *   was issued without a name
+ *   was issued without a name.  Kept as one line of at most 128
+ *   characters, with control characters made spaces
  * @now: the current time, in seconds since the epoch
  * @device_id: (out) (optional) (transfer full): the new device's id
  * @error: (out) (optional): return location for a #GError

@@ -280,6 +280,8 @@ rather than starting from an empty list that the next pairing would
 write over the devices the damaged file still describes.  The owner
 token keeps working either way.
 
+One kind of damage is repaired (since 0.105.1): a control character, which YAML cannot hold and which older versions wrote when a device's name had one.  The daemon reads the file with those characters as spaces, writes it back, says so in its log, and keeps the file as it was at ~devices.yaml.damaged~ (0600).  A device's name is now one line of at most 128 characters, with control characters made spaces, whether it came with the code or from the device.
+
 *** Revoking and expiring close what is open
 
 Refusing the next ~control.hello~ is not enough: a client that stays

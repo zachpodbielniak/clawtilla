@@ -433,6 +433,180 @@ test_tokens_survive_a_reload(void)
     store_teardown(&fixture);
 }
 
+/* Counts what a recovery says, since it is warned rather than silent. */
+static void
+count_warning(const gchar *domain, GLogLevelFlags level, const gchar *message,
+              gpointer user_data)
+{
+    (void)domain;
+    (void)level;
+    (void)message;
+    (*(guint *)user_data)++;
+}
+
+/*
+ * A device names itself, and YAML cannot hold a control character at
+ * all: one in one name made the file unreadable, and every paired device
+ * was refused from the next start on.
+ */
+static void
+test_a_name_with_control_characters_is_cleaned(void)
+{
+    static const struct {
+        const gchar *given;
+        const gchar *kept;
+    } names[] = {
+        { "phone\x07x", "phone x" },
+        { "\x1b[31mphone\x7f", "[31mphone" },
+        { "a\nb\tc", "a b c" },
+        { "one\xc2\x9btwo\xe2\x80\xa8three", "one two three" },
+        { "\x01\x02", "unnamed device" },
+        { "caf\xc3\xa9's \xf0\x9f\x93\xb1", "caf\xc3\xa9's \xf0\x9f\x93\xb1" }
+    };
+    StoreFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *found = NULL;
+    guint i;
+
+    store_setup(&fixture);
+    first = pair_one(fixture.store, "laptop", T0, NULL);
+
+    /* Both doors: the name on the code, and the one the device sends. */
+    for (i = 0; i < 2 * G_N_ELEMENTS(names); i++) {
+        const gchar *given = names[i / 2].given;
+        g_autofree gchar *code = NULL;
+        g_autofree gchar *id = NULL;
+        g_autofree gchar *token = NULL;
+        g_autoptr(ClawtDevice) device = NULL;
+        g_autoptr(ClawtDeviceStore) again = NULL;
+
+        code = clawt_device_store_begin_pairing(fixture.store,
+                                                i % 2 ? given : NULL, T0,
+                                                NULL, &error);
+        g_assert_no_error(error);
+        token = clawt_device_store_redeem(fixture.store, code,
+                                          i % 2 ? NULL : given, T0, &id,
+                                          &error);
+        g_assert_no_error(error);
+
+        again = clawt_device_store_new(fixture.path);
+        g_assert_true(clawt_device_store_load(again, &error));
+        g_assert_no_error(error);
+        g_assert_cmpuint(device_count(again), ==, i + 2);
+        device = clawt_device_store_lookup(again, id);
+        g_assert_cmpstr(clawt_device_get_name(device), ==,
+                        names[i / 2].kept);
+    }
+
+    found = clawt_device_store_authenticate(fixture.store, first, T0 + 1);
+    g_assert_nonnull(found);
+
+    store_teardown(&fixture);
+}
+
+/*
+ * A file an older clawtilla already wrote that way is read again without
+ * the characters, kept beside itself as it was, and said out loud.
+ */
+static void
+test_a_file_with_control_characters_is_recovered(void)
+{
+    StoreFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *token = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *found = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *damaged = NULL;
+    g_autofree gchar *aside = NULL;
+    g_autofree gchar *kept = NULL;
+    g_autoptr(ClawtDeviceStore) again = NULL;
+    g_autoptr(ClawtDeviceStore) third = NULL;
+    GLogLevelFlags fatal;
+    GStatBuf st;
+    gchar *at;
+    guint warnings = 0;
+    guint handler;
+
+    store_setup(&fixture);
+    token = pair_one(fixture.store, "laptop", T0, &id);
+    g_free(pair_one(fixture.store, "phoneXx", T0, NULL));
+
+    g_assert_true(g_file_get_contents(fixture.path, &text, NULL, &error));
+    g_assert_no_error(error);
+    damaged = g_strdup(text);
+    at = strstr(damaged, "phoneXx");
+    g_assert_nonnull(at);
+    at[5] = '\x07';
+    g_assert_true(g_file_set_contents(fixture.path, damaged, -1, &error));
+    g_assert_no_error(error);
+
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING, count_warning,
+                                &warnings);
+    again = clawt_device_store_new(fixture.path);
+    g_assert_true(clawt_device_store_load(again, &error));
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(fatal);
+    g_assert_no_error(error);
+    g_assert_cmpuint(warnings, ==, 1);
+
+    g_assert_cmpuint(device_count(again), ==, 2);
+    found = clawt_device_store_authenticate(again, token, T0 + 1);
+    g_assert_cmpstr(found, ==, id);
+
+    aside = g_strconcat(fixture.path, ".damaged", NULL);
+    g_assert_true(g_file_get_contents(aside, &kept, NULL, &error));
+    g_assert_cmpstr(kept, ==, damaged);
+    g_assert_cmpint(g_stat(aside, &st), ==, 0);
+    g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+
+    /* And the file itself is good again: nothing to say this time. */
+    third = clawt_device_store_new(fixture.path);
+    g_assert_true(clawt_device_store_load(third, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(device_count(third), ==, 2);
+
+    store_teardown(&fixture);
+}
+
+/* Any other damage is still an error, never an empty list to write over. */
+static void
+test_a_file_that_is_no_device_list_is_refused(void)
+{
+    static const gchar *const texts[] = {
+        "devices:\n  - id: 'a\n  hash: [\x07\n",
+        "just words\n",
+        "- a\n- b\n",
+        "other: 1\n",
+        "devices: words\n"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(texts); i++) {
+        StoreFixture fixture = { 0 };
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtDeviceStore) again = NULL;
+        g_autofree gchar *dir = NULL;
+        g_autofree gchar *after = NULL;
+
+        store_setup(&fixture);
+        dir = g_path_get_dirname(fixture.path);
+        g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+        g_assert_true(g_file_set_contents(fixture.path, texts[i], -1, NULL));
+
+        again = clawt_device_store_new(fixture.path);
+        g_assert_false(clawt_device_store_load(again, &error));
+        g_assert_nonnull(error);
+        g_assert_nonnull(strstr(error->message, "devices.yaml"));
+        g_assert_true(g_file_get_contents(fixture.path, &after, NULL, NULL));
+        g_assert_cmpstr(after, ==, texts[i]);
+
+        store_teardown(&fixture);
+    }
+}
+
 static void
 test_list_never_carries_a_token(void)
 {
@@ -1045,6 +1219,12 @@ main(int argc, char *argv[])
     g_test_add_func("/devices/token/hashed",
                     test_token_authenticates_and_is_stored_hashed);
     g_test_add_func("/devices/token/reload", test_tokens_survive_a_reload);
+    g_test_add_func("/devices/name/control-characters",
+                    test_a_name_with_control_characters_is_cleaned);
+    g_test_add_func("/devices/file/control-characters-recovered",
+                    test_a_file_with_control_characters_is_recovered);
+    g_test_add_func("/devices/file/not-a-list",
+                    test_a_file_that_is_no_device_list_is_refused);
     g_test_add_func("/devices/list-has-no-token",
                     test_list_never_carries_a_token);
     g_test_add_func("/devices/revoke", test_revoke);
