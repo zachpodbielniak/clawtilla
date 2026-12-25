@@ -261,7 +261,8 @@ void clawt_fleet_pack_recover(const gchar *skills_dir,
  * @item: one of `items` from a preview
  *
  * What a client writes for it: what it is, whether the fleet has it, whom
- * it wakes and when, and every dangerous thing it brings.
+ * it wakes and when, and how many of its settings need allow_dangerous,
+ * with each of them.
  *
  * Returns: (transfer full): the line, with no line break
  */

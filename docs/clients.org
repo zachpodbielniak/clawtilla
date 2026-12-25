@@ -1092,7 +1092,7 @@ where a team is changed as part of a wider edit.
 
 *** Export & import
 
-The Export & import page in Settings (since 0.42.0) takes a directory on the daemon's machine and offers *Export*, *Preview import* -- each item, new or existing, whom a routine or trigger wakes and when, a project's agents and goal, and anything dangerous in it, left out of it or refused, then what is to fill in -- and *Import*, with resolutions (=agent:scout=rename:scout2=, =team:crew=replace=, =project:site=add=) and *Allow dangerous settings*.  Once it is done the page lists what was taken in, skills too, what was skipped and what was left out.  See [[file:maintenance.org::#fleet-pack][fleet packs]].
+The Export & import page in Settings (since 0.42.0) takes a directory on the daemon's machine and offers *Export*, *Preview import* -- each item, new or existing, whom a routine or trigger wakes and when, a project's agents and goal, how many of its settings need *Allow dangerous settings* and each with its value and yours, what replacing one of yours would loosen, and what is left out of it or refused, then what is to fill in -- and *Import*, with resolutions (=agent:scout=rename:scout2=, =team:crew=replace=, =project:site=add=) and *Allow the settings the preview lists as needing it*.  Once it is done the page lists what was taken in, skills too, what was skipped and what was left out.  See [[file:maintenance.org::#fleet-pack][fleet packs]].
 
 *** History
 

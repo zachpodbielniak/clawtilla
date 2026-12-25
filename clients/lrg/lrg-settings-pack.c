@@ -8,7 +8,7 @@
  *
  * A fleet as a directory (since 0.42.0).  Mirrors
  * clients/gtk/gtk-prefs-pack.c: a directory, Export, Preview import --
- * what would be new, what exists, what is dangerous -- and Import with
+ * what would be new, what exists, what needs allowing -- and Import with
  * resolutions and an allow-dangerous switch.
  */
 
@@ -150,9 +150,10 @@ build(ClawtLrgApp *app)
         "Export writes the agents, teams, routines, triggers, projects, "
         "persona files and skills -- never a secret or this machine's "
         "paths. Import adds what is new and skips what exists unless told; "
-        "agents, routines and triggers arrive held, skills disabled, and "
-        "nothing that turns on a dangerous setting or runs a command comes "
-        "in unless allowed.", "muted"));
+        "agents, routines and triggers arrive held, skills disabled. Every "
+        "setting that is not known to be harmless and is not what you have "
+        "here anyway is listed with its value, and needs to be allowed.",
+        "muted"));
 
     pack.directory = clawt_lrg_entry(NULL, "/home/you/fleet-pack");
     clawt_lrg_form_add(form, "Directory", pack.directory,
@@ -161,7 +162,7 @@ build(ClawtLrgApp *app)
                                        "agent:scout=rename:scout2, ...");
     clawt_lrg_form_add(form, "On import", pack.resolutions,
                        "skip, add, replace or rename:<id>, per kind:id.");
-    pack.dangerous = clawt_lrg_switch("Allow dangerous settings", FALSE);
+    pack.dangerous = clawt_lrg_switch("Allow the settings the preview lists as needing it", FALSE);
     clawt_lrg_take(form, pack.dangerous);
     clawt_lrg_take(box, form);
 

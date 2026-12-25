@@ -385,8 +385,9 @@ pack_content(const gchar *preview)
         "Export writes the agents, teams, routines, triggers, projects, "
         "persona files and skills -- never a secret or this machine's "
         "paths. Import adds what is new and skips what exists unless told; "
-        "agents arrive held, skills disabled, and nothing that turns on a "
-        "dangerous setting comes in unless allowed.");
+        "agents, routines and triggers arrive held, skills disabled. Every "
+        "setting that is not known to be harmless and is not what you have "
+        "here anyway is listed with its value, and needs to be allowed.");
     HtmxElement *body = clawt_web_card_body(card);
     static const struct {
         const gchar *action;
@@ -411,8 +412,10 @@ pack_content(const gchar *preview)
                 NULL, "agent:scout=rename:scout2, team:crew=replace, "
                       "routine:nightly=skip, project:site=add"));
             clawt_web_add(form, clawt_web_switch_field(
-                "Allow dangerous settings", "allow_dangerous",
-                "Items that turn on host control, sudo, scripts ...", FALSE));
+                "Allow the settings the preview lists as needing it",
+                "allow_dangerous",
+                "Read them first: they are written by whoever made the pack.",
+                FALSE));
         }
         htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
         htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(go));

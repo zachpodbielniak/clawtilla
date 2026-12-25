@@ -72,6 +72,7 @@ typedef enum {
  * @CLAWT_SCHEMA_FLAG_ARGV: a list of strings that is a command's argv
  * @CLAWT_SCHEMA_FLAG_AGENT_REF: its value, a value in its list, or a key
  *   of its mapping, may be an agent's id
+ * @CLAWT_SCHEMA_FLAG_PACK_OK: harmless in a fleet pack, whatever its value
  *
  * @CLAWT_SCHEMA_FLAG_COMMENTED is what keeps `--generate-config` usable:
  * a starter file that set every option would be a wall of defaults, so
@@ -109,6 +110,12 @@ typedef enum {
  * rewrites every value so marked, by walking the schema rather than a
  * list of its own (since 0.92.0), so a key that names an agent and is
  * not marked keeps the old id after a rename.  Mark one when adding it.
+ *
+ * @CLAWT_SCHEMA_FLAG_PACK_OK marks what a stranger's pack may set without a
+ * question: a name, a text, a colour, a timeout.  It is for a key that
+ * gives an agent no more reach, on no value of it.  Every other key is
+ * listed with its value and needs allow_dangerous, unless the value is what
+ * the agent would have here anyway, so a new key asks until it is marked.
  */
 typedef enum {
     CLAWT_SCHEMA_FLAG_NONE      = 0,
@@ -118,7 +125,8 @@ typedef enum {
     CLAWT_SCHEMA_FLAG_PER_AGENT = 1 << 3,
     CLAWT_SCHEMA_FLAG_INERT     = 1 << 4,
     CLAWT_SCHEMA_FLAG_ARGV      = 1 << 5,
-    CLAWT_SCHEMA_FLAG_AGENT_REF = 1 << 6
+    CLAWT_SCHEMA_FLAG_AGENT_REF = 1 << 6,
+    CLAWT_SCHEMA_FLAG_PACK_OK   = 1 << 7
 } ClawtSchemaFlags;
 
 /**

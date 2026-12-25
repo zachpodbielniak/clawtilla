@@ -8,8 +8,8 @@
  *
  * A fleet as a directory (since 0.42.0): written out for another machine
  * or as a template, and taken in -- previewed first, each collision
- * skipped unless the operator says replace or rename, dangerous items
- * refused unless allowed.  See clawt-fleet-pack.h.
+ * skipped unless the operator says replace or rename, settings not known
+ * to be harmless refused unless allowed.  See clawt-fleet-pack.h.
  */
 
 #include "clawt-window-private.h"
@@ -151,9 +151,9 @@ clawt_gtk_build_pack_page(ClawtWindow *self)
         "paths. Import shows what it would do first; what exists is "
         "skipped unless you say replace or rename, and a project agents "
         "you have would read waits for project:ID=add; agents, routines and "
-        "triggers arrive held, skills disabled, and nothing that turns on "
-        "a dangerous setting or runs a command comes in unless you allow "
-        "it. Settings that name a place on the other machine are left out, "
+        "triggers arrive held, skills disabled. Every setting that is not "
+        "known to be harmless and is not what you have here anyway is "
+        "listed with its value, and needs the switch below. Settings that name a place on the other machine are left out, "
         "and an item that would read a secret of this one is refused.");
 
     pack->directory = clawt_gtk_add_entry(group,
@@ -163,8 +163,8 @@ clawt_gtk_build_pack_page(ClawtWindow *self)
 
     pack->dangerous = adw_switch_row_new();
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(pack->dangerous),
-                                  "Allow items that turn on dangerous "
-                                  "settings");
+                                  "Allow the settings the preview "
+                                  "lists as needing it");
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), pack->dangerous);
 
     gtk_widget_add_css_class(import_button, "suggested-action");

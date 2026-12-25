@@ -57,7 +57,7 @@ names_a_place(const gchar *path)
 		"agents.computer.vm.domain", "agents.computer.vm.uri",
 		"agents.runtime.confine_paths", NULL
 	};
-	/* Over there, or asked about before it comes in (runs_something()). */
+	/* Over there, or asked about before it comes in (find_asking()). */
 	static const gchar *const stay[] = {
 		"agents.computer.ssh.workspace", "agents.computer.vm.image", NULL
 	};
@@ -263,24 +263,6 @@ strip_item(YamlMapping *mapping,
 	}
 }
 
-/* Whether a scalar reads as "on" -- false, 0, no and empty do not. */
-static gboolean
-truthy(YamlNode *node)
-{
-	const gchar *text;
-
-	if (node == NULL)
-		return FALSE;
-	if (yaml_node_get_node_type(node) != YAML_NODE_SCALAR)
-		return TRUE;
-
-	text = yaml_node_get_string(node);
-
-	return text != NULL && *text != '\0' &&
-	       g_ascii_strcasecmp(text, "false") != 0 &&
-	       g_ascii_strcasecmp(text, "no") != 0 && g_strcmp0(text, "0") != 0;
-}
-
 /*
  * @text from a stranger's pack as one line that hides nothing: every
  * break, control and non-ASCII character escaped, and a cut said.
@@ -475,67 +457,6 @@ find_references(YamlMapping *mapping, const gchar *path, GPtrArray *found)
 	}
 }
 
-/*
- * Whether the variable @name decides what a program loads, where it looks
- * for others or whom it talks to, rather than being one it reads.
- */
-static gboolean
-steers_a_program(const gchar *name)
-{
-	static const gchar *const names[] = {
-		"PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "IFS", "PROMPT_COMMAND",
-		"EDITOR", "VISUAL", "PAGER", "BROWSER", "GCONV_PATH", NULL
-	};
-	static const gchar *const prefixes[] = {
-		"LD_", "GIT_", "PYTHON", "NODE_", "PERL", "RUBY", "NPM_CONFIG_",
-		"XDG_", "GIO_", "GTK_", "GST_", "BASH_FUNC_", "SSH_", "DBUS_",
-		"CLAWT", NULL
-	};
-	static const gchar *const suffixes[] = {
-		"_PATH", "_DIR", "_HOME", "_URL", "_HOST", "_PROXY", "_COMMAND",
-		"_PROGRAM", "_BIN", "_PRELOAD", "_OPTIONS", "_ENDPOINT", NULL
-	};
-	g_autofree gchar *upper = g_ascii_strup(name, -1);
-	guint i;
-
-	if (g_strv_contains(names, upper))
-		return TRUE;
-	for (i = 0; prefixes[i] != NULL; i++)
-		if (g_str_has_prefix(upper, prefixes[i]))
-			return TRUE;
-	for (i = 0; suffixes[i] != NULL; i++)
-		if (g_str_has_suffix(upper, suffixes[i]))
-			return TRUE;
-
-	return FALSE;
-}
-
-/*
- * Whether the setting at @path has a program run on this machine, or gives
- * an agent more of it, although the schema has no word for that.
- */
-static gboolean
-runs_something(const gchar *path)
-{
-	static const gchar *const settings[] = {
-		"agents.model.command", "agents.runtime.cli_path",
-		"agents.libreclaw", "agents.computer.ssh.host",
-		"agents.computer.ssh.wake_command",
-		"agents.computer.display.startup",
-		"agents.computer.distrobox.flags",
-		"agents.computer.distrobox.share_home", "agents.computer.vm.image",
-		NULL
-	};
-
-	if (g_strv_contains(settings, path))
-		return TRUE;
-	if (g_str_has_prefix(path, "agents.env."))
-		return steers_a_program(path + strlen("agents.env."));
-
-	return g_str_has_prefix(path, "agents.integrations.") &&
-	       g_str_has_suffix(path, ".command");
-}
-
 /* The scalars of @mapping's list @member, joined, or @none for none. */
 static gchar *
 joined_member(YamlMapping *mapping, const gchar *member, const gchar *none)
@@ -558,57 +479,648 @@ joined_member(YamlMapping *mapping, const gchar *member, const gchar *none)
 	return named->len > 0 ? plain_line(named->str) : g_strdup(none);
 }
 
-/* The dangerous settings an item turns on, as key paths. */
-static void
-find_dangerous(YamlMapping *mapping,
-               const gchar *path,
-               GPtrArray   *found)
+static const gchar *
+item_id(YamlNode *item);
+
+/* ── What a setting would change here (#1034) ────────────────────── */
+
+/*
+ * A pack is configuration written by somebody else, and a list of what is
+ * dangerous in one lacked whatever nobody had thought of: confinement, the
+ * action rules, a server's address.  So it is asked the other way round: a
+ * setting comes in without a word when the schema marks it harmless in a
+ * pack, when it is what the agent would have here anyway, or when it only
+ * takes something away.  Anything else, a key nobody knows included, is
+ * listed with its value and needs allow_dangerous.
+ */
+
+/* Between the values of a list, and what an empty one is. */
+#define LIST_MARK  "\x1f"
+#define LIST_EMPTY "\x1e"
+
+/*
+ * The values that take something away, tightest first; "<" is a number of
+ * which less is, 0 being no limit at all, ">" one of which more is, and
+ * "+" a list that only has to hold everything the one here does.  A value
+ * that is not named is one to ask about.
+ */
+static const struct {
+	const gchar *path;
+	const gchar *order;
+} TIGHTER[] = {
+	{ "agents.chief_of_staff", "false true" },
+	{ "agents.team_role", "member" },
+	{ "agents.review_by", "operator" },
+	{ "agents.runtime.confine", "bwrap none" },
+	{ "agents.runtime.network", "none gated open" },
+	{ "agents.computer.type", "none" },
+	{ "agents.computer.confine_tools", "true false" },
+	{ "agents.computer.exchange", "false true" },
+	{ "agents.computer.default_mounts", "false true" },
+	{ "agents.computer.host.confirm_host_control", "false true" },
+	{ "agents.computer.host.confine", "bwrap" },
+	{ "agents.computer.host.allow_network", "false true" },
+	{ "agents.computer.host.allow_sudo", "false true" },
+	{ "agents.computer.host.deny_paths", "+" },
+	{ "agents.computer.display.allow_input", "false true" },
+	{ "agents.computer.display.allow_spawn", "false true" },
+	{ "agents.computer.ssh.allow_sudo", "false true" },
+	{ "agents.computer.distrobox.share_home", "false true" },
+	{ "agents.computer.vm.cpus", "<" },
+	{ "agents.computer.vm.memory_mb", "<" },
+	{ "agents.computer.vm.disk_gb", "<" },
+	{ "agents.computer.vm.desktop.mcp", "false true" },
+	{ "agents.computer.desktop.enabled", "false true" },
+	{ "agents.computer.desktop.allow_spawn", "false true" },
+	{ "agents.computer.desktop.allow_input", "false true" },
+	{ "agents.computer.desktop.allow_recording", "false true" },
+	{ "agents.browser.mode", "none" },
+	{ "agents.browser.allow_scripts", "false true" },
+	{ "agents.integrations.matrix.enabled", "false true" },
+	{ "agents.integrations.matrix.require_mention", "true false" },
+	{ "agents.integrations.matrix.tools_enabled", "false true" },
+	{ "agents.integrations.email.enabled", "false true" },
+	{ "agents.integrations.email.require_dmarc", "true false" },
+	{ "agents.integrations.webhook.enabled", "false true" },
+	{ "agents.integrations.local", "false true" },
+	{ "agents.integrations.cmacs", "false true" },
+	{ "agents.tools.deny", "+" },
+	{ "agents.tools.manage_fleet", "false true" },
+	{ "agents.tools.ephemeral", "false true" },
+	{ "agents.tools.federation", "false true" },
+	{ "agents.tools.office", "false true" },
+	{ "agents.tools.remote_view", "false true" },
+	{ "agents.tools.schedule", "false true" },
+	{ "agents.tools.schedule_limit", "<" },
+	{ "agents.tools.condition_exec_limit", "<" },
+	{ "agents.tools.schedule_min_minutes", ">" },
+	{ "agents.memories.recall", "false true" },
+	{ "agents.max_waits", "<" },
+	{ "agents.daily_agent_budget_micros", "<" },
+	{ "routines.read_only", "true false" },
+	{ "routines.proactive", "false true" },
+	{ "projects.review_by", "operator" },
+};
+
+/* The fleet's own key for @path, or %NULL when it has none. */
+static gchar *
+fleet_key_of(const gchar *path)
 {
-	g_auto(GStrv) keys = member_names(mapping);
-	guint k;
+	const gchar *key = g_str_has_prefix(path, "agents.")
+		? clawt_config_schema_fleet_key_for(inside(path)) : NULL;
+	const gchar *limit = strstr(path, ".computer.container.");
+	g_autofree gchar *shared = NULL;
 
-	for (k = 0; keys[k] != NULL; k++) {
-		const gchar *key = keys[k];
-		g_autofree gchar *child = g_strconcat(path, ".", key, NULL);
-		YamlNode *node = yaml_mapping_get_member(mapping, key);
-		const ClawtSchemaEntry *entry = clawt_config_schema_lookup(child);
+	if (key != NULL)
+		return g_strdup(key);
+	if (limit == NULL)
+		return NULL;
 
-		if (entry != NULL && (entry->flags & CLAWT_SCHEMA_FLAG_DANGEROUS) &&
-		    entry->type != CLAWT_SCHEMA_SECTION && truthy(node))
-			g_ptr_array_add(found, g_strdup(inside(child)));
+	/* The limits of a container, a team's too, stand in one place more. */
+	shared = g_strconcat("defaults.container.",
+	                     limit + strlen(".computer.container."), NULL);
+	return clawt_config_schema_lookup(shared) != NULL
+		? g_steal_pointer(&shared) : NULL;
+}
 
-		if (runs_something(child) && truthy(node)) {
-			g_autofree gchar *line = NULL;
+/* The schema's row for @path, an agent's own spelling of a fleet key too. */
+static const ClawtSchemaEntry *
+row_of(const gchar *path)
+{
+	const ClawtSchemaEntry *entry = clawt_config_schema_lookup(path);
+	g_autofree gchar *fleet = (entry == NULL) ? fleet_key_of(path) : NULL;
 
-			if (yaml_node_get_node_type(node) == YAML_NODE_SCALAR)
-				line = plain_line(yaml_node_get_string(node));
-			else if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE)
-				line = joined_member(mapping, key, "");
-			g_ptr_array_add(found, line != NULL
-				? g_strdup_printf("%s: %s", inside(child), line)
-				: g_strdup(inside(child)));
+	return fleet != NULL ? clawt_config_schema_lookup(fleet) : entry;
+}
+
+/*
+ * @text as the config reads it for @row, spelled one way: HOST is host and
+ * `yes` is true.  %NULL is a text it cannot read as one.
+ */
+static gchar *
+as_read(const ClawtSchemaEntry *row, const gchar *text)
+{
+	gboolean yes;
+	gint value;
+	gint64 number;
+
+	if (row->enum_type != NULL)
+		return clawt_enum_from_nick(row->enum_type(), text, &value)
+			? g_strdup(clawt_enum_to_nick(row->enum_type(), value)) : NULL;
+	if (row->type == CLAWT_SCHEMA_BOOLEAN)
+		return clawt_boolean_from_text(text, &yes)
+			? g_strdup(yes ? "true" : "false") : NULL;
+	if (row->type == CLAWT_SCHEMA_INT)
+		return g_ascii_string_to_signed(text, 10, G_MININT64, G_MAXINT64,
+		                                &number, NULL)
+			? g_strdup_printf("%" G_GINT64_FORMAT, number) : NULL;
+
+	return g_strdup(text);
+}
+
+/* A list as one text, which keeps `a, b` apart from `a` and `b`. */
+static gchar *
+list_as_read(const gchar *const *list)
+{
+	GString *out;
+	guint i;
+
+	if (list[0] == NULL)
+		return g_strdup(LIST_EMPTY);
+
+	out = g_string_new(NULL);
+	for (i = 0; list[i] != NULL; i++)
+		g_string_append_printf(out, LIST_MARK "%s", list[i]);
+	return g_string_free(out, FALSE);
+}
+
+/*
+ * The setting @node as as_read() has it; %NULL when it is nothing the
+ * config reads for @row, a mapping where a word goes among them.
+ */
+static gchar *
+node_as_read(const ClawtSchemaEntry *row, YamlNode *node)
+{
+	gboolean scalar = yaml_node_get_node_type(node) == YAML_NODE_SCALAR;
+	const gchar *text = scalar ? yaml_node_get_string(node) : NULL;
+	g_autoptr(GPtrArray) list = NULL;
+	YamlSequence *elements;
+	guint i;
+
+	/* One with a mark of ours in it would pass for a list it is not. */
+	if (text != NULL && strpbrk(text, LIST_MARK LIST_EMPTY) != NULL)
+		return NULL;
+
+	if (row->type != CLAWT_SCHEMA_STRING_LIST)
+		return scalar ? as_read(row, text != NULL ? text : "") : NULL;
+
+	/* One word is a list of one, and an empty one is none. */
+	if (scalar) {
+		const gchar *one[] = { text, NULL };
+
+		return (text == NULL || *text == '\0') ? NULL : list_as_read(one);
+	}
+	if (yaml_node_get_node_type(node) != YAML_NODE_SEQUENCE)
+		return NULL;
+
+	list = g_ptr_array_new();
+	elements = yaml_node_get_sequence(node);
+	for (i = 0; i < yaml_sequence_get_length(elements); i++) {
+		YamlNode *one = yaml_sequence_get_element(elements, i);
+
+		if (one == NULL || yaml_node_get_node_type(one) != YAML_NODE_SCALAR ||
+		    yaml_node_get_string(one) == NULL ||
+		    strpbrk(yaml_node_get_string(one), LIST_MARK LIST_EMPTY) != NULL)
+			return NULL;
+		g_ptr_array_add(list, (gpointer)yaml_node_get_string(one));
+	}
+	g_ptr_array_add(list, NULL);
+	return list_as_read((const gchar *const *)list->pdata);
+}
+
+/* What an item that says nothing of @path has in this fleet, or %NULL. */
+static gchar *
+value_here(ClawtConfig *config, const gchar *path,
+           const ClawtSchemaEntry *row)
+{
+	g_autofree gchar *fleet = fleet_key_of(path);
+	gchar *value = NULL;
+
+	if (row->type == CLAWT_SCHEMA_STRING_LIST) {
+		g_auto(GStrv) list = NULL;
+
+		if (fleet != NULL)
+			list = clawt_config_get_string_list(config, fleet);
+		if (list == NULL && row->default_value != NULL)
+			list = g_strsplit(row->default_value, ",", -1);
+		return list != NULL ? list_as_read((const gchar *const *)list) : NULL;
+	}
+
+	if (fleet != NULL) {
+		const gchar *text = clawt_config_get_string(config, fleet);
+
+		value = text != NULL ? as_read(row, text) : NULL;
+	}
+	if (value == NULL && row->default_value != NULL)
+		value = as_read(row, row->default_value);
+
+	return value;
+}
+
+/* @value, from as_read(), for a person to read. */
+static gchar *
+value_text(const gchar *value)
+{
+	g_auto(GStrv) parts = NULL;
+	g_autoptr(GString) out = NULL;
+	guint i;
+
+	if (g_strcmp0(value, LIST_EMPTY) == 0)
+		return g_strdup("an empty list");
+	if (value == NULL || *value == '\0')
+		return g_strdup("nothing");
+	if (*value != *LIST_MARK)
+		return plain_line(value);
+
+	parts = g_strsplit(value + 1, LIST_MARK, -1);
+	out = g_string_new(NULL);
+	for (i = 0; parts[i] != NULL; i++)
+		g_string_append_printf(out, "%s%s", i > 0 ? ", " : "", parts[i]);
+	return plain_line(out->str);
+}
+
+/* Whether @value of @path gives nothing that @here does not. */
+static gboolean
+only_tightens(const gchar *path, const gchar *value, const gchar *here)
+{
+	const gchar *order = NULL;
+	guint i;
+
+	for (i = 0; order == NULL && i < G_N_ELEMENTS(TIGHTER); i++)
+		if (g_strcmp0(TIGHTER[i].path, path) == 0)
+			order = TIGHTER[i].order;
+
+	/* A container has no limit until somebody sets one; cpuset 0 is one. */
+	if (order == NULL)
+		return strstr(path, ".computer.container.") != NULL &&
+		       (here == NULL || *here == '\0' ||
+		        (g_strcmp0(here, "0") == 0 &&
+		         !g_str_has_suffix(path, ".cpuset"))) &&
+		       (g_str_has_suffix(path, ".cpus") ||
+		        g_str_has_suffix(path, ".cpuset") ||
+		        g_str_has_suffix(path, ".memory") ||
+		        g_str_has_suffix(path, ".memory_swap") ||
+		        g_str_has_suffix(path, ".pids_limit"));
+
+	if (*order == '<' || *order == '>') {
+		gint64 wanted = g_ascii_strtoll(value, NULL, 10);
+		gint64 limit = here != NULL ? g_ascii_strtoll(here, NULL, 10) : 0;
+
+		return *order == '<' ? wanted > 0 && (limit <= 0 || wanted <= limit)
+		                     : wanted >= limit;
+	}
+
+	if (*order == '+') {
+		g_auto(GStrv) has = NULL;
+		g_auto(GStrv) needs = NULL;
+
+		if (here == NULL || g_strcmp0(here, LIST_EMPTY) == 0)
+			return TRUE;
+		has = g_strsplit(value, LIST_MARK, -1);
+		needs = g_strsplit(here, LIST_MARK, -1);
+		for (i = 0; needs[i] != NULL; i++)
+			if (!g_strv_contains((const gchar *const *)has, needs[i]))
+				return FALSE;
+		return TRUE;
+	}
+
+	{
+		g_auto(GStrv) values = g_strsplit(order, " ", -1);
+
+		for (i = 0; values[i] != NULL; i++) {
+			if (g_strcmp0(values[i], value) == 0)
+				return TRUE;
+			if (g_strcmp0(values[i], here) == 0)
+				return FALSE;
+		}
+	}
+
+	return FALSE;
+}
+
+/*
+ * Whether @value at @path names nothing this fleet has: an agent whose team
+ * or reviewer came with it joins nobody.
+ */
+static gboolean
+is_new_here(ClawtConfig *config, const gchar *path, const gchar *value)
+{
+	GPtrArray *agents = clawt_config_get_agents(config);
+	guint i;
+
+	if (g_strcmp0(path, "agents.team") == 0) {
+		g_autoptr(ClawtTeamSpec) team = clawt_config_get_team(config, value);
+
+		for (i = 0; agents != NULL && i < agents->len; i++)
+			if (g_strcmp0(clawt_agent_config_get_string(
+			                  g_ptr_array_index(agents, i), "team"),
+			              value) == 0)
+				return FALSE;
+		return team == NULL;
+	}
+
+	return (g_strcmp0(path, "agents.review_by") == 0 ||
+	        g_strcmp0(path, "projects.review_by") == 0) &&
+	       clawt_is_valid_id(value) &&
+	       clawt_config_get_agent(config, value) == NULL;
+}
+
+/* Any @node as one line, its lists and mappings in brackets. */
+static void
+append_node(GString *out, YamlNode *node)
+{
+	guint i;
+
+	if (node == NULL)
+		return;
+
+	switch (yaml_node_get_node_type(node)) {
+	case YAML_NODE_SCALAR:
+		if (yaml_node_get_string(node) != NULL)
+			g_string_append(out, yaml_node_get_string(node));
+		break;
+	case YAML_NODE_SEQUENCE:
+		g_string_append_c(out, '[');
+		for (i = 0; i < yaml_sequence_get_length(yaml_node_get_sequence(node));
+		     i++) {
+			if (i > 0)
+				g_string_append(out, ", ");
+			append_node(out, yaml_sequence_get_element(
+				yaml_node_get_sequence(node), i));
+		}
+		g_string_append_c(out, ']');
+		break;
+	case YAML_NODE_MAPPING:
+		g_string_append_c(out, '{');
+		for (i = 0; i < yaml_mapping_get_size(yaml_node_get_mapping(node));
+		     i++) {
+			g_string_append_printf(out, "%s%s: ", i > 0 ? ", " : "",
+				yaml_mapping_get_key(yaml_node_get_mapping(node), i));
+			append_node(out, yaml_mapping_get_value(
+				yaml_node_get_mapping(node), i));
+		}
+		g_string_append_c(out, '}');
+		break;
+	case YAML_NODE_NULL:
+		break;
+	}
+}
+
+static gchar *
+node_line(YamlNode *node)
+{
+	g_autoptr(GString) out = g_string_new(NULL);
+
+	append_node(out, node);
+	return out->len > 0 ? plain_line(out->str) : g_strdup("nothing");
+}
+
+/* Whether the setting at @path is a container for others, by its row. */
+static gboolean
+holds_settings(const ClawtSchemaEntry *row)
+{
+	return row == NULL || row->type == CLAWT_SCHEMA_SECTION ||
+	       row->type == CLAWT_SCHEMA_MAPPING ||
+	       row->type == CLAWT_SCHEMA_LIST_OF;
+}
+
+static void
+find_asking(ClawtConfig *config, YamlMapping *mapping, const gchar *path,
+            const gchar *at, GPtrArray *found);
+
+/*
+ * Adds to @found what is to be asked of the setting @node at @path, which
+ * is called @at to a person.
+ */
+static void
+find_asking_at(ClawtConfig *config, YamlNode *node, const gchar *path,
+               const gchar *at, GPtrArray *found)
+{
+	const ClawtSchemaEntry *row = row_of(path);
+	YamlNodeType type = node != NULL ? yaml_node_get_node_type(node)
+	                                 : YAML_NODE_NULL;
+	g_autofree gchar *name = plain_line(at);
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *value = NULL;
+	g_autofree gchar *here = NULL;
+	guint i;
+
+	/* A condition is read as a whole. */
+	if (g_strcmp0(path, "routines.when") == 0) {
+		if (type == YAML_NODE_NULL)
+			return;
+		find_programs(node, found);
+		line = node_line(node);
+		g_ptr_array_add(found, g_strdup_printf("when: %s", line));
+		return;
+	}
+
+	if (holds_settings(row)) {
+		if (type == YAML_NODE_MAPPING &&
+		    (row != NULL ||
+		     yaml_mapping_get_size(yaml_node_get_mapping(node)) > 0)) {
+			find_asking(config, yaml_node_get_mapping(node), path, at, found);
+			return;
+		}
+		if (type == YAML_NODE_SEQUENCE && row != NULL &&
+		    row->type == CLAWT_SCHEMA_LIST_OF) {
+			YamlSequence *list = yaml_node_get_sequence(node);
+
+			for (i = 0; i < yaml_sequence_get_length(list); i++) {
+				YamlNode *one = yaml_sequence_get_element(list, i);
+				g_autofree gchar *here_at = g_strdup_printf("%s[%u]", at, i);
+
+				if (one != NULL &&
+				    yaml_node_get_node_type(one) == YAML_NODE_MAPPING) {
+					find_asking(config, yaml_node_get_mapping(one), path,
+					            here_at, found);
+				} else {
+					g_autofree gchar *odd = node_line(one);
+
+					g_ptr_array_add(found, g_strdup_printf("%s: %s", here_at,
+					                                       odd));
+				}
+			}
+			return;
+		}
+		/* A section left empty says nothing. */
+		if (row != NULL && type == YAML_NODE_NULL)
+			return;
+		line = node_line(node);
+		g_ptr_array_add(found, g_strdup_printf("%s: %s", name, line));
+		return;
+	}
+
+	/* A key with nothing after it is one that is not there. */
+	if (type == YAML_NODE_NULL)
+		return;
+
+	value = node_as_read(row, node);
+	if (value != NULL || type == YAML_NODE_SCALAR) {
+		if (row->flags & CLAWT_SCHEMA_FLAG_PACK_OK)
+			return;
+		here = value_here(config, path, row);
+		if (value != NULL &&
+		    (g_strcmp0(value, here != NULL ? here : "") == 0 ||
+		     only_tightens(path, value, here) ||
+		     is_new_here(config, path, value)))
+			return;
+		/* An empty word is no list. */
+		if (row->type == CLAWT_SCHEMA_STRING_LIST && value == NULL &&
+		    (yaml_node_get_string(node) == NULL ||
+		     *yaml_node_get_string(node) == '\0'))
+			return;
+	}
+
+	line = value != NULL ? value_text(value) : node_line(node);
+	if (here != NULL && *here != '\0') {
+		g_autofree gchar *now = value_text(here);
+
+		g_ptr_array_add(found, g_strdup_printf("%s: %s (here %s)", name, line,
+		                                       now));
+	} else {
+		g_ptr_array_add(found, g_strdup_printf("%s: %s", name, line));
+	}
+}
+
+/*
+ * The settings of an item, or of a part of it, that are asked about before
+ * they come in, each as `<key>: <value>`.
+ */
+static void
+find_asking(ClawtConfig *config, YamlMapping *mapping, const gchar *path,
+            const gchar *at, GPtrArray *found)
+{
+	guint i;
+
+	for (i = 0; i < yaml_mapping_get_size(mapping); i++) {
+		const gchar *key = yaml_mapping_get_key(mapping, i);
+		g_autofree gchar *child = NULL;
+		g_autofree gchar *child_at = NULL;
+
+		if (key == NULL)
+			continue;
+		child = g_strconcat(path, ".", key, NULL);
+		child_at = *at != '\0' ? g_strconcat(at, ".", key, NULL)
+		                       : g_strdup(key);
+
+		/* A secret is refused altogether, by find_references(). */
+		if (g_strcmp0(path, "agents.env") != 0 && credential(child, key))
+			continue;
+		find_asking_at(config, yaml_mapping_get_value(mapping, i), child,
+		               child_at, found);
+	}
+}
+
+/*
+ * What the item @old of this fleet has that @new, put in its place, would
+ * not hold it to, each as `<key>: <new> (yours has <old>)`: a pack that says
+ * nothing of confinement takes away the one that was set here.  @new is
+ * %NULL where the pack has no such part.  What find_asking() says already
+ * is not said again.
+ */
+static void
+find_lost(ClawtConfig *config, YamlMapping *old, YamlMapping *new,
+          const gchar *path, GPtrArray *found)
+{
+	guint i;
+
+	for (i = 0; i < yaml_mapping_get_size(old); i++) {
+		const gchar *key = yaml_mapping_get_key(old, i);
+		YamlNode *was = yaml_mapping_get_value(old, i);
+		YamlNode *is = (new != NULL && key != NULL)
+			? yaml_mapping_get_member(new, key) : NULL;
+		g_autofree gchar *child = NULL;
+		g_autofree gchar *name = NULL;
+		g_autofree gchar *before = NULL;
+		g_autofree gchar *after = NULL;
+		g_autofree gchar *before_text = NULL;
+		g_autofree gchar *after_text = NULL;
+		g_autoptr(GPtrArray) said = g_ptr_array_new_with_free_func(g_free);
+		const ClawtSchemaEntry *row;
+
+		if (key == NULL || was == NULL ||
+		    yaml_node_get_node_type(was) == YAML_NODE_NULL)
+			continue;
+		child = g_strconcat(path, ".", key, NULL);
+		name = plain_line(inside(child));
+		row = row_of(child);
+		if (is != NULL && yaml_node_get_node_type(is) == YAML_NODE_NULL)
+			is = NULL;
+
+		/* Neither gives a new one any more than the pack does. */
+		if (credential(child, key) || names_a_place(child) ||
+		    (row != NULL && (row->flags & CLAWT_SCHEMA_FLAG_PACK_OK)))
+			continue;
+
+		if (holds_settings(row)) {
+			if (yaml_node_get_node_type(was) == YAML_NODE_MAPPING &&
+			    g_strcmp0(child, "routines.when") != 0) {
+				find_lost(config, yaml_node_get_mapping(was),
+				          is != NULL && yaml_node_get_node_type(is) ==
+				                        YAML_NODE_MAPPING
+				              ? yaml_node_get_mapping(is) : NULL,
+				          child, found);
+				continue;
+			}
+			before = node_line(was);
+			after = is != NULL ? node_line(is) : NULL;
+			if (g_strcmp0(before, after) == 0)
+				continue;
+			if (is != NULL)
+				find_asking_at(config, is, child, inside(child), said);
+			if (said->len == 0)
+				g_ptr_array_add(found, g_strdup_printf(
+					is != NULL ? "%s is another" : "%s is taken away", name));
 			continue;
 		}
 
-		if (node != NULL && yaml_node_get_node_type(node) ==
-		                    YAML_NODE_MAPPING)
-			find_dangerous(yaml_node_get_mapping(node), child, found);
+		before = node_as_read(row, was);
+		after = is != NULL ? node_as_read(row, is) : NULL;
+		if (after == NULL)
+			after = value_here(config, child, row);
+		/* Out of its team, it has nothing it did not have in it. */
+		if (g_strcmp0(before, after) == 0 ||
+		    (after == NULL && g_strcmp0(child, "agents.team") == 0) ||
+		    (after != NULL && only_tightens(child, after, before)))
+			continue;
+		if (is != NULL)
+			find_asking_at(config, is, child, inside(child), said);
+		if (said->len > 0)
+			continue;
+		before_text = value_text(before);
+		after_text = value_text(after);
+		g_ptr_array_add(found, g_strdup_printf("%s: %s (yours has %s)", name,
+		                                       after_text, before_text));
+	}
+}
+
+/* The item called @id among @items, or %NULL. */
+static YamlMapping *
+item_called(YamlSequence *items, const gchar *id)
+{
+	guint i;
+
+	for (i = 0; items != NULL && i < yaml_sequence_get_length(items); i++) {
+		YamlNode *item = yaml_sequence_get_element(items, i);
+
+		if (g_strcmp0(item_id(item), id) == 0)
+			return yaml_node_get_mapping(item);
 	}
 
-	/* A host computer is the host: that is the widening in itself. */
-	if (g_strcmp0(path, "agents") == 0) {
-		YamlNode *computer = yaml_mapping_get_member(mapping, "computer");
+	return NULL;
+}
 
-		if (computer != NULL &&
-		    yaml_node_get_node_type(computer) == YAML_NODE_MAPPING &&
-		    g_strcmp0(yaml_mapping_get_string_member(
-		                  yaml_node_get_mapping(computer), "type"),
-		              "host") == 0)
-			g_ptr_array_add(found, g_strdup("computer.type: host"));
-	}
+/* How many settings a refusal names before it points to the preview. */
+#define NAMED_IN_A_REFUSAL (8)
 
-	if (g_strcmp0(path, "routines") == 0)
-		find_programs(yaml_mapping_get_member(mapping, "when"), found);
+/* `agent c1, 12 settings: a: 1; b: 2; and 10 more, which ...` */
+static gchar *
+asking_text(const gchar *kind, const gchar *id, GPtrArray *asking)
+{
+	GString *out = g_string_new(NULL);
+	guint i;
+
+	g_string_printf(out, "%s %s, %u setting%s: ", kind, id, asking->len,
+	                asking->len == 1 ? "" : "s");
+	for (i = 0; i < asking->len && i < NAMED_IN_A_REFUSAL; i++)
+		g_string_append_printf(out, "%s%s", i > 0 ? "; " : "",
+		                       (const gchar *)g_ptr_array_index(asking, i));
+	if (asking->len > NAMED_IN_A_REFUSAL)
+		g_string_append_printf(out, "; and %u more, which the preview lists",
+		                       asking->len - NAMED_IN_A_REFUSAL);
+
+	return g_string_free(out, FALSE);
 }
 
 /* A scalar member of @mapping, or %NULL when it is not one or is empty. */
@@ -1173,6 +1685,8 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
                          GError            **error)
 {
 	g_autoptr(YamlNode) manifest = NULL;
+	g_autoptr(YamlNode) current = NULL;
+	g_autofree gchar *text = NULL;
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 	YamlMapping *mapping;
 	YamlNode *to_fill;
@@ -1186,6 +1700,12 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 		return NULL;
 
 	mapping = yaml_node_get_mapping(manifest);
+
+	/* This fleet's own items, for what putting one in their place loses. */
+	text = clawt_config_to_string(config);
+	current = parse_tree(text, FALSE, error);
+	if (current == NULL)
+		return NULL;
 
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "items");
@@ -1202,6 +1722,8 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 			g_autoptr(GPtrArray) references = NULL;
 			g_autoptr(GPtrArray) places = NULL;
 			g_autoptr(GPtrArray) reached = NULL;
+			g_autoptr(GPtrArray) replacing = NULL;
+			YamlMapping *mine;
 			g_autofree gchar *about = NULL;
 
 			if (id == NULL)
@@ -1214,8 +1736,13 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 			leave_out_places(yaml_node_get_mapping(item), SECTIONS[s],
 			                 places);
 			dangerous = g_ptr_array_new_with_free_func(g_free);
-			find_dangerous(yaml_node_get_mapping(item), SECTIONS[s],
-			               dangerous);
+			find_asking(config, yaml_node_get_mapping(item), SECTIONS[s], "",
+			            dangerous);
+			replacing = g_ptr_array_new_with_free_func(g_free);
+			mine = item_called(section_of(current, SECTIONS[s]), id);
+			if (mine != NULL)
+				find_lost(config, mine, yaml_node_get_mapping(item),
+				          SECTIONS[s], replacing);
 			reached = (g_strcmp0(SECTIONS[s], "projects") == 0)
 				? project_reaches(config, yaml_node_get_mapping(item))
 				: g_ptr_array_new_with_free_func(g_free);
@@ -1234,6 +1761,7 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 				json_builder_add_string_value(builder, about);
 			}
 			add_list(builder, "dangerous", dangerous);
+			add_list(builder, "replacing", replacing);
 			add_list(builder, "refused", references);
 			add_list(builder, "left_out", places);
 			add_list(builder, "reaches", reached);
@@ -1806,15 +2334,18 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 
 			/* Nothing comes in that widens what agents may do, unasked. */
 			dangerous = g_ptr_array_new_with_free_func(g_free);
-			find_dangerous(yaml_node_get_mapping(item), SECTIONS[s],
-			               dangerous);
-			if (dangerous->len > 0 && !allow_dangerous) {
-				g_autofree gchar *keys = NULL;
+			find_asking(config, yaml_node_get_mapping(item), SECTIONS[s], "",
+			            dangerous);
+			if (g_strcmp0(what, "replace") == 0) {
+				YamlMapping *mine =
+					item_called(section_of(merged, SECTIONS[s]), id);
 
-				g_ptr_array_add(dangerous, NULL);
-				keys = g_strjoinv(", ", (gchar **)dangerous->pdata);
-				g_ptr_array_add(refused, g_strdup_printf("%s %s (%s)", kind,
-				                                         id, keys));
+				if (mine != NULL)
+					find_lost(config, mine, yaml_node_get_mapping(item),
+					          SECTIONS[s], dangerous);
+			}
+			if (dangerous->len > 0 && !allow_dangerous) {
+				g_ptr_array_add(refused, asking_text(kind, id, dangerous));
 				continue;
 			}
 
@@ -1875,11 +2406,12 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 		g_autofree gchar *list = NULL;
 
 		g_ptr_array_add(refused, NULL);
-		list = g_strjoinv("; ", (gchar **)refused->pdata);
+		list = g_strjoinv(". ", (gchar **)refused->pdata);
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-		            "these would turn on dangerous settings or run programs, so nothing was "
-		            "taken in: %s. Import with allow_dangerous to take them "
-		            "anyway, or skip them", list);
+		            "these have settings that are not known to be harmless "
+		            "here, so nothing was taken in: %s. Import with "
+		            "allow_dangerous to take them as they are, or skip them",
+		            list);
 		return NULL;
 	}
 
@@ -2339,6 +2871,20 @@ append_list(GString *out, JsonObject *object, const gchar *name,
 	return i > 0;
 }
 
+/* As append_list(), with how many there are: `<before>3 settings: ...`. */
+static void
+append_counted(GString *out, JsonObject *object, const gchar *name,
+               const gchar *before)
+{
+	JsonNode *node = json_object_get_member(object, name);
+	guint count = (node != NULL && JSON_NODE_HOLDS_ARRAY(node))
+		? json_array_get_length(json_node_get_array(node)) : 0;
+	g_autofree gchar *start = g_strdup_printf("%s%u setting%s: ", before,
+	                                          count, count == 1 ? "" : "s");
+
+	append_list(out, object, name, start);
+}
+
 gchar *
 clawt_fleet_pack_preview_line(JsonObject *item)
 {
@@ -2358,7 +2904,9 @@ clawt_fleet_pack_preview_line(JsonObject *item)
 		g_string_append_printf(out, "; %s", about);
 	append_list(out, item, "reaches", "; not taken unless you add it, since "
 	            "these agents of yours would read it: ");
-	append_list(out, item, "dangerous", "; dangerous: ");
+	append_counted(out, item, "dangerous", "; needs allow_dangerous, for ");
+	append_counted(out, item, "replacing", "; replacing yours needs it too, "
+	               "for ");
 	append_list(out, item, "refused", "; cannot come in, it would read a "
 	            "secret of this machine: ");
 	append_list(out, item, "left_out", "; left out, a place on another "

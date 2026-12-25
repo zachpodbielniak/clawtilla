@@ -648,13 +648,15 @@ call_for(ClawtClient *client, const gchar *kind, JsonNode *payload,
 static gboolean
 report_refusals(JsonNode *reply)
 {
-    g_autofree gchar *text = clawt_ipc_reply_refusal_text(reply, NULL);
+    guint refused = 0;
+    g_autofree gchar *text = clawt_ipc_reply_refusal_text(reply, &refused);
 
     if (text == NULL)
         return FALSE;
 
+    /* A helper that was stopped is said, and is nothing to put right. */
     g_printerr("clawtilla: %s\n", text);
-    return TRUE;
+    return refused > 0;
 }
 
 static const gchar *
@@ -4989,8 +4991,9 @@ cmd_fleet(int argc, char *argv[])
                 "and listed as to fill in.\n"
                 "An import adds what is new and skips what exists unless "
                 "told;\nagents, routines and triggers arrive held, skills "
-                "disabled, and nothing\nthat turns on a dangerous setting "
-                "or runs a command comes in without\n--allow-dangerous. "
+                "disabled. Every setting that\nis not known to be harmless "
+                "and is not what you have here anyway is listed by\n"
+                "--preview with its value, and needs --allow-dangerous.\n"
                 "A project that agents you have would read waits for --add.\n"
                 "Settings that name a place on the other machine are left "
                 "out, and an item\nthat would read a secret of this one is "
