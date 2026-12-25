@@ -1512,6 +1512,66 @@ test_tmp_mount_at_create_only(
 }
 
 /*
+ * The host side of /tmp is in the workspace, which the container writes.
+ * A link there is not made into the container's /tmp, neither when the
+ * container is made nor when it is started again.
+ */
+static void
+test_tmp_is_not_a_link(
+	void
+){
+	g_autoptr(ClawtPodBridge) bridge = NULL;
+	g_autoptr(ClawtComputer) computer = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-keep-XXXXXX", NULL);
+	g_autofree gchar *workspace = g_build_filename(dir, "workspace", NULL);
+	g_autofree gchar *mine = g_build_filename(dir, "mine", NULL);
+	g_autofree gchar *tmp = g_build_filename(workspace, "tmp", NULL);
+	Podman *podman = podman_start();
+	struct stat st;
+
+	g_assert_cmpint(g_mkdir(workspace, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir(mine, 0700), ==, 0);
+	g_assert_cmpint(symlink(mine, tmp), ==, 0);
+
+	computer = fresh_keeper(podman, &bridge, dir);
+	if (computer == NULL)
+		goto out;
+	clawt_container_computer_set_tmp_dir(CLAWT_CONTAINER_COMPUTER(computer),
+	                                     tmp);
+
+	g_assert_false(clawt_computer_start(computer, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION);
+	g_assert_nonnull(strstr(error->message, tmp));
+	g_clear_error(&error);
+	g_assert_cmpuint(podman->creates, ==, 0);
+	g_assert_cmpint(stat(mine, &st), ==, 0);
+	g_assert_cmpuint(st.st_mode & 07777, ==, 0700);
+
+	/* The remedy the refusal names. */
+	g_assert_cmpint(g_unlink(tmp), ==, 0);
+	g_assert_true(clawt_computer_start(computer, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(podman->creates, ==, 1);
+	g_assert_cmpint(lstat(tmp, &st), ==, 0);
+	g_assert_true(S_ISDIR(st.st_mode));
+	g_assert_cmpuint(st.st_mode & 07777, ==, 01777);
+
+	/* Put there while it was stopped. */
+	g_assert_true(clawt_computer_stop(computer, &error));
+	g_assert_cmpint(g_rmdir(tmp), ==, 0);
+	g_assert_cmpint(symlink(mine, tmp), ==, 0);
+	g_assert_false(clawt_computer_start(computer, &error));
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION);
+	g_assert_cmpint(stat(mine, &st), ==, 0);
+	g_assert_cmpuint(st.st_mode & 07777, ==, 0700);
+
+out:
+	podman_stop(podman);
+	clawt_test_remove_tree(dir);
+}
+
+/*
  * A remove podman refuses is a failed teardown: the container is still
  * there, so the object still knows it.  One that is already gone is torn
  * down.
@@ -2047,6 +2107,8 @@ main(
 	g_test_add_func("/container-keep/compare/mounts", test_compare_mounts);
 	g_test_add_func("/container-keep/tmp-mount-at-create-only",
 	                test_tmp_mount_at_create_only);
+	g_test_add_func("/container-keep/tmp-is-not-a-link",
+	                test_tmp_is_not_a_link);
 	g_test_add_func("/container-keep/compare/level-and-command",
 	                test_compare_level_and_command);
 	g_test_add_func("/container-keep/compare/unreadable",
