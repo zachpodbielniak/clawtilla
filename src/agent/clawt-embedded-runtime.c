@@ -18,6 +18,7 @@ struct _ClawtEmbeddedRuntime {
     GMainContext *main_context;
     LcApp        *app;
     gboolean      running;
+    gboolean      leaving;      /* a stop is on its way; running until then */
 
     /*
      * The database its libreclaw has open in this process, from the first
@@ -77,6 +78,14 @@ embedded_runtime_start(ClawtAgentRuntime *runtime, GError **error)
 {
     ClawtEmbeddedRuntime *self = CLAWT_EMBEDDED_RUNTIME(runtime);
     g_autoptr(GError) local = NULL;
+
+    /* Two libreclaws would have one database and one set of sessions. */
+    if (self->leaving) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+                    "%s is still stopping",
+                    clawt_agent_runtime_get_agent_id(runtime));
+        return FALSE;
+    }
 
     if (self->running)
         return TRUE;
@@ -146,6 +155,21 @@ embedded_runtime_start(ClawtAgentRuntime *runtime, GError **error)
     return TRUE;
 }
 
+/* The libreclaw is gone: said once, by whichever stop ended first. */
+static void
+app_is_gone(ClawtEmbeddedRuntime *self)
+{
+    self->leaving = FALSE;
+    self->running = FALSE;
+    g_clear_object(&self->app);
+    clawt_agent_runtime_record_exit(CLAWT_AGENT_RUNTIME(self), TRUE,
+                                    "stopped");
+}
+
+/*
+ * Blocks for as long as libreclaw takes to end its turns and close its
+ * channels, four seconds at most.  A stop on its way is finished here.
+ */
 static void
 embedded_runtime_stop(ClawtAgentRuntime *runtime)
 {
@@ -154,14 +178,85 @@ embedded_runtime_stop(ClawtAgentRuntime *runtime)
     if (!self->running)
         return;
 
-    self->running = FALSE;
-
-    if (self->app != NULL) {
+    if (self->app != NULL)
         lc_app_stop_embedded(self->app);
-        g_clear_object(&self->app);
+
+    /* Its callbacks may have run in there, and said it already. */
+    if (self->running)
+        app_is_gone(self);
+}
+
+typedef struct {
+    ClawtEmbeddedRuntime *self;
+    GTask                *task;     /* nullable: nobody waits */
+} EmbeddedStop;
+
+static void
+on_app_stopped(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    EmbeddedStop *stop = user_data;
+    ClawtEmbeddedRuntime *self = stop->self;
+    g_autoptr(GError) error = NULL;
+
+    if (!lc_app_stop_embedded_finish(LC_APP(source), result, &error))
+        g_warning("embedded agent %s: %s",
+                  clawt_agent_runtime_get_agent_id(CLAWT_AGENT_RUNTIME(self)),
+                  error != NULL ? error->message : "it did not stop cleanly");
+
+    /* Not when a blocking stop was first, or it has been started again. */
+    if (self->running && self->app == LC_APP(source))
+        app_is_gone(self);
+
+    if (stop->task != NULL) {
+        g_task_return_boolean(stop->task, TRUE);
+        g_object_unref(stop->task);
     }
 
-    clawt_agent_runtime_record_exit(runtime, TRUE, "stopped");
+    g_object_unref(self);
+    g_free(stop);
+}
+
+/* Takes @task; libreclaw joins a second stop to the first. */
+static void
+stop_without_waiting(ClawtEmbeddedRuntime *self, GTask *task)
+{
+    EmbeddedStop *stop;
+
+    if (!self->running || self->app == NULL) {
+        if (task != NULL) {
+            g_task_return_boolean(task, TRUE);
+            g_object_unref(task);
+        }
+        return;
+    }
+
+    stop = g_new0(EmbeddedStop, 1);
+    stop->self = g_object_ref(self);
+    stop->task = task;
+    self->leaving = TRUE;
+
+    /* Its callback comes on this thread's context, which has to be the
+     * one the daemon runs, not whatever is current here. */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+    lc_app_stop_embedded_async(self->app, on_app_stopped, stop);
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+}
+
+static void
+embedded_runtime_stop_begin(ClawtAgentRuntime *runtime)
+{
+    ClawtEmbeddedRuntime *self = CLAWT_EMBEDDED_RUNTIME(runtime);
+
+    if (!self->leaving)
+        stop_without_waiting(self, NULL);
+}
+
+static void
+embedded_runtime_stop_async(ClawtAgentRuntime *runtime, GTask *task)
+{
+    stop_without_waiting(CLAWT_EMBEDDED_RUNTIME(runtime), task);
 }
 
 static gboolean
@@ -238,6 +333,8 @@ clawt_embedded_runtime_class_init(ClawtEmbeddedRuntimeClass *klass)
 
     runtime_class->start = embedded_runtime_start;
     runtime_class->stop = embedded_runtime_stop;
+    runtime_class->stop_begin = embedded_runtime_stop_begin;
+    runtime_class->stop_async = embedded_runtime_stop_async;
     runtime_class->is_alive = embedded_runtime_is_alive;
     runtime_class->get_pid = embedded_runtime_get_pid;
     runtime_class->get_caps = embedded_runtime_get_caps;

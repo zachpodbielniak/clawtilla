@@ -1364,6 +1364,10 @@ sandboxed away from the daemon (~runtime.confine: bwrap~ is refused for
 it), and cannot be interrupted, because there is no process to signal.  ~ClawtAgentCaps~ reports that, so no interface
 offers a control that would do nothing.
 
+**** Stopping an embedded agent
+
+Its libreclaw ends the running turns, saves its sessions and closes its channels on the daemon's own loop, for four seconds at most, and the daemon goes on meanwhile. The agent counts as running until that is over: a start in between is refused as still stopping, because two libreclaws would share one database and one set of sessions. The end of the daemon waits on the spot, and so does a reload that finds the agent gone from the configuration; with several, all are asked first, so the wait is one agent's. (~tests/test-embedded-stop.c~)
+
 **** Running several embedded agents in one process
 
 What the daemon does:
