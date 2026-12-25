@@ -131,4 +131,21 @@ gchar *clawt_fed_rule_rename_agent(const gchar *rule,
                                    const gchar *from,
                                    const gchar *to);
 
+/**
+ * clawt_fed_rule_names:
+ * @rule: a `federation.rules` entry, `SELECTOR: field=value; field=value`
+ * @id: an agent's id, or a team's
+ * @team: whether @id is a team's
+ *
+ * Whether a term of @rule's `agents` field is for @id, a glob that takes it
+ * in and a `!` that keeps it out among them.  `*` is for everybody, and so
+ * names nobody.
+ *
+ * Returns: %TRUE when it does
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_fed_rule_names(const gchar *rule, const gchar *id,
+                              gboolean team);
+
 G_END_DECLS

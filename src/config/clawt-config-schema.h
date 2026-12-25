@@ -73,6 +73,7 @@ typedef enum {
  * @CLAWT_SCHEMA_FLAG_AGENT_REF: its value, a value in its list, or a key
  *   of its mapping, may be an agent's id
  * @CLAWT_SCHEMA_FLAG_PACK_OK: harmless in a fleet pack, whatever its value
+ * @CLAWT_SCHEMA_FLAG_TEAM_REF: its value, or a value in its list, is a team id
  *
  * @CLAWT_SCHEMA_FLAG_COMMENTED is what keeps `--generate-config` usable:
  * a starter file that set every option would be a wall of defaults, so
@@ -116,6 +117,11 @@ typedef enum {
  * gives an agent no more reach, on no value of it.  Every other key is
  * listed with its value and needs allow_dangerous, unless the value is what
  * the agent would have here anyway, so a new key asks until it is marked.
+ *
+ * @CLAWT_SCHEMA_FLAG_TEAM_REF marks a key that names a team by id.  A pack's
+ * agent that says it is on a team which something here names already gets
+ * what is meant for that team, whether anybody has declared it or not, so
+ * that is asked about.  Mark one when adding it (since 0.106.0).
  */
 typedef enum {
     CLAWT_SCHEMA_FLAG_NONE      = 0,
@@ -126,7 +132,8 @@ typedef enum {
     CLAWT_SCHEMA_FLAG_INERT     = 1 << 4,
     CLAWT_SCHEMA_FLAG_ARGV      = 1 << 5,
     CLAWT_SCHEMA_FLAG_AGENT_REF = 1 << 6,
-    CLAWT_SCHEMA_FLAG_PACK_OK   = 1 << 7
+    CLAWT_SCHEMA_FLAG_PACK_OK   = 1 << 7,
+    CLAWT_SCHEMA_FLAG_TEAM_REF  = 1 << 8
 } ClawtSchemaFlags;
 
 /**

@@ -8609,11 +8609,12 @@ rename_values_at(YamlNode *node, gchar **parts, const gchar *from,
 
 /*
  * Every condition leaf below @node about @from, made about @to.  The
- * field is `agent` whatever the leaf's kind, and no other part of a tree
- * has that name.
+ * field @member is `agent`, or `team`, whatever the leaf's kind, and no
+ * other part of a tree has that name.
  */
 static guint
-rename_in_condition(YamlNode *node, const gchar *from, const gchar *to)
+rename_in_condition(YamlNode *node, const gchar *member, const gchar *from,
+                    const gchar *to)
 {
     guint renamed = 0;
     guint i;
@@ -8626,7 +8627,7 @@ rename_in_condition(YamlNode *node, const gchar *from, const gchar *to)
 
         for (i = 0; i < yaml_sequence_get_length(sequence); i++)
             renamed += rename_in_condition(
-                yaml_sequence_get_element(sequence, i), from, to);
+                yaml_sequence_get_element(sequence, i), member, from, to);
     } else if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
         YamlMapping *mapping = yaml_node_get_mapping(node);
 
@@ -8638,8 +8639,8 @@ rename_in_condition(YamlNode *node, const gchar *from, const gchar *to)
                 continue;
 
             if (yaml_node_get_node_type(value) != YAML_NODE_SCALAR) {
-                renamed += rename_in_condition(value, from, to);
-            } else if (g_strcmp0(key, "agent") == 0 &&
+                renamed += rename_in_condition(value, member, from, to);
+            } else if (g_strcmp0(key, member) == 0 &&
                        g_strcmp0(yaml_node_get_string(value), from) == 0) {
                 yaml_node_set_string(value, to);
                 renamed++;
@@ -8674,7 +8675,7 @@ rename_in_grammars(YamlNode *root, const gchar *from, const gchar *to)
             if (yaml_node_get_node_type(routine) == YAML_NODE_MAPPING)
                 renamed += rename_in_condition(
                     yaml_mapping_get_member(yaml_node_get_mapping(routine),
-                                            "when"), from, to);
+                                            "when"), "agent", from, to);
         }
     }
 
@@ -8749,6 +8750,76 @@ clawt_config_rename_references(YamlNode *root, const gchar *from,
     references += rename_in_grammars(root, from, to);
 
     return references;
+}
+
+/* What clawt_config_names() calls what it finds, in a copy nobody keeps. */
+#define NOBODY "clawt-nobody"
+
+/* As rename_in_grammars(), of the team @id, and only whether it is named. */
+static gboolean
+grammars_name_team(YamlNode *root, const gchar *id)
+{
+    YamlNode *node = node_at_path(root, "routines", FALSE);
+    guint i;
+
+    if (node != NULL && yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+        YamlSequence *routines = yaml_node_get_sequence(node);
+
+        for (i = 0; i < yaml_sequence_get_length(routines); i++) {
+            YamlNode *one = yaml_sequence_get_element(routines, i);
+
+            if (yaml_node_get_node_type(one) == YAML_NODE_MAPPING &&
+                rename_in_condition(yaml_mapping_get_member(
+                                        yaml_node_get_mapping(one), "when"),
+                                    "team", id, NOBODY) > 0)
+                return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+gboolean
+clawt_config_names(ClawtConfig *config, const gchar *id, gboolean team)
+{
+    const ClawtSchemaEntry *schema;
+    g_autoptr(YamlNode) root = NULL;
+    g_auto(GStrv) rules = NULL;
+    gsize n_entries = 0;
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+
+    /* A glob in a rule is for a name nobody has yet, too. */
+    rules = clawt_config_get_string_list(config, "federation.rules");
+    for (i = 0; rules != NULL && rules[i] != NULL; i++)
+        if (clawt_fed_rule_names(rules[i], id, team))
+            return TRUE;
+
+    if (config->root == NULL)
+        return FALSE;
+
+    /*
+     * Asked by renaming in a copy, which knows every place there is: a
+     * second walk that only looked would be the one that misses a key.
+     */
+    root = yaml_node_copy(config->root);
+    if (!team)
+        return clawt_config_rename_references(root, id, NOBODY) > 0;
+
+    schema = clawt_config_schema_get(&n_entries);
+    for (i = 0; i < n_entries; i++) {
+        g_auto(GStrv) parts = NULL;
+
+        if (!(schema[i].flags & CLAWT_SCHEMA_FLAG_TEAM_REF))
+            continue;
+        parts = g_strsplit(schema[i].key, ".", -1);
+        if (rename_values_at(root, parts, id, NOBODY) > 0)
+            return TRUE;
+    }
+
+    return grammars_name_team(root, id);
 }
 
 gboolean
