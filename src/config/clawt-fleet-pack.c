@@ -7,7 +7,9 @@
  * This file is part of clawtilla.
  */
 
+#include <errno.h>
 #include <string.h>
+#include <glib/gstdio.h>
 #include <yaml-glib.h>
 
 #include "clawtilla.h"
@@ -1379,6 +1381,148 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 	return g_steal_pointer(&text);
 }
 
+/* What an import is told to do with the pack's skill @name. */
+static const gchar *
+skill_resolution(ClawtSkillLibrary *skills, JsonObject *resolutions,
+                 const gchar *name)
+{
+	return resolution_for(resolutions, "skill", name,
+	                      clawt_skill_library_lookup(skills, name) != NULL);
+}
+
+/*
+ * A directory beside the skills, on their filesystem, with every skill of
+ * the pack that is to come in imported into it: the whole of what the
+ * library checks, before anything of the operator's is touched.  A skill
+ * was removed first and its replacement read after, so one that would not
+ * load cost them their own copy (#1034).
+ *
+ * %NULL with @error when one would not come in; nothing is left then.
+ */
+static gchar *
+stage_skills(ClawtSkillLibrary *skills, const gchar *dir,
+             JsonObject *resolutions, GError **error)
+{
+	const gchar *root = clawt_skill_library_get_directory(skills);
+	g_autoptr(ClawtSkillLibrary) trial = NULL;
+	g_autoptr(GDir) listing = NULL;
+	g_autofree gchar *staging = NULL;
+	const gchar *name;
+
+	if (root == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+		                    "no skills directory is configured");
+		return NULL;
+	}
+	if (!clawt_ensure_dir(root, 0700, error))
+		return NULL;
+
+	/* No SKILL.md of its own, so a scan of the library passes it by. */
+	staging = g_build_filename(root, ".clawt-import-XXXXXX", NULL);
+	if (g_mkdtemp_full(staging, 0700) == NULL) {
+		gint saved = errno;
+
+		g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
+		            "%s: %s", staging, g_strerror(saved));
+		return NULL;
+	}
+
+	trial = clawt_skill_library_new(staging);
+	listing = g_dir_open(dir, 0, NULL);
+
+	while (listing != NULL && (name = g_dir_read_name(listing)) != NULL) {
+		g_autofree gchar *from = g_build_filename(dir, name, NULL);
+		const gchar *what = skill_resolution(skills, resolutions, name);
+		g_autofree gchar *mine = NULL;
+		g_autoptr(GError) local = NULL;
+		ClawtSkill *tried;
+		gboolean there;
+
+		if (g_strcmp0(what, "skip") == 0)
+			continue;
+
+		mine = clawt_skill_directory_for(root, name);
+		there = mine != NULL && g_file_test(mine, G_FILE_TEST_EXISTS);
+
+		/* Refused by the library, in its words: there is none here. */
+		if (g_strcmp0(what, "replace") == 0 && !there) {
+			clawt_skill_library_remove(skills, name, &local);
+			goto refused;
+		}
+		/* One the library could not read is still the operator's. */
+		if (g_strcmp0(what, "replace") != 0 && there) {
+			g_set_error(&local, CLAWT_ERROR, CLAWT_ERROR_ALREADY_EXISTS,
+			            "%s is already here; replace or skip it", mine);
+			goto refused;
+		}
+
+		tried = clawt_skill_library_import(trial, from, "fleet pack", &local);
+		if (tried != NULL && g_strcmp0(clawt_skill_get_name(tried),
+		                               name) == 0)
+			continue;
+
+refused:
+		if (local != NULL)
+			g_set_error(error, local->domain, local->code,
+			            "skill %s cannot come in, so nothing was taken in: "
+			            "%s", name, local->message);
+		else
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+			            "skill %s cannot come in, so nothing was taken in: "
+			            "its SKILL.md does not load under that name", name);
+		clawt_remove_tree(staging, root, NULL);
+		return NULL;
+	}
+
+	return g_steal_pointer(&staging);
+}
+
+/*
+ * The skill @name out of the pack at @from, in place of the one there is.
+ * That one is moved aside into @staging and goes with it; when the new one
+ * does not come in after all, it is moved back.
+ */
+static gboolean
+swap_skill_in(ClawtSkillLibrary *skills, const gchar *from,
+              const gchar *name, gboolean replace, const gchar *staging,
+              GError **error)
+{
+	const gchar *root = clawt_skill_library_get_directory(skills);
+	g_autofree gchar *mine = clawt_skill_directory_for(root, name);
+	g_autofree gchar *held = g_strconcat(staging, "/", name, ".old", NULL);
+	ClawtSkill *imported;
+
+	if (replace && g_rename(mine, held) != 0) {
+		gint saved = errno;
+
+		g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
+		            "%s could not be moved aside: %s", mine,
+		            g_strerror(saved));
+		clawt_remove_tree(staging, root, NULL);
+		return FALSE;
+	}
+
+	imported = clawt_skill_library_import(skills, from, "fleet pack", error);
+	if (imported != NULL) {
+		copy_tests(from, clawt_skill_get_directory(imported), NULL);
+		return TRUE;
+	}
+
+	if (replace) {
+		clawt_remove_tree(mine, root, NULL);
+		if (g_rename(held, mine) != 0) {
+			/* It is all there is of it, so @staging stays. */
+			g_prefix_error(error, "%s is yours, and could not be moved "
+			               "back: ", held);
+			return FALSE;
+		}
+		clawt_skill_library_scan(skills);
+	}
+	clawt_remove_tree(staging, root, NULL);
+
+	return FALSE;
+}
+
 gboolean
 clawt_fleet_pack_install_files(ClawtConfig        *config,
                                ClawtSkillLibrary  *skills,
@@ -1387,9 +1531,18 @@ clawt_fleet_pack_install_files(ClawtConfig        *config,
                                JsonObject         *resolutions,
                                GError            **error)
 {
+	g_autofree gchar *skills_dir = g_build_filename(source, "skills", NULL);
+	g_autofree gchar *staging = NULL;
 	guint i;
 
 	g_return_val_if_fail(CLAWT_IS_CONFIG(config), FALSE);
+
+	/* First, so a skill that will not load leaves no persona file either. */
+	if (skills != NULL && g_file_test(skills_dir, G_FILE_TEST_IS_DIR)) {
+		staging = stage_skills(skills, skills_dir, resolutions, error);
+		if (staging == NULL)
+			return FALSE;
+	}
 
 	/* Persona files, into each taken agent's workspace, never over one. */
 	for (i = 0; taken != NULL && i < taken->len; i++) {
@@ -1447,37 +1600,38 @@ clawt_fleet_pack_install_files(ClawtConfig        *config,
 			if (g_file_test(to, G_FILE_TEST_EXISTS))
 				continue;
 
-			if (!copy_file(from, to, error))
+			if (!copy_file(from, to, error)) {
+				if (staging != NULL)
+					clawt_remove_tree(staging,
+						clawt_skill_library_get_directory(skills), NULL);
 				return FALSE;
+			}
 		}
 	}
 
 	/* Skills, through the library's own import: disabled, markdown only. */
-	if (skills != NULL) {
-		g_autofree gchar *dir = g_build_filename(source, "skills", NULL);
-		g_autoptr(GDir) listing = g_dir_open(dir, 0, NULL);
+	if (staging != NULL) {
+		g_autoptr(GDir) listing = g_dir_open(skills_dir, 0, NULL);
+		gboolean ok = TRUE;
 		const gchar *name;
 
-		while (listing != NULL && (name = g_dir_read_name(listing)) != NULL) {
-			g_autofree gchar *from = g_build_filename(dir, name, NULL);
-			const gchar *what = resolution_for(resolutions, "skill", name,
-				clawt_skill_library_lookup(skills, name) != NULL);
-			ClawtSkill *imported;
+		while (ok && listing != NULL &&
+		       (name = g_dir_read_name(listing)) != NULL) {
+			g_autofree gchar *from = g_build_filename(skills_dir, name, NULL);
+			const gchar *what = skill_resolution(skills, resolutions, name);
 
-			if (g_strcmp0(what, "skip") == 0)
-				continue;
-
-			if (g_strcmp0(what, "replace") == 0 &&
-			    !clawt_skill_library_remove(skills, name, error))
-				return FALSE;
-
-			imported = clawt_skill_library_import(skills, from,
-			                                      "fleet pack", error);
-			if (imported == NULL)
-				return FALSE;
-
-			copy_tests(from, clawt_skill_get_directory(imported), NULL);
+			if (g_strcmp0(what, "skip") != 0)
+				ok = swap_skill_in(skills, from, name,
+				                   g_strcmp0(what, "replace") == 0,
+				                   staging, error);
 		}
+
+		/* When it failed, swap_skill_in() has seen to it. */
+		if (ok)
+			clawt_remove_tree(staging,
+			                  clawt_skill_library_get_directory(skills),
+			                  NULL);
+		return ok;
 	}
 
 	return TRUE;

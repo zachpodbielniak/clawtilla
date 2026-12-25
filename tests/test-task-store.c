@@ -7206,6 +7206,99 @@ test_fleet_import_rename_reaches_references(void)
 }
 
 /*
+ * A skill the operator has, replaced from a pack whose copy does not load:
+ * theirs was removed first, and nothing came in its place (#1034).
+ */
+static void
+test_fleet_import_replaces_a_skill_or_nothing(void)
+{
+	const gchar *mine_text = "---\nname: tidy\ndescription: Mine.\n---\n"
+	                         "\nMy own steps.\n";
+	const gchar *theirs = "---\nname: tidy\ndescription: Theirs.\n---\n"
+	                      "\nTheir steps.\n";
+	const gchar *broken[] = {
+		"no front matter at all\n",
+		"---\nname: other\ndescription: Another.\n---\n\nSteps.\n",
+	};
+	DaemonFixture into = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *manifest = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *packed = g_build_filename(dir, "skills", "tidy", NULL);
+	g_autofree gchar *marker = g_build_filename(packed, "SKILL.md", NULL);
+	g_autofree gchar *persona = g_build_filename(dir, "agents", "helper",
+	                                             NULL);
+	g_autofree gchar *soul = g_build_filename(persona, "SOUL.org", NULL);
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *mine = NULL;
+	g_autofree gchar *file = NULL;
+	guint i;
+
+	g_assert_cmpint(g_mkdir_with_parents(packed, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(persona, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(soul, "* From the pack\n", -1, NULL));
+	g_assert_true(g_file_set_contents(manifest,
+		"format: clawtilla-fleet\nformat_version: 1\n"
+		"agents:\n  - id: helper\n", -1, NULL));
+
+	fleet_start(&into, "agents:\n  - id: scout\n    runtime:\n"
+	                   "      autostart: false\n");
+	root = g_strdup(clawt_skill_library_get_directory(into.daemon->skills));
+	mine = g_build_filename(root, "tidy", NULL);
+	file = g_build_filename(mine, "SKILL.md", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(mine, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(file, mine_text, -1, NULL));
+	clawt_skill_library_scan(into.daemon->skills);
+	g_assert_nonnull(clawt_skill_library_lookup(into.daemon->skills, "tidy"));
+
+	for (i = 0; i < G_N_ELEMENTS(broken); i++) {
+		g_autoptr(JsonNode) import = NULL;
+		g_autofree gchar *still = NULL;
+		g_autoptr(GDir) listing = NULL;
+		const gchar *name;
+
+		g_assert_true(g_file_set_contents(marker, broken[i], -1, NULL));
+		import = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", dir, "resolutions",
+			                      "skill:tidy=replace", NULL));
+		g_assert_true(clawt_ipc_frame_is_error(import));
+		g_assert_true(g_file_get_contents(file, &still, NULL, NULL));
+		g_assert_cmpstr(still, ==, mine_text);
+		g_assert_nonnull(clawt_skill_library_lookup(into.daemon->skills,
+		                                            "tidy"));
+
+		/* Nothing else came in either, and nothing is left lying. */
+		g_assert_null(clawt_config_get_agent(into.daemon->config, "helper"));
+		listing = g_dir_open(root, 0, NULL);
+		while ((name = g_dir_read_name(listing)) != NULL)
+			g_assert_false(g_str_has_prefix(name, ".clawt-import"));
+	}
+
+	/* One that loads takes its place, disabled. */
+	{
+		g_autoptr(JsonNode) import = NULL;
+		g_autoptr(GDir) listing = NULL;
+		ClawtSkill *now;
+		const gchar *name;
+
+		g_assert_true(g_file_set_contents(marker, theirs, -1, NULL));
+		import = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", dir, "resolutions",
+			                      "skill:tidy=replace", NULL));
+		g_assert_false(clawt_ipc_frame_is_error(import));
+		now = clawt_skill_library_lookup(into.daemon->skills, "tidy");
+		g_assert_nonnull(now);
+		g_assert_cmpstr(clawt_skill_get_description(now), ==, "Theirs.");
+		g_assert_false(clawt_skill_get_enabled(now));
+		listing = g_dir_open(root, 0, NULL);
+		while ((name = g_dir_read_name(listing)) != NULL)
+			g_assert_false(g_str_has_prefix(name, ".clawt-import"));
+	}
+
+	daemon_teardown(&into);
+	clawt_test_remove_tree(dir);
+}
+
+/*
  * A resolution that fits nothing in the pack is refused, and nothing comes
  * in: `skip nightly`, with no kind, imported nightly (#1034).
  */
@@ -10357,6 +10450,8 @@ main(
 	                test_fleet_import_holds_what_acts);
 	g_test_add_func("/fleet/import-rename-reaches-references",
 	                test_fleet_import_rename_reaches_references);
+	g_test_add_func("/fleet/import-replaces-a-skill-or-nothing",
+	                test_fleet_import_replaces_a_skill_or_nothing);
 	g_test_add_func("/fleet/import-refuses-a-stray-resolution",
 	                test_fleet_import_refuses_a_stray_resolution);
 	g_test_add_func("/fleet/export-strips-by-shape",
