@@ -127,6 +127,16 @@ check_usage 1 "notices read <ID|--all>" "notices read --all --agent scout"
 check_usage 1 "notices read <ID|--all>" "notices read 4 --all"
 check_usage 1 "'5' is not something" "notices dismiss 4 5"
 
+# What `history` did not read was taken for a listing, so a restore with
+# its number forgotten said "No versions kept yet." and exited 0.
+check_usage 1 "takes the number of a version" "history restore"
+check_usage 1 "takes the number of a version" "history show"
+check_usage 1 "does not take '2'" "history restore 1 2"
+check_usage 1 "unknown history command 'shwo'" "history shwo 1"
+check_usage 1 "'1x' is not the number" "history restore 1x"
+check_usage 1 "'x' is not the number" "history diff 1 x"
+check_usage 0 "history restore <id>" "history --help"
+
 # `agent face` (0.53.0): the shape list and a shape's SVG need no daemon,
 # so they are answered against a socket that does not exist; a colour
 # that is not hex is refused rather than written into the markup.

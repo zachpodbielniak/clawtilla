@@ -573,6 +573,25 @@ test_an_unknown_name_is_refused(void)
 		  "\"value\":\"typo\"}", "typo" },
 		{ "project.create",
 		  "{\"project\":\"new\",\"review_by\":\"typo\"}", "typo" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\".\"}", "not a full path" },
+		{ "project.create",
+		  "{\"project\":\"new\",\"directory\":\"src/new\"}",
+		  "not a full path" },
+		/* this one ended the daemon: written, unreadable, no error set */
+		{ "skill.create",
+		  "{\"name\":\"bad\",\"description\":\"use <b>it</b>\","
+		  "\"body\":\"x\"}", "description" },
+		{ "revision.list", "{\"kind\":\"shwo\"}", "shwo" },
+		{ "revision.list",
+		  "{\"kind\":\"persona\",\"subject\":\"typo/SOUL.org\"}",
+		  "typo/SOUL.org" },
+		{ "revision.list",
+		  "{\"kind\":\"skill\",\"subject\":\"typo\"}", "typo" },
+		{ "revision.restore", "{\"id\":\"1x\"}", "1x" },
+		{ "revision.show", "{\"id\":\"1x\"}", "1x" },
+		{ "revision.diff", "{\"from\":\"1\",\"to\":\"2x\"}", "2x" },
 		{ "agent.set",
 		  "{\"agent\":\"chief\",\"key\":\"review_by\","
 		  "\"value\":\"typo\"}", "typo" },
@@ -614,6 +633,17 @@ test_an_unknown_name_is_refused(void)
 		{ "agent.set",
 		  "{\"agent\":\"chief\",\"key\":\"review_by\","
 		  "\"value\":\"bob\"}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\"/src/site\"}", NULL },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\"\"}", NULL },
+		{ "revision.list", "{\"kind\":\"config\"}", NULL },
+		/* a real agent's file with no version yet is an empty list */
+		{ "revision.list",
+		  "{\"kind\":\"persona\",\"subject\":\"chief/NOPE.org\"}",
+		  NULL },
 		{ "agent.stop", "{\"agent\":\"chief\"}", NULL }
 	};
 	Fixture fixture = { 0 };

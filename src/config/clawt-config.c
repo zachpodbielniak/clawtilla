@@ -11728,6 +11728,18 @@ clawt_config_set_project_value(ClawtConfig  *self,
                                         key, value, error))
         return FALSE;
 
+    /*
+     * A relative one would be read against the daemon's own directory,
+     * which is nobody's repository: the project then matched no task and
+     * its brief, reviewer and budget applied to none, in silence.
+     */
+    if (g_strcmp0(key, "directory") == 0 && !g_path_is_absolute(value)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "'%s' is not a full path: a project's directory starts "
+                    "with / (it is a path on the daemon's machine)", value);
+        return FALSE;
+    }
+
     /* Typed as the schema says, so the file reads as it would by hand. */
     if (g_strcmp0(key, "monthly_budget_usd") == 0) {
         gdouble amount = g_ascii_strtod(value, NULL);

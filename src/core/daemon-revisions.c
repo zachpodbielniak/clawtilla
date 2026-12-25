@@ -449,6 +449,27 @@ payload_id(
 	return clawt_ipc_payload_int(payload, key, 0);
 }
 
+/*
+ * An id somebody typed that is not a number is refused, not read as the
+ * number it starts with: "1x" restored version 1.
+ */
+static gboolean
+check_id(
+	JsonObject   *payload,
+	const gchar  *key,
+	GError      **error
+){
+	const gchar *text = clawt_ipc_payload_string(payload, key);
+
+	if (text == NULL || g_ascii_string_to_signed(text, 10, 0, G_MAXINT64,
+	                                             NULL, NULL))
+		return TRUE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+	            "'%s' is not the number of a version", text);
+	return FALSE;
+}
+
 /* ── Reading the history on the store's thread (VENTURE #247) ──── */
 
 typedef enum {
@@ -469,6 +490,7 @@ typedef struct {
 	gchar  *path;     /* READ_DIFF_NOW: where it lives now, or NULL */
 	gchar  *root;     /* and the agent-writable directory it is in, or NULL */
 	gboolean follow;
+	gboolean unknown; /* list: nothing here is called @subject now */
 } RevisionRead;
 
 static void
@@ -518,11 +540,30 @@ run_revision_read(
 	json_builder_begin_object(builder);
 
 	switch (read->op) {
-	case READ_LIST:
+	case READ_LIST: {
+		JsonNode *found = clawt_revisions_list(revisions, read->kind,
+		                                       read->subject, read->limit);
+
+		/*
+		 * An agent that was removed keeps its history, so a name nobody
+		 * has now is refused only when nothing was kept under it either.
+		 */
+		if (read->unknown &&
+		    json_array_get_length(json_node_get_array(found)) == 0) {
+			json_node_unref(found);
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+			            "no versions of %s '%s' were kept, and there is no "
+			            "%s called that%s", read->kind, read->subject,
+			            read->kind,
+			            g_strcmp0(read->kind, "persona") == 0
+			                ? " (a persona file is <agent>/<file>)" : "");
+			return NULL;
+		}
+
 		json_builder_set_member_name(builder, "revisions");
-		json_builder_add_value(builder, clawt_revisions_list(revisions,
-			read->kind, read->subject, read->limit));
+		json_builder_add_value(builder, found);
 		break;
+	}
 
 	case READ_SHOW:
 		text = clawt_revisions_get(revisions, read->id, &what, &subject);
@@ -724,6 +765,17 @@ read_revisions(
 		read->subject = g_strdup(clawt_ipc_payload_string(payload,
 		                                                  "subject"));
 		read->limit = (guint)MAX(payload_id(payload, "limit"), 0);
+
+		if (read->kind != NULL && read->subject != NULL &&
+		    g_strcmp0(read->kind, "config") != 0) {
+			g_autofree gchar *root = NULL;
+			g_autofree gchar *path = NULL;
+			gboolean follow = FALSE;
+
+			path = current_path(self, read->kind, read->subject, &root,
+			                    &follow);
+			read->unknown = (path == NULL);
+		}
 	} else if (g_strcmp0(kind, "revision.show") == 0) {
 		read->op = READ_SHOW;
 		read->id = payload_id(payload, "id");
@@ -887,6 +939,25 @@ clawt_daemon_handle_revision(
 		return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_SUPPORTED,
 		                           "no history is kept: revisions.db could "
 		                           "not be opened");
+
+	{
+		const gchar *what = clawt_ipc_payload_string(payload, "kind");
+		g_autoptr(GError) wrong = NULL;
+
+		if (what != NULL && !clawt_revisions_is_kind(what)) {
+			g_autofree gchar *text = g_strdup_printf(
+				"no versions are kept of '%s': it is config, persona or "
+				"skill", what);
+
+			return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
+			                           text);
+		}
+
+		if (!check_id(payload, "id", &wrong) ||
+		    !check_id(payload, "from", &wrong) ||
+		    !check_id(payload, "to", &wrong))
+			return clawt_ipc_error_new(request, wrong->code, wrong->message);
+	}
 
 	if (g_strcmp0(kind, "revision.list") == 0 ||
 	    g_strcmp0(kind, "revision.show") == 0 ||

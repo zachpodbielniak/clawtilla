@@ -81,6 +81,19 @@ gint64 clawt_revisions_record(ClawtRevisions  *self,
                               GError         **error);
 
 /**
+ * clawt_revisions_is_kind:
+ * @kind: (nullable): a word
+ *
+ * Whether versions are kept of such a thing: `config`, `persona` or
+ * `skill`.
+ *
+ * Returns: %TRUE if so
+ *
+ * Since: 0.105.1
+ */
+gboolean clawt_revisions_is_kind(const gchar *kind);
+
+/**
  * clawt_revisions_list:
  * @self: a #ClawtRevisions
  * @kind: (nullable): only this kind

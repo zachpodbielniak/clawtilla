@@ -5147,6 +5147,36 @@ cmd_history(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    /*
+     * Judged before anything is asked.  Whatever was not understood used
+     * to be taken for a listing, so `history restore` with its number
+     * forgotten said "No versions kept yet." and exited 0.
+     */
+    if (g_strcmp0(verb, "show") == 0 || g_strcmp0(verb, "diff") == 0 ||
+        g_strcmp0(verb, "restore") == 0) {
+        gint arg;
+
+        if (argc < 4) {
+            g_printerr("clawtilla: `history %s` takes the number of a "
+                       "version; `clawtilla history` lists them\n", verb);
+            return EXIT_FAILURE;
+        }
+
+        for (arg = 3; arg < argc; arg++) {
+            if (!g_ascii_string_to_signed(argv[arg], 10, 1, G_MAXINT64, NULL,
+                                          NULL)) {
+                g_printerr("clawtilla: '%s' is not the number of a version; "
+                           "`clawtilla history` lists them\n", argv[arg]);
+                return EXIT_FAILURE;
+            }
+        }
+    } else if (g_strcmp0(verb, "list") != 0 &&
+               !clawt_revisions_is_kind(verb)) {
+        g_printerr("clawtilla: unknown history command '%s'; see "
+                   "`clawtilla history help`\n", verb);
+        return EXIT_FAILURE;
+    }
+
     client = connect_to_daemon();
     if (client == NULL)
         return EXIT_FAILURE;
@@ -5214,6 +5244,24 @@ cmd_history(int argc, char *argv[])
         }
         return EXIT_SUCCESS;
     }
+}
+
+/*
+ * A project's field as it is sent.  A directory is typed relative to
+ * where this runs, which the daemon cannot know, so it goes as a full
+ * path; an empty one still takes the field away.
+ */
+static gchar *
+project_value(const gchar *key, const gchar *value)
+{
+    g_autofree gchar *expanded = NULL;
+
+    if (g_strcmp0(key, "directory") != 0 || *value == '\0')
+        return g_strdup(value);
+
+    expanded = clawt_expand_path(value);
+
+    return g_canonicalize_filename(expanded, NULL);
 }
 
 static gint
@@ -5305,15 +5353,10 @@ cmd_project(int argc, char *argv[])
             key = g_strndup(argv[arg], equals - argv[arg]);
             json_builder_set_member_name(builder, key);
 
-            /* A directory is the daemon's to resolve: made absolute here. */
-            if (g_strcmp0(key, "directory") == 0) {
-                g_autofree gchar *expanded = clawt_expand_path(equals + 1);
-                g_autofree gchar *absolute =
-                    g_canonicalize_filename(expanded, NULL);
+            {
+                g_autofree gchar *sent = project_value(key, equals + 1);
 
-                json_builder_add_string_value(builder, absolute);
-            } else {
-                json_builder_add_string_value(builder, equals + 1);
+                json_builder_add_string_value(builder, sent);
             }
         }
 
@@ -5327,7 +5370,8 @@ cmd_project(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "set") == 0 && argc > 5) {
-        g_autofree gchar *value = join_from(argc, argv, 5);
+        g_autofree gchar *typed = join_from(argc, argv, 5);
+        g_autofree gchar *value = project_value(argv[4], typed);
 
         reply = call(client, "project.set",
                      build_payload("project", argv[3], "key", argv[4],
