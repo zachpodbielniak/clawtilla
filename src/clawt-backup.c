@@ -168,17 +168,39 @@ agents_link(const gchar *path)
 	return g_str_has_prefix(path, "agents/");
 }
 
+/*
+ * As deep as a backup goes: each level is a descriptor and a stack frame
+ * here and again when it is restored, and a path has its limit too.
+ */
+#define DIRECTORY_LEVELS (64)
+#define PATH_BYTES       (4096)
+
+/*
+ * Whether @path is too deep, or its name too long, for an archive, in a
+ * place an agent fills: its workspace, or a rehearsal's copy of one.  It
+ * is left out and named.  One agent's directory would otherwise be all it
+ * takes for the whole fleet to have no backup (VENTURE #1030).
+ */
+static gboolean
+agents_too_deep(const gchar *path, guint depth)
+{
+	return (g_str_has_prefix(path, "agents/") ||
+		g_str_has_prefix(path, "rehearsals/")) &&
+		(depth > DIRECTORY_LEVELS || strlen(path) > PATH_BYTES);
+}
+
 /* Descriptor-relative traversal prevents symlinks from escaping the state tree. */
 static gboolean
 collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
-	gsize *total, guint *entries, guint depth, GPtrArray *links, GError **error)
+	gsize *total, guint *entries, guint depth, GPtrArray *links,
+	GPtrArray *deep, GError **error)
 {
 	g_autofree gchar *proc = g_strdup_printf("/proc/self/fd/%d", fd);
 	g_autoptr(GDir) dir = NULL;
 	g_autoptr(GError) io_error = NULL;
 	const gchar *name;
 
-	if (depth > 64)
+	if (depth > DIRECTORY_LEVELS)
 		return fail_at(error, prefix, "Backup directory nesting exceeds 64 levels");
 	dir = g_dir_open(proc, 0, &io_error);
 	if (dir == NULL)
@@ -197,6 +219,10 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 		path = *prefix ? g_strconcat(prefix, "/", name, NULL) : g_strdup(name);
 		if (generated_config(path) || credential_path(path))
 			continue;
+		if (agents_too_deep(path, depth)) {
+			g_ptr_array_add(deep, g_strdup(path));
+			continue;
+		}
 		if (!safe_path(path))
 			return fail_at(error, path, "Backup filenames must be safe UTF-8 relative paths without control characters");
 		if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
@@ -213,10 +239,14 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 			return fail(error, message);
 		}
 		if (S_ISDIR(st.st_mode)) {
+			if (agents_too_deep(path, depth + 1)) {
+				g_ptr_array_add(deep, g_strdup(path));
+				continue;
+			}
 			child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			if (child < 0)
 				return fail_at(error, path, g_strerror(errno));
-			if (!collect(child, path, builder, total, entries, depth + 1, links, error)) {
+			if (!collect(child, path, builder, total, entries, depth + 1, links, deep, error)) {
 				close(child);
 				return FALSE;
 			}
@@ -250,7 +280,16 @@ gboolean
 clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 	gchar ***out_links, GError **error)
 {
+	return clawt_backup_create_report(state_dir, archive, out_links, NULL,
+		error);
+}
+
+gboolean
+clawt_backup_create_report(const gchar *state_dir, const gchar *archive,
+	gchar ***out_links, gchar ***out_deep, GError **error)
+{
 	g_autoptr(GPtrArray) links = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) deep = g_ptr_array_new_with_free_func(g_free);
 	gint fd, lock_fd;
 	struct stat lock_stat;
 	GVariantBuilder builder;
@@ -277,7 +316,7 @@ clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 		return fail(error, "Cannot lock state directory; stop the daemon before backup");
 	}
 	g_variant_builder_init(&builder, G_VARIANT_TYPE("a(ssay)"));
-	ok = collect(fd, "", &builder, &total, &entries, 0, links, error);
+	ok = collect(fd, "", &builder, &total, &entries, 0, links, deep, error);
 	if (ok)
 		payload = g_variant_ref_sink(g_variant_builder_end(&builder));
 	else
@@ -309,6 +348,10 @@ clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 		g_ptr_array_add(links, NULL);
 		*out_links = (gchar **)g_ptr_array_free(g_steal_pointer(&links), FALSE);
 	}
+	if (out_deep != NULL) {
+		g_ptr_array_add(deep, NULL);
+		*out_deep = (gchar **)g_ptr_array_free(g_steal_pointer(&deep), FALSE);
+	}
 	return ok;
 }
 
@@ -319,7 +362,7 @@ safe_path(const gchar *path)
 	g_auto(GStrv) parts = NULL;
 	guint i;
 	const guchar *p;
-	if (strlen(path) > 4096 || !g_utf8_validate(path, -1, NULL))
+	if (strlen(path) > PATH_BYTES || !g_utf8_validate(path, -1, NULL))
 		return FALSE;
 	/* Bound attacker-controlled input before allocating one entry per
 	 * separator. The enclosing archive cap is far too large for a path. */
@@ -331,7 +374,7 @@ safe_path(const gchar *path)
 			return FALSE;
 	}
 	for (i = 0; parts[i] != NULL; i++) {
-		if (!*parts[i] || excluded(parts[i]) || i > 64)
+		if (!*parts[i] || excluded(parts[i]) || i > DIRECTORY_LEVELS)
 			return FALSE;
 	}
 	return TRUE;

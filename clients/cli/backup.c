@@ -29,7 +29,8 @@ clawt_cli_backup(gint argc, gchar **argv)
 			"  broker/keys/, agents/<id>/login/.\n"
 			"256 MiB archive / 64 MiB file limits; symlinks are never\n"
 			"  followed: under agents/ (assigned skills, an agent imported with --link,\n"
-			"  an agent's own) they are left out and named, anywhere else refused.\n"
+			"  an agent's own) they are left out and named, anywhere else refused;\n"
+			"  so is what an agent nested more than 64 directories deep.\n"
 			"  See docs/maintenance.org.\n");
 		return 0;
 	}
@@ -39,10 +40,12 @@ clawt_cli_backup(gint argc, gchar **argv)
 	}
 	if (argc == 5 && g_str_equal(argv[2], "create")) {
 		g_auto(GStrv) links = NULL;
+		g_auto(GStrv) deep = NULL;
 		guint inside = 0;
 		guint i;
 
-		ok = clawt_backup_create_full(argv[3], argv[4], &links, &error);
+		ok = clawt_backup_create_report(argv[3], argv[4], &links, &deep,
+			&error);
 		for (i = 0; links != NULL && links[i] != NULL; i++) {
 			/* agents/<id> is the agent; anything deeper is a link it has. */
 			if (strchr(links[i] + strlen("agents/"), '/') == NULL)
@@ -66,6 +69,23 @@ clawt_cli_backup(gint argc, gchar **argv)
 			}
 			if (inside > said)
 				g_printerr("  and %u more\n", inside - said);
+		}
+		if (deep != NULL && deep[0] != NULL) {
+			const guint count = g_strv_length(deep);
+
+			g_printerr("backup: %u entr%s in agents' directories %s nested "
+				"more than 64 levels deep, or too long to name, and not in "
+				"the archive:\n", count, count == 1 ? "y" : "ies",
+				count == 1 ? "is" : "are");
+			for (i = 0; i < count && i < LINKS_NAMED; i++) {
+				/* An agent's names, and long: escaped, and the start. */
+				g_autofree gchar *shown = g_strescape(deep[i], NULL);
+
+				g_printerr("  %.200s%s\n", shown,
+					strlen(shown) > 200 ? "..." : "");
+			}
+			if (count > LINKS_NAMED)
+				g_printerr("  and %u more\n", count - LINKS_NAMED);
 		}
 	} else if ((argc == 4 && (g_str_equal(argv[2], "verify") || g_str_equal(argv[2], "preview"))) ||
 		(argc == 5 && g_str_equal(argv[2], "restore"))) {

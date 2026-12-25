@@ -38,6 +38,30 @@ gboolean clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
 	gchar ***out_links, GError **error);
 
 /**
+ * clawt_backup_create_report:
+ * @state_dir: fleet state directory
+ * @archive: archive filename to create
+ * @out_links: (out) (optional) (array zero-terminated=1) (transfer full):
+ *   as for clawt_backup_create_full()
+ * @out_deep: (out) (optional) (array zero-terminated=1) (transfer full):
+ *   what was left out because it is nested more than 64 levels deep, or
+ *   has a path of more than 4096 bytes, as paths under @state_dir
+ * @error: (out) (optional): return location for an error
+ *
+ * clawt_backup_create_full(), saying also what was too deep.  That is left
+ * out only under agents/ and rehearsals/, whose contents are an agent's
+ * own; anywhere else it refuses the backup.  The names are as an agent
+ * chose them: escape them before they are shown.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_backup_create_report(const gchar *state_dir,
+	const gchar *archive, gchar ***out_links, gchar ***out_deep,
+	GError **error);
+
+/**
  * clawt_backup_restore:
  * @archive: archive filename
  * @destination: (nullable): new directory, or NULL for verification only

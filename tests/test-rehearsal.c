@@ -1212,7 +1212,7 @@ test_report_and_teardown(void)
 	 * for -- the copy's mailbox close used to flush it, and no longer
 	 * does (VENTURE #416) -- so wait for it before looking.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
 	g_assert_false(g_file_test(steps, G_FILE_TEST_EXISTS));
 	g_assert_null(clawt_config_get_agent(fixture.daemon->config, copy));
@@ -1286,7 +1286,7 @@ test_report_and_teardown(void)
 	g_clear_pointer(&got, json_node_unref);
 	got = ask_daemon(&fixture, "rehearsal.delete", payload);
 	g_free(payload);
-	clawt_store_writer_flush();   /* the directory goes on the writer */
+	clawt_store_writer_flush_removals();   /* the directory goes on the writer */
 	g_assert_false(g_file_test(report_path, G_FILE_TEST_EXISTS));
 
 	fixture_teardown(&fixture);
@@ -2299,7 +2299,7 @@ test_sec_rooms(gconstpointer data)
 	 * context and does not wait for that job, so the file is not there
 	 * yet (VENTURE #465).  The assert stays: the line was accepted.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	transcript = g_build_filename(fixture.dir, "state", "transcripts",
 	                              "ops.ndjson", NULL);
 	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
@@ -2318,7 +2318,7 @@ test_sec_rooms(gconstpointer data)
 	                                          "done"));
 	drain(&fixture);
 	/* Same queue as the send above: the file is durable once it runs. */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 
 	g_assert_nonnull(clawt_room_manager_get(fixture.daemon->rooms, "ops"));
 	g_assert_true(g_file_test(transcript, G_FILE_TEST_EXISTS));
@@ -2933,7 +2933,7 @@ test_sec3_mixed_room(void)
 	 * there yet (VENTURE #465).  The assert stays: the line was accepted
 	 * and the copy's posts were not.
 	 */
-	clawt_store_writer_flush();
+	clawt_store_writer_flush_removals();
 	transcript = g_build_filename(fixture.dir, "state", "transcripts",
 	                              "ops.ndjson", NULL);
 	g_assert_true(g_file_get_contents(transcript, &text, NULL, NULL));
@@ -3386,6 +3386,15 @@ rehearse_a_big_file(Fixture *fixture, const gchar *lead)
 	g_assert_true(g_file_set_contents(file, text->str, (gssize)text->len,
 	                                  NULL));
 
+	/* And something further down than the comparison goes. */
+	{
+		g_autoptr(GString) deep = g_string_new(workspace);
+
+		for (i = 0; i < 70; i++)
+			g_string_append(deep, "/d");
+		g_assert_cmpint(g_mkdir_with_parents(deep->str, 0700), ==, 0);
+	}
+
 	for (i = 0; i < 2; i++)
 		clawt_daemon_rehearsal_turn_began(fixture->daemon, copy);
 
@@ -3459,6 +3468,15 @@ test_diffs_off_the_loop_and_cut_at_a_character(void)
 		g_assert_true(g_utf8_validate(diff, -1, NULL));
 		g_assert_cmpuint(strlen(diff), <=, 256 * 1024);
 		g_assert_cmpuint(strlen(diff), >, 255 * 1024);
+		{
+			g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+			g_autofree gchar *text = NULL;
+
+			json_node_set_object(node, report);
+			text = json_to_string(node, FALSE);
+			g_assert_nonnull(strstr(text, "chief has 1 directory nested "
+			                              "more than 64 levels deep"));
+		}
 	}
 
 	fixture_teardown(&fixture);

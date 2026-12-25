@@ -152,6 +152,64 @@ test_locked_and_symlink(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* @levels directories below @top, and a file in the last. */
+static void
+make_nested(const gchar *top, guint levels)
+{
+	g_autoptr(GString) path = g_string_new(top);
+	guint i;
+
+	for (i = 0; i < levels; i++)
+		g_string_append(path, "/d");
+	g_assert_cmpint(g_mkdir_with_parents(path->str, 0700), ==, 0);
+	g_string_append(path, "/last.org");
+	g_assert_true(g_file_set_contents(path->str, "last", -1, NULL));
+}
+
+/*
+ * What an agent nested too deep is left out and named, and the rest of the
+ * fleet still has its backup.  In the daemon's own part it is refused.
+ */
+static void
+test_nested_too_deep(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-backup-XXXXXX", NULL);
+	g_autofree gchar *state = g_build_filename(dir, "state", NULL);
+	g_autofree gchar *deep = g_build_filename(state, "agents", "bot", "deep",
+		NULL);
+	g_autofree gchar *fits = g_build_filename(state, "agents", "fits", NULL);
+	g_autofree gchar *own = g_build_filename(state, "own", NULL);
+	g_autofree gchar *archive = g_build_filename(dir, "a.clawt", NULL);
+	g_autofree gchar *second = g_build_filename(dir, "b.clawt", NULL);
+	g_autofree gchar *restored = g_build_filename(dir, "restored", NULL);
+	g_autofree gchar *soul = g_build_filename(restored, "agents", "fits",
+		"d", "d", "last.org", NULL);
+	g_autofree gchar *manifest = NULL;
+	g_auto(GStrv) skipped = NULL;
+	g_autoptr(GError) error = NULL;
+
+	make_nested(deep, 100);
+	make_nested(fits, 2);
+
+	if (!clawt_backup_create_report(state, archive, NULL, &skipped, &error))
+		g_error("%s", error->message);
+	g_assert_cmpuint(g_strv_length(skipped), ==, 1);
+	g_assert_true(g_str_has_prefix(skipped[0], "agents/bot/deep/d/"));
+
+	/* What is in it can be restored: the same limit holds there. */
+	manifest = clawt_backup_restore(archive, restored, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(manifest);
+	g_assert_true(g_file_test(soul, G_FILE_TEST_IS_REGULAR));
+
+	make_nested(own, 100);
+	g_assert_false(clawt_backup_create(state, second, &error));
+	g_assert_nonnull(strstr(error->message, "64 levels"));
+	g_assert_false(g_file_test(second, G_FILE_TEST_EXISTS));
+
+	clawt_test_remove_tree(dir);
+}
+
 /*
  * The link `agent import --link` makes is left out and named, and so is
  * one inside an agent's directory; the target of neither is read.  A link
@@ -399,6 +457,7 @@ main(int argc, char **argv)
 	clawt_test_init(&argc, &argv);
 	g_test_add_func("/backup/roundtrip", test_roundtrip);
 	g_test_add_func("/backup/locked-symlink", test_locked_and_symlink);
+	g_test_add_func("/backup/nested-too-deep", test_nested_too_deep);
 	g_test_add_func("/backup/linked-agent", test_linked_agent);
 	g_test_add_func("/backup/a-fleet-that-ran", test_a_fleet_that_ran);
 	g_test_add_func("/backup/hostile-manifest", test_hostile_manifest);
