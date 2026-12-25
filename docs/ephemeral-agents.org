@@ -56,10 +56,14 @@ The same four are applied to every entry read back from the store, so a helper s
 | Parent's computer | Helper's default | Helper may ask for |
 |-------------------+------------------+--------------------|
 | none | none | none |
-| host | host (same confinement) | none, host, container |
-| display | none | none, container |
+| host | host (same confinement) | none, host, container (not when its network is held back, see below) |
+| display | none | none, container (the same) |
 | container, distrobox | none | none, container |
 | vm | none | none |
+
+*A container is refused when the parent has no open network of its own* (VENTURE #1034): ~runtime.network~ is ~gated~ or ~none~, or its commands run under ~computer.host.confine: bwrap~ with ~allow_network: false~.  Every container is on podman's own network, so the helper's commands would go round the gate its parent is behind.  A parent whose own computer is a container has that road already, and may ask for one.
+
+*Nor may it run where the parent's action rules do not reach* (VENTURE #1030).  The rules are copied, but only Claude Code (~claude-code~, ~claude-tmux~) asks clawtilla before it uses its /own/ shell and file tools ([[file:security.org][security.org]]).  So when the parent runs on one of those and a rule of its -- or the fleet's -- keeps any of those tools from running unasked, a =provider= that is not one of the two is refused, naming the rule.
 
 A VM is never spawned -- a machine built and destroyed per errand is not a helper -- and asking for more than the table allows is refused with the reason.
 

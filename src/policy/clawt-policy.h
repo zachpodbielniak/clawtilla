@@ -126,6 +126,19 @@ ClawtActionClass clawt_policy_class_for_native_tool(const gchar *tool);
 gboolean clawt_policy_provider_gates_native_tools(const gchar *provider);
 
 /**
+ * clawt_policy_native_rule:
+ * @agent: an agent
+ *
+ * The first rule of @agent's (or the fleet's, when it has none) that keeps
+ * one of a CLI's own tools from running unasked.  What such a rule holds
+ * back is loose on a CLI for which
+ * clawt_policy_provider_gates_native_tools() is %FALSE.
+ *
+ * Returns: (transfer full) (nullable): the rule as written, or %NULL
+ */
+gchar *clawt_policy_native_rule(ClawtAgentConfig *agent);
+
+/**
  * clawt_policy_native_is_clawtilla:
  * @tool: a tool name as an agent CLI reports it
  *

@@ -249,6 +249,31 @@ pick_computer(ClawtAgentConfig *parent,
         *out_type = NULL;
         return TRUE;
     }
+    /*
+     * Every container is on podman's own network.  A parent whose own
+     * commands and CLI have only the gate, or nothing, would give its
+     * helper a road out that it does not have itself (#1034).
+     */
+    if (g_strcmp0(asked, "container") == 0 && parent_on_host) {
+        gboolean gated = clawt_agent_config_get_enum(
+            parent, "runtime.network") != CLAWT_RUNTIME_NETWORK_OPEN;
+        gboolean offline = clawt_agent_config_get_enum(
+                parent, "computer.host.confine") == CLAWT_CONFINE_BWRAP &&
+            !clawt_agent_config_get_boolean(parent,
+                                            "computer.host.allow_network");
+
+        if (gated || offline) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                        "a helper cannot have a container here: a container "
+                        "is on podman's network, and %s, so it could reach "
+                        "what you cannot. Leave 'computer' out for the same "
+                        "computer as yours, or ask for 'none'.",
+                        gated ? "your runtime.network is not open"
+                              : "your commands have no network "
+                                "(computer.host.allow_network)");
+            return FALSE;
+        }
+    }
     if (g_strcmp0(asked, "container") == 0 && (parent_on_host || parent_in_box)) {
         *out_type = "container";
         return TRUE;
@@ -259,6 +284,39 @@ pick_computer(ClawtAgentConfig *parent,
                 "may have none, the same as yours on the host, or a container "
                 "if you are on the host or in one. VMs are never spawned.",
                 asked, own != NULL ? own : "none");
+    return FALSE;
+}
+
+/*
+ * Whether a helper of @parent's may run on @asked.
+ *
+ * It copies the parent's action rules, and those reach a CLI's own shell
+ * and file tools through a hook only Claude Code takes.  On any other CLI
+ * the copied rules stop nothing, so the helper did unasked what its parent
+ * is refused (#1030).
+ */
+static gboolean
+provider_keeps_the_rules(ClawtAgentConfig *parent, const gchar *asked,
+                         GError **error)
+{
+    const gchar *own = clawt_agent_config_get_string(parent, "model.provider");
+    g_autofree gchar *rule = NULL;
+
+    if (asked == NULL || *asked == '\0' ||
+        clawt_policy_provider_gates_native_tools(asked) ||
+        !clawt_policy_provider_gates_native_tools(own))
+        return TRUE;
+
+    rule = clawt_policy_native_rule(parent);
+    if (rule == NULL)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                "a helper of yours cannot run on '%s': your action rule '%s' "
+                "holds for a CLI's own tools only on claude-code and "
+                "claude-tmux, so there the helper would do what you may not. "
+                "Leave 'provider' out, or name one of those two.",
+                asked, rule);
     return FALSE;
 }
 
@@ -637,7 +695,8 @@ clawt_daemon_ephemeral_spawn(ClawtDaemon  *self,
     }
 
     if (!pick_computer(parent, clawt_ipc_payload_string(args, "computer"),
-                       &computer, error))
+                       &computer, error) ||
+        !provider_keeps_the_rules(parent, provider, error))
         return NULL;
 
     /* a name the parent chose, else one of ours */

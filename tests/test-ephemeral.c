@@ -626,6 +626,100 @@ test_limits_and_computer(void)
 }
 
 /*
+ * A helper is never more than its parent (#1030, #1034): not on a CLI
+ * whose own tools the parent's action rules do not reach, and not in a
+ * container, which has podman's network, when the parent has only the gate
+ * or none.  Each refusal is before anything was made, and names its cause.
+ */
+static void
+test_never_more_than_its_parent(void)
+{
+    static const struct {
+        const gchar *parent;
+        const gchar *args;
+        const gchar *refused;   /* NULL: made */
+    } cases[] = {
+        { "ruled", "{\"description\":\"x\",\"provider\":\"codex-cli\"}",
+          "Bash=deny" },
+        { "ruled", "{\"description\":\"x\",\"provider\":\"claude-tmux\"}", NULL },
+        { "ruled", "{\"description\":\"x\"}", NULL },
+        /* a class reaches the CLI's tools as well as a name does */
+        { "classed", "{\"description\":\"x\",\"provider\":\"grok-build\"}",
+          "exec=ask" },
+        /* a rule about clawtilla's own tools holds on every CLI */
+        { "loose", "{\"description\":\"x\",\"provider\":\"codex-cli\"}", NULL },
+        /* already on a CLI the rules do not reach: nothing is lost */
+        { "coder", "{\"description\":\"x\",\"provider\":\"codex-cli\"}", NULL },
+        { "gated", "{\"description\":\"x\",\"computer\":\"container\"}",
+          "runtime.network" },
+        { "gated", "{\"description\":\"x\"}", NULL },
+        { "offline", "{\"description\":\"x\",\"computer\":\"container\"}",
+          "allow_network" },
+        { "loose", "{\"description\":\"x\",\"computer\":\"container\"}", NULL },
+        { "boxed", "{\"description\":\"x\",\"computer\":\"container\"}", NULL },
+    };
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *yaml = NULL;
+    guint i;
+
+    fixture.dir = g_dir_make_tmp("clawt-ephemeral-XXXXXX", NULL);
+    fixture.config_path = g_build_filename(fixture.dir, "config.yaml", NULL);
+    yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "orchestration:\n  ephemeral_max_fleet: 20\n"
+        "agents:\n"
+        "  - id: ruled\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    policy: {rules: [\"Bash=deny\"]}\n"
+        "  - id: classed\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    policy: {rules: [\"exec=ask\"]}\n"
+        "  - id: loose\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    policy: {rules: [\"clawtilla_delegate=ask\"]}\n"
+        "    computer: {type: host, host: {confine: bwrap, "
+                         "confirm_host_control: true, allow_network: true}}\n"
+        "  - id: coder\n    tools: {ephemeral: true}\n"
+        "    model: {provider: grok-build}\n"
+        "    policy: {rules: [\"Bash=deny\"]}\n"
+        "  - id: gated\n    tools: {ephemeral: true}\n"
+        "    runtime: {confine: bwrap, network: gated}\n"
+        "    computer: {type: host, host: {confine: bwrap, "
+                         "confirm_host_control: true}}\n"
+        "  - id: offline\n    tools: {ephemeral: true}\n"
+        "    computer: {type: host, host: {confine: bwrap, "
+                         "confirm_host_control: true, allow_network: false}}\n"
+        "  - id: boxed\n    tools: {ephemeral: true}\n"
+        "    runtime: {confine: bwrap, network: gated}\n"
+        "    computer: {type: container}\n",
+        fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+    g_assert_true(g_file_set_contents(fixture.config_path, yaml, -1, &error));
+    daemon_start(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *id = spawn(&fixture, cases[i].parent, cases[i].args,
+                                     &error);
+
+        g_test_message("%s %s: %s", cases[i].parent, cases[i].args,
+                       error != NULL ? error->message : "made");
+        if (cases[i].refused == NULL) {
+            g_assert_no_error(error);
+            g_assert_nonnull(id);
+            continue;
+        }
+        g_assert_null(id);
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+        g_assert_nonnull(strstr(error->message, cases[i].refused));
+        g_clear_error(&error);
+    }
+
+    daemon_teardown(&fixture);
+}
+
+/*
  * The daemon's half: a parent on a shared container gets a helper with
  * no machine by default and a container of its *own* when it asks --
  * never the shared one -- and neither autostarts, before or after a
@@ -1060,6 +1154,8 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/ephemeral/spawn-writes-off-the-loop",
                     test_spawn_writes_off_the_loop);
     g_test_add_func("/ephemeral/limits-and-computer", test_limits_and_computer);
+    g_test_add_func("/ephemeral/never-more-than-its-parent",
+                    test_never_more_than_its_parent);
     g_test_add_func("/ephemeral/shared-machine-is-not-inherited",
                     test_shared_machine_is_not_inherited);
     g_test_add_func("/ephemeral/reap-rules", test_reap_rules);

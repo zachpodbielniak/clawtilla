@@ -133,6 +133,9 @@ A temporary agent an agent makes for one separable piece of work, then reaps. Fo
 | container, distrobox | none | none, container |
 | vm | none | none (a VM is never spawned) |
 
+- `container` is refused to a parent on `host` or `display` whose `runtime.network` is `gated`/`none`, or whose commands have no network (`computer.host.confine: bwrap`, `allow_network: false`): a container is on podman's own network. Leave `computer` out instead.
+- `provider` other than `claude-code`/`claude-tmux` is refused to a parent on one of those with an action rule that holds back a CLI's own tools (`Bash=deny`, `exec=ask`, ...): the rules do not reach other CLIs' own tools. The refusal names the rule; leave `provider` out.
+
 - Names: random `adjective-noun` (`turbo-narwhal`) unless `name` given (must be a valid, unused agent id; taken = refused).
 - Team: the `ephemeral`-tagged team; for assignment its parent counts as its lead (the chief may also assign to it).
 

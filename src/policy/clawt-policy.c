@@ -278,6 +278,25 @@ clawt_policy_provider_gates_native_tools(const gchar *provider)
     return g_strcmp0(cli, "claude-code") == 0 || g_strcmp0(cli, "claude-tmux") == 0;
 }
 
+gchar *
+clawt_policy_native_rule(ClawtAgentConfig *agent)
+{
+    guint i;
+
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(NATIVE_TOOLS); i++) {
+        g_autofree gchar *rule = NULL;
+
+        if (clawt_policy_mode_for(agent, NATIVE_TOOLS[i].name,
+                                  NATIVE_TOOLS[i].action, &rule) !=
+                CLAWT_POLICY_ALLOW && rule != NULL)
+            return g_steal_pointer(&rule);
+    }
+
+    return NULL;
+}
+
 gboolean
 clawt_policy_native_is_clawtilla(const gchar *tool)
 {
