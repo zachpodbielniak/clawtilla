@@ -3415,6 +3415,111 @@ test_resume_with_none_completed_fails(void)
 	daemon_teardown(&fixture);
 }
 
+/* Two restarts: what the first start did, the second must leave. */
+static void
+restart_twice(Daemon *fixture)
+{
+	guint i;
+
+	for (i = 0; i < 2; i++) {
+		daemon_stop(fixture);
+		daemon_start(fixture);
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+	}
+}
+
+/*
+ * #1035.  A group that was opened and is pending: an older daemon left it
+ * so when its delegator was stopped, and this one can be cut there too,
+ * between the last attempt's room and the start.  Its attempts settled and
+ * nobody was ever asked to pick.
+ */
+static void
+test_a_pending_group_goes_on(void)
+{
+	Daemon fixture = { 0 };
+	g_autofree gchar *group_id = NULL;
+	ClawtTask *group;
+
+	daemon_setup(&fixture);
+	group_id = operators_group(&fixture);
+	group = group_of(&fixture, group_id);
+	clawt_task_set_state(group, CLAWT_TASK_PENDING);
+	clawt_task_manager_save(clawt_daemon_get_tasks(fixture.daemon), group,
+	                        "handed back");
+	restart_twice(&fixture);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)), ==,
+	                CLAWT_TASK_RUNNING);
+
+	group = group_of(&fixture, group_id);
+	clawt_task_set_state(group, CLAWT_TASK_PENDING);
+	clawt_task_manager_save(clawt_daemon_get_tasks(fixture.daemon), group,
+	                        "handed back");
+	finish_children(&fixture, group_id, "fine");
+	restart_twice(&fixture);
+	g_assert_cmpint(clawt_task_get_state(group_of(&fixture, group_id)), ==,
+	                CLAWT_TASK_AWAITING_PICK);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * And one the daemon stopped in the middle of opening, its attempts' git
+ * still on a worker: it cannot go on, so it fails, and whoever is told of
+ * failures is told of this one though it happens during a start.
+ */
+static void
+test_a_group_cut_while_opening_fails(gconstpointer data)
+{
+	guint made = GPOINTER_TO_UINT(data);
+	Daemon fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *group_id = NULL;
+	g_autoptr(GPtrArray) kids = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *group;
+	guint i;
+
+	daemon_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	group = clawt_task_manager_create(tasks, "chief", "chief",
+	                                  "write it twice", NULL, &error);
+	g_assert_no_error(error);
+	group_id = g_strdup(clawt_task_get_id(group));
+	clawt_task_set_best_of(group, TRUE);
+	clawt_task_set_best_of_count(group, 2);
+	clawt_task_manager_save(tasks, group, "best-of opened");
+
+	for (i = 0; i < made; i++) {
+		ClawtTask *child = clawt_task_manager_create(tasks, "chief", "beta",
+			"write it twice", group_id, &error);
+
+		g_assert_no_error(error);
+		clawt_task_set_group_id(child, group_id);
+		clawt_task_set_candidate_index(child, (gint)i);
+		/* All but the last had their checkout and room. */
+		if (i + 1 < made)
+			clawt_task_set_thread_room(child, "task:one:beta:chief");
+		clawt_task_manager_save(tasks, child, NULL);
+	}
+
+	restart_twice(&fixture);
+
+	group = group_of(&fixture, group_id);
+	g_assert_cmpint(clawt_task_get_state(group), ==, CLAWT_TASK_FAILED);
+	g_assert_nonnull(strstr(clawt_task_get_reason(group), "being opened"));
+	kids = children_of(&fixture, group_id);
+	g_assert_cmpuint(kids->len, ==, made);
+	for (i = 0; i < kids->len; i++)
+		g_assert_cmpint(clawt_task_get_state(g_ptr_array_index(kids, i)),
+		                ==, CLAWT_TASK_CANCELLED);
+	g_assert_nonnull(clawt_incident_desk_find_for_task(
+		fixture.daemon->incidents, group_id));
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3506,6 +3611,17 @@ main(int argc, char *argv[])
 	                test_a_group_outlives_its_delegators_stop);
 	g_test_add_func("/best-of/resume-none-completed",
 	                test_resume_with_none_completed_fails);
+
+	g_test_add_func("/best-of/resume/pending", test_a_pending_group_goes_on);
+	g_test_add_data_func("/best-of/resume/cut-with-none",
+	                     GUINT_TO_POINTER(0),
+	                     test_a_group_cut_while_opening_fails);
+	g_test_add_data_func("/best-of/resume/cut-with-one",
+	                     GUINT_TO_POINTER(1),
+	                     test_a_group_cut_while_opening_fails);
+	g_test_add_data_func("/best-of/resume/cut-in-the-second",
+	                     GUINT_TO_POINTER(2),
+	                     test_a_group_cut_while_opening_fails);
 
 	return g_test_run();
 }

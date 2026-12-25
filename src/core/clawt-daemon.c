@@ -14628,8 +14628,6 @@ daemon_start(ClawtDaemon *self, GError **error)
     clawt_mailbox_router_set_transcript_index(self->router,
                                               self->transcripts);
     clawt_daemon_task_scope_setup(self);
-    clawt_daemon_best_of_resume(self);
-
     /*
      * And what the fleet said before there was an index to say it into.
      *
@@ -14710,6 +14708,12 @@ daemon_start(ClawtDaemon *self, GError **error)
                                         clawt_daemon_tasks_reopen_room, self);
     clawt_mcp_tools_set_incident_desk(self->mcp_tools, self->incidents);
     clawt_daemon_tasks_restore_incidents(self);
+
+    /*
+     * After the desk is listening: a group this fails is a failure like
+     * any other, and it was reported to nobody (#1035).
+     */
+    clawt_daemon_best_of_resume(self);
 
     /*
      * After the tools exist, because reload_skills() hands them the

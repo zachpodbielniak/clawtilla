@@ -1415,6 +1415,30 @@ clawt_daemon_best_of_on_changed(
 	maybe_rank(self, group);
 }
 
+/* Whether every attempt @group asked for was made, with its own room. */
+static gboolean
+fully_opened(
+	ClawtDaemon *self,
+	ClawtTask   *group
+){
+	g_autoptr(GPtrArray) kids = clawt_task_manager_list_children(
+		self->tasks, clawt_task_get_id(group));
+	guint made = 0;
+	guint i;
+
+	for (i = 0; kids != NULL && i < kids->len; i++) {
+		ClawtTask *child = g_ptr_array_index(kids, i);
+
+		if (!clawt_task_is_best_of_candidate(child))
+			continue;
+		if (clawt_task_get_thread_room(child) == NULL)
+			return FALSE;
+		made++;
+	}
+
+	return made > 0 && made >= (guint)clawt_task_get_best_of_count(group);
+}
+
 static void
 resume_one(
 	ClawtDaemon *self,
@@ -1445,6 +1469,28 @@ resume_one(
 			delete_decision(self, group);
 
 		return;
+	}
+
+	/*
+	 * Still pending, so the daemon stopped while the group was being
+	 * opened.  It starts once each attempt has its checkout and its room,
+	 * and before any is handed over; nothing else starts it, so it waited
+	 * for ever, and so did whoever asked for it.
+	 */
+	if (state == CLAWT_TASK_PENDING) {
+		const gchar *why = "the daemon stopped while the attempts were "
+		                   "being opened";
+
+		if (!fully_opened(self, group)) {
+			cancel_stragglers(self, group, why);
+			clawt_task_manager_best_of_set(
+				self->tasks, clawt_task_get_id(group),
+				CLAWT_TASK_FAILED, NULL, why);
+			return;
+		}
+
+		clawt_task_manager_start(self->tasks, clawt_task_get_id(group));
+		state = clawt_task_get_state(group);
 	}
 
 	if (state == CLAWT_TASK_RUNNING) {
