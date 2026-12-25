@@ -664,7 +664,7 @@ test_an_unknown_name_is_refused(void)
 	/* below the home directory: stored as given, and read as the path */
 	{
 		ClawtConfig *config;
-		ClawtProjectSpec *project;
+		g_autoptr(ClawtProjectSpec) project = NULL;
 		g_autofree gchar *path = g_build_filename(g_get_home_dir(), "repo",
 		                                          NULL);
 		g_autofree gchar *text = NULL;
