@@ -19,6 +19,79 @@
 #include <libreclaw.h>
 #include <ai-glib.h>
 
+/* ── Counting edits ──────────────────────────────────────────────── */
+
+/* clawt_config_edits(): atomic, as a configuration is parsed on any thread. */
+static guint config_edit_count = 1;
+
+static void
+config_edited(void)
+{
+    g_atomic_int_inc(&config_edit_count);
+}
+
+guint
+clawt_config_edits(void)
+{
+    return (guint)g_atomic_int_get(&config_edit_count);
+}
+
+/*
+ * Every call in this file that changes what a node holds counts itself:
+ * the names below are yaml-glib's own, and a macro is not expanded again
+ * inside itself.  A count kept at the setters would miss the next setter,
+ * and what is remembered against it (clawt_agent_config_follows_links())
+ * is a safety answer.  No other file changes a configuration's nodes.
+ */
+#define yaml_mapping_set_member(...) \
+    (config_edited(), yaml_mapping_set_member(__VA_ARGS__))
+#define yaml_mapping_remove_member(...) \
+    (config_edited(), yaml_mapping_remove_member(__VA_ARGS__))
+#define yaml_mapping_set_boolean_member(...) \
+    (config_edited(), yaml_mapping_set_boolean_member(__VA_ARGS__))
+#define yaml_mapping_set_double_member(...) \
+    (config_edited(), yaml_mapping_set_double_member(__VA_ARGS__))
+#define yaml_mapping_set_int_member(...) \
+    (config_edited(), yaml_mapping_set_int_member(__VA_ARGS__))
+#define yaml_mapping_set_mapping_member(...) \
+    (config_edited(), yaml_mapping_set_mapping_member(__VA_ARGS__))
+#define yaml_mapping_set_null_member(...) \
+    (config_edited(), yaml_mapping_set_null_member(__VA_ARGS__))
+#define yaml_mapping_set_sequence_member(...) \
+    (config_edited(), yaml_mapping_set_sequence_member(__VA_ARGS__))
+#define yaml_mapping_set_string_member(...) \
+    (config_edited(), yaml_mapping_set_string_member(__VA_ARGS__))
+#define yaml_node_set_boolean(...) \
+    (config_edited(), yaml_node_set_boolean(__VA_ARGS__))
+#define yaml_node_set_double(...) \
+    (config_edited(), yaml_node_set_double(__VA_ARGS__))
+#define yaml_node_set_int(...) \
+    (config_edited(), yaml_node_set_int(__VA_ARGS__))
+#define yaml_node_set_mapping(...) \
+    (config_edited(), yaml_node_set_mapping(__VA_ARGS__))
+#define yaml_node_set_sequence(...) \
+    (config_edited(), yaml_node_set_sequence(__VA_ARGS__))
+#define yaml_node_set_string(...) \
+    (config_edited(), yaml_node_set_string(__VA_ARGS__))
+#define yaml_sequence_add_element(...) \
+    (config_edited(), yaml_sequence_add_element(__VA_ARGS__))
+#define yaml_sequence_remove_element(...) \
+    (config_edited(), yaml_sequence_remove_element(__VA_ARGS__))
+#define yaml_sequence_add_boolean_element(...) \
+    (config_edited(), yaml_sequence_add_boolean_element(__VA_ARGS__))
+#define yaml_sequence_add_double_element(...) \
+    (config_edited(), yaml_sequence_add_double_element(__VA_ARGS__))
+#define yaml_sequence_add_int_element(...) \
+    (config_edited(), yaml_sequence_add_int_element(__VA_ARGS__))
+#define yaml_sequence_add_mapping_element(...) \
+    (config_edited(), yaml_sequence_add_mapping_element(__VA_ARGS__))
+#define yaml_sequence_add_null_element(...) \
+    (config_edited(), yaml_sequence_add_null_element(__VA_ARGS__))
+#define yaml_sequence_add_sequence_element(...) \
+    (config_edited(), yaml_sequence_add_sequence_element(__VA_ARGS__))
+#define yaml_sequence_add_string_element(...) \
+    (config_edited(), yaml_sequence_add_string_element(__VA_ARGS__))
+
 static YamlNode *list_entry(ClawtConfig *config, const gchar *list, const gchar *id);
 
 struct _ClawtConfig {
@@ -4620,6 +4693,7 @@ reload_agents_from_root(ClawtConfig *self)
     g_autoptr(GHashTable) seen = NULL;
     gboolean have_chief = FALSE;
 
+    config_edited();
     g_ptr_array_set_size(self->agents, 0);
 
     node = node_at_path(self->root, "agents", FALSE);

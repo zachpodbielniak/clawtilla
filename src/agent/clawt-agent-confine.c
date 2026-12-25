@@ -9,6 +9,7 @@
 
 #include "clawtilla.h"
 #include "agent/clawt-agent-confine.h"
+#include "config/clawt-config-private.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,21 +125,65 @@ is_in_line(GArray *line, const gchar *path)
     return FALSE;
 }
 
+/* An agent behind a wall and one directory it can write in. */
+typedef struct {
+    ClawtAgentConfig *agent;    /* not owned: compared, never read */
+    gchar            *path;
+} WalledPath;
+
 /*
- * Whether one of @mounts lets its agent write in the directory.  With
- * @any_mode a read-only one does as well: a host computer's mounts are its
- * allowed paths, whatever their mode.
+ * Every directory the fleet's walled agents can write in, as configured.
+ * Kept on the configuration until anything in one is edited: asked again
+ * for each agent, it made a fleet render take the square of the fleet's
+ * size, 250000 agents read for 500 (VENTURE #1032).  Only the names are
+ * kept.  What is at each is looked at every time.
  */
-static gboolean
-mounts_reach(GPtrArray *mounts, const gchar *id, const gchar *team,
-             gboolean scoped, gboolean any_mode, GArray *line)
+typedef struct {
+    guint   edits;              /* clawt_config_edits() when it was made */
+    GArray *paths;              /* WalledPath */
+} WalledPaths;
+
+static void
+walled_path_clear(gpointer data)
+{
+    g_free(((WalledPath *)data)->path);
+}
+
+static void
+walled_paths_free(gpointer data)
+{
+    WalledPaths *walled = data;
+
+    g_array_unref(walled->paths);
+    g_free(walled);
+}
+
+/* Takes @path, and leaves NULL out. */
+static void
+walled_paths_add(WalledPaths *walled, ClawtAgentConfig *agent, gchar *path)
+{
+    WalledPath one = { agent, path };
+
+    if (path != NULL)
+        g_array_append_val(walled->paths, one);
+}
+
+/*
+ * The sources in @mounts that let @agent write.  With @any_mode a
+ * read-only one does as well: a host computer's mounts are its allowed
+ * paths, whatever their mode.
+ */
+static void
+walled_paths_add_mounts(WalledPaths *walled, ClawtAgentConfig *agent,
+                        GPtrArray *mounts, const gchar *id,
+                        const gchar *team, gboolean scoped,
+                        gboolean any_mode)
 {
     guint i;
 
     for (i = 0; mounts != NULL && i < mounts->len; i++) {
         ClawtMount *mount = g_ptr_array_index(mounts, i);
         ClawtMountType type = clawt_mount_get_mount_type(mount);
-        g_autofree gchar *source = NULL;
 
         if (type == CLAWT_MOUNT_VOLUME || type == CLAWT_MOUNT_TMPFS ||
             (!any_mode &&
@@ -146,35 +191,86 @@ mounts_reach(GPtrArray *mounts, const gchar *id, const gchar *team,
             (scoped && !clawt_mount_covers(mount, id, team)))
             continue;
 
-        source = clawt_expand_path(clawt_mount_get_source(mount));
-        if (is_in_line(line, source))
-            return TRUE;
+        walled_paths_add(walled, agent,
+                         clawt_expand_path(clawt_mount_get_source(mount)));
     }
-
-    return FALSE;
 }
 
-/* The same of the directories a host computer's commands may use. */
-static gboolean
-host_paths_reach(ClawtAgentConfig *other, GArray *line)
+/* Reads the fleet once for them. */
+static WalledPaths *
+walled_paths_new(ClawtConfig *fleet)
 {
-    g_autofree gchar *root = clawt_expand_path(
-        clawt_agent_config_get_string(other, "computer.host.root"));
-    g_auto(GStrv) allow =
-        clawt_agent_config_get_string_list(other, "computer.host.allow_paths");
+    WalledPaths *walled = g_new0(WalledPaths, 1);
+    GPtrArray *agents = clawt_config_get_agents(fleet);
+    g_autoptr(GPtrArray) defaults = NULL;
     guint i;
 
-    if (is_in_line(line, root))
-        return TRUE;
+    walled->edits = clawt_config_edits();
+    walled->paths = g_array_new(FALSE, FALSE, sizeof(WalledPath));
+    g_array_set_clear_func(walled->paths, walled_path_clear);
 
-    for (i = 0; allow != NULL && allow[i] != NULL; i++) {
-        g_autofree gchar *path = clawt_expand_path(allow[i]);
+    clawt_config_mount_warnings_push();
+    defaults = clawt_config_get_default_mounts(fleet);
 
-        if (is_in_line(line, path))
-            return TRUE;
+    for (i = 0; agents != NULL && i < agents->len; i++) {
+        ClawtAgentConfig *agent = g_ptr_array_index(agents, i);
+        g_autoptr(GPtrArray) mounts = NULL;
+        gboolean host;
+        gint type;
+
+        if (has_no_wall(agent))
+            continue;
+
+        type = clawt_agent_config_get_enum(agent, "computer.type");
+        host = type == CLAWT_COMPUTER_HOST || type == CLAWT_COMPUTER_DISPLAY;
+
+        walled_paths_add(walled, agent,
+                         clawt_agent_config_get_workspace(agent));
+
+        mounts = clawt_agent_config_get_mounts(agent);
+        walled_paths_add_mounts(walled, agent, mounts, NULL, NULL, FALSE,
+                                host);
+
+        /* The directories a host computer's commands may use. */
+        if (host) {
+            g_auto(GStrv) allow = clawt_agent_config_get_string_list(
+                agent, "computer.host.allow_paths");
+            guint n;
+
+            walled_paths_add(walled, agent,
+                             clawt_expand_path(clawt_agent_config_get_string(
+                                 agent, "computer.host.root")));
+            for (n = 0; allow != NULL && allow[n] != NULL; n++)
+                walled_paths_add(walled, agent, clawt_expand_path(allow[n]));
+        }
+
+        if (clawt_computer_type_takes_mounts(type) &&
+            clawt_agent_config_get_boolean(agent, "computer.default_mounts"))
+            walled_paths_add_mounts(
+                walled, agent, defaults, clawt_agent_config_get_id(agent),
+                clawt_agent_config_get_string(agent, "team"), TRUE, FALSE);
     }
 
-    return FALSE;
+    clawt_config_mount_warnings_pop();
+
+    return walled;
+}
+
+/* The fleet's, made again when a configuration was edited since. */
+static WalledPaths *
+walled_paths_get(ClawtConfig *fleet)
+{
+    WalledPaths *walled = g_object_get_data(G_OBJECT(fleet),
+                                            "clawt-walled-paths");
+
+    if (walled != NULL && walled->edits == clawt_config_edits())
+        return walled;
+
+    walled = walled_paths_new(fleet);
+    g_object_set_data_full(G_OBJECT(fleet), "clawt-walled-paths", walled,
+                           walled_paths_free);
+
+    return walled;
 }
 
 /*
@@ -188,54 +284,27 @@ is_shared_with_a_walled_one(ClawtAgentConfig *config)
 {
     ClawtConfig *fleet = clawt_agent_config_get_config(config);
     g_autofree gchar *workspace = clawt_agent_config_get_workspace(config);
-    g_autoptr(GPtrArray) defaults = NULL;
     g_autoptr(GArray) line = NULL;
-    GPtrArray *agents;
-    gboolean found = FALSE;
+    WalledPaths *walled;
     guint i;
 
     if (fleet == NULL || workspace == NULL)
         return FALSE;
 
-    agents = clawt_config_get_agents(fleet);
-    clawt_config_mount_warnings_push();
+    walled = walled_paths_get(fleet);
 
-    for (i = 0; agents != NULL && !found && i < agents->len; i++) {
-        ClawtAgentConfig *other = g_ptr_array_index(agents, i);
-        g_autofree gchar *theirs = NULL;
-        g_autoptr(GPtrArray) mounts = NULL;
-        gint type;
-        gboolean host;
+    for (i = 0; i < walled->paths->len; i++) {
+        const WalledPath *one = &g_array_index(walled->paths, WalledPath, i);
 
-        if (other == config || has_no_wall(other))
+        if (one->agent == config)
             continue;
-
-        type = clawt_agent_config_get_enum(other, "computer.type");
-        host = type == CLAWT_COMPUTER_HOST || type == CLAWT_COMPUTER_DISPLAY;
-
         if (line == NULL)
             line = lineage(workspace);
-
-        theirs = clawt_agent_config_get_workspace(other);
-        mounts = clawt_agent_config_get_mounts(other);
-        found = is_in_line(line, theirs) ||
-                mounts_reach(mounts, NULL, NULL, FALSE, host, line) ||
-                (host && host_paths_reach(other, line));
-
-        if (!found && clawt_computer_type_takes_mounts(type) &&
-            clawt_agent_config_get_boolean(other,
-                                           "computer.default_mounts")) {
-            if (defaults == NULL)
-                defaults = clawt_config_get_default_mounts(fleet);
-            found = mounts_reach(defaults, clawt_agent_config_get_id(other),
-                                 clawt_agent_config_get_string(other, "team"),
-                                 TRUE, FALSE, line);
-        }
+        if (is_in_line(line, one->path))
+            return TRUE;
     }
 
-    clawt_config_mount_warnings_pop();
-
-    return found;
+    return FALSE;
 }
 
 gboolean
