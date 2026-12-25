@@ -985,6 +985,9 @@ test_a_task_says_what_it_waits_for(void)
             "\"question\":\"red <or> blue?\"}]}");
     clawt_lrg_show_page(app, CLAWT_PAGE_TASKS);
     settle();
+    /* the view is kept, and another test may have left the board */
+    press(front(), "List");
+    settle();
     g_assert_true(shows("waiting for t0 to complete"));
     g_assert_true(shows("waiting on operator: red"));
 }
