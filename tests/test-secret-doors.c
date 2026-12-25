@@ -597,7 +597,7 @@ main(
 ){
 	guint i;
 
-	g_test_init(&argc, &argv, NULL);
+	clawt_test_init(&argc, &argv);
 
 	for (i = 0; i < G_N_ELEMENTS(doors); i++) {
 		g_autofree gchar *slow = g_strdup_printf("/secret-doors/slow/%s",
