@@ -2272,6 +2272,8 @@ summarise_finished_work(ClawtDaemon *self, ClawtTask *task)
     ClawtMemoryStore *store;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *source = NULL;
+    g_autofree gchar *asked = NULL;
+    g_autofree gchar *result = NULL;
     g_autofree gchar *transcript = NULL;
 
     if (assignee == NULL)
@@ -2315,11 +2317,15 @@ summarise_finished_work(ClawtDaemon *self, ClawtTask *task)
     }
 
     source = g_strdup_printf("task:%s", clawt_task_get_id(task));
+    /*
+     * Another fleet's half is fenced: the summary is a memory of ours, and
+     * what a stranger wrote may not steer the model that writes it.
+     */
+    asked = clawt_fed_task_asked(task, clawt_task_get_prompt(task));
+    result = clawt_fed_task_words(task, clawt_task_get_result(task));
     transcript = g_strdup_printf("Task: %s\n\nResult:\n%s",
-                                 clawt_task_get_prompt(task) != NULL
-                                 ? clawt_task_get_prompt(task) : "(none)",
-                                 clawt_task_get_result(task) != NULL
-                                 ? clawt_task_get_result(task) : "(none)");
+                                 asked != NULL ? asked : "(none)",
+                                 result != NULL ? result : "(none)");
 
     clawt_summariser_summarise_async(
         self->summariser, store, source, transcript,
@@ -9980,6 +9986,10 @@ requeue_sender(ClawtDaemon *self, ClawtTask *task)
 {
     const gchar *origin = clawt_task_get_origin(task);
 
+    /* Another fleet's work never becomes the operator's (VENTURE #1034). */
+    if (clawt_sender_kind_of(origin) == CLAWT_SENDER_REMOTE)
+        return origin;
+
     if (origin != NULL &&
         g_strcmp0(origin, clawt_task_get_assignee(task)) != 0 &&
         clawt_agent_manager_get(self->agents, origin) != NULL)
@@ -10033,8 +10043,24 @@ rehand_task(ClawtDaemon *self, ClawtTask *task, GError **error)
     const gchar *thread = clawt_task_get_thread_room(task);
     const gchar *target = assignee;
     g_autofree gchar *guidance = clawt_task_assignment_guidance_for(task);
+    g_autofree gchar *again = g_strdup_printf(
+        "You were stopped while you were working on task "
+        "%s, and it is still yours: it was not failed, and it is handed "
+        "back to you now that you are running again. Your earlier turn may "
+        "have done part of it -- check what is already there (its checkout, "
+        "its notes, what you said) before you carry on, then finish it with "
+        "clawtilla_task_complete.", clawt_task_get_id(task));
     g_autoptr(GString) body = NULL;
     g_autoptr(ClawtMessage) message = NULL;
+
+    if (clawt_sender_kind_of(sender) == CLAWT_SENDER_REMOTE) {
+        message = clawt_fed_assignment_message(self->rooms, task, assignee,
+                                               NULL, again, error);
+        if (message == NULL)
+            return FALSE;
+        clawt_message_set_redelivery(message, TRUE);
+        return clawt_mailbox_router_send(self->router, message, error) >= 0;
+    }
 
     if (g_strcmp0(sender, "user") != 0) {
         g_autofree gchar *work = clawt_preamble_escape(
@@ -10046,13 +10072,7 @@ rehand_task(ClawtDaemon *self, ClawtTask *task, GError **error)
     }
 
     g_string_append(body, guidance);
-    g_string_append_printf(body,
-        "\n\n[clawtilla] You were stopped while you were working on task "
-        "%s, and it is still yours: it was not failed, and it is handed "
-        "back to you now that you are running again. Your earlier turn may "
-        "have done part of it -- check what is already there (its checkout, "
-        "its notes, what you said) before you carry on, then finish it with "
-        "clawtilla_task_complete.", clawt_task_get_id(task));
+    g_string_append_printf(body, "\n\n[clawtilla] %s", again);
 
     if (thread != NULL && g_strcmp0(sender, clawt_task_get_origin(task)) == 0 &&
         clawt_room_manager_get(self->rooms, thread) != NULL)

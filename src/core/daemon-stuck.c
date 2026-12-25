@@ -451,7 +451,7 @@ static gchar *
 nudge_text(ClawtTask *task, const gchar *agent_id, ClawtStuckSignal signal,
            gint64 minutes, const gchar *child, const gchar *note)
 {
-    const gchar *title = clawt_task_get_title(task);
+    g_autofree gchar *title = clawt_fed_task_title(task);
     g_autofree gchar *label = (title != NULL && *title != '\0')
         ? g_strdup_printf("%s (%s)", clawt_task_get_id(task), title)
         : g_strdup(clawt_task_get_id(task));

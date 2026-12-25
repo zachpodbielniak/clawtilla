@@ -376,8 +376,9 @@ send_agent_comment(
 	g_autofree gchar *body = NULL;
 
 	if (room == NULL || clawt_room_has_member(room, name)) {
+		title = clawt_fed_task_title(task);
 		body = g_strdup_printf("%s commented on task %s (%s):\n\n%s", name,
-		                       task_id, clawt_task_get_title(task), text);
+		                       task_id, title, text);
 
 		return clawt_mailbox_router_send_to(
 			self->router, name,
@@ -385,7 +386,7 @@ send_agent_comment(
 			task_id, clawt_agent_get_hop_depth(author) + 1, error) >= 0;
 	}
 
-	title = clawt_preamble_escape(clawt_task_get_title(task));
+	title = clawt_fed_task_title(task);
 	quoted = clawt_preamble_escape(text);
 	body = g_strdup_printf("[clawtilla] %s commented on task %s (%s):\n\n%s",
 	                       name, task_id, title, quoted);
@@ -496,9 +497,10 @@ clawt_daemon_task_comment(
 	    clawt_task_get_assignee(task) != NULL &&
 	    (agent == NULL ||
 	     g_strcmp0(author, clawt_task_get_assignee(task)) != 0)) {
+		g_autofree gchar *title = clawt_fed_task_title(task);
 		g_autofree gchar *body = (said != NULL) ? g_strdup(said)
 			: g_strdup_printf("The operator commented on task %s (%s):\n\n%s",
-			                  task_id, clawt_task_get_title(task), text);
+			                  task_id, title, text);
 		const gchar *target = clawt_task_get_thread_room(task) != NULL
 			? clawt_task_get_thread_room(task)
 			: clawt_task_get_assignee(task);
@@ -619,11 +621,10 @@ on_task_waiting(ClawtTaskManager *tasks, const gchar *task_id,
     ClawtTask *task = clawt_task_manager_get(tasks, task_id);
     const gchar *party;
     const gchar *assignee;
-    const gchar *what;
+    g_autofree gchar *what = NULL;
     g_autoptr(ClawtMessage) message = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *body = NULL;
-    g_autofree gchar *clip = NULL;
     ClawtRoom *room;
 
     if (task == NULL)
@@ -663,11 +664,12 @@ on_task_waiting(ClawtTaskManager *tasks, const gchar *task_id,
         return g_strdup_printf("there is no direct room between %s and %s",
                                assignee, party);
 
-    what = clawt_task_get_title(task);
-    if (what == NULL) {
-        clip = clawt_utf8_truncate(clawt_task_get_prompt(task), 120, FALSE);
-        what = clip;
-    }
+    what = clawt_fed_task_title(task);
+    if (what == NULL)
+        what = clawt_fed_task_excerpt(task, clawt_task_get_prompt(task), TRUE,
+                                   120);
+    if (what == NULL)
+        what = clawt_utf8_truncate(clawt_task_get_prompt(task), 120, FALSE);
 
     body = g_strdup_printf(
         "%s cannot go on with task %s (\"%s\") until you answer:\n\n%s\n\n"
@@ -6150,10 +6152,8 @@ tell_blocker_ended(
 	const gchar *how = clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
 	                                      clawt_task_get_state(blocker));
 	g_autofree gchar *body = NULL;
-	g_autofree gchar *title = clawt_preamble_escape(
-		clawt_task_get_title(dependent));
-	g_autofree gchar *blocker_title = clawt_preamble_escape(
-		clawt_task_get_title(blocker));
+	g_autofree gchar *title = clawt_fed_task_title(dependent);
+	g_autofree gchar *blocker_title = clawt_fed_task_title(blocker);
 
 	body = g_strdup_printf(
 		"[clawtilla] Task %s (%s) is waiting for task %s (%s), which %s. "
@@ -6403,7 +6403,7 @@ clawt_daemon_tasks_review_requested(
 	spend_assignee_invite(self, task);
 
 	result = clawt_fed_task_words(task, clawt_task_get_result(task));
-	title = clawt_preamble_escape(clawt_task_get_title(task));
+	title = clawt_fed_task_title(task);
 
 	/*
 	 * An inferred result (VENTURE #491) is not the assignee saying the
@@ -6638,13 +6638,13 @@ clawt_daemon_tasks_review(
 
 	case CLAWT_TASK_REVIEW_CHANGES: {
 		g_autofree gchar *said = clawt_preamble_escape(notes);
+		g_autofree gchar *title = clawt_fed_task_title(task);
 		g_autofree gchar *body = g_strdup_printf(
 			"[clawtilla] %s asked for changes to task %s (%s), round %u:"
 			"\n\n%s\n\nMake them, then finish the task again "
 			"(clawtilla_task_complete) -- it goes back for review.",
 			g_strcmp0(who, "user") == 0 ? "The operator" : who, task_id,
-			clawt_task_get_title(task), clawt_task_get_review_round(task),
-			said);
+			title, clawt_task_get_review_round(task), said);
 
 		notice_about_task(self, task, clawt_task_get_assignee(task),
 		                  g_strcmp0(who, "user") == 0

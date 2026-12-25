@@ -2075,6 +2075,10 @@ retry_sender(
 ){
 	const gchar *origin = clawt_task_get_origin(task);
 
+	/* Another fleet's work never becomes the operator's (VENTURE #1034). */
+	if (clawt_sender_kind_of(origin) == CLAWT_SENDER_REMOTE)
+		return origin;
+
 	/*
 	 * Its delegator, when that is an agent still here: the delivery then
 	 * lands in the conversation the first attempt arrived in, and the
@@ -2150,6 +2154,12 @@ queue_attempt(
 	guidance = clawt_task_assignment_guidance_for(task);
 	sender = retry_sender(self, task);
 
+	if (clawt_sender_kind_of(sender) == CLAWT_SENDER_REMOTE) {
+		message = clawt_fed_assignment_message(self->rooms, task, assignee,
+		                                       NULL, attempt_line, &local);
+		goto send;
+	}
+
 	/*
 	 * Composed here, the way deliver_for_tools() composes the first
 	 * attempt: the router escapes an agent's body whole, which would
@@ -2193,17 +2203,20 @@ queue_attempt(
 	clawt_message_set_model(message, clawt_task_get_model(task));
 	clawt_message_set_depth(message, 0);
 
+	if (clawt_task_get_consult(task))
+		clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
+
+send:
 	/*
 	 * A person or the daemon asked for this one, so it is not charged to
 	 * the delegator it is sent from: a room of tasks reopened together,
 	 * or all that a restart cut, would fail every one past its rate limit.
 	 */
-	clawt_message_set_redelivery(message, redelivery);
+	if (message != NULL)
+		clawt_message_set_redelivery(message, redelivery);
 
-	if (clawt_task_get_consult(task))
-		clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
-
-	if (clawt_mailbox_router_send(self->router, message, &local) < 0) {
+	if (message == NULL ||
+	    clawt_mailbox_router_send(self->router, message, &local) < 0) {
 		clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
 		                        local != NULL ? local->message
 		                                      : "the retry could not be "

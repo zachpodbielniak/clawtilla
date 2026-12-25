@@ -74,9 +74,13 @@ append_tasks(GString *out, ClawtTaskManager *tasks, const gchar *agent_id)
 		const gchar *origin = clawt_task_get_origin(task);
 		const gchar *assignee = clawt_task_get_assignee(task);
 		const gchar *note = clawt_task_get_progress_note(task);
-		g_autofree gchar *title = one_line(clawt_task_get_title(task),
-		                                   LINE_CHARS);
+		g_autofree gchar *title = clawt_fed_task_excerpt(task,
+			clawt_task_get_title(task), TRUE, LINE_CHARS);
 		g_autofree gchar *side = NULL;
+
+		/* Another fleet's words say so; ours are only made one line. */
+		if (title == NULL)
+			title = one_line(clawt_task_get_title(task), LINE_CHARS);
 
 		if (g_strcmp0(assignee, agent_id) == 0)
 			side = g_strdup_printf("assigned to you by '%s'",
@@ -97,7 +101,11 @@ append_tasks(GString *out, ClawtTaskManager *tasks, const gchar *agent_id)
 			side, title);
 
 		if (note != NULL && *note != '\0') {
-			g_autofree gchar *line = one_line(note, NOTE_CHARS);
+			g_autofree gchar *line = clawt_fed_task_excerpt(task, note, FALSE,
+			                                             NOTE_CHARS);
+
+			if (line == NULL)
+				line = one_line(note, NOTE_CHARS);
 
 			g_string_append_printf(out, "      latest progress: %s\n", line);
 		}

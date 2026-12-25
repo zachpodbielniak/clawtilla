@@ -12758,6 +12758,11 @@ task_prompt_summary(ClawtTask *task)
     if (prompt == NULL)
         return g_strdup("(no prompt recorded)");
 
+    /* Another fleet's: said to be, and nothing in it that marks a voice. */
+    line = clawt_fed_task_excerpt(task, prompt, TRUE, TASK_LIST_PROMPT_CHARS);
+    if (line != NULL)
+        return g_steal_pointer(&line);
+
     newline = strchr(prompt, '\n');
     line = (newline != NULL) ? g_strndup(prompt, (gsize)(newline - prompt))
                              : g_strdup(prompt);
@@ -13327,7 +13332,7 @@ append_reason(
 	GString   *out,
 	ClawtTask *task
 ){
-	g_autofree gchar *reason = clawt_fed_task_words(task, clawt_task_get_reason(task));
+	g_autofree gchar *reason = clawt_fed_task_reason(task);
 	const gchar *who = NULL;
 
 	if (reason == NULL)
@@ -13617,7 +13622,7 @@ tool_task_result(ClawtMcpTools *self, const gchar *agent_id,
 	 */
 	note = clawt_fed_task_words(task, clawt_task_get_progress_note(task));
 	result = clawt_fed_task_words(task, clawt_task_get_result(task));
-	reason = clawt_fed_task_words(task, clawt_task_get_reason(task));
+	reason = clawt_fed_task_reason(task);
 
     /*
      * In review the result exists and is the very thing being judged:

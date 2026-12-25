@@ -272,7 +272,8 @@ handoff_notice(ClawtHandoff *handoff, ClawtTask *task, gboolean held)
      * composed by whoever sends it.
      */
     reason = clawt_preamble_escape(clawt_handoff_get_reason(handoff));
-    prompt = clawt_preamble_escape(clawt_task_get_prompt(task));
+    /* Fenced when another fleet wrote it (VENTURE #1034). */
+    prompt = clawt_fed_task_asked(task, clawt_task_get_prompt(task));
     waiting = waiting_paragraph(task, clawt_handoff_get_to_agent(handoff));
 
     return g_strdup_printf(
