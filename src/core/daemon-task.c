@@ -595,6 +595,8 @@ static JsonNode *handle_checkout_request(ClawtDaemon *self,
 
 /* ── Waiting on somebody (clawtilla_task_progress waiting_on) ─────── */
 
+static gboolean is_gone(ClawtDaemon *self, const gchar *who);
+static gboolean assignee_is_gone(ClawtDaemon *self, ClawtTask *task);
 static void notice_about_task(ClawtDaemon *self, ClawtTask *task,
                               const gchar *to, const gchar *other,
                               guint review_of, const gchar *body);
@@ -3104,6 +3106,22 @@ clawt_daemon_handle_task(
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "which task, or waiting on what?");
 
+        /* Told it was running again, it was running under nobody (#1034). */
+        if (task_id != NULL) {
+            ClawtTask *stranded = clawt_task_manager_get(self->tasks, task_id);
+
+            if (stranded != NULL && !clawt_task_is_finished(stranded) &&
+                assignee_is_gone(self, stranded)) {
+                g_autofree gchar *why = g_strdup_printf(
+                    "%s, who has task %s, was removed from the fleet, so "
+                    "nobody would carry it on: cancel it and delegate the "
+                    "work again", clawt_task_get_assignee(stranded), task_id);
+
+                return clawt_ipc_error_new(request, CLAWT_ERROR_AGENT_STATE,
+                                           why);
+            }
+        }
+
         resumed = clawt_task_manager_resume(
             self->tasks, task_id, on,
             g_strcmp0(actor, "user") == 0 ? "the operator" : actor);
@@ -4136,6 +4154,41 @@ clawt_daemon_tasks_reconcile(
 	}
 
 	arm_rate_held(self, clawt_daemon_tasks_send_rate_held(self));
+
+	/*
+	 * What an agent removed while nobody was listening left behind: taken
+	 * out of the file with the daemon down, or by a daemon that
+	 * left these for good (#1034).
+	 */
+	{
+		g_autoptr(GHashTable) gone = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
+		GHashTableIter iter;
+		gpointer agent_id;
+
+		for (i = 0; i < live->len; i++) {
+			ClawtTask *task = g_ptr_array_index(live, i);
+
+			if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED) {
+				if (assignee_is_gone(self, task))
+					g_hash_table_add(gone, g_strdup(
+						clawt_task_get_assignee(task)));
+				if (is_gone(self, clawt_task_get_waiting_on(task)))
+					g_hash_table_add(gone, g_strdup(
+						clawt_task_get_waiting_on(task)));
+			}
+
+			if (is_gone(self, clawt_task_get_reviewer(task)))
+				g_hash_table_add(gone, g_strdup(
+					clawt_task_get_reviewer(task)));
+		}
+
+		g_hash_table_iter_init(&iter, gone);
+		while (g_hash_table_iter_next(&iter, &agent_id, NULL))
+			clawt_daemon_tasks_agent_gone(self, agent_id,
+			                              "the agent handling this was "
+			                              "removed");
+	}
 
 	/*
 	 * Decided first and failed after, because failing a task emits and
@@ -6361,6 +6414,110 @@ spend_assignee_invite(
 		clawt_agent_close_turn_exchange(assignee, clawt_room_get_id(room));
 }
 
+/*
+ * Whether @who is an agent this fleet no longer has.  Not for nobody, the
+ * operator, something outside (`external:NAME`) or another fleet's agent.
+ */
+static gboolean
+is_gone(
+	ClawtDaemon *self,
+	const gchar *who
+){
+	return who != NULL && *who != '\0' && self->agents != NULL &&
+	       clawt_sender_kind_of(who) == CLAWT_SENDER_AGENT &&
+	       g_strcmp0(who, "operator") != 0 &&
+	       strpbrk(who, "@:") == NULL &&
+	       clawt_agent_manager_get(self->agents, who) == NULL;
+}
+
+/* Whether @task's assignee has left, so nobody will take it up again. */
+static gboolean
+assignee_is_gone(
+	ClawtDaemon *self,
+	ClawtTask   *task
+){
+	return is_gone(self, clawt_task_get_assignee(task));
+}
+
+void
+clawt_daemon_tasks_agent_gone(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	const gchar *why
+){
+	g_autoptr(GPtrArray) live = NULL;
+	g_autoptr(GPtrArray) judged = g_ptr_array_new_with_free_func(g_free);
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+	g_return_if_fail(agent_id != NULL && why != NULL);
+
+	if (self->tasks == NULL)
+		return;
+
+	/*
+	 * Quietly, as far as incidents go: somebody removed this agent, and
+	 * a report telling its lead the work stopped is telling them about
+	 * that person's own decision.  The delegators are still told, by
+	 * the settle notice, because they are waiting on the work.
+	 */
+	if (self->incidents != NULL)
+		clawt_incident_desk_quiet_begin(self->incidents);
+
+	clawt_task_manager_fail_agent_tasks(self->tasks, agent_id, why);
+
+	if (self->incidents != NULL)
+		clawt_incident_desk_quiet_end(self->incidents);
+
+	/* Whoever waits on its answer would wait for ever. */
+	clawt_task_manager_resume(self->tasks, NULL, agent_id,
+	                          "clawtilla: it was removed from the fleet and "
+	                          "will not answer, so ask somebody else or go on "
+	                          "without it");
+
+	/*
+	 * What it was to judge is the operator's now.  And what it did
+	 * itself and is being judged can be accepted but not sent back, which
+	 * an open card in the inbox has to say.
+	 */
+	live = clawt_task_manager_list(self->tasks, NULL, FALSE);
+
+	for (i = 0; live != NULL && i < live->len; i++) {
+		ClawtTask *task = g_ptr_array_index(live, i);
+		gboolean ours = g_strcmp0(clawt_task_get_reviewer(task),
+		                          agent_id) == 0;
+
+		if (ours) {
+			g_autofree gchar *what = g_strdup_printf(
+				"%s was to review it and was removed; the operator "
+				"reviews it", agent_id);
+
+			clawt_task_set_reviewer(task, "user");
+			clawt_task_manager_save(self->tasks, task, what);
+		}
+
+		if (ours || (assignee_is_gone(self, task) &&
+		             clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
+		             g_strcmp0(clawt_task_get_reviewer(task), "user") == 0 &&
+		             g_strcmp0(clawt_task_get_assignee(task),
+		                       agent_id) == 0))
+			g_ptr_array_add(judged, g_strdup(clawt_task_get_id(task)));
+	}
+
+	for (i = 0; i < judged->len; i++) {
+		ClawtTask *task = clawt_task_manager_get(
+			self->tasks, g_ptr_array_index(judged, i));
+
+		if (task == NULL)
+			continue;
+
+		if (clawt_task_get_state(task) == CLAWT_TASK_REVIEW)
+			clawt_daemon_tasks_review_requested(self, task);
+		else
+			clawt_daemon_best_of_reviewer_changed(self, task);
+	}
+}
+
 static gchar *
 review_decision_id(const gchar *task_id)
 {
@@ -6418,6 +6575,8 @@ clawt_daemon_tasks_review_requested(
 		g_autoptr(ClawtDecision) decision = NULL;
 		g_autofree gchar *stored = NULL;
 		static const gchar *const options[] = { "accept", NULL };
+		const gchar *whose = clawt_task_get_assignee(task) != NULL
+			? clawt_task_get_assignee(task) : "its assignee";
 
 		if (self->decisions == NULL)
 			return;
@@ -6425,7 +6584,16 @@ clawt_daemon_tasks_review_requested(
 		/* One open decision per task; a second round replaces the first. */
 		clawt_decision_store_delete(self->decisions, id, NULL);
 
-		question = inferred
+		if (assignee_is_gone(self, task))
+			question = g_strdup_printf(
+				"Review task %s (%s), finished by %s, who has since been "
+				"removed from the fleet, so changes cannot be asked for. "
+				"Answer accept if the result will do; if not, cancel the "
+				"task and delegate the work again.\n\nThe result:\n%s",
+				clawt_task_get_id(task), clawt_task_get_title(task), whose,
+				clawt_task_get_result(task) != NULL
+					? clawt_task_get_result(task) : "(nothing written)");
+		else question = inferred
 			? g_strdup_printf(
 				"Review task %s (%s): %s's turn ended without reporting it "
 				"done, so its last words below were not written as a report "
@@ -6617,6 +6785,22 @@ clawt_daemon_tasks_review(
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
 
+	/*
+	 * Sent back to somebody who is not here, it answered "you will be
+	 * asked again when it is finished" and nobody ever would (#1034).
+	 */
+	task = clawt_task_manager_get(self->tasks, task_id);
+	if (!accept && task != NULL &&
+	    clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
+	    assignee_is_gone(self, task)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+		            "%s, who did task %s, has been removed from the fleet, so "
+		            "nobody would make the changes. Accept the result, or "
+		            "cancel the task and delegate the work again",
+		            clawt_task_get_assignee(task), task_id);
+		return NULL;
+	}
+
 	rounds = clawt_config_get_int(self->config, "orchestration.review_rounds");
 	outcome = clawt_task_manager_review(self->tasks, task_id, who, accept,
 	                                    notes, (guint)MAX(rounds, 0), error);
@@ -6674,6 +6858,44 @@ clawt_daemon_review_owns(
 	return g_str_has_prefix(decision_id, REVIEW_DECISION_PREFIX);
 }
 
+typedef struct {
+	ClawtDaemon *daemon;    /* a reference */
+	gchar       *task_id;
+} AskAgain;
+
+static void
+ask_again_free(
+	gpointer data
+){
+	AskAgain *again = data;
+
+	g_object_unref(again->daemon);
+	g_free(again->task_id);
+	g_free(again);
+}
+
+/*
+ * The operator's answer was refused, and answering closed the card: the
+ * task is still in review, so it is put to them again.  From an idle, for
+ * the clients to hear the old card settled before the new one is asked.
+ */
+static gboolean
+on_ask_again(
+	gpointer data
+){
+	AskAgain *again = data;
+	ClawtDaemon *self = again->daemon;
+	ClawtTask *task = self->tasks != NULL
+		? clawt_task_manager_get(self->tasks, again->task_id) : NULL;
+
+	if (self->running && task != NULL &&
+	    clawt_task_get_state(task) == CLAWT_TASK_REVIEW &&
+	    g_strcmp0(clawt_task_get_reviewer(task), "user") == 0)
+		clawt_daemon_tasks_review_requested(self, task);
+
+	return G_SOURCE_REMOVE;
+}
+
 /* The decision inbox's door: `accept`, or anything else as the notes. */
 gboolean
 clawt_daemon_review_settle(
@@ -6704,8 +6926,17 @@ clawt_daemon_review_settle(
 		g_ascii_strcasecmp(answer != NULL ? answer : "", "accept") == 0,
 		answer, &error);
 
-	if (said == NULL)
+	if (said == NULL) {
+		g_autoptr(GSource) source = g_idle_source_new();
+		AskAgain *again = g_new0(AskAgain, 1);
+
 		g_warning("review %s: %s", id, error->message);
+
+		again->daemon = g_object_ref(self);
+		again->task_id = g_strdup(id);
+		g_source_set_callback(source, on_ask_again, again, ask_again_free);
+		g_source_attach(source, self->main_context);
+	}
 
 	return TRUE;
 }

@@ -797,9 +797,10 @@ gboolean clawt_task_manager_requeue_stopped(ClawtTaskManager *self,
  * @agent_id: the assignee
  * @reason: why they fail
  *
- * Fails every active task @agent_id is assigned, with @reason: for an
- * agent that was removed, or stayed stopped past
- * orchestration.stopped_assignee_hours.
+ * Fails every unfinished task @agent_id is assigned, with @reason: for an
+ * agent that is not coming back.  A task in review is left, because its
+ * work is done and its reviewer can still accept it, and so is a best-of
+ * group, which its attempts carry.
  *
  * Returns: how many were failed
  */

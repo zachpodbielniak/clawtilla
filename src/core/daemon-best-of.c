@@ -1498,6 +1498,21 @@ resume_one(
 }
 
 void
+clawt_daemon_best_of_reviewer_changed(
+	ClawtDaemon *self,
+	ClawtTask   *group
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (group == NULL || !clawt_task_is_best_of_group(group) ||
+	    clawt_task_get_state(group) != CLAWT_TASK_RANKING)
+		return;
+
+	clawt_task_set_rank_sent(group, FALSE);
+	begin_review(self, group);
+}
+
+void
 clawt_daemon_best_of_resume(
 	ClawtDaemon *self
 ){

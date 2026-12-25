@@ -4804,6 +4804,18 @@ gint64 clawt_daemon_tasks_send_rate_held(ClawtDaemon *self);
 void clawt_daemon_tasks_blocker_settled(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_tasks_review_requested(ClawtDaemon *self, ClawtTask *task);
 /*
+ * clawt_daemon_tasks_agent_gone:
+ * What an agent that is not coming back leaves in other people's hands
+ * (#1034).  Its own unfinished tasks fail, saying @why; a task that waited
+ * on it goes on without its answer; and what it was to review is the
+ * operator's.  Its results already in review stay there, to be accepted.
+ * Called as it stops and again once it has left the fleet, when an open
+ * review card can say that the work cannot be sent back.
+ */
+void clawt_daemon_tasks_agent_gone(ClawtDaemon *self,
+                                   const gchar *agent_id,
+                                   const gchar *why);
+/*
  * ClawtDaemonCheckoutRemoved:
  * Told on the daemon's context when a checkout removal ends: @error is
  * NULL when it was removed (and its history line written).
@@ -4942,6 +4954,9 @@ void clawt_daemon_tasks_withdraw_review(ClawtDaemon *self,
 
 void clawt_daemon_best_of_on_changed(ClawtDaemon *self, ClawtTask *task);
 void clawt_daemon_best_of_resume(ClawtDaemon *self);
+/* @group's reviewer was replaced: whoever it is now is asked to rank. */
+void clawt_daemon_best_of_reviewer_changed(ClawtDaemon *self,
+                                           ClawtTask   *group);
 void clawt_daemon_best_of_stop(ClawtDaemon *self);
 gboolean clawt_daemon_best_of_describe_settle(ClawtDaemon *self,
                                               ClawtTask   *task,

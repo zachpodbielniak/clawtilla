@@ -2057,6 +2057,19 @@ on_agent_removed_announce(ClawtAgentManager *manager,
         g_hash_table_remove(self->degraded_said, agent_id);
 
     clawt_daemon_notices_forget_agent(self, agent_id);
+    if (self->turn_replies != NULL)
+        g_hash_table_remove(self->turn_replies, agent_id);
+
+    /*
+     * Its work, for one taken out of the file by hand.  A removal through
+     * the daemon has ended it already, and only the review cards about
+     * what it did are asked again.
+     */
+    if (self->running)
+        clawt_daemon_tasks_agent_gone(self, agent_id,
+                                      "the agent handling this was removed "
+                                      "from the configuration");
+
     clawt_event_bus_emit(self->bus, "agent.removed", agent_id);
 }
 
@@ -11536,19 +11549,7 @@ stopped_for_good(ClawtDaemon *self, const gchar *agent_id, const gchar *why)
                 clawt_task_get_id(g_ptr_array_index(tasks, i)));
     }
 
-    /*
-     * Quietly, as far as incidents go: somebody removed this agent, and
-     * a report telling its lead the work stopped is telling them about
-     * that person's own decision.  The delegators are still told, by
-     * the settle notice, because they are waiting on the work.
-     */
-    if (self->incidents != NULL)
-        clawt_incident_desk_quiet_begin(self->incidents);
-
-    clawt_task_manager_fail_agent_tasks(self->tasks, agent_id, why);
-
-    if (self->incidents != NULL)
-        clawt_incident_desk_quiet_end(self->incidents);
+    clawt_daemon_tasks_agent_gone(self, agent_id, why);
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────── */

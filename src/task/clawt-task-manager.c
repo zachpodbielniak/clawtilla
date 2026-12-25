@@ -3636,6 +3636,7 @@ clawt_task_manager_fail_agent_tasks(ClawtTaskManager *self,
                                     const gchar      *agent_id,
                                     const gchar      *reason)
 {
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
     guint failed = 0;
     guint i;
 
@@ -3643,16 +3644,26 @@ clawt_task_manager_fail_agent_tasks(ClawtTaskManager *self,
     g_return_val_if_fail(agent_id != NULL, 0);
     g_return_val_if_fail(reason != NULL, 0);
 
+    /*
+     * Every state but review, not only the active ones: a task blocked on
+     * an answer or on other tasks is still work this agent was to do, and
+     * nobody else will (#1034).  Collected first, since a settled task
+     * can release or make others.
+     */
     for (i = 0; i < self->order->len; i++) {
         const gchar *task_id = g_ptr_array_index(self->order, i);
         ClawtTask *task = g_hash_table_lookup(self->tasks, task_id);
 
-        if (task == NULL ||
-            !clawt_task_state_is_active(clawt_task_get_state(task)) ||
+        if (task == NULL || clawt_task_is_finished(task) ||
+            clawt_task_get_state(task) == CLAWT_TASK_REVIEW ||
             g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
             continue;
 
-        if (clawt_task_manager_fail(self, task_id, reason))
+        g_ptr_array_add(ids, g_strdup(task_id));
+    }
+
+    for (i = 0; i < ids->len; i++) {
+        if (clawt_task_manager_fail(self, g_ptr_array_index(ids, i), reason))
             failed++;
     }
 
