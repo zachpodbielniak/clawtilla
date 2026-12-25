@@ -231,6 +231,9 @@ link_open(Fixture *fixture, Link *link, const gchar *agent_id)
 	LinkedWait wait = { fixture, agent_id };
 	JsonObject *hello = json_object_new();
 
+	/* After the start's render has landed, which would put the token on
+	 * disk back over this one (VENTURE #421). */
+	clawt_daemon_render_flush(fixture->daemon);
 	clawt_daemon_note_agent_token(fixture->daemon, agent_id, token);
 
 	address = g_unix_socket_address_new(fixture->daemon->link_socket);

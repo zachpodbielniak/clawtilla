@@ -605,6 +605,9 @@ hook_question(const gchar *input)
 	gboolean ended = FALSE;
 
 	fixture_setup(&fixture, "write=ask");
+	/* After the start's render has landed, which would put the token on
+	 * disk back over this one (VENTURE #421). */
+	clawt_daemon_render_flush(fixture.daemon);
 	clawt_daemon_note_agent_token(fixture.daemon, "alpha", "alpha-token");
 	token_file = g_build_filename(fixture.dir, "token", NULL);
 	g_assert_true(g_file_set_contents(token_file, "alpha-token", -1, NULL));
