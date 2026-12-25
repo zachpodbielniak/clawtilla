@@ -8,7 +8,7 @@
  *
  * A fleet as a directory (since 0.42.0).  Mirrors
  * clients/gtk/gtk-prefs-pack.c: a directory, Export, Preview import --
- * what would be new, what exists, what is dangerous -- and Import with
+ * what would be new, what exists, what needs allowing -- and Import with
  * resolutions and an allow-dangerous switch.
  */
 
@@ -56,14 +56,9 @@ on_preview(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     for (i = 0; items != NULL && i < json_array_get_length(items); i++) {
         JsonObject *item = json_array_get_object_element(items, i);
+        g_autofree gchar *line = clawt_fleet_pack_preview_line(item);
 
-        g_string_append_printf(text, "%s %s: %s%s\n",
-            clawt_ipc_payload_string(item, "kind"),
-            clawt_ipc_payload_string(item, "id"),
-            clawt_ipc_payload_boolean(item, "exists", FALSE)
-                ? "exists" : "new",
-            json_array_get_length(json_object_get_array_member(item,
-                "dangerous")) > 0 ? " -- dangerous" : "");
+        g_string_append_printf(text, "%s\n", line);
     }
     for (i = 0; to_fill != NULL && i < json_array_get_length(to_fill); i++)
         g_string_append_printf(text, "to fill: %s\n",
@@ -71,6 +66,27 @@ on_preview(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     clawt_lrg_clear(pack.preview);
     clawt_lrg_take(pack.preview, clawt_lrg_paragraph(text->str, "mono"));
+    clawt_lrg_app_wake(app);
+}
+
+/* What came in and what was left out, where the preview was. */
+static void
+on_imported(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+            gpointer user_data)
+{
+    JsonObject *root = (reply != NULL) ? clawt_ipc_reply_object(reply) : NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)error;
+    (void)user_data;
+
+    if (root == NULL)
+        return;
+
+    said = clawt_fleet_pack_import_text(root);
+    clawt_lrg_clear(pack.preview);
+    clawt_lrg_take(pack.preview, clawt_lrg_paragraph(said, NULL));
+    clawt_lrg_toast(app, "Imported; what came in is listed below");
     clawt_lrg_app_wake(app);
 }
 
@@ -118,9 +134,7 @@ on_import_clicked(LrgButton *button, gpointer user_data)
                           "allow_dangerous",
                           clawt_lrg_switch_active(pack.dangerous)
                               ? "true" : NULL, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_done,
-                      (gpointer)"Imported: agents are held, skills disabled",
-                      NULL);
+                      CLAWT_LRG_REQUEST_NONE, on_imported, NULL, NULL);
 }
 
 static LrgWidget *
@@ -136,8 +150,10 @@ build(ClawtLrgApp *app)
         "Export writes the agents, teams, routines, triggers, projects, "
         "persona files and skills -- never a secret or this machine's "
         "paths. Import adds what is new and skips what exists unless told; "
-        "agents arrive held, skills disabled, and nothing that turns on a "
-        "dangerous setting comes in unless allowed.", "muted"));
+        "agents, routines and triggers arrive held, skills disabled. Every "
+        "setting that is not known to be harmless and is not what you have "
+        "here anyway is listed with its value, and needs to be allowed.",
+        "muted"));
 
     pack.directory = clawt_lrg_entry(NULL, "/home/you/fleet-pack");
     clawt_lrg_form_add(form, "Directory", pack.directory,
@@ -145,8 +161,8 @@ build(ClawtLrgApp *app)
     pack.resolutions = clawt_lrg_entry(NULL,
                                        "agent:scout=rename:scout2, ...");
     clawt_lrg_form_add(form, "On import", pack.resolutions,
-                       "skip, replace or rename:<id>, per kind:id.");
-    pack.dangerous = clawt_lrg_switch("Allow dangerous settings", FALSE);
+                       "skip, add, replace or rename:<id>, per kind:id.");
+    pack.dangerous = clawt_lrg_switch("Allow the settings the preview lists as needing it", FALSE);
     clawt_lrg_take(form, pack.dangerous);
     clawt_lrg_take(box, form);
 

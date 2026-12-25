@@ -311,6 +311,9 @@ decision_row(ClawtWebApp *app, JsonObject *decision, gint64 now,
 
         clawt_web_add(row, clawt_web_text(asked, "decision-question"));
 
+        if (clawt_decision_object_can_reveal(decision))
+            clawt_web_add(row, clawt_web_decision_reveal(id));
+
         if (is_rebuild && loses != NULL && state == 0) {
             g_autofree gchar *lost = g_strdup_printf(
                 "What a rebuild destroys: %s", loses);
@@ -647,6 +650,60 @@ on_answer(HtmxRequest *request, GHashTable *params, gpointer user_data)
 }
 
 /*
+ * What a waiting approval masks, on a page of its own.  A POST, so the
+ * answer is in no history and no referrer; sent no-store, and marked so
+ * htmx keeps no snapshot of it either.
+ */
+static HtmxResponse *
+on_reveal(HtmxRequest *request, GHashTable *params, gpointer user_data)
+{
+    ClawtWebApp *app = user_data;
+    const gchar *id = clawt_web_form_value(request, "decision");
+    ClawtWebPayload *payload;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(HtmxDiv) body = NULL;
+    g_autoptr(HtmxA) back = NULL;
+    g_autofree gchar *html = NULL;
+    HtmxResponse *response;
+
+    (void)params;
+
+    if (id == NULL || *id == '\0')
+        return clawt_web_redirect(request, "/decisions");
+
+    payload = clawt_web_payload_new();
+    clawt_web_payload_set(payload, "decision", id);
+    reply = clawt_web_app_call(app, "decision.reveal",
+                               clawt_web_payload_take(payload));
+
+    if (reply == NULL) {
+        g_autofree gchar *message = g_strdup(clawt_web_app_last_error(app));
+
+        return clawt_web_error_page(app, request, NULL, CLAWT_PAGE_DECISIONS,
+                                    message);
+    }
+
+    body = htmx_div_new();
+    htmx_element_add_class(HTMX_ELEMENT(body), "list-item");
+    htmx_element_set_attribute(HTMX_ELEMENT(body), "hx-history", "false");
+    clawt_web_add(body, clawt_web_text("The call, with nothing masked",
+                                       "decision-question"));
+    clawt_web_add(body, proposal_pre(
+                            clawt_web_member(clawt_web_root(reply), "text", "")));
+
+    back = htmx_a_new_with_href("/decisions");
+    htmx_node_set_text_content(HTMX_NODE(back), "Back to Decisions");
+    htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(back));
+
+    html = clawt_web_page(app, NULL, CLAWT_PAGE_DECISIONS, HTMX_ELEMENT(body),
+                          request);
+    response = clawt_web_html_response(html);
+    htmx_response_add_header(response, "Cache-Control", "no-store");
+
+    return response;
+}
+
+/*
  * The decision as the daemon now has it, asked for by id, for redrawing a
  * card after a press the daemon refused.  Still looked for in the answer:
  * an older daemon ignores the id and sends the whole inbox.
@@ -852,6 +909,7 @@ clawt_web_register_decisions(HtmxRouter *router, ClawtWebApp *app)
     htmx_router_get(router, "/decisions", on_decisions, app);
     htmx_router_post(router, "/decisions/answer", on_answer, app);
     htmx_router_post(router, "/f/decision/answer", on_inline_answer, app);
+    htmx_router_post(router, "/decisions/reveal", on_reveal, app);
     htmx_router_post(router, "/decisions/dismiss", on_dismiss, app);
     htmx_router_post(router, "/decisions/delete", on_delete, app);
     htmx_router_post(router, "/decisions/proposal", on_proposal, app);

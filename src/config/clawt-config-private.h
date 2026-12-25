@@ -36,6 +36,16 @@ gboolean clawt_config_list_add(YamlNode *root, const gchar *section, YamlNode *i
 guint clawt_config_edits(void);
 
 /*
+ * Every value in the config at @root that names the agent @from, made to
+ * name @to: what the schema flags CLAWT_SCHEMA_FLAG_AGENT_REF, a routine's
+ * condition tree and the federation rules.  Not the agent's own `id`.
+ * `agent rename` and a fleet pack that renames an agent on its way in are
+ * the same change to everything that names one.  Returns how many.
+ */
+guint clawt_config_rename_references(YamlNode *root, const gchar *from,
+                                     const gchar *to);
+
+/*
  * Whether @routine is one the daemon could run as it says, judged as a
  * whole: `when` with `conditional`, durations, dates, limits, the tree.
  * The error names the routine and the key.

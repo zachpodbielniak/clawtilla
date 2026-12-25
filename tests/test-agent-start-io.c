@@ -63,6 +63,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -104,6 +105,15 @@ static pid_t main_tid;
 static gint main_sleeps;          /* atomic: nanosleep on the main thread */
 static gint counting_sleeps;      /* atomic */
 
+/*
+ * Set in a forked child, which has this process's memory and none of its
+ * other threads: one that held slow_lock at the fork will never let go of
+ * it there.  GLib's child opens /dev/null before it execs, so it came
+ * through here, waited for ever, and was found running after the last test
+ * once in a few hundred runs.
+ */
+static volatile gboolean forked_child;
+
 static gboolean
 on_main_thread(void)
 {
@@ -116,7 +126,7 @@ maybe_slow(SlowKind kind, const gchar *path)
     gboolean match = FALSE;
     gint delay = 0;
 
-    if (path == NULL)
+    if (path == NULL || forked_child)
         return;
 
     g_mutex_lock(&slow_lock);
@@ -240,11 +250,28 @@ realpath(const char *path, char *resolved)
 }
 
 /* open(2) and its 64-bit name: GLib and sqlite may reach for either. */
+typedef int (*OpenFunc)(const char *, int, ...);
+
+static OpenFunc real_open;
+static OpenFunc real_open64;
+
+/* Before main(), so that no forked child has to ask the loader. */
+static void __attribute__((constructor))
+find_real_open(void)
+{
+    real_open = (OpenFunc)dlsym(RTLD_NEXT, "open");
+    real_open64 = (OpenFunc)dlsym(RTLD_NEXT, "open64");
+}
+
 static int
 open_through(const char *name, const char *path, int flags, mode_t mode)
 {
-    int (*real)(const char *, int, ...) =
-        (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, name);
+    gboolean wide = strcmp(name, "open64") == 0;
+    OpenFunc real = wide ? real_open64 : real_open;
+
+    /* Another constructor may open a file before ours has run. */
+    if (real == NULL)
+        real = (OpenFunc)dlsym(RTLD_NEXT, name);
 
     maybe_slow(SLOW_OPEN, path);
 
@@ -302,6 +329,21 @@ access(const char *path, int mode)
     return real(path, mode);
 }
 
+static pid_t
+fork_unheld(void)
+{
+    static pid_t (*real)(void) = NULL;
+    pid_t pid;
+
+    if (real == NULL)
+        real = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+
+    pid = real();
+    if (pid == 0)
+        forked_child = TRUE;
+    return pid;
+}
+
 /*
  * Every fork while armed: a fork has no path, so the match is "" and
  * anything matches it.  Held in the parent, before the child exists.
@@ -309,14 +351,9 @@ access(const char *path, int mode)
 pid_t
 fork(void)
 {
-    static pid_t (*real)(void) = NULL;
-
-    if (real == NULL)
-        real = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
-
     maybe_slow(SLOW_FORK, "");
 
-    return real();
+    return fork_unheld();
 }
 
 /* g_usleep() is nanosleep(2); a loop waiting in GLib is in poll(2). */
@@ -963,6 +1000,99 @@ test_restart(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * A child forked while another thread is inside one of the calls above
+ * goes on to its exec: held here by holding the lock across the fork.
+ */
+static void
+test_fork_beside_a_held_call(void)
+{
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    gint status = 0;
+    pid_t child;
+    pid_t gone = 0;
+
+    g_mutex_lock(&slow_lock);
+    /* the hook on fork() would want the lock itself */
+    child = fork_unheld();
+    if (child == 0) {
+        gint fd = open("/dev/null", O_RDONLY);
+
+        _exit(fd >= 0 && access("/dev/null", R_OK) == 0 ? 0 : 1);
+    }
+    g_mutex_unlock(&slow_lock);
+    g_assert_cmpint(child, >, 0);
+
+    while (gone == 0 && g_get_monotonic_time() < deadline) {
+        gone = waitpid(child, &status, WNOHANG);
+        if (gone == 0)
+            g_usleep(10 * 1000);
+    }
+    if (gone == 0) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+        g_error("a forked child is held by a lock no thread of it has");
+    }
+    g_assert_cmpint(status, ==, 0);
+}
+
+/* A SIGKILL leaves nothing of the fake agent, which runs no trap then. */
+static void
+test_fixture_dies_whole(void)
+{
+    g_autofree gchar *fake = g_build_filename(CLAWT_TEST_FIXTURES,
+                                              "fake-libreclaw", NULL);
+    const gchar *argv[] = { fake, NULL };
+    g_autoptr(GSubprocessLauncher) launcher = NULL;
+    g_autoptr(GSubprocess) process = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *children = NULL;
+    g_autofree gchar *path = NULL;
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+    glong job = 0;
+
+    if (g_find_program_in_path("setpriv") == NULL) {
+        g_test_skip("no setpriv");
+        return;
+    }
+
+    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE);
+    g_subprocess_launcher_setenv(launcher, "FAKE_LIBRECLAW_SLEEP", "600", TRUE);
+    process = g_subprocess_launcher_spawnv(launcher, argv, &error);
+    g_assert_no_error(error);
+    path = g_strdup_printf("/proc/%s/task/%s/children",
+                           g_subprocess_get_identifier(process),
+                           g_subprocess_get_identifier(process));
+
+    /* Its one child, once that is the sleep and not setpriv on the way. */
+    while (job == 0 && g_get_monotonic_time() < deadline) {
+        g_autofree gchar *comm_path = NULL;
+        g_autofree gchar *comm = NULL;
+
+        g_clear_pointer(&children, g_free);
+        if (g_file_get_contents(path, &children, NULL, NULL) &&
+            *children != '\0') {
+            glong pid = strtol(children, NULL, 10);
+
+            comm_path = g_strdup_printf("/proc/%ld/comm", pid);
+            if (g_file_get_contents(comm_path, &comm, NULL, NULL) &&
+                g_strcmp0(g_strstrip(comm), "sleep") == 0)
+                job = pid;
+        }
+        g_usleep(10 * 1000);
+    }
+    g_assert_cmpint(job, >, 0);
+
+    g_subprocess_force_exit(process);
+    g_assert_true(g_subprocess_wait(process, NULL, NULL));
+    while (kill((pid_t)job, 0) == 0 && g_get_monotonic_time() < deadline)
+        g_usleep(10 * 1000);
+    if (kill((pid_t)job, 0) == 0) {
+        kill((pid_t)job, SIGKILL);
+        g_error("the fake agent's sleep outlived it");
+    }
+}
+
 /* ── 10. A stop while the start is on its way ────────────────────── */
 
 static void
@@ -1281,6 +1411,10 @@ main(int argc, char **argv)
                     test_spawn);
     g_test_add_func("/agent-start-io/restart-keeps-the-loop-turning",
                     test_restart);
+    g_test_add_func("/agent-start-io/a-forked-child-waits-for-no-thread",
+                    test_fork_beside_a_held_call);
+    g_test_add_func("/agent-start-io/the-fake-agent-dies-whole",
+                    test_fixture_dies_whole);
     g_test_add_func("/agent-start-io/stop-while-starting-leaves-nothing",
                     test_stop_while_starting);
     g_test_add_func("/agent-start-io/daemon-start-reads-the-fleet-off-the-main-thread",

@@ -1090,6 +1090,7 @@ struct _ClawtDaemon {
      * pay nothing for it.
      */
     ClawtSkillLibrary *skills;
+    gboolean           packs_recovered;  /* clawt_fleet_pack_recover() ran */
 
     /*
      * Skills agents have proposed, under <state_dir>/skill-proposals.
@@ -2342,6 +2343,14 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
                                gboolean *created, gchar **ignore_path,
                                GError **error);
 
+/*
+ * What to say when git already tracks files under @state_dir that hold
+ * credentials, naming some; NULL when it tracks none, or it is in no
+ * repository.  Runs git, so never on the daemon's context.
+ */
+gchar *clawt_daemon_state_git_tracked(const gchar *state_dir);
+
+
 void
 clawt_daemon_refresh_job_free(RefreshJob *job);
 
@@ -3579,6 +3588,20 @@ JsonNode *clawt_daemon_handle_ephemeral(ClawtDaemon *self,
 /* queued on the store writer (VENTURE #416); a failure is logged there */
 gboolean clawt_daemon_ephemeral_save(ClawtDaemon *self, GError **error);
 void     clawt_daemon_ephemeral_load(ClawtDaemon *self);
+
+/*
+ * Whether @agent_id is a helper that may do what its parent may not, by
+ * the checks a spawn makes; asked at every start.
+ */
+gboolean clawt_daemon_ephemeral_refusal(ClawtDaemon  *self,
+                                        const gchar  *agent_id,
+                                        GError      **error);
+
+/*
+ * Stops each running helper that is refused, and tells its parent.  With
+ * @stopped, which is inside an array, an {agent, message} for each.
+ */
+void     clawt_daemon_ephemeral_judge(ClawtDaemon *self, JsonBuilder *stopped);
 /* a reload's: the ephemeral agents @previous held, into self->config */
 void     clawt_daemon_ephemeral_carry(ClawtDaemon *self,
                                       ClawtConfig *previous);
@@ -6475,6 +6498,29 @@ void clawt_daemon_policy_request(ClawtDaemon          *self,
                                  const gchar          *summary,
                                  ClawtPolicyReplyFunc  reply,
                                  gpointer              reply_data);
+/*
+ * As clawt_daemon_policy_request() for a @summary in which something is
+ * masked: @plain is the same text unmasked, kept in memory while a person
+ * is asked and read by clawt_daemon_policy_reveal().  A masked call is
+ * never settled by the reviewer.
+ */
+void clawt_daemon_policy_request_masked(ClawtDaemon          *self,
+                                        const gchar          *agent_id,
+                                        const gchar          *tool,
+                                        ClawtActionClass      action,
+                                        ClawtPolicyMode       mode,
+                                        const gchar          *rule,
+                                        const gchar          *summary,
+                                        const gchar          *plain,
+                                        ClawtPolicyReplyFunc  reply,
+                                        gpointer              reply_data);
+/*
+ * What the open ask @id masks, for the operator's own connection alone:
+ * the caller checks whose it is.  Never logged, stored or published.
+ */
+gchar   *clawt_daemon_policy_reveal(ClawtDaemon  *self,
+                                    const gchar  *id,
+                                    GError      **error);
 gboolean clawt_daemon_policy_settle(ClawtDaemon   *self,
                                     ClawtDecision *decision,
                                     const gchar   *how);

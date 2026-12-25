@@ -137,7 +137,7 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 1. `clawtilla pause`, wait for zero, then stop the daemon (`systemctl --user stop clawtilla`).
 2. `clawtilla backup create ~/.clawtilla ~/fleet.clawt`, then `clawtilla backup verify ~/fleet.clawt`.
 3. Restore into a new directory: `clawtilla backup preview ~/fleet.clawt`, `clawtilla backup restore ~/fleet.clawt ~/restored-fleet`.
-4. Credentials, tokens and sessions are not in it: sign connectors in again. See [operating.md](operating.md).
+4. Credentials, tokens and sessions are not in it: sign connectors in again. Nor is the integration broker (`broker/`): `podman unshare tar -C ~/.clawtilla -czf broker.tgz broker`. See [operating.md](operating.md).
 
 ## Reach a remote daemon
 
@@ -193,10 +193,11 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 
 ## Export and import a fleet pack
 
-1. `clawtilla fleet export ~/fleet-pack` -- secrets and machine paths are left out and listed to fill.
+1. `clawtilla fleet export ~/fleet-pack` -- secrets and machine paths are left out and listed to fill. Persona and skill files go as written: read them first.
 2. Elsewhere: `clawtilla fleet import ~/fleet-pack --preview`.
-3. `clawtilla fleet import ~/fleet-pack --rename agent:scout=scout2` (also `--skip`, `--replace KIND:ID`; `--allow-dangerous` only on purpose). Since 0.95.0 an import that would leave an agent unable to render (e.g. a new embedded agent under a matrix-glib Matrix integration) is refused whole, naming each agent, nothing written; fix the pack or the resolution and import again. `history restore` of a config version is refused the same way.
-4. Agents arrive held (`runtime.autostart: false`) and skills disabled: fill credentials, `clawtilla skill enable ...`, then `clawtilla agent start <agent>`.
+3. `clawtilla fleet import ~/fleet-pack --rename agent:scout=scout2` (also `--skip`, `--replace KIND:ID`, `--add project:ID` for a project your agents would read; `--allow-dangerous` only after reading every setting `--preview` lists as needing it). Since 0.95.0 an import that would leave an agent unable to render (e.g. a new embedded agent under a matrix-glib Matrix integration) is refused whole, naming each agent, nothing written; fix the pack or the resolution and import again. `history restore` of a config version is refused the same way.
+4. Agents arrive held (`runtime.autostart: false`), routines and triggers off (`enabled: false`) and skills disabled: fill credentials, `clawtilla skill enable ...`, `clawtilla agent start <agent>`, then `clawtilla routine set <id> enabled=true`.
+5. `KIND:ID` is as the preview lists it (`routine:nightly`, not `nightly`); one the pack does not have refuses the import.
 
 ## Share a room with another fleet
 

@@ -1430,7 +1430,14 @@ Say it plainly: the SaaS tokens the gateway holds live in /its/ encrypted store,
 | Jentic One's data                      | =<state_dir>/broker/data/=                                    |      |
 | each gateway server's key (clawtilla's) | =<state_dir>/broker/keys/agent-<id>.json=, =team-<id>.json=  | 0600 |
 
-The secrets are generated from =/dev/urandom= at the first start and never replaced: a new encryption key would make every stored SaaS credential unreadable.  Back up =<state_dir>/broker/= as a whole -- the key without the database is nothing, and the database without the key is ciphertext.  The secrets reach the containers as environment, which ~podman inspect~ shows to this user and nobody else; =broker/= is 0700, and the directories under it are wider only because the containers' own users are other uids in podman's namespace.
+The secrets are generated from =/dev/urandom= at the first start and never replaced: a new encryption key would make every stored SaaS credential unreadable.  Back up =<state_dir>/broker/= as a whole -- the key without the database is nothing, and the database without the key is ciphertext.  ~clawtilla backup~ leaves =broker/= out and says so (VENTURE #1034): the archive is not encrypted, and the database belongs to a container's user, whom only podman's namespace can read for.  With the daemon stopped:
+
+#+begin_src bash
+podman unshare tar -C ~/.clawtilla -czf ~/broker.tgz broker      # keep it as you keep a password
+podman unshare tar -C ~/restored-fleet -xzpf ~/broker.tgz
+#+end_src
+
+The secrets reach the containers as environment, which ~podman inspect~ shows to this user and nobody else; =broker/= is 0700, and the directories under it are wider only because the containers' own users are other uids in podman's namespace.
 
 Only the keys are clawtilla's to hold.  They are written 0600, never returned over IPC (~broker.key~ answers with the path; ~broker.status~ says whether each is stored, never what it is), and they never appear in =.mcp.json=, an environment or an argv.  For an unconfined host agent this is the same honest limit every connector has: it runs as the same user, and =<state_dir>= is right there.
 

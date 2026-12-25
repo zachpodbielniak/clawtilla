@@ -925,7 +925,8 @@ import_emb_as_emb2(
 	g_free(payload);
 	payload = g_strdup_printf("{\"dir\":\"%s\",\"resolutions\":"
 	                          "\"agent:emb=rename:emb2,"
-	                          "agent:proc=rename:proc2\"}", pack);
+	                          "agent:proc=rename:proc2\","
+	                          "\"allow_dangerous\":true}", pack);
 	return ask(fixture, "fleet.import", payload);
 }
 

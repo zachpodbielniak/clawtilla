@@ -19,6 +19,7 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -318,6 +319,206 @@ test_in_process_keeps_the_loop(void)
 	fixture_teardown(&fixture);
 }
 
+/* git in @dir, quietly; its standard output. */
+static gchar *
+git_in(const gchar *dir, const gchar *arguments)
+{
+	g_autofree gchar *line = g_strdup_printf("git -C '%s' %s", dir, arguments);
+	g_autoptr(GError) error = NULL;
+	gchar *out = NULL;
+	gint status = -1;
+
+	g_assert_true(g_spawn_command_line_sync(line, &out, NULL, &status, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(status, ==, 0);
+	return out;
+}
+
+static void
+write_under(const gchar *dir, const gchar *name)
+{
+	g_autofree gchar *path = g_build_filename(dir, name, NULL);
+	g_autofree gchar *parent = g_path_get_dirname(path);
+
+	g_assert_cmpint(g_mkdir_with_parents(parent, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(path, "x\n", -1, NULL));
+}
+
+/*
+ * What a daemon and its services write that holds a credential is not
+ * offered to `git add` (#1031), in a state directory whose .gitignore was
+ * written by an older clawtilla and added to by its operator: the block is
+ * brought up to date in place, and every line of theirs is still there.
+ */
+static void
+test_no_credential_is_staged(void)
+{
+	static const gchar *const secrets[] = {
+		"logins/a/0-.claude/.credentials.json", "logins/a/1-.claude.json",
+		"broker/encryption-key", "broker/keys/agent-a.json",
+		"broker/db/store", "mailserver/admin-password",
+		"browsers/agent.a/data/cookies.sqlite", "displays/a/vnc-password",
+		"agents/a/login/.claude/.credentials.json",
+		"grok/chief.routine-key", "grok/chief.mcp-key",
+		"agents/a/credentials/key", "agents/a/token", "tcp-token",
+		/* what a backup leaves out by name, and copies of settings (#1031) */
+		"agents/a/.mcp.json", "agents/a/project/.env",
+		"agents/a/.ssh/id_ed25519", "agents/a/config.yaml",
+		"secrets/connectors/x/token.json", "devices.yaml",
+		"ephemeral.yaml", "rehearsals/r1/a/SOUL.org", NULL
+	};
+	static const gchar *const kept[] = {
+		"agents/a/SOUL.org", "agents/a/workspace/browsers/list.org",
+		"agents/a/broker/notes.org", "agents/a/project/config.yaml", NULL
+	};
+	static const gchar old[] =
+		"# mine, before\n"
+		"*.iso\n"
+		"# >>> clawtilla >>>\n"
+		"# its end was deleted once\n"
+		"mine-between/\n"
+		"# >>> clawtilla >>>\n"
+		"credentials/\n"
+		"grok/*.routine-key\n"
+		"# <<< clawtilla <<<\n"
+		"# mine, after\n"
+		"scratch/\n";
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-state-git-XXXXXX", NULL);
+	g_autofree gchar *ignore = g_build_filename(dir, ".gitignore", NULL);
+	g_autofree gchar *listed = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *again = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *head = NULL;
+	g_autofree gchar *head_after = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	for (i = 0; secrets[i] != NULL; i++)
+		write_under(dir, secrets[i]);
+	for (i = 0; kept[i] != NULL; i++)
+		write_under(dir, kept[i]);
+	g_assert_true(g_file_set_contents(ignore, old, -1, NULL));
+	g_free(git_in(dir, "init -q"));
+
+	g_assert_true(clawt_daemon_prepare_state_git(dir, TRUE, NULL, NULL, &error));
+	g_assert_no_error(error);
+
+	listed = git_in(dir, "add -A -n .");
+	for (i = 0; secrets[i] != NULL; i++) {
+		if (strstr(listed, secrets[i]) != NULL)
+			g_error("git add would stage %s", secrets[i]);
+	}
+	for (i = 0; kept[i] != NULL; i++)
+		g_assert_nonnull(strstr(listed, kept[i]));
+
+	g_assert_true(g_file_get_contents(ignore, &text, NULL, NULL));
+	g_assert_true(g_str_has_prefix(text, "# mine, before\n*.iso\n"));
+	g_assert_nonnull(strstr(text, "mine-between/\n"));
+	g_assert_true(g_str_has_suffix(text, "# mine, after\nscratch/\n"));
+
+	/* And a second start changes nothing. */
+	g_assert_true(clawt_daemon_prepare_state_git(dir, TRUE, NULL, NULL, &error));
+	g_assert_true(g_file_get_contents(ignore, &again, NULL, NULL));
+	g_assert_cmpstr(again, ==, text);
+
+	/*
+	 * An ignore rule does nothing for what git already has, so that is
+	 * said -- and neither the index nor the history is touched.
+	 */
+	g_assert_null(clawt_daemon_state_git_tracked(dir));
+	g_free(git_in(dir, "add -f agents/a/SOUL.org broker/encryption-key "
+	              "logins/a/1-.claude.json agents/a/.mcp.json "
+	              "agents/a/project/.env ephemeral.yaml"));
+	g_free(git_in(dir, "-c user.name=t -c user.email=t@example.invalid "
+	              "-c commit.gpgsign=false commit -q --no-verify -m x"));
+	head = git_in(dir, "rev-parse HEAD");
+	said = clawt_daemon_state_git_tracked(dir);
+	g_assert_nonnull(said);
+	g_assert_nonnull(strstr(said, "5 file(s)"));
+	g_assert_nonnull(strstr(said, "broker/encryption-key"));
+	g_assert_nonnull(strstr(said, "logins/a/1-.claude.json"));
+	g_assert_nonnull(strstr(said, "agents/a/.mcp.json"));
+	g_assert_nonnull(strstr(said, "agents/a/project/.env"));
+	g_assert_nonnull(strstr(said, "ephemeral.yaml"));
+	g_assert_null(strstr(said, "SOUL"));
+	head_after = git_in(dir, "rev-parse HEAD");
+	g_assert_cmpstr(head, ==, head_after);
+
+	/* One that cannot be read is not written over. */
+	g_assert_cmpint(g_unlink(ignore), ==, 0);
+	g_assert_cmpint(g_mkdir(ignore, 0700), ==, 0);
+	g_assert_false(clawt_daemon_prepare_state_git(dir, TRUE, NULL, NULL, &error));
+	g_assert_nonnull(error);
+
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * A .gitignore that is a link into the operator's own files stays one, and
+ * the block goes where it leads, there yet or not (#1031).
+ */
+static void
+test_a_linked_ignore_is_written_through(void)
+{
+	guint there;
+
+	for (there = 0; there < 2; there++) {
+		g_autofree gchar *dir = g_dir_make_tmp("clawt-state-git-XXXXXX", NULL);
+		g_autofree gchar *state = g_build_filename(dir, "state", NULL);
+		g_autofree gchar *mine = g_build_filename(dir, "dots", NULL);
+		g_autofree gchar *file = g_build_filename(mine, "ignore", NULL);
+		g_autofree gchar *backup = g_strconcat(file, ".bak", NULL);
+		g_autofree gchar *link = g_build_filename(state, ".gitignore", NULL);
+		g_autofree gchar *text = NULL;
+		g_autoptr(GError) error = NULL;
+		GStatBuf st;
+
+		g_assert_cmpint(g_mkdir(state, 0700), ==, 0);
+		g_assert_cmpint(g_mkdir(mine, 0700), ==, 0);
+		if (there) {
+			g_assert_true(g_file_set_contents(file, "# mine\n", -1, NULL));
+			g_assert_cmpint(g_chmod(file, 0644), ==, 0);
+		}
+		g_assert_cmpint(symlink("../dots/ignore", link), ==, 0);
+
+		g_assert_true(clawt_daemon_prepare_state_git(state, FALSE, NULL, NULL,
+		                                             &error));
+		g_assert_no_error(error);
+		g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+		g_assert_true(g_file_get_contents(file, &text, NULL, NULL));
+		g_assert_nonnull(strstr(text, "/logins\n"));
+		g_assert_true(g_str_has_prefix(text, there ? "# mine\n" : "# >>>"));
+		g_assert_false(g_file_test(backup, G_FILE_TEST_EXISTS));
+		g_assert_cmpint(g_stat(file, &st), ==, 0);
+		g_assert_cmpint(st.st_mode & 0777, ==, there ? 0644 : 0600);
+		clawt_test_remove_tree(dir);
+	}
+}
+
+/* No .bak of it lies untracked in the repository (#1031). */
+static void
+test_a_changed_ignore_leaves_no_backup(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-state-git-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, ".gitignore", NULL);
+	g_autofree gchar *backup = g_strconcat(path, ".bak", NULL);
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(g_file_set_contents(path, "# mine\n", -1, NULL));
+	g_assert_true(clawt_daemon_prepare_state_git(dir, FALSE, NULL, NULL,
+	                                             &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_true(g_str_has_prefix(text, "# mine\n"));
+	g_assert_false(g_file_test(backup, G_FILE_TEST_EXISTS));
+
+	/* One an older release left is ignored. */
+	g_assert_nonnull(strstr(text, "\n/.gitignore.bak\n"));
+	clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -327,6 +528,14 @@ main(int argc, char **argv)
 	                test_socket_keeps_the_loop);
 	g_test_add_func("/state-git-init/in-process-keeps-the-loop",
 	                test_in_process_keeps_the_loop);
+
+	g_test_add_func("/state-git-init/no-credential-is-staged",
+	                test_no_credential_is_staged);
+	g_test_add_func("/state-git-init/a-linked-ignore-is-written-through",
+	                test_a_linked_ignore_is_written_through);
+
+	g_test_add_func("/state-git-init/a-changed-ignore-leaves-no-backup",
+	                test_a_changed_ignore_leaves_no_backup);
 
 	return g_test_run();
 }

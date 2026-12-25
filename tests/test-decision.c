@@ -49,6 +49,64 @@ test_a_decision_carries_its_default(void)
 }
 
 /*
+ * A settled question holds no secret, whichever way it ended, and neither
+ * does the file once the log is folded in: a page SQLite let go kept it.
+ */
+static void
+test_a_settled_question_keeps_no_secret(void)
+{
+    static const gchar SECRET[] = "hunter2hunter2";
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-decision-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "decisions.db", NULL);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *bytes = NULL;
+    gsize length = 0;
+    guint i;
+
+    {
+        g_autoptr(ClawtDecisionStore) store =
+            clawt_decision_store_new(path, &error);
+
+        g_assert_no_error(error);
+        for (i = 0; i < 3; i++) {
+            g_autofree gchar *id = g_strdup_printf("d%u", i);
+            g_autofree gchar *posted = NULL;
+            /* long, so that what replaces it leaves most of its room free */
+            g_autofree gchar *question = g_strdup_printf(
+                "Run: export API_TOKEN=%0900d%s%0900d; curl h", 0, SECRET, 0);
+            g_autoptr(ClawtDecision) decision = clawt_decision_new(id, "chief",
+                                                                   question);
+            g_autoptr(ClawtDecision) open = NULL;
+            g_autoptr(ClawtDecision) settled = NULL;
+            g_autoptr(ClawtDecision) ended = NULL;
+
+            clawt_decision_set_default(decision, "no", NULL);
+            posted = clawt_decision_store_post(store, decision, &error);
+            g_assert_no_error(error);
+            open = clawt_decision_store_get(store, id);
+            g_assert_nonnull(strstr(clawt_decision_get_question(open), SECRET));
+
+            if (i == 0)
+                ended = clawt_decision_store_answer(store, id, "yes", &error);
+            else if (i == 1)
+                ended = clawt_decision_store_settle_default(store, id, &error);
+            else
+                clawt_decision_store_dismiss(store, id, &error);
+            g_assert_no_error(error);
+            settled = clawt_decision_store_get(store, id);
+            g_assert_null(strstr(clawt_decision_get_question(settled), SECRET));
+            g_assert_nonnull(strstr(clawt_decision_get_question(settled),
+                                    "API_TOKEN="));
+        }
+    }
+
+    /* Closing it is a checkpoint, so this file is all there is. */
+    g_assert_true(g_file_get_contents(path, &bytes, &length, NULL));
+    g_assert_null(memmem(bytes, length, SECRET, strlen(SECRET)));
+    clawt_test_remove_tree(dir);
+}
+
+/*
  * Urgency is about the deadline, and an agent that stated none cannot
  * have its silence read as pressure -- otherwise every lazily-filed item
  * sorts to the top and the ordering stops meaning anything within a day.
@@ -916,6 +974,8 @@ main(int argc, char *argv[])
                     test_settled_ones_are_paged_and_pruned);
     g_test_add_func("/decision/a-busy-rooms-view-is-bounded",
                     test_a_busy_rooms_view_is_bounded);
+    g_test_add_func("/decision/settled-keeps-no-secret",
+                    test_a_settled_question_keeps_no_secret);
     g_test_add_func("/decision/inline/each-outcome-says-who",
                     test_each_outcome_says_who_and_how);
     g_test_add_func("/decision/inline/stale-press-is-told",

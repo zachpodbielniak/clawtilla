@@ -1080,7 +1080,7 @@ Progress arrives as ~image.progress~ / ~image.finished~ events.  Settings pages 
 ~team.list~ as rows: the name, "what it handles — N of M running, lead: X" (a blank description is said as "nothing will be sent here", since the chief of staff routes by it), a live badge while any member runs, and Edit…, which opens the team: Name and What it handles, Save changes (two ~team.set~ frames, reported once both land), and Remove this team (asked first, ~team.remove~, then a toast counting the agents still naming it). "Add a team" asks for an id (~team.create~). Fleet warnings (two leads, an undeclared team) are drawn under the list. Any change re-reads the fleet too, so the sidebar's team headings follow.
 
 *** Export & import
-A Directory entry, On import (resolutions) and the allow-dangerous switch, then Export (~fleet.export~), Preview import (~fleet.import_preview~, drawn monospaced under the buttons) and Import (~fleet.import~).  Since 0.42.0.
+A Directory entry, On import (resolutions) and the allow-dangerous switch, then Export (~fleet.export~), Preview import (~fleet.import_preview~, drawn monospaced under the buttons) and Import (~fleet.import~, after which what came in, what was skipped and what was left out stands there).  Since 0.42.0.
 
 *** History
 ~revision.list~ as rows: kind and subject, then "when, by whom -- note", and Open…, which asks ~revision.diff~ against now and shows it monospaced in a dialog whose primary is Restore this version (~revision.restore~, then a toast and a re-read).  Since 0.41.0.  The Skills page's detail has *Tests* beside Enable and Remove: ~skill.tests~ in a dialog, an agent to run them on, and Run them (~skill.test_run~).

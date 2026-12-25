@@ -115,7 +115,7 @@ Config file: `-c PATH`, else `~/.clawtilla/config.yaml` (called `clawtilla.yaml`
 | `bundled-skills/`, `skill-settings/`, `skill-proposals/`, `teach/`, `saved-steps/`, `memory-review/` | skill machinery |
 | `office/worlds/`, `office/characters/`, `fleet-id` | the office; see [office.md](office.md) |
 | `egress/`, `broker/`, `browsers/`, `displays/<agent>/`, `frames/`, `attachments/` | gate sockets, broker state, browser sessions, virtual displays, screen frames, chat files |
-| `.git/`, `.gitignore` | `daemon.git` (on): repository created, never committed by clawtilla |
+| `.git/`, `.gitignore` | `daemon.git` (on): repository created, never committed by clawtilla. The marked block is rewritten at start and lists every credential location (`logins/`, `broker/`, `browsers/`, ... included); lines outside it are the operator's. A start warns when git already tracks one (`git rm --cached`, change the credential) |
 
 ### `<state_dir>/agents/<id>/` (also the workspace unless `agents.workspace` moves it)
 

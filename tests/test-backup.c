@@ -67,6 +67,16 @@ test_roundtrip(void)
 			"broker/keys/team-ops.json",
 			"agents/bot-copy/login/.claude/.credentials.json",
 			"logins/bot/0-.claude/.credentials.json",
+			/* and those #877 left (#1034) */
+			"broker/encryption-key",
+			"broker/jwt-secret",
+			"broker/database-password",
+			"broker/data/store.db",
+			"browsers/agent.bot/data/cookies.sqlite",
+			"displays/bot/vnc-password",
+			"grok/chief.routine-key",
+			"grok/chief.mcp-key",
+			"launch/bot/mcp.json",
 			NULL
 		};
 
@@ -79,19 +89,71 @@ test_roundtrip(void)
 		}
 	}
 	{
-		/* What sits beside them is still kept. */
-		g_autofree gchar *kept = g_build_filename(state, "broker", "state.yaml", NULL);
+		/* What sits beside them, or shares a name deeper, is still kept. */
+		const gchar *kept[] = {
+			"grok/notes.org", "agents/bot/workspace/browsers/list.org", NULL
+		};
 
-		g_assert_true(g_file_set_contents(kept, "broker: kept\n", -1, &error));
+		for (i = 0; kept[i]; i++) {
+			g_autofree gchar *file = g_build_filename(state, kept[i], NULL);
+			g_autofree gchar *parent = g_path_get_dirname(file);
+
+			g_assert_cmpint(g_mkdir_with_parents(parent, 0700), ==, 0);
+			g_assert_true(g_file_set_contents(file, "kept\n", -1, &error));
+		}
 	}
-	g_assert_true(clawt_backup_create(state, archive, &error));
-	g_assert_no_error(error);
+	/*
+	 * PostgreSQL's directory is another uid's and 0700: opening it, only
+	 * to leave it out, refused the backup of the whole fleet (#1034).
+	 */
+	{
+		g_autofree gchar *pgdata = g_build_filename(state, "broker", "db", "pgdata", NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(pgdata, 0700), ==, 0);
+		g_assert_cmpint(g_chmod(pgdata, 0000), ==, 0);
+	}
+	{
+		g_auto(GStrv) left_out = NULL;
+		g_auto(GStrv) kept = NULL;
+		const gchar *const *said;
+		static const gchar *const names[] = {
+			"broker", "browsers", "grok/chief.routine-key", "secrets", "token",
+			"tcp-token", ".mcp.json", "agents/bot/config.yaml",
+			"launch", NULL
+		};
+
+		clawt_backup_create_report(state, archive, NULL, &left_out, NULL,
+			&error);
+		g_assert_no_error(error);
+		said = (const gchar *const *)left_out;
+		/* Everything, not only what had no telling name (#1034). */
+		for (i = 0; names[i] != NULL; i++)
+			if (!g_strv_contains(said, names[i]))
+				g_error("the report does not name %s", names[i]);
+		g_assert_false(g_strv_contains(said, "grok/notes.org"));
+
+		/* And whoever restores it is told the same, by the archive. */
+		result = clawt_backup_restore_report(archive, NULL, &kept, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(kept);
+		g_assert_cmpuint(g_strv_length(kept), ==, g_strv_length(left_out));
+		for (i = 0; kept[i] != NULL; i++)
+			g_assert_true(g_strv_contains(said, kept[i]));
+		g_assert_null(strstr(result, "left-out"));
+		g_assert_nonnull(strstr(clawt_backup_to_have_again("logins"), "sign in"));
+		g_assert_null(clawt_backup_to_have_again("agents/bot/config.yaml"));
+		g_clear_pointer(&result, g_free);
+	}
 	result = clawt_backup_restore(archive, NULL, &error);
 	g_assert_null(strstr(result, "mailserver"));
-	g_assert_null(strstr(result, "broker/keys"));
+	g_assert_null(strstr(result, "broker"));
+	g_assert_null(strstr(result, "cookies"));
+	g_assert_null(strstr(result, "displays"));
+	g_assert_null(strstr(result, "-key"));
 	g_assert_null(strstr(result, "/login/"));
 	g_assert_null(strstr(result, "logins"));
-	g_assert_nonnull(strstr(result, "broker/state.yaml\n"));
+	g_assert_nonnull(strstr(result, "grok/notes.org\n"));
+	g_assert_nonnull(strstr(result, "agents/bot/workspace/browsers/list.org\n"));
 	g_assert_nonnull(strstr(result, "events/today.ndjson\n"));
 	g_assert_nonnull(strstr(result, "config.yaml\n"));
 	g_assert_nonnull(strstr(result, ".identity\n"));
@@ -109,6 +171,9 @@ test_roundtrip(void)
 	path = g_build_filename(dest, "events", "today.ndjson", NULL);
 	g_assert_true(g_file_get_contents(path, &contents, NULL, &error));
 	g_assert_cmpstr(contents, ==, "event\n");
+	g_free(g_steal_pointer(&path));
+	path = g_build_filename(dest, ".clawtilla-left-out", NULL);
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
 	g_assert_null(clawt_backup_restore(archive, dest, &error));
 	g_clear_error(&error);
 	g_assert_false(clawt_backup_create(state, archive, &error));
@@ -124,6 +189,11 @@ test_roundtrip(void)
 	g_assert_true(g_file_set_contents(archive, contents, (gssize)archive_size, &error));
 	g_assert_null(clawt_backup_restore(archive, NULL, &error));
 	g_assert_nonnull(error);
+	{
+		g_autofree gchar *pgdata = g_build_filename(state, "broker", "db", "pgdata", NULL);
+
+		g_chmod(pgdata, 0700);
+	}
 	clawt_test_remove_tree(dir);
 }
 
@@ -191,7 +261,8 @@ test_nested_too_deep(void)
 	make_nested(deep, 100);
 	make_nested(fits, 2);
 
-	if (!clawt_backup_create_report(state, archive, NULL, &skipped, &error))
+	if (!clawt_backup_create_report(state, archive, NULL, NULL, &skipped,
+		&error))
 		g_error("%s", error->message);
 	g_assert_cmpuint(g_strv_length(skipped), ==, 1);
 	g_assert_true(g_str_has_prefix(skipped[0], "agents/bot/deep/d/"));
@@ -432,6 +503,11 @@ test_cli(void)
 		guint i;
 		g_assert_cmpint(g_mkdir(state, 0700), ==, 0);
 		g_assert_true(g_file_set_contents(file, "agents: []\n", -1, &error));
+		{
+			g_autofree gchar *login = g_build_filename(state, "logins", "a", NULL);
+
+			g_assert_cmpint(g_mkdir_with_parents(login, 0700), ==, 0);
+		}
 		for (i = 0; i < G_N_ELEMENTS(commands); i++) {
 			g_clear_pointer(&out, g_free);
 			g_clear_pointer(&err, g_free);
@@ -439,7 +515,15 @@ test_cli(void)
 			g_assert_no_error(error);
 			g_assert_true(g_spawn_check_wait_status(status, &error));
 			g_assert_no_error(error);
-			g_assert_cmpstr(err, ==, "");
+			/* What is left out is said when it is made and when it is
+			 * restored; a preview is the list and nothing else. */
+			g_test_message("%s", err);
+			if (i == 1) {
+				g_assert_cmpstr(err, ==, "");
+			} else {
+				g_assert_nonnull(strstr(err, "sign in to each CLI"));
+				g_assert_nonnull(strstr(err, "(logins)"));
+			}
 			if (i == 1) {
 				g_assert_nonnull(strstr(out, "config.yaml"));
 				g_assert_false(g_file_test(dest, G_FILE_TEST_EXISTS));

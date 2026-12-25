@@ -645,6 +645,260 @@ test_limits_and_computer(void)
 }
 
 /*
+ * A helper is never more than its parent (#1030, #1034): not on a CLI
+ * whose own tools the parent's action rules do not reach, and not in a
+ * container, which has podman's network, when the parent has only the gate
+ * or none.  Each refusal is before anything was made, and names its cause.
+ */
+static void
+test_never_more_than_its_parent(void)
+{
+    static const struct {
+        const gchar *parent;
+        const gchar *args;
+        const gchar *refused;   /* NULL: made */
+    } cases[] = {
+        { "ruled", "{\"description\":\"x\",\"provider\":\"codex-cli\"}",
+          "Bash=deny" },
+        { "ruled", "{\"description\":\"x\",\"provider\":\"claude-tmux\"}", NULL },
+        { "ruled", "{\"description\":\"x\"}", NULL },
+        /* a class reaches the CLI's tools as well as a name does */
+        { "classed", "{\"description\":\"x\",\"provider\":\"grok-build\"}",
+          "exec=ask" },
+        /* a rule about clawtilla's own tools holds on every CLI */
+        { "loose", "{\"description\":\"x\",\"provider\":\"codex-cli\"}", NULL },
+        /* already on a CLI the rules do not reach: nothing is lost */
+        { "coder", "{\"description\":\"x\",\"provider\":\"codex-cli\"}", NULL },
+        { "gated", "{\"description\":\"x\",\"computer\":\"container\"}",
+          "runtime.network" },
+        { "gated", "{\"description\":\"x\"}", NULL },
+        { "offline", "{\"description\":\"x\",\"computer\":\"container\"}",
+          "allow_network" },
+        { "loose", "{\"description\":\"x\",\"computer\":\"container\"}", NULL },
+        { "boxed", "{\"description\":\"x\",\"computer\":\"container\"}", NULL },
+    };
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *yaml = NULL;
+    guint i;
+
+    fixture.dir = g_dir_make_tmp("clawt-ephemeral-XXXXXX", NULL);
+    fixture.config_path = g_build_filename(fixture.dir, "config.yaml", NULL);
+    yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n"
+        "orchestration:\n  ephemeral_max_fleet: 20\n"
+        "agents:\n"
+        "  - id: ruled\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    policy: {rules: [\"Bash=deny\"]}\n"
+        "  - id: classed\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    policy: {rules: [\"exec=ask\"]}\n"
+        "  - id: loose\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    policy: {rules: [\"clawtilla_delegate=ask\"]}\n"
+        "    computer: {type: host, host: {confine: bwrap, "
+                         "confirm_host_control: true, allow_network: true}}\n"
+        "  - id: coder\n    tools: {ephemeral: true}\n"
+        "    model: {provider: grok-build}\n"
+        "    policy: {rules: [\"Bash=deny\"]}\n"
+        "  - id: gated\n    tools: {ephemeral: true}\n"
+        "    runtime: {confine: bwrap, network: gated}\n"
+        "    computer: {type: host, host: {confine: bwrap, "
+                         "confirm_host_control: true}}\n"
+        "  - id: offline\n    tools: {ephemeral: true}\n"
+        "    computer: {type: host, host: {confine: bwrap, "
+                         "confirm_host_control: true, allow_network: false}}\n"
+        "  - id: boxed\n    tools: {ephemeral: true}\n"
+        "    runtime: {confine: bwrap, network: gated}\n"
+        "    computer: {type: container}\n",
+        fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+    g_assert_true(g_file_set_contents(fixture.config_path, yaml, -1, &error));
+    daemon_start(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *id = spawn(&fixture, cases[i].parent, cases[i].args,
+                                     &error);
+
+        g_test_message("%s %s: %s", cases[i].parent, cases[i].args,
+                       error != NULL ? error->message : "made");
+        if (cases[i].refused == NULL) {
+            g_assert_no_error(error);
+            g_assert_nonnull(id);
+            continue;
+        }
+        g_assert_null(id);
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+        g_assert_nonnull(strstr(error->message, cases[i].refused));
+        g_clear_error(&error);
+    }
+
+    daemon_teardown(&fixture);
+}
+
+static gboolean
+is_up(ClawtAgent *helper)
+{
+    ClawtAgentState state = clawt_agent_get_state(helper);
+
+    return state == CLAWT_AGENT_STATE_RUNNING ||
+           state == CLAWT_AGENT_STATE_STARTING;
+}
+
+/*
+ * And stays no more: a helper an older release made, and one whose parent
+ * was tightened after it was made, are judged as a new one is (#1030,
+ * #1034).  A rule the parent has now is the helper's too, at once.
+ */
+static void
+test_no_more_than_its_parent_later(void)
+{
+    static const gchar STORE[] =
+        "ephemeral:\n"
+        "  - id: old-coder\n    ephemeral_parent: lead\n"
+        "    model: {provider: codex-cli}\n"
+        "  - id: old-boxer\n    ephemeral_parent: walled\n"
+        "    model: {provider: claude-code}\n"
+        "    runtime: {confine: bwrap, network: gated}\n"
+        "    computer: {type: container}\n"
+        "  - id: old-roamer\n    ephemeral_parent: walled\n"
+        "    model: {provider: claude-code}\n"
+        "  - id: old-free\n    ephemeral_parent: free\n"
+        "    model: {provider: codex-cli}\n"
+        "  - id: old-fine\n    ephemeral_parent: lead\n"
+        "    model: {provider: claude-code}\n";
+    static const struct {
+        const gchar *id;
+        const gchar *said;   /* NULL: may start */
+    } cases[] = {
+        { "old-coder", "Bash=deny" },
+        { "old-boxer", "runtime.network" },
+        { "old-roamer", "runtime.network" },
+        { "old-fine", NULL },
+        { "lead", NULL },
+    };
+    DaemonFixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *state = NULL;
+    g_autofree gchar *store = NULL;
+    g_autofree gchar *rule = NULL;
+    guint i;
+
+    fixture.dir = g_dir_make_tmp("clawt-ephemeral-XXXXXX", NULL);
+    fixture.config_path = g_build_filename(fixture.dir, "config.yaml", NULL);
+    state = g_build_filename(fixture.dir, "state", NULL);
+    store = g_build_filename(state, "ephemeral.yaml", NULL);
+    yaml = g_strdup_printf(
+        "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+        "  socket: \"%s/d.sock\"\n  automation_dir: \"%s/pods\"\n"
+        "defaults:\n  workspace_root: \"%s/agents\"\n  autostart: false\n"
+        "agents:\n"
+        "  - id: lead\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    policy: {rules: [\"Bash=deny\"]}\n"
+        "  - id: free\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "  - id: walled\n    tools: {ephemeral: true}\n"
+        "    model: {provider: claude-code}\n"
+        "    runtime: {confine: bwrap, network: gated}\n"
+        "    computer: {type: host, host: {confine: bwrap, "
+                         "confirm_host_control: true}}\n",
+        fixture.dir, fixture.dir, fixture.dir, fixture.dir);
+    g_assert_true(g_file_set_contents(fixture.config_path, yaml, -1, &error));
+    g_assert_cmpint(g_mkdir(state, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(store, STORE, -1, &error));
+    daemon_start(&fixture);
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        gboolean refused;
+
+        g_assert_nonnull(agent(&fixture, cases[i].id));
+        refused = clawt_daemon_ephemeral_refusal(fixture.daemon, cases[i].id,
+                                                 &error);
+        g_test_message("%s: %s", cases[i].id,
+                       error != NULL ? error->message : "may start");
+        g_assert_true(refused == (cases[i].said != NULL));
+        if (!refused)
+            continue;
+        g_assert_nonnull(strstr(error->message, cases[i].said));
+        g_clear_error(&error);
+
+        /* The start itself says so, and makes nothing. */
+        g_assert_false(clawt_daemon_start_agent(fixture.daemon, cases[i].id,
+                                                &error));
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+        g_assert_nonnull(strstr(error->message, cases[i].said));
+        g_clear_error(&error);
+    }
+
+    /* The helper has no rule of its own, and the parent's holds. */
+    g_assert_cmpint(clawt_policy_mode_for(agent(&fixture, "old-fine"), "Bash",
+                                          CLAWT_ACTION_EXEC, &rule), ==,
+                    CLAWT_POLICY_DENY);
+    g_assert_cmpstr(rule, ==, "Bash=deny");
+    g_assert_true(clawt_policy_agent_has_rules(agent(&fixture, "old-fine")));
+
+    /* A change while one is up stops it. */
+    {
+        ClawtAgent *helper;
+        GLogLevelFlags fatal;
+        g_autofree gchar *script = g_build_filename(fixture.dir, "claw", NULL);
+        g_autoptr(JsonNode) request = NULL;
+        g_autoptr(JsonNode) reply = NULL;
+
+        g_assert_true(g_file_set_contents(script,
+            "#!/bin/sh\ntrap 'kill $(jobs -p); exit 0' TERM INT\n"
+            "sleep 120 &\nwait\n", -1, NULL));
+        g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+        clawt_daemon_set_libreclaw_binary(fixture.daemon, script);
+        helper = clawt_agent_manager_get(fixture.daemon->agents, "old-free");
+        g_assert_nonnull(helper);
+        g_assert_true(clawt_daemon_start_agent(fixture.daemon, "old-free",
+                                               &error));
+        g_assert_no_error(error);
+        clawt_daemon_ephemeral_judge(fixture.daemon, NULL);
+        g_assert_true(is_up(helper));
+
+        /* It says so as a warning, which here is wanted; no worse is. */
+        fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK |
+                                       G_LOG_LEVEL_CRITICAL);
+        request = clawt_ipc_request_new("agent.set", "1");
+        json_object_set_member(json_node_get_object(request), "payload",
+            clawt_ipc_payload_new("agent", "free", "key", "policy.rules",
+                                  "value", "Bash=deny", NULL));
+        reply = clawt_daemon_handle_request(fixture.daemon, request);
+        g_assert_false(clawt_ipc_frame_is_error(reply));
+
+        /* and the reply says which, as every client shows it */
+        {
+            guint refused = 1;
+            g_autofree gchar *text = clawt_ipc_reply_refusal_text(
+                json_object_get_member(json_node_get_object(reply), "payload"),
+                &refused);
+
+            g_test_message("%s", text);
+            g_assert_nonnull(text);
+            g_assert_true(g_str_has_prefix(text,
+                "The helper old-free was stopped: "));
+            g_assert_nonnull(strstr(text, "Bash=deny"));
+            g_assert_null(strstr(text, "old-coder"));
+            g_assert_cmpuint(refused, ==, 0);
+        }
+        for (i = 0; i < 1000 && is_up(helper); i++) {
+            g_main_context_iteration(fixture.context, FALSE);
+            g_usleep(10 * 1000);
+        }
+        g_log_set_always_fatal(fatal);
+        g_assert_false(is_up(helper));
+    }
+
+    daemon_teardown(&fixture);
+}
+
+/*
  * The daemon's half: a parent on a shared container gets a helper with
  * no machine by default and a container of its *own* when it asks --
  * never the shared one -- and neither autostarts, before or after a
@@ -1079,6 +1333,10 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/ephemeral/spawn-writes-off-the-loop",
                     test_spawn_writes_off_the_loop);
     g_test_add_func("/ephemeral/limits-and-computer", test_limits_and_computer);
+    g_test_add_func("/ephemeral/never-more-than-its-parent",
+                    test_never_more_than_its_parent);
+    g_test_add_func("/ephemeral/no-more-than-its-parent-later",
+                    test_no_more_than_its_parent_later);
     g_test_add_func("/ephemeral/shared-machine-is-not-inherited",
                     test_shared_machine_is_not_inherited);
     g_test_add_func("/ephemeral/reap-rules", test_reap_rules);

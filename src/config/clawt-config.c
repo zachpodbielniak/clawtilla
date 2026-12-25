@@ -8846,10 +8846,10 @@ rename_in_condition(YamlNode *node, const gchar *from, const gchar *to)
  * the agent it was written to keep back.
  */
 static guint
-rename_in_grammars(ClawtConfig *self, const gchar *from, const gchar *to)
+rename_in_grammars(YamlNode *root, const gchar *from, const gchar *to)
 {
-    YamlNode *routines = node_at_path(self->root, "routines", FALSE);
-    YamlNode *rules = node_at_path(self->root, "federation.rules", FALSE);
+    YamlNode *routines = node_at_path(root, "routines", FALSE);
+    YamlNode *rules = node_at_path(root, "federation.rules", FALSE);
     guint renamed = 0;
     guint i;
 
@@ -8890,6 +8890,56 @@ rename_in_grammars(ClawtConfig *self, const gchar *from, const gchar *to)
     return renamed;
 }
 
+/*
+ * Every value in the config at @root that names the agent @from, made to
+ * name @to.  The agent's own `id` is not one of them.
+ */
+guint
+clawt_config_rename_references(YamlNode *root, const gchar *from,
+                               const gchar *to)
+{
+    const ClawtSchemaEntry *schema;
+    YamlNode *agents_node = node_at_path(root, "agents", FALSE);
+    gsize n_entries = 0;
+    guint references = 0;
+    guint i;
+
+    /*
+     * Every value that names an agent, found by the schema's own flag.
+     * A fleet key an agent may also set (CLAWT_SCHEMA_FLAG_PER_AGENT) is
+     * looked for inside every agent's block too, under its agent name.
+     */
+    schema = clawt_config_schema_get(&n_entries);
+
+    for (i = 0; i < n_entries; i++) {
+        const ClawtSchemaEntry *option = &schema[i];
+        g_auto(GStrv) parts = NULL;
+
+        if (!(option->flags & CLAWT_SCHEMA_FLAG_AGENT_REF))
+            continue;
+
+        parts = g_strsplit(option->key, ".", -1);
+        references += rename_values_at(root, parts, from, to);
+
+        if ((option->flags & CLAWT_SCHEMA_FLAG_PER_AGENT) &&
+            !g_str_has_prefix(option->key, "agents.")) {
+            const gchar *agent_name = clawt_config_schema_agent_name(option);
+            g_auto(GStrv) agent_parts = NULL;
+
+            if (agent_name == NULL || agents_node == NULL)
+                continue;
+
+            agent_parts = g_strsplit(agent_name, ".", -1);
+            references += rename_values_at(agents_node, agent_parts, from,
+                                           to);
+        }
+    }
+
+    references += rename_in_grammars(root, from, to);
+
+    return references;
+}
+
 gboolean
 clawt_config_rename_agent(ClawtConfig  *self,
                           const gchar  *from,
@@ -8897,11 +8947,9 @@ clawt_config_rename_agent(ClawtConfig  *self,
                           guint        *out_references,
                           GError      **error)
 {
-    const ClawtSchemaEntry *schema;
     YamlNode *agents_node;
     YamlNode *entry = NULL;
     YamlSequence *sequence;
-    gsize n_entries = 0;
     guint references = 0;
     guint i;
 
@@ -8955,38 +9003,7 @@ clawt_config_rename_agent(ClawtConfig  *self,
         yaml_mapping_set_member(yaml_node_get_mapping(entry), "id", id_node);
     }
 
-    /*
-     * Every value that names an agent, found by the schema's own flag.
-     * A fleet key an agent may also set (CLAWT_SCHEMA_FLAG_PER_AGENT) is
-     * looked for inside every agent's block too, under its agent name.
-     */
-    schema = clawt_config_schema_get(&n_entries);
-
-    for (i = 0; i < n_entries; i++) {
-        const ClawtSchemaEntry *option = &schema[i];
-        g_auto(GStrv) parts = NULL;
-
-        if (!(option->flags & CLAWT_SCHEMA_FLAG_AGENT_REF))
-            continue;
-
-        parts = g_strsplit(option->key, ".", -1);
-        references += rename_values_at(self->root, parts, from, to);
-
-        if ((option->flags & CLAWT_SCHEMA_FLAG_PER_AGENT) &&
-            !g_str_has_prefix(option->key, "agents.")) {
-            const gchar *agent_name = clawt_config_schema_agent_name(option);
-            g_auto(GStrv) agent_parts = NULL;
-
-            if (agent_name == NULL || agents_node == NULL)
-                continue;
-
-            agent_parts = g_strsplit(agent_name, ".", -1);
-            references += rename_values_at(agents_node, agent_parts, from,
-                                           to);
-        }
-    }
-
-    references += rename_in_grammars(self, from, to);
+    references = clawt_config_rename_references(self->root, from, to);
 
     reload_agents(self);
 

@@ -1069,6 +1069,19 @@ void clawt_mcp_tools_set_policy_func(ClawtMcpTools      *self,
                                      GDestroyNotify      destroy);
 
 /**
+ * clawt_mcp_tools_get_policy_plain:
+ * @self: a #ClawtMcpTools
+ *
+ * The @summary a #ClawtMcpPolicyFunc has just been handed, with nothing
+ * masked, for as long as that call of it lasts.  It holds a credential:
+ * see clawt_policy_describe_call_full().
+ *
+ * Returns: (transfer none) (nullable): the text, or %NULL when nothing in
+ *   the summary is masked, and outside the hook
+ */
+const gchar *clawt_mcp_tools_get_policy_plain(ClawtMcpTools *self);
+
+/**
  * clawt_mcp_tools_outward_label:
  * @tool: a tool name, clawtilla's or a plugin's
  * @computer: the calling agent's computer type

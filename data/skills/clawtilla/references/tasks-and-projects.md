@@ -183,11 +183,11 @@ clawtilla history restore <id>                              # goes through the e
 
 ## Fleet packs (`fleet`, since 0.42.0)
 
-- `clawtilla fleet export <dir>` (dir absent or empty): `FLEET.yaml` (agents, teams, routines, triggers, projects), `agents/<id>/*.org`, library skills. Never exported: secret values/refs (schema SECRET type or credential-shaped names in any case, `env:` included), workspaces, the `daemon` section, credential files, ephemeral helpers. Each omission listed in `to_fill`.
-- `clawtilla fleet import <dir> --preview` shows each item, `exists`/`new`, dangerous settings it turns on, and `to_fill`.
-- `clawtilla fleet import <dir> [--skip KIND:ID] [--replace KIND:ID] [--rename KIND:ID=NEWID] [--allow-dangerous]`. Existing items skipped unless told. Any item turning on a `CLAWT_SCHEMA_FLAG_DANGEROUS` setting (e.g. `tools.manage_fleet`, `tools.ephemeral`, a `host` computer) refuses the WHOLE import without `--allow-dangerous`.
-- Agents arrive held (`runtime.autostart: false`), skills disabled, persona files never overwritten; import is a history version (author `import`).
-- After: fill `to_fill`, read and enable skills ([skills-and-teach.md](skills-and-teach.md)), start agents.
+- `clawtilla fleet export <dir>` (dir absent or empty): `FLEET.yaml` (agents, teams, routines, triggers, projects), `agents/<id>/*.org`, library skills. Never exported: secret values/refs (schema SECRET type or credential-shaped names in any case, `env:` included; a value shaped like a credential under any name -- in a value of several words only the credential, as `[REDACTED]`), workspaces, the `daemon` section, credential files, ephemeral helpers. Each omission listed in `to_fill`. Persona and skill files are copied as written.
+- `clawtilla fleet import <dir> --preview` shows each item, `exists`/`new`, whom a routine/trigger wakes and when, a project's agents and goal, how many settings need `--allow-dangerous` with each one's value and yours, what replacing yours would loosen, and `to_fill`.
+- `clawtilla fleet import <dir> [--skip KIND:ID] [--add KIND:ID] [--replace KIND:ID] [--rename KIND:ID=NEWID] [--allow-dangerous]`. Existing items skipped unless told, and so is a project that agents already here would read (`--add project:ID`). Settings naming a place on the other machine (workspace, mounts, sockets, container names) are left out and listed; an item with a secret reference is refused whatever is allowed. Any setting not marked harmless (`CLAWT_SCHEMA_FLAG_PACK_OK`), not what the item would have here anyway and not only tightening refuses the WHOLE import without `--allow-dangerous`: confinement, action rules, tools, every `env` name, integration fields, a routine's `when`, unknown keys (security.md has the rule). A `KIND:ID` the pack does not have is refused, nothing taken. A rename reaches what else in the pack names the item (routine/trigger/project agents, reviewers, teams, condition leaves); a skill cannot be renamed.
+- Agents arrive held (`runtime.autostart: false`), routines and triggers `enabled: false`, skills disabled, persona files never overwritten; import is a history version (author `import`).
+- After: fill `to_fill`, read and enable skills ([skills-and-teach.md](skills-and-teach.md)), start agents, enable routines and triggers.
 
 ## Troubleshooting
 

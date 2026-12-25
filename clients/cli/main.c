@@ -648,13 +648,15 @@ call_for(ClawtClient *client, const gchar *kind, JsonNode *payload,
 static gboolean
 report_refusals(JsonNode *reply)
 {
-    g_autofree gchar *text = clawt_ipc_reply_refusal_text(reply, NULL);
+    guint refused = 0;
+    g_autofree gchar *text = clawt_ipc_reply_refusal_text(reply, &refused);
 
     if (text == NULL)
         return FALSE;
 
+    /* A helper that was stopped is said, and is nothing to put right. */
     g_printerr("clawtilla: %s\n", text);
-    return TRUE;
+    return refused > 0;
 }
 
 static const gchar *
@@ -4650,6 +4652,7 @@ cmd_policy_hook(int argc, char *argv[])
     g_autofree gchar *token = NULL;
     g_autofree gchar *input = NULL;
     g_autofree gchar *summary = NULL;
+    g_autofree gchar *plain = NULL;
     g_autoptr(GError) error = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     g_autoptr(ClawtClient) client = NULL;
@@ -4731,7 +4734,7 @@ cmd_policy_hook(int argc, char *argv[])
                                    json_node_copy(given));
         }
 
-        summary = clawt_policy_describe_call(tool, input_object);
+        summary = clawt_policy_describe_call_full(tool, input_object, &plain);
 
         /* The CLI has already read it its own way, so it is only said. */
         if (!clawt_policy_call_is_exact(input, &unsure)) {
@@ -4741,6 +4744,14 @@ cmd_policy_hook(int argc, char *argv[])
 
             g_free(summary);
             summary = said;
+
+            if (plain != NULL) {
+                said = g_strdup_printf(
+                    "%s\n\nWhat runs may differ from what is shown: %s.",
+                    plain, unsure->message);
+                g_free(plain);
+                plain = said;
+            }
         }
     }
 
@@ -4772,6 +4783,11 @@ cmd_policy_hook(int argc, char *argv[])
     json_builder_add_string_value(builder, tool);
     json_builder_set_member_name(builder, "summary");
     json_builder_add_string_value(builder, summary);
+    /* For the operator's eyes, in the daemon's memory (decision.reveal). */
+    if (plain != NULL) {
+        json_builder_set_member_name(builder, "plain");
+        json_builder_add_string_value(builder, plain);
+    }
     if (g_getenv("CLAWTILLA_ROOM_ID") != NULL && *g_getenv("CLAWTILLA_ROOM_ID") != '\0') {
         json_builder_set_member_name(builder, "room");
         json_builder_add_string_value(builder, g_getenv("CLAWTILLA_ROOM_ID"));
@@ -4939,21 +4955,9 @@ print_fleet_preview(JsonObject *preview)
 
     for (i = 0; i < json_array_get_length(items); i++) {
         JsonObject *item = json_array_get_object_element(items, i);
-        JsonArray *dangerous = json_object_get_array_member(item,
-                                                            "dangerous");
-        g_autoptr(GString) flags = g_string_new(NULL);
-        guint d;
+        g_autofree gchar *line = clawt_fleet_pack_preview_line(item);
 
-        for (d = 0; d < json_array_get_length(dangerous); d++)
-            g_string_append_printf(flags, "%s%s", d > 0 ? ", " : "",
-                                   json_array_get_string_element(dangerous,
-                                                                 d));
-
-        g_print("%-8s %-24s %-8s %s%s\n", member_or(item, "kind", ""),
-                member_or(item, "id", ""),
-                json_object_get_boolean_member(item, "exists")
-                    ? "exists" : "new",
-                flags->len > 0 ? "dangerous: " : "", flags->str);
+        g_print("%s\n", line);
     }
 
     if (json_array_get_length(to_fill) > 0)
@@ -4977,17 +4981,25 @@ cmd_fleet(int argc, char *argv[])
     if (verb == NULL || argc < 4 || g_strcmp0(verb, "help") == 0) {
         g_print("Usage: clawtilla fleet export <dir>\n"
                 "       clawtilla fleet import <dir> [--preview] "
-                "[--skip KIND:ID] [--replace KIND:ID]\n"
-                "                              [--rename KIND:ID=NEWID] "
+                "[--skip KIND:ID] [--add KIND:ID]\n"
+                "                              [--replace KIND:ID] "
+                "[--rename KIND:ID=NEWID] "
                 "[--allow-dangerous]\n\n"
                 "A pack holds the agents, teams, routines, triggers and "
                 "projects,\neach agent's persona files and the library's "
                 "skills. Secrets and\nthis machine's paths are left out "
                 "and listed as to fill in.\n"
                 "An import adds what is new and skips what exists unless "
-                "told;\nagents arrive held, skills disabled, and nothing "
-                "that turns on\na dangerous setting comes in without "
-                "--allow-dangerous.\n\n"
+                "told;\nagents, routines and triggers arrive held, skills "
+                "disabled. Every setting that\nis not known to be harmless "
+                "and is not what you have here anyway is listed by\n"
+                "--preview with its value, and needs --allow-dangerous.\n"
+                "A project that agents you have would read waits for --add.\n"
+                "Settings that name a place on the other machine are left "
+                "out, and an item\nthat would read a secret of this one is "
+                "refused.\n"
+                "KIND:ID is as --preview lists it (routine:nightly);\n"
+                "one that is not in the pack is refused.\n\n"
                 "Examples:\n"
                 "  clawtilla fleet export ~/fleet-pack\n"
                 "  clawtilla fleet import ~/fleet-pack --preview\n"
@@ -5062,6 +5074,8 @@ cmd_fleet(int argc, char *argv[])
                 what = "skip";
             else if (g_strcmp0(argv[arg], "--replace") == 0)
                 what = "replace";
+            else if (g_strcmp0(argv[arg], "--add") == 0)
+                what = "add";
 
             if (what != NULL) {
                 g_string_append_printf(resolutions, "%s%s=%s",
@@ -5085,7 +5099,9 @@ cmd_fleet(int argc, char *argv[])
 
         if (preview) {
             reply = call(client, "fleet.import_preview",
-                         build_payload("dir", dir, NULL));
+                         build_payload("dir", dir,
+                                       "resolutions", resolutions->len > 0
+                                           ? resolutions->str : NULL, NULL));
             if (reply == NULL)
                 return EXIT_FAILURE;
             print_fleet_preview(json_node_get_object(reply));
@@ -5102,14 +5118,30 @@ cmd_fleet(int argc, char *argv[])
             return EXIT_FAILURE;
 
         {
-            JsonArray *taken = json_object_get_array_member(
-                json_node_get_object(reply), "taken");
+            JsonObject *said = json_node_get_object(reply);
+            JsonArray *taken = json_object_get_array_member(said, "taken");
+            JsonArray *skipped = json_object_has_member(said, "skipped")
+                ? json_object_get_array_member(said, "skipped") : NULL;
+            JsonArray *left_out = json_object_has_member(said, "left_out")
+                ? json_object_get_array_member(said, "left_out") : NULL;
             guint i;
 
-            g_print("Taken in (agents are held: start them when they are "
-                    "ready; skills are disabled until read):\n");
+            g_print("Taken in (agents, routines and triggers are held: start "
+                    "or enable them when they are ready; skills are disabled "
+                    "until read):\n");
             for (i = 0; i < json_array_get_length(taken); i++)
                 g_print("  %s\n", json_array_get_string_element(taken, i));
+            if (skipped != NULL && json_array_get_length(skipped) > 0)
+                g_print("Skipped:\n");
+            for (i = 0; skipped != NULL && i < json_array_get_length(skipped);
+                 i++)
+                g_print("  %s\n", json_array_get_string_element(skipped, i));
+            if (left_out != NULL && json_array_get_length(left_out) > 0)
+                g_print("Left out, because they name places on the machine "
+                        "the pack is from:\n");
+            for (i = 0;
+                 left_out != NULL && i < json_array_get_length(left_out); i++)
+                g_print("  %s\n", json_array_get_string_element(left_out, i));
         }
         return EXIT_SUCCESS;
     }
@@ -9853,6 +9885,10 @@ cmd_decision(int argc, char *argv[])
                     g_print("  %s\n", numbers);
             }
 
+            if (clawt_decision_object_can_reveal(decision))
+                g_print("  masked: see it with clawtilla decision reveal %s\n",
+                        member_or(decision, "id", "ID"));
+
             /*
              * The answers it takes.  A federation hold is settled only by
              * the word "deliver"; without this line nothing in the CLI said
@@ -9955,6 +9991,29 @@ cmd_decision(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    /*
+     * What an approval masks, on this terminal and nowhere else: the
+     * daemon keeps it only while the call waits, and answers only the
+     * operator.
+     */
+    if (g_strcmp0(verb, "reveal") == 0) {
+        if (argc < 4) {
+            g_printerr("Usage: clawtilla decision reveal <id>\n"
+                       "\n"
+                       "Prints a waiting call with the values its approval "
+                       "masks.\n");
+            return EXIT_FAILURE;
+        }
+
+        reply = call(client, "decision.reveal",
+                     build_payload("decision", argv[3], NULL));
+        if (reply == NULL)
+            return EXIT_FAILURE;
+
+        g_print("%s\n", member_or(json_node_get_object(reply), "text", ""));
+        return EXIT_SUCCESS;
+    }
+
     if (g_strcmp0(verb, "dismiss") == 0) {
         if (argc < 4) {
             g_printerr("Usage: clawtilla decision dismiss <id>\n");
@@ -9990,7 +10049,7 @@ cmd_decision(int argc, char *argv[])
     }
 
     g_printerr("Usage: clawtilla decision [list [--all [--limit N] [--before NEXT]] | answer <id> "
-               "<answer> | dismiss <id> | delete <id>]\n");
+               "<answer> | reveal <id> | dismiss <id> | delete <id>]\n");
     return EXIT_FAILURE;
 }
 
@@ -13037,13 +13096,15 @@ relay_policy_gate_full(const gchar *agent_id, const gchar *tool,
          * With what it is called with: an approval of a tool's name alone
          * is an approval of whatever it was going to do (VENTURE #1023).
          */
-        g_autofree gchar *summary = clawt_policy_describe_call(label,
-                                                               arguments);
+        g_autofree gchar *plain = NULL;
+        g_autofree gchar *summary = clawt_policy_describe_call_full(
+            label, arguments, &plain);
 
         reply = clawt_client_request_full(
             client, "policy.check",
             build_payload("agent", agent_id, "tool", tool, "class", klass,
-                          "summary", summary, "origin", origin,
+                          "summary", summary, "plain", plain,
+                          "origin", origin,
                           "room", (origin != NULL) ? NULL
                                   : g_getenv("CLAWTILLA_ROOM_ID"),
                           NULL),

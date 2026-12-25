@@ -1166,7 +1166,8 @@ static const ClawtSchemaEntry schema[] = {
   "lost where it came from and comes to your chat. Set per agent as\n"
   "`crosstalk_summary_to`.", "0.33.0" },
 
-{ "orchestration.reactions", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "orchestration.reactions", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "An agent's emoji-only answer to you is a reaction, not a message.\n"
   "\n"
@@ -1234,33 +1235,39 @@ static const ClawtSchemaEntry schema[] = {
   "Each agent has a durable queue, so a message to a stopped agent waits\n"
   "for it rather than failing. Any of these can be overridden per agent.", "0.1.0" },
 
-{ "orchestration.mailbox.max_depth", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "orchestration.mailbox.max_depth", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "1000", NULL,
   "How many undelivered items a mailbox holds before overflow applies.", "0.1.0" },
 
-{ "orchestration.mailbox.overflow", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "orchestration.mailbox.overflow", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "reject", clawt_overflow_policy_get_type,
   "What a full mailbox does: reject, drop-oldest or block-sender.\n"
   "\n"
   "All three are noisy on purpose. A queue that silently discards is a\n"
   "queue that loses work nobody notices until much later.", "0.1.0" },
 
-{ "orchestration.mailbox.max_attempts", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "orchestration.mailbox.max_attempts", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "5", NULL,
   "Delivery attempts before an item is dead-lettered rather than retried.", "0.1.0" },
 
-{ "orchestration.mailbox.lease_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "orchestration.mailbox.lease_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "300", NULL,
   "How long an agent has to acknowledge an item before it returns to the queue.\n"
   "\n"
   "This is what makes delivery survive an agent dying mid-turn: the item\n"
   "comes back rather than being lost or silently delivered twice.", "0.1.0" },
 
-{ "orchestration.mailbox.default_ttl_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "orchestration.mailbox.default_ttl_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "604800", NULL,
   "How long an undelivered item lives before it is swept. 0 means forever.", "0.1.0" },
 
-{ "orchestration.mailbox.backoff_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "orchestration.mailbox.backoff_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "30", NULL,
   "Base for the exponential retry backoff, doubling per attempt, with\n"
   "jitter applied so a dependency that failed for every queued message does\n"
@@ -1270,7 +1277,8 @@ static const ClawtSchemaEntry schema[] = {
 
 /* Commented: written out, it would shadow the coordinators' 600 s default. */
 { "orchestration.mailbox.digest_seconds", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_PER_AGENT | CLAWT_SCHEMA_FLAG_COMMENTED,
+  CLAWT_SCHEMA_FLAG_PER_AGENT | CLAWT_SCHEMA_FLAG_COMMENTED |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "How long an agent's notices are held, so that what arrives in one window\n"
   "is handed over as one turn rather than one turn each. 0 holds nothing.\n"
@@ -1761,14 +1769,16 @@ static const ClawtSchemaEntry schema[] = {
   "filter still cannot reach another agent's memories, because they are\n"
   "not in the file being read.", "0.1.0" },
 
-{ "memories.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "memories.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "Whether agents get a memory store at all.\n"
   "\n"
   "Off means the clawtilla_memory_* tools are not offered, rather than\n"
   "offered and failing. An agent that can see a tool will try it.", "0.1.0" },
 
-{ "memories.max_results", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT,
+{ "memories.max_results", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "20", NULL,
   "How many memories one search or listing returns at most.\n"
   "\n"
@@ -1817,7 +1827,8 @@ static const ClawtSchemaEntry schema[] = {
   "0.2.0" },
 
 { "memories.summarise", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PER_AGENT |
-  CLAWT_SCHEMA_FLAG_COMMENTED, "false", NULL,
+  CLAWT_SCHEMA_FLAG_COMMENTED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, "false", NULL,
   "Whether finished work is summarised into memories automatically.\n"
   "\n"
   "Off by default because it is a model call nobody asked for, billed\n"
@@ -1828,7 +1839,8 @@ static const ClawtSchemaEntry schema[] = {
   "0.2.0" },
 
 { "memories.nudge_turns", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PER_AGENT |
-  CLAWT_SCHEMA_FLAG_COMMENTED, "0", NULL,
+  CLAWT_SCHEMA_FLAG_COMMENTED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, "0", NULL,
   "The cadence the reminder to record what was learned asks for. 0 is\n"
   "off.\n"
   "\n"
@@ -2148,11 +2160,12 @@ static const ClawtSchemaEntry schema[] = {
   "agent working in it finds it in PROJECTS.org. Optional: a fleet with\n"
   "none works exactly as before.", "0.40.0" },
 
-{ "projects.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED, NULL, NULL,
+{ "projects.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Identifier used to address the project: `project` on a delegation or\n"
   "a new task, and the task lists' filter.", "0.40.0" },
 
-{ "projects.name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "projects.name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Display name; the id when unset.", "0.40.0" },
 
 { "projects.directory", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
@@ -2162,7 +2175,7 @@ static const ClawtSchemaEntry schema[] = {
   "sharing one of its git remotes, compared as host/owner/repo -- belongs\n"
   "to this project without being told.", "0.40.0" },
 
-{ "projects.goal", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "projects.goal", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "What the project is for, in a sentence or two.\n"
   "\n"
   "Every assignment in the project starts with it, so the agent doing a\n"
@@ -2176,26 +2189,27 @@ static const ClawtSchemaEntry schema[] = {
   "agents.review_by: the project's rule beats the agent's habit.",
   "0.40.0" },
 
-{ "projects.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF, NULL,
+{ "projects.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF |
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL,
   NULL,
   "The agents that work in this project, by id.\n"
   "\n"
   "Only decides whose PROJECTS.org lists it; empty lists it for every\n"
   "agent. Anyone may still be given its work.", "0.40.0" },
 
-{ "projects.monthly_budget_usd", CLAWT_SCHEMA_DOUBLE, CLAWT_SCHEMA_FLAG_NONE,
+{ "projects.monthly_budget_usd", CLAWT_SCHEMA_DOUBLE, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "What the project may spend in a calendar month, in US dollars.\n"
   "\n"
   "Summed from every agent's usage ledger over the project's tasks\n"
   "made this month. 0 means no budget: spend is still shown.", "0.40.0" },
 
-{ "projects.budget_warn_percent", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "projects.budget_warn_percent", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "80", NULL,
   "At what share of monthly_budget_usd the operator is warned, once a\n"
   "month.", "0.40.0" },
 
-{ "projects.budget_hard_stop", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "projects.budget_hard_stop", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "false", NULL,
   "Refuse new work in the project once its monthly budget is spent.\n"
   "\n"
@@ -2240,14 +2254,15 @@ static const ClawtSchemaEntry schema[] = {
   "Teams are optional. A fleet that declares none behaves exactly as it\n"
   "did before there were any.", "0.1.0" },
 
-{ "teams.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED, NULL, NULL,
+{ "teams.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Identifier used to address the team, and what agents.team names.",
   "0.1.0" },
 
-{ "teams.name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "teams.name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Display name. Defaults to the id.", "0.1.0" },
 
-{ "teams.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "teams.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "What this team is for, and what to send it.\n"
   "\n"
@@ -2255,10 +2270,10 @@ static const ClawtSchemaEntry schema[] = {
   "reads these to choose a team, so say what the team handles and what it\n"
   "does not, rather than naming the people on it.", "0.1.0" },
 
-{ "teams.color", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "teams.color", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Accent colour in the clients, as a hex string.", "0.1.0" },
 
-{ "teams.order", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "0", NULL,
+{ "teams.order", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK, "0", NULL,
   "Where this team sits in the list, lowest first. Ties keep file order.",
   "0.1.0" },
 
@@ -4285,14 +4300,16 @@ static const ClawtSchemaEntry schema[] = {
   "asleep at nine o'clock has missed nine o'clock, and the routine says\n"
   "so rather than pretending otherwise -- see `catch_up`.", "0.2.0" },
 
-{ "routines.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED, NULL, NULL,
+{ "routines.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "What this routine is called, and how it is referred to.", "0.2.0" },
 
-{ "routines.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "One line about what it is for, for a person reading the list.", "0.2.0" },
 
-{ "routines.instructions", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED,
+{ "routines.instructions", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "What the agent is asked to do, in full.\n"
   "\n"
@@ -4300,11 +4317,12 @@ static const ClawtSchemaEntry schema[] = {
   "rather than a reminder: the agent has no memory of the last run and\n"
   "nobody is there to answer a question about what was meant.", "0.2.0" },
 
-{ "routines.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED | CLAWT_SCHEMA_FLAG_AGENT_REF,
+{ "routines.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED | CLAWT_SCHEMA_FLAG_AGENT_REF |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Which agent runs it.", "0.2.0" },
 
-{ "routines.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "The model this routine's run uses, instead of the agent's own.\n"
   "\n"
@@ -4316,30 +4334,30 @@ static const ClawtSchemaEntry schema[] = {
   "catalogue, which goes stale, so a name the provider does not know\n"
   "fails the run rather than the save. Empty is the agent's own model.", "0.7.7" },
 
-{ "routines.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "Whether it runs on its schedule. A disabled routine can still be\n"
   "started by hand, which is how you try one before trusting it.", "0.2.0" },
 
-{ "routines.schedule", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.schedule", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "daily", clawt_schedule_get_type,
   "manual, hourly, daily, weekdays, weekly or custom.\n"
   "\n"
   "All of them become a cron expression, including the presets -- so\n"
   "there is one answer to \"when does this next run\" rather than two.", "0.2.0" },
 
-{ "routines.at", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.at", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   "09:00", NULL,
   "The time of day, for daily, weekdays and weekly.\n"
   "\n"
   "Local time, because somebody who wrote 09:00 means nine o'clock where\n"
   "they are. With `hourly` only the minute is used.", "0.2.0" },
 
-{ "routines.weekday", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.weekday", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   "monday", NULL,
   "Which day, for `weekly`.", "0.2.0" },
 
-{ "routines.cron", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.cron", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "The expression, for `custom`: minute hour day-of-month month day-of-week.\n"
   "\n"
@@ -4368,7 +4386,7 @@ static const ClawtSchemaEntry schema[] = {
   "The run's Changes show what it did, and the checkout is removed after\n"
   "orchestration.checkout_keep_days with its branch kept.", "0.2.0" },
 
-{ "routines.isolate", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.isolate", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "false", NULL,
   "Give this routine a conversation of its own.\n"
   "\n"
@@ -4409,7 +4427,7 @@ static const ClawtSchemaEntry schema[] = {
   "for anything that needs attention, and to file each finding as a\n"
   "decision for the operator rather than acting on it.", "0.4.0" },
 
-{ "routines.catch_up", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.catch_up", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "false", NULL,
   "Run once at startup when its time passed while the daemon was down.\n"
   "\n"
@@ -4418,7 +4436,7 @@ static const ClawtSchemaEntry schema[] = {
   "a stack of good mornings at once. Only ever one run, however many\n"
   "were missed.", "0.2.0" },
 
-{ "routines.jitter_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.jitter_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "Delay each run by up to this many seconds, chosen at random.\n"
   "\n"
@@ -4433,7 +4451,7 @@ static const ClawtSchemaEntry schema[] = {
   "need to be later still.",
   "0.2.0" },
 
-{ "routines.max_start_failures", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.max_start_failures", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "3", NULL,
   "Turn the routine off after this many runs in a row whose computer\n"
   "did not start. 0 never turns it off.\n"
@@ -4448,7 +4466,7 @@ static const ClawtSchemaEntry schema[] = {
   "counted. A negative value reads as the default.",
   "0.13.0" },
 
-{ "routines.locked", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.locked", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "false", NULL,
   "Keep the agent from changing or removing this routine.\n"
   "\n"
@@ -4458,7 +4476,7 @@ static const ClawtSchemaEntry schema[] = {
   "is told why a change was refused rather than left guessing. Only a\n"
   "client or the config can set or clear this; an agent cannot.", "0.7.1" },
 
-{ "routines.notify_result", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.notify_result", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "full", clawt_routine_notify_get_type,
   "What the notify integrations are sent when a run finishes.\n"
   "\n"
@@ -4470,7 +4488,7 @@ static const ClawtSchemaEntry schema[] = {
   "routine that wants to tell somebody can say so in its instructions\n"
   "(clawtilla_message_user). A failed run is not affected.", "0.83.6" },
 
-{ "routines.kind", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.kind", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "simple", clawt_routine_kind_get_type,
   "Whether the schedule wakes the agent, or only checks a condition.\n"
   "\n"
@@ -4482,7 +4500,7 @@ static const ClawtSchemaEntry schema[] = {
   "Absent means simple, so a file written by an older daemon is unchanged.",
   "0.78.0" },
 
-{ "routines.every", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.every", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "How often a conditional routine is checked, as a duration (5m, 1h).\n"
   "\n"
@@ -4511,7 +4529,7 @@ static const ClawtSchemaEntry schema[] = {
   "when.any[1].stdout_matches.",
   "0.78.0" },
 
-{ "routines.fire", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.fire", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "on_change", clawt_routine_fire_get_type,
   "When a true check wakes the agent.\n"
   "\n"
@@ -4523,7 +4541,7 @@ static const ClawtSchemaEntry schema[] = {
   "Absent means on_change.",
   "0.78.0" },
 
-{ "routines.cooldown", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.cooldown", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "The minimum time between wakes, as a duration (1h).\n"
   "\n"
@@ -4531,7 +4549,7 @@ static const ClawtSchemaEntry schema[] = {
   "suppressed with reason cooldown and does not wake the agent.",
   "0.78.0" },
 
-{ "routines.max_runs_per_day", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.max_runs_per_day", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "How many times a conditional routine may wake the agent on one local\n"
   "day. 0 means no cap.\n"
@@ -4540,7 +4558,7 @@ static const ClawtSchemaEntry schema[] = {
   "run state, kept in tasks.db, and it resets on the next local day.",
   "0.78.0" },
 
-{ "routines.once", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.once", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "false", NULL,
   "Switch the routine off after it fires once.\n"
   "\n"
@@ -4551,7 +4569,7 @@ static const ClawtSchemaEntry schema[] = {
   "routine.",
   "0.78.0" },
 
-{ "routines.expires", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.expires", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "The last local day the routine may fire, as YYYY-MM-DD.\n"
   "\n"
@@ -4561,7 +4579,7 @@ static const ClawtSchemaEntry schema[] = {
   "is what turns it back into a check.",
   "0.78.0" },
 
-{ "routines.error_limit", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "routines.error_limit", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "3", NULL,
   "Raise an incident after this many ERROR checks in a row. 0 never\n"
   "raises one.\n"
@@ -4582,22 +4600,25 @@ static const ClawtSchemaEntry schema[] = {
   "routine's ordering behind a busy agent and its durable receipts\n"
   "rather than growing a second set.", "0.2.0" },
 
-{ "triggers.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED, NULL, NULL,
+{ "triggers.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "How the trigger is named on the command line and in the clients.\n"
   "\n"
   "Not the address it is called on: that is a separate unguessable\n"
   "endpoint, so renaming a trigger does not tell anybody where it\n"
   "lives.", "0.2.0" },
 
-{ "triggers.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "What this trigger is for, in a line.", "0.2.0" },
 
-{ "triggers.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED | CLAWT_SCHEMA_FLAG_AGENT_REF,
+{ "triggers.agent", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED | CLAWT_SCHEMA_FLAG_AGENT_REF |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Primary agent to run when it fires.", "0.2.0" },
 
-{ "triggers.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF,
+{ "triggers.agents", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_AGENT_REF |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Additional recipients for the same delivery. The primary agent runs first;\n"
   "duplicates are removed in order. Every recipient has a separate durable\n"
@@ -4621,7 +4642,7 @@ static const ClawtSchemaEntry schema[] = {
   "post needs `room`: a trigger set to post with no room is refused at\n"
   "load, and refuses every delivery until one is named.", "0.15.0" },
 
-{ "triggers.max_pending", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.max_pending", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "4", NULL,
   "How many runs this trigger may have unfinished at once, 1 to 50.\n"
   "\n"
@@ -4632,7 +4653,7 @@ static const ClawtSchemaEntry schema[] = {
   "of a fan-out takes a slot. A value outside 1 to 50 written by hand is\n"
   "read as the default, with a warning at load.", "0.15.0" },
 
-{ "triggers.provider", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.provider", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "generic", clawt_trigger_provider_get_type,
   "Who is calling: forgejo, gitea, github, gitlab, venture or generic.\n"
   "\n"
@@ -4661,7 +4682,7 @@ static const ClawtSchemaEntry schema[] = {
   "a listing, a log line, an event or a transcript. Rotating it stops\n"
   "the old one working immediately.", "0.2.0" },
 
-{ "triggers.events", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.events", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Which event names are acted on. Empty means all of them.\n"
   "\n"
@@ -4669,10 +4690,10 @@ static const ClawtSchemaEntry schema[] = {
   "ignored, because a caller that gets an error for a delivery you\n"
   "simply did not want will keep retrying it.", "0.2.0" },
 
-{ "triggers.repo", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "triggers.repo", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Only act when the delivery names this repository.", "0.2.0" },
 
-{ "triggers.branch", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.branch", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Only act when the delivery names this branch.", "0.2.0" },
 
@@ -4681,7 +4702,7 @@ static const ClawtSchemaEntry schema[] = {
   "For `provider: generic`, the header carrying the event name.",
   "0.2.0" },
 
-{ "triggers.ignore_actors", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.ignore_actors", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Changes made by these users are recorded as ignored, not run.\n"
   "\n"
@@ -4708,13 +4729,15 @@ static const ClawtSchemaEntry schema[] = {
   "a miss is recorded in the deliveries as ignored, naming the pair that\n"
   "failed, and starts no run. Empty, or null, means no filter.", "0.15.0" },
 
-{ "triggers.match.path", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED,
+{ "triggers.match.path", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Where in the JSON body to look, dotted, such as `repository.name`.\n"
   "No spaces, no `=` and no empty part; a bad path is refused at load.",
   "0.15.0" },
 
-{ "triggers.match.value", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED,
+{ "triggers.match.value", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Text the field must contain, ignoring case. An object or array is\n"
   "searched as its JSON text.", "0.15.0" },
@@ -4744,7 +4767,8 @@ static const ClawtSchemaEntry schema[] = {
   "The `organization_id` VENTURE scopes every request by. 0 sends none,\n"
   "which VENTURE answers for the token's default organization.", "0.9.3" },
 
-{ "triggers.instructions", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED,
+{ "triggers.instructions", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "What the agent is asked to do, with the event fenced beneath it.\n"
   "\n"
@@ -4756,7 +4780,7 @@ static const ClawtSchemaEntry schema[] = {
   "The payload arrives marked as untrusted, and the agent is told to\n"
   "read it as data: a webhook body is somebody else's text.", "0.2.0" },
 
-{ "triggers.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "Whether it fires.\n"
   "\n"
@@ -4777,7 +4801,7 @@ static const ClawtSchemaEntry schema[] = {
   "branch clawtilla/<task>, and tells the agent where it is above the\n"
   "trigger's payload. The run fails if it cannot be made.", "0.2.0" },
 
-{ "triggers.isolate", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "triggers.isolate", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "false", NULL,
   "Give the run a conversation of its own rather than the agent's.",
   "0.2.0" },
@@ -4795,19 +4819,20 @@ static const ClawtSchemaEntry schema[] = {
   "written by a newer clawtilla round-trip through an older one without\n"
   "losing anything.", "0.1.0" },
 
-{ "agents.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED, NULL, NULL,
+{ "agents.id", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Identifier used everywhere else to address this agent. Must be unique.", "0.1.0" },
 
-{ "agents.name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.name", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Display name shown in the clients and used as the agent's own name.", "0.1.0" },
 
-{ "agents.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "One line about what this agent is for.\n"
   "\n"
   "Other agents see it when they list the fleet, so it is how a\n"
   "chief-of-staff decides who to delegate to. Worth writing properly.", "0.1.0" },
 
-{ "agents.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "Whether this agent may run at all.", "0.1.0" },
 
@@ -4816,10 +4841,10 @@ static const ClawtSchemaEntry schema[] = {
   "Marks the agent that receives work addressed to the fleet.\n"
   "At most one agent may hold this.", "0.1.0" },
 
-{ "agents.color", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.color", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Accent colour in the clients, as a hex string.", "0.1.0" },
 
-{ "agents.face", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.face", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "The generated face the agent wears when it has no profile picture.\n"
   "\n"
   "Unset, the agent gets a shape picked from its id -- the same one in\n"
@@ -4830,7 +4855,7 @@ static const ClawtSchemaEntry schema[] = {
   "place. An unknown name is a warning and the automatic face is used.",
   "0.53.0" },
 
-{ "agents.order", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.order", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "Where this agent sits in the list, lowest first.\n"
   "\n"
@@ -4922,11 +4947,11 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.persona", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Who the agent is.", "0.1.0" },
 
-{ "agents.persona.system_prompt", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.persona.system_prompt", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "System prompt, inline. Mutually exclusive with identity_files.", "0.1.0" },
 
-{ "agents.persona.identity_files", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.persona.identity_files", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Files in the workspace concatenated into the system prompt, in order.\n"
   "\n"
@@ -4943,7 +4968,7 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.prompt", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "What is written into this agent's prompt.", "0.86.0" },
 
-{ "agents.prompt.tools_listing", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.prompt.tools_listing", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "full", clawt_tools_listing_get_type,
   "How this agent's generated tool list in TOOLS.org is written.\n"
   "Defaults to defaults.tools_listing.\n"
@@ -4961,7 +4986,8 @@ static const ClawtSchemaEntry schema[] = {
   "A value this build does not know shadows the agent rather than\n"
   "quietly using full.", "0.86.0" },
 
-{ "agents.prompt_suffix", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED,
+{ "agents.prompt_suffix", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_COMMENTED |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Text appended to every turn this agent runs.\n"
   "\n"
@@ -4985,7 +5011,8 @@ static const ClawtSchemaEntry schema[] = {
   "under a budget. memory/<topic>.md files are read on demand by the agent\n"
   "instead, so a large memory does not cost every turn.", "0.1.0" },
 
-{ "agents.memory.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_INERT,
+{ "agents.memory.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_INERT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "Whether MEMORY.md is loaded into the prompt.\n"
   "\n"
@@ -4993,14 +5020,16 @@ static const ClawtSchemaEntry schema[] = {
   "agent's config.yaml at all, so MEMORY.md is loaded on libreclaw's own\n"
   "defaults and this cannot turn it off.", "0.1.0" },
 
-{ "agents.memory.max_lines", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_INERT,
+{ "agents.memory.max_lines", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_INERT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "200", NULL,
   "Line budget for MEMORY.md. Beyond it the file is truncated with a note.\n"
   "\n"
   "Not implemented in this build, for the same reason as memory.enabled:\n"
   "the budget never reaches libreclaw, which applies its own.", "0.1.0" },
 
-{ "agents.memory.max_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_INERT,
+{ "agents.memory.max_bytes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_INERT |
+  CLAWT_SCHEMA_FLAG_PACK_OK,
   "24000", NULL,
   "Byte budget for MEMORY.md, applied alongside max_lines.\n"
   "\n"
@@ -5013,10 +5042,10 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.model.provider", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Provider name. Defaults to defaults.provider.", "0.1.0" },
 
-{ "agents.model.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.model.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Model name. Defaults to defaults.model.", "0.1.0" },
 
-{ "agents.model.effort", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+{ "agents.model.effort", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Reasoning effort: low, medium, high, xhigh or max, when the model has one.", "0.1.0" },
 
 { "agents.model.command", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
@@ -5034,7 +5063,7 @@ static const ClawtSchemaEntry schema[] = {
   "one, so model.model is not sent and the program's own configuration\n"
   "(or its command line) chooses.", "0.28.0" },
 
-{ "agents.model.refused_drafts", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.model.refused_drafts", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "keep", clawt_refused_drafts_get_type,
   "What the reply does with a draft a blocking Stop hook refused.\n"
   "\n"
@@ -5108,7 +5137,8 @@ static const ClawtSchemaEntry schema[] = {
   "The agent CLI: one of the providers model.provider takes.", "0.16.0" },
 
 { "agents.model.fallbacks.model", CLAWT_SCHEMA_STRING,
-  CLAWT_SCHEMA_FLAG_REQUIRED, NULL, NULL,
+  CLAWT_SCHEMA_FLAG_REQUIRED |
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "The model that CLI is asked for.", "0.16.0" },
 
 { "agents.model.fallbacks.account", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
@@ -5195,7 +5225,7 @@ static const ClawtSchemaEntry schema[] = {
   "than refused, because refusing would take the agent out of the\n"
   "fleet over a setting.", "0.2.0" },
 
-{ "agents.session.timeout_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.timeout_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "30", NULL,
   "Minutes of inactivity before libreclaw drops this agent's session.\n"
   "\n"
@@ -5212,7 +5242,7 @@ static const ClawtSchemaEntry schema[] = {
   "This is libreclaw's own value (its session.timeout_minutes); the\n"
   "daemon renders this straight through.", "0.7.5" },
 
-{ "agents.session.max_sessions", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.max_sessions", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "10", NULL,
   "How many sessions this agent keeps live at once.\n"
   "\n"
@@ -5236,7 +5266,7 @@ static const ClawtSchemaEntry schema[] = {
   "This is libreclaw's own value (its session.max_sessions); the daemon\n"
   "renders this straight through.", "0.77.2" },
 
-{ "agents.session.max_wait_queue_depth", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.max_wait_queue_depth", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "32", NULL,
   "How many channel messages may wait for a session slot when every\n"
   "session is busy.\n"
@@ -5257,7 +5287,7 @@ static const ClawtSchemaEntry schema[] = {
   "This is libreclaw's own value (its session.max_wait_queue_depth); the\n"
   "daemon renders this straight through.", "0.78.0" },
 
-{ "agents.session.max_queue_wait_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.max_queue_wait_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "300", NULL,
   "How many seconds a channel message may wait for a session slot.\n"
   "\n"
@@ -5273,7 +5303,7 @@ static const ClawtSchemaEntry schema[] = {
   "This is libreclaw's own value (its session.max_queue_wait_seconds);\n"
   "the daemon renders this straight through.", "0.78.0" },
 
-{ "agents.session.fresh_on_task", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.fresh_on_task", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "false", NULL,
   "Whether a new task starts this agent on a fresh session.\n"
   "\n"
@@ -5304,7 +5334,7 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
 
-{ "agents.session.fresh_min_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.fresh_min_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "600", NULL,
   "The least time between two fresh sessions (`session.fresh_on_task`). A\n"
   "new task inside it goes to the session the last one started. 0 starts a\n"
@@ -5320,7 +5350,7 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
 
-{ "agents.session.max_age_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.max_age_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "The oldest this agent's session may get, in minutes, before it is\n"
   "dropped for a fresh one. 0 never drops a session for its age.\n"
@@ -5355,7 +5385,7 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.86.0" },
 
-{ "agents.session.max_parked", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.session.max_parked", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "How many parked conversations libreclaw keeps for this agent.\n"
   "\n"
@@ -5378,7 +5408,7 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Not rendered into libreclaw: the daemon does this.", "0.82.0" },
 
-{ "agents.sessions.max_open", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.sessions.max_open", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "8", NULL,
   "How many of this agent's sessions may be open at once.\n"
   "\n"
@@ -5497,7 +5527,7 @@ static const ClawtSchemaEntry schema[] = {
   "with that reason, never run on an open network instead. Takes effect\n"
   "at the agent's next start.", "0.17.0" },
 
-{ "agents.runtime.autostart", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.runtime.autostart", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "Start with the daemon. Defaults to defaults.autostart.", "0.1.0" },
 
@@ -5516,26 +5546,26 @@ static const ClawtSchemaEntry schema[] = {
   "~/.local/share/npm/bin and /usr/local/bin -- and stored, and is refused\n"
   "when codex cannot be found.", "0.83.3" },
 
-{ "agents.runtime.restart", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.runtime.restart", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, clawt_restart_policy_get_type,
   "never, on-failure or always. Defaults to defaults.restart.", "0.1.0" },
 
-{ "agents.runtime.backoff_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.runtime.backoff_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "5", NULL,
   "Base delay before a restart, doubling on each consecutive failure.", "0.1.0" },
 
-{ "agents.runtime.max_restarts", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.runtime.max_restarts", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "10", NULL,
   "Consecutive failures before the agent is left in error rather than\n"
   "restarted again. 0 means never give up.", "0.1.0" },
 
 { "agents.runtime.stream_steps", CLAWT_SCHEMA_BOOLEAN,
-  CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Report this agent's steps while its turn runs. Defaults to\n"
   "defaults.stream_steps.", "0.2.0" },
 
 { "agents.runtime.process_timeout_ms", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "0", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "0", NULL,
   "Maximum elapsed milliseconds for one AI CLI subprocess, including\n"
   "streaming turns. 0, the default, disables the limit so an agent can\n"
   "work for several hours. Set a positive integer to opt into a deadline.\n"
@@ -5546,7 +5576,7 @@ static const ClawtSchemaEntry schema[] = {
   "0.2.0" },
 
 { "agents.runtime.background_wait_ms", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "1800000", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "1800000", NULL,
   "How long, in milliseconds, a turn keeps going after the agent's CLI\n"
   "ended it with background work of its own still running -- a Claude\n"
   "Code sub-agent or background shell. The CLI runs another turn by\n"
@@ -5565,7 +5595,7 @@ static const ClawtSchemaEntry schema[] = {
   "--user and hears that it ended through clawtilla_wait_until.",
   "0.77.3" },
 
-{ "agents.runtime.idle_stop_hours", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.runtime.idle_stop_hours", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "Stop this agent after this many hours without a turn. 0 never does.\n"
   "\n"
@@ -5577,7 +5607,7 @@ static const ClawtSchemaEntry schema[] = {
   "it started. Stopping it by hand is not this: it stays stopped.", "0.8.0" },
 
 { "agents.runtime.turn_timeout_seconds", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "0", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "0", NULL,
   "How long a turn may go without producing anything before it is\n"
   "cancelled. 0, the default, disables it.\n"
   "\n"
@@ -5605,7 +5635,7 @@ static const ClawtSchemaEntry schema[] = {
   "0.2.0" },
 
 { "agents.runtime.first_reply_seconds", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "20", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "20", NULL,
   "How long a turn may show nothing at all -- no step, no thought, no\n"
   "reply -- before the clients offer to stop it or to run the same\n"
   "message on another model. 0 never offers.\n"
@@ -5623,7 +5653,7 @@ static const ClawtSchemaEntry schema[] = {
   "CLI and login, since one turn's model is a name on the CLI it is\n"
   "already running.", "0.26.0" },
 
-{ "agents.runtime.busy_cpu_percent", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.runtime.busy_cpu_percent", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "5", NULL,
   "How much CPU the agent's processes must use, in percent of one core,\n"
   "for a silent turn to count as working. 0 turns the check off.\n"
@@ -5641,7 +5671,7 @@ static const ClawtSchemaEntry schema[] = {
   "check does nothing there. Nothing is read while\n"
   "runtime.turn_timeout_seconds is 0.", "0.26.0" },
 
-{ "agents.runtime.busy_max_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.runtime.busy_max_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "7200", NULL,
   "The longest a busy process tree may keep a silent turn alive, in\n"
   "seconds since the turn last reported anything. 0 is no ceiling.\n"
@@ -5702,7 +5732,7 @@ static const ClawtSchemaEntry schema[] = {
   "the agent's next reset. The agent's own, not the shared machine's,\n"
   "when computer.use is set.", "0.89.0" },
 
-{ "agents.computer.start", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.start", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "on_agent_start", clawt_computer_start_get_type,
   "When the machine is started: with the agent, or the first time\n"
   "something runs in it.\n"
@@ -5751,7 +5781,7 @@ static const ClawtSchemaEntry schema[] = {
   "clawtilla's.",
   "0.1.0" },
 
-{ "agents.computer.tmp_keep_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.tmp_keep_days", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "2", NULL,
   "How long scratch in the computer's /tmp is kept, in days.\n"
   "\n"
@@ -5770,7 +5800,7 @@ static const ClawtSchemaEntry schema[] = {
   "it goes when the conversation ends. 0 never ages /tmp out.",
   "0.89.0" },
 
-{ "agents.computer.tmp_warn_gb", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.tmp_warn_gb", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "20", NULL,
   "Past this many GiB in its /tmp, an agent's computer status warns.\n"
   "\n"
@@ -5954,7 +5984,7 @@ static const ClawtSchemaEntry schema[] = {
   "an argv, every element of which is quoted before it is run, so a host\n"
   "computer never invokes a shell at all.", "0.1.0" },
 
-{ "agents.computer.host.nice", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.host.nice", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "0", NULL,
   "Scheduling niceness for the agent's commands, so a runaway build does\n"
   "not make the desktop unusable.", "0.1.0" },
@@ -5969,7 +5999,7 @@ static const ClawtSchemaEntry schema[] = {
   "computer.host.confirm_host_control and computer.host.confine apply\n"
   "here too. See docs/computers.org, \"display\".", "0.51.0" },
 
-{ "agents.computer.display.backend", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.display.backend", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
   "auto", clawt_display_backend_get_type,
   "What draws the screen: auto, gowl, xvfb or xvnc.\n"
   "\n"
@@ -5984,14 +6014,14 @@ static const ClawtSchemaEntry schema[] = {
   "before it is chosen, so a broken binary first on PATH is skipped, and\n"
   "the Computer tab says what was skipped and why.", "0.51.0" },
 
-{ "agents.computer.display.resolution", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.display.resolution", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   "1280x800", NULL,
   "The screen's size, WIDTHxHEIGHT, each between 64 and 8192.\n"
   "\n"
   "The agent's clicks are in these pixels. Larger screens cost more to\n"
   "picture, and every picture the agent asks for is part of its turn.", "0.51.0" },
 
-{ "agents.computer.display.depth", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.display.depth", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "24", NULL,
   "Colour depth for an X server: 16, 24 or 32. gowl ignores it.", "0.51.0" },
 
@@ -6080,7 +6110,7 @@ static const ClawtSchemaEntry schema[] = {
   "podman create request is built without it, so the container is always\n"
   "on podman's default network however this is set.", "0.1.0" },
 
-{ "agents.computer.container.keep", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.container.keep", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "Keep the container when the agent stops, instead of removing it.\n"
   "\n"
@@ -6210,7 +6240,7 @@ static const ClawtSchemaEntry schema[] = {
   "at different levels.", "0.78.0" },
 
 { "agents.computer.container.init", CLAWT_SCHEMA_BOOLEAN,
-  CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "true", NULL,
   "Run podman's init (catatonit) as the container's PID 1.\n"
   "\n"
   "Without it PID 1 is the container's command -- sleep infinity by\n"
@@ -6315,7 +6345,7 @@ static const ClawtSchemaEntry schema[] = {
   "0.2.0" },
 
 { "agents.computer.ssh.connect_timeout", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "10", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "10", NULL,
   "Seconds to wait for the connection before failing.\n"
   "\n"
   "Bounds the one failure that otherwise has none. A machine that has\n"
@@ -6326,7 +6356,7 @@ static const ClawtSchemaEntry schema[] = {
   "0.2.0" },
 
 { "agents.computer.ssh.control_persist", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "600", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "600", NULL,
   "Seconds an idle multiplexed connection is kept open.\n"
   "\n"
   "Without multiplexing every single command pays a full TCP connect,\n"
@@ -6436,7 +6466,7 @@ static const ClawtSchemaEntry schema[] = {
   "Run an init system (systemd) inside the box.\n"
   "Needed by anything expecting systemctl or a user unit.", "0.1.0" },
 
-{ "agents.computer.distrobox.keep", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.distrobox.keep", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK,
   "true", NULL,
   "Keep the box when the agent stops.\n"
   "\n"
@@ -6516,7 +6546,7 @@ static const ClawtSchemaEntry schema[] = {
   "refused, because shrinking a disk destroys whatever was past the new\n"
   "end.", "0.1.0" },
 
-{ "agents.computer.vm.resolution", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.vm.resolution", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK,
   "1280x800", NULL,
   "The size of the VM's screen, as WIDTHxHEIGHT.\n"
   "\n"
@@ -6800,7 +6830,7 @@ static const ClawtSchemaEntry schema[] = {
 
 /* ── agents: the rest ────────────────────────────────────────────── */
 { "agents.computer.desktop.observe_fps", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "1", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "1", NULL,
   "Frames a second while somebody is watching the screen.\n"
   "\n"
   "A supervision view, not a video call. Grabbing shares the one\n"
@@ -6813,7 +6843,7 @@ static const ClawtSchemaEntry schema[] = {
   "empty panel with nothing to explain it.", "0.2.0" },
 
 { "agents.computer.desktop.takeover_lease_seconds", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "900", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "900", NULL,
   "How long a person may hold the screen before the hold lapses.\n"
   "\n"
   "While it is held the agent's input is refused rather than queued: a\n"
@@ -6825,7 +6855,7 @@ static const ClawtSchemaEntry schema[] = {
   "which is what a client does while somebody is still working.", "0.2.0" },
 
 { "agents.computer.desktop.driver_idle_seconds", CLAWT_SCHEMA_INT,
-  CLAWT_SCHEMA_FLAG_NONE, "120", NULL,
+  CLAWT_SCHEMA_FLAG_PACK_OK, "120", NULL,
   "On a shared computer, how long one agent keeps the screen after its\n"
   "last input before another may type or click.\n"
   "\n"
@@ -6884,7 +6914,7 @@ static const ClawtSchemaEntry schema[] = {
   "a script can read any field and post anything as the logged-in\n"
   "user without a single visible step.", "0.9.0" },
 
-{ "agents.browser.idle_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.browser.idle_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "15", NULL,
   "Stop the session after this many minutes without a browser call. The\n"
   "profile stays, so a login survives; the open page does not. 0 keeps\n"
@@ -6897,11 +6927,11 @@ static const ClawtSchemaEntry schema[] = {
   "even on a shared browser: what an agent may ask for is about the\n"
   "agent, not the session.", "0.25.0" },
 
-{ "agents.browser.width", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.browser.width", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "1280", NULL,
   "The session's window width, in pixels.", "0.9.0" },
 
-{ "agents.browser.height", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.browser.height", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "800", NULL,
   "The session's window height, in pixels.", "0.9.0" },
 
@@ -7136,7 +7166,7 @@ static const ClawtSchemaEntry schema[] = {
   "This agent's action rules, MATCH=MODE, first match wins. Defaults to\n"
   "defaults.policy.rules.", "0.3.0" },
 
-{ "agents.policy.ask_timeout_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.policy.ask_timeout_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   NULL, NULL,
   "How long an `ask` waits for a person. Defaults to\n"
   "defaults.policy.ask_timeout_seconds.", "0.3.0" },

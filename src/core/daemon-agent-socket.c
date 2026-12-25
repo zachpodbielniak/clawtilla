@@ -154,7 +154,7 @@ static const AgentVerb agent_verbs[] = {
     { "incident.list",            AGENT_VERB_READ, AGENT_VERB_BARE,
       "the incidents raised on tasks and routines" },
     { "decision.list",            AGENT_VERB_READ, AGENT_VERB_BARE,
-      "the decisions waiting on the operator; answering is refused" },
+      "the decisions it asked itself; answering is refused" },
     { "wait.list",                AGENT_VERB_READ, AGENT_VERB_BARE,
       "pending waits" },
     { "routine.list",             AGENT_VERB_READ, AGENT_VERB_BARE,

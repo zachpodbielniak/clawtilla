@@ -126,6 +126,19 @@ ClawtActionClass clawt_policy_class_for_native_tool(const gchar *tool);
 gboolean clawt_policy_provider_gates_native_tools(const gchar *provider);
 
 /**
+ * clawt_policy_native_rule:
+ * @agent: an agent
+ *
+ * The first rule of @agent's (or the fleet's, when it has none) that keeps
+ * one of a CLI's own tools from running unasked.  What such a rule holds
+ * back is loose on a CLI for which
+ * clawt_policy_provider_gates_native_tools() is %FALSE.
+ *
+ * Returns: (transfer full) (nullable): the rule as written, or %NULL
+ */
+gchar *clawt_policy_native_rule(ClawtAgentConfig *agent);
+
+/**
  * clawt_policy_native_is_clawtilla:
  * @tool: a tool name as an agent CLI reports it
  *
@@ -260,6 +273,14 @@ gboolean clawt_policy_relay_verdict(JsonNode      *reply,
 #define CLAWT_POLICY_CALL_MAX_BYTES (2400)
 
 /**
+ * CLAWT_POLICY_MASKED_NOTICE:
+ *
+ * How the line begins that says something in a described call is masked;
+ * the kinds follow it.
+ */
+#define CLAWT_POLICY_MASKED_NOTICE "A value is masked here:"
+
+/**
  * clawt_policy_describe_call:
  * @label: what the call is, normally the tool's name
  * @arguments: (nullable): the call's arguments
@@ -269,7 +290,10 @@ gboolean clawt_policy_relay_verdict(JsonNode      *reply,
  * approval shows does not depend on which way the call arrived.
  *
  * The value of an argument whose name says it holds a credential, and any
- * credential inside another value, is `[REDACTED]`.  A long value is cut
+ * credential inside another value, is `[REDACTED]`, and a last line says
+ * so, with the kind of each: %CLAWT_POLICY_MASKED_NOTICE.  What could be a
+ * program or run as one is never masked
+ * (clawt_redact_for_approval_kinds()).  A long value is cut
  * where it stands, so what follows it is still shown, and the whole is
  * kept under %CLAWT_POLICY_CALL_MAX_BYTES; each cut says how much is not
  * shown.  A character that would change how the text around it is drawn
@@ -279,6 +303,37 @@ gboolean clawt_policy_relay_verdict(JsonNode      *reply,
  */
 gchar *clawt_policy_describe_call(const gchar *label,
                                   JsonObject  *arguments);
+
+/**
+ * clawt_policy_describe_call_full:
+ * @label: what the call is, normally the tool's name
+ * @arguments: (nullable): the call's arguments
+ * @out_plain: (out) (optional) (nullable) (transfer full): the same text
+ *   with nothing masked, or %NULL when nothing is
+ *
+ * As clawt_policy_describe_call(), with what the masked text hides.
+ *
+ * @out_plain holds a credential.  It is for the operator who is asked and
+ * for nobody else: the daemon keeps it in memory while the ask is open and
+ * hands it out by `decision.reveal`.  Never store it, log it, put it in an
+ * event, or send it to a model or another agent (#1031).
+ *
+ * Returns: (transfer full): the text to show, valid UTF-8
+ */
+gchar *clawt_policy_describe_call_full(const gchar *label,
+                                       JsonObject  *arguments,
+                                       gchar      **out_plain);
+
+/**
+ * clawt_policy_text_is_masked:
+ * @text: (nullable): a described call, or a question that holds one
+ *
+ * Whether something in @text is masked, so whoever draws it says so and
+ * nothing but a person settles it.
+ *
+ * Returns: %TRUE when it is
+ */
+gboolean clawt_policy_text_is_masked(const gchar *text);
 
 /**
  * clawt_policy_call_is_exact:

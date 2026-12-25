@@ -1055,6 +1055,12 @@ HtmxResponse *clawt_web_manifest_response(void);
 HtmxElement *clawt_web_decision_inline(JsonObject  *decision,
                                        const gchar *notice);
 
+/*
+ * The form that asks for what an open approval masks; the answer is a page
+ * of its own (web-decisions.c).  (transfer full)
+ */
+HtmxElement *clawt_web_decision_reveal(const gchar *id);
+
 /**
  * clawt_web_step_element:
  * @step: one step of a turn that is not part of a tool run

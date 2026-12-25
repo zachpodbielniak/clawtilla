@@ -89,6 +89,9 @@ gboolean clawt_condition_leaf_valid_negated(const gchar  *kind,
                                             const gchar  *path,
                                             GError      **error);
 
+/* Whether a leaf of @kind starts a process on the agent's computer. */
+gboolean clawt_condition_kind_starts_process(const gchar *kind);
+
 /*
  * How many command, script_file, git and crispy leaves @self holds:
  * the leaves that start a process on the agent's computer at every

@@ -158,6 +158,8 @@ decision_option_button(const gchar *option)
     return button;
 }
 
+static GtkWidget *proposal_label(const gchar *text, gboolean monospace);
+
 static void
 pad_decision_row(GtkWidget *widget)
 {
@@ -165,6 +167,66 @@ pad_decision_row(GtkWidget *widget)
     gtk_widget_set_margin_bottom(widget, 6);
     gtk_widget_set_margin_start(widget, 12);
     gtk_widget_set_margin_end(widget, 12);
+}
+
+/* ── What an approval masks ───────────────────────────────────────── */
+
+/*
+ * Asks the daemon for the call with nothing masked and shows it in a
+ * dialog of its own.  The card keeps the masked text: what is revealed is
+ * gone when the dialog closes, and is in no widget that is kept.
+ */
+static void
+on_reveal(GtkButton *button, gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+    g_autofree gchar *id = g_strdup(g_object_get_data(G_OBJECT(button),
+                                                      "decision-id"));
+    g_autoptr(JsonNode) reply = NULL;
+    AdwDialog *dialog;
+    GtkWidget *scroll;
+
+    if (id == NULL)
+        return;
+
+    reply = clawt_window_request(self, "decision.reveal",
+                                 clawt_build_payload("decision", id, NULL));
+    if (reply == NULL)
+        return;
+
+    dialog = adw_alert_dialog_new(
+        "The call, with nothing masked",
+        "It is kept only while the call waits for your answer.");
+    scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(
+        GTK_SCROLLED_WINDOW(scroll),
+        proposal_label(clawt_json_string(clawt_payload_of(reply), "text", ""),
+                       TRUE));
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),
+                                               360);
+    adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), scroll);
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "close", "Close");
+
+    /* On the window: the wait may have rebuilt the row the button was in. */
+    clawt_gtk_present_dialog(dialog, GTK_WIDGET(self));
+}
+
+GtkWidget *
+clawt_gtk_reveal_button(ClawtWindow *self, const gchar *id)
+{
+    GtkWidget *button =
+        gtk_button_new_with_label(CLAWT_DECISION_REVEAL_LABEL);
+
+    g_object_set_data_full(G_OBJECT(button), "decision-id", g_strdup(id),
+                           g_free);
+    g_signal_connect(button, "clicked", G_CALLBACK(on_reveal), self);
+    gtk_widget_set_halign(button, GTK_ALIGN_START);
+
+    return button;
 }
 
 /* ── Skill proposals ─────────────────────────────────────────────── */
@@ -625,6 +687,13 @@ refresh_decisions_once(ClawtWindow *self)
                     : g_strdup_printf("Going ahead with: %s", fallback);
 
             clawt_gtk_decision_row_set_text(row, asked, going);
+        }
+
+        if (clawt_decision_object_can_reveal(decision)) {
+            GtkWidget *reveal = clawt_gtk_reveal_button(self, id);
+
+            pad_decision_row(reveal);
+            adw_expander_row_add_row(ADW_EXPANDER_ROW(row), reveal);
         }
 
         if (clawt_json_boolean(decision, "urgent", FALSE))

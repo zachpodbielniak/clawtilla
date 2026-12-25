@@ -87,11 +87,12 @@ rule_matches(const gchar *match, const gchar *tool, ClawtActionClass action)
     return tool != NULL && g_pattern_match_simple(match, tool);
 }
 
-ClawtPolicyMode
-clawt_policy_mode_for(ClawtAgentConfig  *agent,
-                      const gchar       *tool,
-                      ClawtActionClass   action,
-                      gchar            **out_rule)
+/* The answer of @agent's own rules. */
+static ClawtPolicyMode
+own_mode_for(ClawtAgentConfig  *agent,
+             const gchar       *tool,
+             ClawtActionClass   action,
+             gchar            **out_rule)
 {
     g_auto(GStrv) rules = NULL;
     guint i;
@@ -138,15 +139,67 @@ clawt_policy_mode_for(ClawtAgentConfig  *agent,
     return CLAWT_POLICY_ALLOW;
 }
 
+/*
+ * The agent @agent is a helper of, or %NULL.  Its rules hold for the helper
+ * as they are now: the helper's are a copy from when it was made, and a
+ * `deny` added since stopped only the parent (#1030).
+ */
+static ClawtAgentConfig *
+parent_of(ClawtAgentConfig *agent)
+{
+    ClawtConfig *config = clawt_agent_config_get_config(agent);
+    const gchar *parent = clawt_agent_config_get_ephemeral_string(agent,
+                                                                  "parent");
+
+    return (config != NULL && parent != NULL)
+        ? clawt_config_get_agent(config, parent) : NULL;
+}
+
+ClawtPolicyMode
+clawt_policy_mode_for(ClawtAgentConfig  *agent,
+                      const gchar       *tool,
+                      ClawtActionClass   action,
+                      gchar            **out_rule)
+{
+    g_autofree gchar *parents_rule = NULL;
+    ClawtAgentConfig *parent;
+    ClawtPolicyMode mode;
+    ClawtPolicyMode parents;
+
+    mode = own_mode_for(agent, tool, action, out_rule);
+    parent = (agent != NULL) ? parent_of(agent) : NULL;
+    if (parent == NULL)
+        return mode;
+
+    parents = own_mode_for(parent, tool, action, &parents_rule);
+    if (parents == mode || clawt_fed_policy_stricter(mode, parents) == mode)
+        return mode;
+
+    if (out_rule != NULL) {
+        g_free(*out_rule);
+        *out_rule = g_steal_pointer(&parents_rule);
+    }
+    return parents;
+}
+
 gboolean
 clawt_policy_agent_has_rules(ClawtAgentConfig *agent)
 {
+    ClawtAgentConfig *parent;
     g_auto(GStrv) rules = NULL;
 
     if (agent == NULL)
         return FALSE;
 
     rules = clawt_agent_config_get_string_list(agent, "policy.rules");
+    if (rules != NULL && rules[0] != NULL)
+        return TRUE;
+
+    parent = parent_of(agent);
+    if (parent == NULL)
+        return FALSE;
+    g_clear_pointer(&rules, g_strfreev);
+    rules = clawt_agent_config_get_string_list(parent, "policy.rules");
     return rules != NULL && rules[0] != NULL;
 }
 
@@ -276,6 +329,25 @@ clawt_policy_provider_gates_native_tools(const gchar *provider)
     const gchar *cli = lc_provider_type_normalize(provider, "agent");
 
     return g_strcmp0(cli, "claude-code") == 0 || g_strcmp0(cli, "claude-tmux") == 0;
+}
+
+gchar *
+clawt_policy_native_rule(ClawtAgentConfig *agent)
+{
+    guint i;
+
+    g_return_val_if_fail(agent != NULL, NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(NATIVE_TOOLS); i++) {
+        g_autofree gchar *rule = NULL;
+
+        if (clawt_policy_mode_for(agent, NATIVE_TOOLS[i].name,
+                                  NATIVE_TOOLS[i].action, &rule) !=
+                CLAWT_POLICY_ALLOW && rule != NULL)
+            return g_steal_pointer(&rule);
+    }
+
+    return NULL;
 }
 
 gboolean
@@ -508,8 +580,35 @@ append_quoted(GString *out, const gchar *text)
     g_string_append_c(out, '"');
 }
 
+/*
+ * Whether the text of an argument called @name is for a person or a file:
+ * a line of it is not a command line, so a word after `password: ` in it is
+ * a password.  A name nobody listed is taken for a command, which shows
+ * more.
+ */
+static gboolean
+argument_is_prose(const gchar *name)
+{
+    static const gchar * const names[] = {
+        "message", "text", "body", "content", "contents", "title", "subject",
+        "prompt", "question", "summary", "description", "note", "notes",
+        "reason", "comment", "query", "details", "header", "headers", "value",
+        "old_string", "new_string", NULL
+    };
+
+    return g_strv_contains(names, name);
+}
+
+/* One way of writing a call out. */
+typedef struct {
+    gboolean   plain;   /* nothing is masked */
+    gsize      cap;     /* the most of one value */
+    GPtrArray *kinds;   /* what was masked, each once */
+} Describe;
+
 static void
-append_text_value(GString *out, const gchar *text, gsize cap)
+append_text_value(GString *out, const gchar *text, gboolean prose,
+                  const Describe *how)
 {
     g_autofree gchar *head = NULL;
     g_autofree gchar *clean = NULL;
@@ -519,11 +618,14 @@ append_text_value(GString *out, const gchar *text, gsize cap)
     /*
      * Redacted before it is cut, since half a key is not recognised as
      * one; and only as much of it as could be shown, since redacting a
-     * file somebody is writing would hold the caller for nothing.
+     * file somebody is writing would hold the caller for nothing.  And
+     * redacted for an approval: what could run is never hidden (#1031).
      */
     head = clawt_utf8_cap(text, 8192);
-    clean = clawt_redact_secrets(head);
-    shown = clawt_utf8_cap(clean, cap);
+    clean = how->plain
+        ? g_strdup(head)
+        : clawt_redact_for_approval_kinds(head, prose, how->kinds);
+    shown = clawt_utf8_cap(clean, how->cap);
     append_quoted(out, shown);
 
     if (strlen(shown) < strlen(clean) || strlen(head) < whole)
@@ -532,9 +634,16 @@ append_text_value(GString *out, const gchar *text, gsize cap)
                                (whole - MIN(strlen(head), whole)));
 }
 
+static gboolean
+holds_shell_syntax(const gchar *text)
+{
+    return strpbrk(text, "`;|&<>\n") != NULL || strstr(text, "$(") != NULL ||
+           strstr(text, "${") != NULL;
+}
+
 static void
-append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
-            guint depth)
+append_node(GString *out, JsonNode *node, gboolean secret, gboolean prose,
+            const Describe *how, guint depth)
 {
     if (node == NULL || JSON_NODE_HOLDS_NULL(node)) {
         g_string_append(out, "null");
@@ -578,7 +687,7 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
                         secret || argument_is_credential(l->data, text) ||
                         (named != NULL && g_strcmp0(l->data, "value") == 0 &&
                          argument_is_credential(named, text)),
-                        cap, depth + 1);
+                        prose || argument_is_prose(l->data), how, depth + 1);
 
             /* No more is shown however many there are. */
             if (out->len > CLAWT_POLICY_CALL_MAX_BYTES * 8) {
@@ -605,7 +714,8 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
 
             if (i > 0)
                 g_string_append_c(out, ',');
-            append_node(out, item, secret || next_is_secret, cap, depth + 1);
+            append_node(out, item, secret || next_is_secret, prose, how,
+                        depth + 1);
 
             /* A command line: `--password` and then its value. */
             next_is_secret = text != NULL && text[0] == '-' &&
@@ -624,13 +734,25 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
     }
 
     /* A switch says nothing secret by itself, whatever it is called. */
-    if (secret && json_node_get_value_type(node) != G_TYPE_BOOLEAN) {
+    if (secret && !how->plain &&
+        json_node_get_value_type(node) != G_TYPE_BOOLEAN) {
         g_string_append(out, REDACTED);
+        if (!g_ptr_array_find_with_equal_func(how->kinds, "credential",
+                                              g_str_equal, NULL))
+            g_ptr_array_add(how->kinds, (gpointer)"credential");
+        /*
+         * Hidden for its name, not its shape, so nothing has looked at
+         * it: somebody who approves it is told it could be more than a
+         * password.
+         */
+        if (json_node_get_value_type(node) == G_TYPE_STRING &&
+            holds_shell_syntax(json_node_get_string(node)))
+            g_string_append(out, "[what is hidden holds shell syntax]");
         return;
     }
 
     if (json_node_get_value_type(node) == G_TYPE_STRING) {
-        append_text_value(out, json_node_get_string(node), cap);
+        append_text_value(out, json_node_get_string(node), prose, how);
     } else {
         g_autofree gchar *scalar = json_to_string(node, FALSE);
 
@@ -638,23 +760,26 @@ append_node(GString *out, JsonNode *node, gboolean secret, gsize cap,
     }
 }
 
-gchar *
-clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
+static gchar *
+describe_call(const gchar *label, JsonObject *arguments, gboolean plain,
+              GPtrArray *kinds)
 {
     g_autoptr(GString) shown = g_string_new(NULL);
     g_autoptr(JsonNode) node = NULL;
+    Describe how = { 0 };
     guint i;
-
-    g_return_val_if_fail(label != NULL, NULL);
 
     if (arguments == NULL || json_object_get_size(arguments) == 0)
         return g_utf8_make_valid(label, -1);
 
     node = json_node_init_object(json_node_alloc(), arguments);
+    how.plain = plain;
+    how.kinds = kinds;
 
     for (i = 0; i < G_N_ELEMENTS(value_caps); i++) {
         g_string_truncate(shown, 0);
-        append_node(shown, node, FALSE, value_caps[i], 0);
+        how.cap = value_caps[i];
+        append_node(shown, node, FALSE, FALSE, &how, 0);
         if (shown->len <= CLAWT_POLICY_CALL_MAX_BYTES)
             break;
     }
@@ -670,6 +795,57 @@ clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
     }
 
     return g_strdup_printf("%s %s", label, shown->str);
+}
+
+gchar *
+clawt_policy_describe_call_full(const gchar *label, JsonObject *arguments,
+                                gchar **out_plain)
+{
+    g_autoptr(GPtrArray) kinds = g_ptr_array_new();
+    g_autoptr(GString) named = NULL;
+    g_autofree gchar *shown = NULL;
+    gboolean could_run = FALSE;
+    guint i;
+
+    g_return_val_if_fail(label != NULL, NULL);
+
+    if (out_plain != NULL)
+        *out_plain = NULL;
+
+    shown = describe_call(label, arguments, FALSE, kinds);
+    if (kinds->len == 0)
+        return g_steal_pointer(&shown);
+
+    named = g_string_new(NULL);
+    for (i = 0; i < kinds->len; i++) {
+        const gchar *kind = g_ptr_array_index(kinds, i);
+
+        if (g_strcmp0(kind, CLAWT_REDACT_COULD_RUN) == 0)
+            could_run = TRUE;
+        else
+            g_string_append_printf(named, "%s%s", named->len > 0 ? ", " : "",
+                                   kind);
+    }
+
+    if (out_plain != NULL)
+        *out_plain = describe_call(label, arguments, TRUE, kinds);
+
+    return g_strdup_printf("%s\n\n" CLAWT_POLICY_MASKED_NOTICE " %s.%s", shown,
+                           named->str, could_run
+                               ? " The command may run what is hidden: look at "
+                                 "it before you approve." : "");
+}
+
+gchar *
+clawt_policy_describe_call(const gchar *label, JsonObject *arguments)
+{
+    return clawt_policy_describe_call_full(label, arguments, NULL);
+}
+
+gboolean
+clawt_policy_text_is_masked(const gchar *text)
+{
+    return text != NULL && strstr(text, REDACTED) != NULL;
 }
 
 typedef struct {

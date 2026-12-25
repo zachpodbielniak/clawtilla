@@ -1059,6 +1059,102 @@ assert_no_card(const gchar *verb, const gchar *text)
 }
 
 static void
+on_policy_reply(gboolean allowed, const gchar *refusal, gpointer data)
+{
+    (void)allowed;
+    (void)refusal;
+    (void)data;
+}
+
+/*
+ * An agent's decision.list has the calls it asked about itself and no
+ * other agent's, counted the same way; and what a card masks is nobody's
+ * but the operator's, its own asker included (#1034).
+ */
+static void
+test_agent_reads_its_own_decisions(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *operator_path = NULL;
+    g_autofree gchar *alpha_path = NULL;
+    g_autofree gchar *mine = NULL;
+    g_autofree gchar *ask_for = NULL;
+    g_autoptr(ClawtClient) operator = NULL;
+    g_autoptr(ClawtClient) alpha = NULL;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    clawt_daemon_policy_request_masked(fixture.daemon, "alpha", "Bash",
+        CLAWT_ACTION_EXEC, CLAWT_POLICY_ASK, "exec=ask",
+        "Bash alphas-call [REDACTED]", "Bash alphas-call hunter2x",
+        on_policy_reply, NULL);
+    clawt_daemon_policy_request_masked(fixture.daemon, "beta", "Bash",
+        CLAWT_ACTION_EXEC, CLAWT_POLICY_ASK, "exec=ask",
+        "Bash betas-call [REDACTED]", "Bash betas-call hunter2x",
+        on_policy_reply, NULL);
+
+    operator_path = operator_socket(&fixture);
+    alpha_path = agent_socket(&fixture, "alpha");
+    operator = connect_to(operator_path);
+    alpha = connect_to(alpha_path);
+
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(alpha, "decision.list", NULL, &error);
+        g_autofree gchar *text = NULL;
+        JsonArray *list;
+
+        g_assert_no_error(error);
+        text = reply_text(reply);
+        g_assert_nonnull(strstr(text, "alphas-call"));
+        g_assert_null(strstr(text, "betas-call"));
+        g_assert_null(strstr(text, "hunter2x"));
+        g_assert_cmpint(json_object_get_int_member(
+            json_node_get_object(reply), "open"), ==, 1);
+        list = json_object_get_array_member(json_node_get_object(reply),
+                                            "decisions");
+        g_assert_cmpuint(json_array_get_length(list), ==, 1);
+        mine = g_strdup(json_object_get_string_member(
+            json_array_get_object_element(list, 0), "id"));
+        ask_for = g_strdup_printf("{\"decision\":\"%s\"}", mine);
+    }
+
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(alpha, "decision.reveal",
+            ask_for, &error);
+
+        g_assert_null(reply);
+        g_assert_nonnull(error);
+        g_test_message("%s", error->message);
+        g_assert_null(strstr(error->message, "hunter2x"));
+    }
+
+    {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) all = ask(operator, "decision.list", NULL,
+                                      &error);
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *text = NULL;
+
+        g_assert_no_error(error);
+        text = reply_text(all);
+        g_assert_nonnull(strstr(text, "betas-call"));
+        g_assert_null(strstr(text, "hunter2x"));
+        reply = ask(operator, "decision.reveal",
+                    ask_for, &error);
+        g_assert_no_error(error);
+        g_assert_cmpstr(json_object_get_string_member(
+            json_node_get_object(reply), "text"), ==,
+            "Bash alphas-call hunter2x");
+    }
+
+    g_clear_object(&alpha);
+    g_clear_object(&operator);
+    fixture_teardown(&fixture);
+}
+
+static void
 test_agent_reads_no_verification_card(void)
 {
     Fixture fixture = { 0 };
@@ -1459,6 +1555,8 @@ main(int argc, char *argv[])
                     test_box_refuses_operator_verbs);
     g_test_add_func("/agent-socket/agent-verbs-are-served",
                     test_agent_verbs_are_served);
+    g_test_add_func("/agent-socket/own-decisions-only",
+                    test_agent_reads_its_own_decisions);
     g_test_add_func("/agent-socket/no-verification-card-for-agents",
                     test_agent_reads_no_verification_card);
     g_test_add_func("/agent-socket/rendered-clients-dial-it",

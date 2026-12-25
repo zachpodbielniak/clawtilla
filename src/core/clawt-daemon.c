@@ -748,22 +748,16 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
 #define GIT_BLOCK_BEGIN "# >>> clawtilla >>>"
 #define GIT_BLOCK_END   "# <<< clawtilla <<<"
 
-static const gchar GIT_BLOCK[] =
+static const gchar GIT_BLOCK_HEAD[] =
     GIT_BLOCK_BEGIN "\n"
     "# Everything below is a secret, a database, or a socket. None of it\n"
     "# belongs in history. Edit outside these markers; clawtilla rewrites\n"
     "# what is between them on every start.\n"
     "\n"
-    "credentials/\n"
-    "secrets/\n"
-    "*/token\n"
-    "tcp-token\n"
-    "devices.yaml\n"
-    "agents/*/token\n"
-    "agents/*/credentials/\n"
-    "# A Grok bot's routine key (grok.setup), and its MCP key's digest.\n"
-    "grok/*.routine-key\n"
-    "grok/*.mcp-key\n"
+    "# Credentials, logins, keys and cookies, and copies of them.\n";
+
+/* Between the two: clawt_backup_git_patterns(), one to a line. */
+static const gchar GIT_BLOCK_TAIL[] =
     "\n"
     "*.db\n"
     "*.db-wal\n"
@@ -781,13 +775,35 @@ static const gchar GIT_BLOCK[] =
     "\n"
     "*.sock\n"
     "daemon.lock\n"
+    "/.gitignore.bak\n"
     "events/\n"
     "task-sources.tsv\n"
     "exchange/\n"
-    "\n"
-    "# Regenerated on every start from clawtilla.yaml.\n"
-    "agents/*/config.yaml\n"
     GIT_BLOCK_END "\n";
+
+/*
+ * The block as it is written.
+ *
+ * The middle is the table a backup leaves out by, because a second list
+ * lacked every confined agent's live login, the broker's keys and the
+ * browsers' cookies: `git add` staged them all (#1031).  A path is
+ * anchored, so a workspace may have a `browsers/` of its own.
+ */
+static gchar *
+git_block(void)
+{
+    g_auto(GStrv) paths = clawt_backup_git_patterns();
+    GString *block = g_string_new(GIT_BLOCK_HEAD);
+    guint i;
+
+    for (i = 0; paths[i] != NULL; i++)
+        g_string_append_printf(block, "%s%s\n",
+                               g_str_has_prefix(paths[i], "**/") ? "" : "/",
+                               paths[i]);
+
+    g_string_append(block, GIT_BLOCK_TAIL);
+    return g_string_free(block, FALSE);
+}
 
 /*
  * Replaces clawtilla's block in an existing .gitignore, or appends it.
@@ -797,20 +813,28 @@ static const gchar GIT_BLOCK[] =
 static gchar *
 merge_gitignore(const gchar *existing)
 {
+    g_autofree gchar *block = git_block();
     const gchar *begin;
     const gchar *end;
 
     if (existing == NULL || existing[0] == '\0')
-        return g_strdup(GIT_BLOCK);
+        return g_steal_pointer(&block);
 
+    /*
+     * The last beginning before the first end after one.  A beginning
+     * whose end somebody deleted would otherwise reach to the end of the
+     * next block, and take every line of theirs in between with it.
+     */
     begin = strstr(existing, GIT_BLOCK_BEGIN);
     end = (begin != NULL) ? strstr(begin, GIT_BLOCK_END) : NULL;
+    if (end != NULL)
+        begin = g_strrstr_len(begin, end - begin, GIT_BLOCK_BEGIN);
 
     if (begin == NULL || end == NULL) {
         /* Theirs, then ours, with a blank line between. */
         return g_strconcat(existing,
                            g_str_has_suffix(existing, "\n") ? "" : "\n",
-                           "\n", GIT_BLOCK, NULL);
+                           "\n", block, NULL);
     }
 
     {
@@ -822,8 +846,130 @@ merge_gitignore(const gchar *existing)
         if (after[0] == '\n')
             after++;
 
-        return g_strconcat(before, GIT_BLOCK, after, NULL);
+        return g_strconcat(before, block, after, NULL);
     }
+}
+
+/* ── Credentials git already has ─────────────────────────────────── */
+
+/* How many tracked files the warning names. */
+#define TRACKED_NAMED (5)
+
+/* Whether @dir is in a git repository, without running git. */
+static gboolean
+inside_a_repository(const gchar *dir)
+{
+    g_autofree gchar *at = g_strdup(dir);
+
+    for (;;) {
+        g_autofree gchar *git = g_build_filename(at, ".git", NULL);
+        gchar *parent;
+
+        if (g_file_test(git, G_FILE_TEST_EXISTS))
+            return TRUE;
+
+        parent = g_path_get_dirname(at);
+        if (g_strcmp0(parent, at) == 0) {
+            g_free(parent);
+            return FALSE;
+        }
+        g_free(at);
+        at = parent;
+    }
+}
+
+/*
+ * An ignore rule does nothing for a file git already tracks, so a state
+ * directory committed before the rule was written keeps committing the
+ * login it holds, under an ignore file that says it does not (#1031).
+ * Said, and nothing more: the index and the history are the operator's.
+ */
+gchar *
+clawt_daemon_state_git_tracked(const gchar *state_dir)
+{
+    g_auto(GStrv) paths = clawt_backup_git_patterns();
+    g_autoptr(GPtrArray) argv = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GSubprocess) git = NULL;
+    g_autoptr(GString) named = NULL;
+    g_autofree gchar *listed = NULL;
+    g_auto(GStrv) files = NULL;
+    guint n;
+    guint i;
+
+    if (!inside_a_repository(state_dir))
+        return NULL;
+
+    g_ptr_array_add(argv, g_strdup("git"));
+    g_ptr_array_add(argv, g_strdup("-c"));
+    g_ptr_array_add(argv, g_strdup("core.fsmonitor=false"));
+    g_ptr_array_add(argv, g_strdup("-C"));
+    g_ptr_array_add(argv, g_strdup(state_dir));
+    g_ptr_array_add(argv, g_strdup("ls-files"));
+    g_ptr_array_add(argv, g_strdup("--"));
+
+    /* A `*` in git's glob magic stops at a slash, as it does here. */
+    for (i = 0; paths[i] != NULL; i++) {
+        g_ptr_array_add(argv, g_strconcat(":(glob)", paths[i], NULL));
+        g_ptr_array_add(argv, g_strconcat(":(glob)", paths[i], "/**", NULL));
+    }
+    g_ptr_array_add(argv, NULL);
+
+    git = g_subprocess_newv((const gchar *const *)argv->pdata,
+                            G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                            G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
+
+    if (git == NULL ||
+        !g_subprocess_communicate_utf8(git, NULL, NULL, &listed, NULL, NULL) ||
+        !g_subprocess_get_successful(git) || listed == NULL)
+        return NULL;
+
+    files = g_strsplit(g_strchomp(listed), "\n", -1);
+    n = g_strv_length(files);
+
+    if (n == 0 || files[0][0] == '\0')
+        return NULL;
+
+    named = g_string_new(NULL);
+    for (i = 0; i < n && i < TRACKED_NAMED; i++)
+        g_string_append_printf(named, "%s%s", i > 0 ? ", " : "", files[i]);
+    if (n > TRACKED_NAMED)
+        g_string_append_printf(named, " and %u more", n - TRACKED_NAMED);
+
+    return g_strdup_printf(
+        "%u file(s) in %s that hold credentials are tracked by git, and an "
+        "ignore file does not reach a tracked file: %s. `git rm --cached` "
+        "stops the next commit; what was committed is still in the history, "
+        "so change those credentials if it was ever shared. clawtilla "
+        "changes neither", n, state_dir, named->str);
+}
+
+static void
+state_git_tracked_thread(GTask *task, gpointer source_object,
+                         gpointer task_data, GCancellable *cancellable)
+{
+    g_autofree gchar *said = clawt_daemon_state_git_tracked(task_data);
+
+    (void)source_object;
+    (void)cancellable;
+
+    if (said != NULL)
+        g_warning("state: %s", said);
+
+    g_task_return_boolean(task, TRUE);
+}
+
+/* Asks on a worker: a start does not wait for git to read an index. */
+static void
+state_git_tracked_start(const gchar *state_dir)
+{
+    g_autoptr(GTask) task = NULL;
+
+    if (!inside_a_repository(state_dir))
+        return;
+
+    task = g_task_new(NULL, NULL, NULL, NULL);
+    g_task_set_task_data(task, g_strdup(state_dir), g_free);
+    g_task_run_in_thread(task, state_git_tracked_thread);
 }
 
 /*
@@ -976,6 +1122,35 @@ acquire_state_lock(const gchar *state_dir, gint *out_fd, GError **error)
     return TRUE;
 }
 
+/*
+ * The file @path is, when it is a link: the end of the chain, there yet or
+ * not.  Renaming a new file over the link would leave the operator's own,
+ * in their dotfiles say, as it was, and the state directory's with a copy
+ * nobody edits.
+ */
+static gchar *
+end_of_link(const gchar *path)
+{
+    gchar *at = g_strdup(path);
+    guint hops;
+
+    for (hops = 0; hops < 40; hops++) {
+        g_autofree gchar *target = g_file_read_link(at, NULL);
+        g_autofree gchar *parent = NULL;
+        gchar *next;
+
+        if (target == NULL)
+            return at;
+        parent = g_path_get_dirname(at);
+        next = g_path_is_absolute(target)
+            ? g_strdup(target) : g_build_filename(parent, target, NULL);
+        g_free(at);
+        at = next;
+    }
+
+    return at;
+}
+
 gboolean
 clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
                                gboolean *created, gchar **ignore_path,
@@ -985,22 +1160,40 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
     g_autofree gchar *git_dir = g_build_filename(state_dir, ".git", NULL);
     g_autofree gchar *existing = NULL;
     g_autofree gchar *merged = NULL;
+    g_autoptr(GError) read_error = NULL;
     gboolean is_repo = g_file_test(git_dir, G_FILE_TEST_IS_DIR);
 
     if (created != NULL)
         *created = FALSE;
 
-    g_file_get_contents(path, &existing, NULL, NULL);
+    /* One that is there and cannot be read is not one to write over. */
+    if (!g_file_get_contents(path, &existing, NULL, &read_error) &&
+        !g_error_matches(read_error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+        g_propagate_error(error, g_steal_pointer(&read_error));
+        return FALSE;
+    }
     merged = merge_gitignore(existing);
 
     /*
      * Only written when it differs, so an editor with the file open
      * does not see it change on every daemon start.
      */
-    if (g_strcmp0(existing, merged) != 0 &&
-        !clawt_write_file_atomic(path, merged, -1, 0600, existing != NULL,
-                                 error))
-        return FALSE;
+    if (g_strcmp0(existing, merged) != 0) {
+        g_autofree gchar *file = end_of_link(path);
+        gboolean linked = g_strcmp0(file, path) != 0;
+        GStatBuf st;
+
+        /*
+         * Somebody else's file keeps its mode.  No .bak: only the block
+         * between the markers changes, and one lay in the repository as a
+         * file git does not know.
+         */
+        if (!clawt_write_file_atomic(file, merged, -1,
+                                     linked && g_stat(file, &st) == 0
+                                         ? (gint)(st.st_mode & 07777) : 0600,
+                                     FALSE, error))
+            return FALSE;
+    }
 
     if (ignore_path != NULL)
         *ignore_path = g_steal_pointer(&path);
@@ -7612,6 +7805,11 @@ clawt_daemon_reload_skills(ClawtDaemon *self)
      * fleet's own skills still load, and an agent's web tools still work
      * without the skill that explains them.
      */
+    /* Once, before the first scan: an import may be under way on a reload. */
+    if (!self->packs_recovered) {
+        self->packs_recovered = TRUE;
+        clawt_fleet_pack_recover(directory, clawt_config_get_path(self->config));
+    }
     self->skills = clawt_skill_library_new(directory);
 
     /* skills.extra_dirs: read, never written; their settings live with ours */
@@ -8430,6 +8628,10 @@ start_agent_prepare(ClawtDaemon    *self,
 
     /* Nor one on its way out, or whose files a rename is moving. */
     if (clawt_daemon_id_refusal(self, agent_id, error))
+        return FALSE;
+
+    /* Nor a helper that could do what its parent may not. */
+    if (clawt_daemon_ephemeral_refusal(self, agent_id, error))
         return FALSE;
 
     /* Nor on a machine being rebuilt or taken down. */
@@ -11878,6 +12080,9 @@ release_components(ClawtDaemon *self)
         g_clear_pointer(&self->connector_refresh, g_source_unref);
     }
 
+    /* No import is under way now, so the next start looks for a cut one. */
+    self->packs_recovered = FALSE;
+
     clawt_daemon_tasks_stop(self);
 
     autostart_cancel(self);
@@ -14711,6 +14916,10 @@ daemon_start(ClawtDaemon *self, GError **error)
             g_message("state: %s is now a git repository; %s keeps "
                       "credentials, tokens and databases out of it",
                       self->state_dir, ignore);
+
+        /* A repository made just now tracks nothing. */
+        if (!created)
+            state_git_tracked_start(self->state_dir);
     }
 
     self->link_socket = clawt_config_link_socket_path(self->config);
@@ -16381,6 +16590,9 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
      */
     clawt_daemon_render_fleet_queue(self);
 
+    /* A parent's rules or network may be tighter than its helpers' now. */
+    clawt_daemon_ephemeral_judge(self, NULL);
+
     /* egress.allow is read per connection, so it applies at once. */
     clawt_daemon_egress_refresh_allowlist(self);
 
@@ -16858,6 +17070,11 @@ clawt_daemon_add_decision_object(JsonBuilder   *builder,
     json_builder_set_member_name(builder, "question");
     json_builder_add_string_value(builder,
                                   clawt_decision_get_question(decision));
+
+    /* Said, so a client can: the unmasked text is decision.reveal's. */
+    json_builder_set_member_name(builder, "masked");
+    json_builder_add_boolean_value(builder,
+                                   clawt_decision_is_masked(decision));
 
     json_builder_set_member_name(builder, "options");
     json_builder_begin_array(builder);

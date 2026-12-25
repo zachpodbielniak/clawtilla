@@ -127,6 +127,377 @@ test_credentials_are_not(void)
 }
 
 /*
+ * Whatever a command could run is on its card (#1031).  Each of these is a
+ * command, the part of it that must be seen, and -- where there is one --
+ * the secret beside it that must not.
+ */
+static void
+test_what_runs_is_never_hidden(void)
+{
+	static const struct {
+		const gchar *command;
+		const gchar *seen;
+		const gchar *hidden;
+	} cases[] = {
+		/* shell syntax where a value would be, and after one */
+		{ "make test AUTH=`run-me$IFS$9now`", "AUTH=`run-me$IFS$9now`",
+			NULL },
+		{ "curl -u ci:hunter2x;run${IFS}me;: https://example.org",
+			"-u ci:[REDACTED];run${IFS}me;: https://", "hunter2x" },
+		{ "make TOKEN=$(run-me) all", "TOKEN=$(run-me) all", NULL },
+		{ "TOKEN=hunter2x|run-me", "TOKEN=[REDACTED]|run-me", "hunter2x" },
+		{ "TOKEN=hunter2x&run-me", "TOKEN=[REDACTED]&run-me", "hunter2x" },
+		{ "PASSWORD=hunter2x>run-me", "[REDACTED]>run-me", "hunter2x" },
+		{ "PASSWORD=hunter2x<(run-me)", "[REDACTED]<(run-me)", "hunter2x" },
+		{ "mysql -phunter2x;run-me", "-p[REDACTED];run-me", "hunter2x" },
+		{ "git clone https://u:hunter2x`run-me`@h/r",
+			"u:[REDACTED]`run-me`@h", "hunter2x" },
+		/* the word after an empty or a finished assignment is the command */
+		{ "TOKEN= run-me-now", "TOKEN= run-me-now", NULL },
+		{ "X=bearer run-me-now", "X=bearer run-me-now", NULL },
+		{ "X=\"a \"bearer run-me-now", "bearer run-me-now", NULL },
+		{ "X=1 \\\nbearer run-me-now", "bearer run-me-now", NULL },
+		{ "echo token:\nrun-me-now", "run-me-now", NULL },
+		{ "sudo -u bearer run-me-now", "bearer run-me-now", NULL },
+		{ "echo \"$(X=bearer run-me-now)\"", "bearer run-me-now", NULL },
+		/* a program, a place, a name that is used further on */
+		{ "PASSWORD=/tmp/run-me sh x", "PASSWORD=/tmp/run-me", NULL },
+		{ "AUTH=https://example.org/run-me sh x", "example.org/run-me",
+			NULL },
+		{ "TOKEN=run-me-now; $TOKEN", "TOKEN=run-me-now", NULL },
+		{ "TOKEN=run-me-now; ${TOKEN}", "TOKEN=run-me-now", NULL },
+		{ "alias auth=run-me-now; auth", "auth=run-me-now", NULL },
+		{ "podman run example/token:latest", "token:latest", NULL },
+		{ "python -u run:me-now.py", "run:me-now.py", NULL },
+		/* a key's markers around something that is not a key */
+		{ "echo '-----BEGIN PRIVATE KEY-----'; run-me-now; "
+			"echo '-----END PRIVATE KEY-----'", "; run-me-now; ", NULL },
+		{ "echo '-----BEGIN PRIVATE KEY-----\n"
+			"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n'; "
+			"run-me-now\n-----END PRIVATE KEY-----", "run-me-now",
+			NULL },
+		{ "cat <<X\n-----BEGIN PRIVATE KEY-----\nX\n"
+			"runmenowrunmenowrunmenowrunmenowrunmenowrunmenow\n"
+			"-----END PRIVATE KEY-----", "runmenowrunmenow", NULL },
+		{ "echo '-----BEGIN PRIVATE KEY-----\nComment: $(run-me-now)\n"
+			"-----END PRIVATE KEY-----'", "run-me-now", NULL },
+		/* a whole one, inside one quoted word */
+		{ "echo '-----BEGIN PRIVATE KEY-----\n"
+			"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n"
+			"-----END PRIVATE KEY-----' > k; run-me-now", "> k; run-me-now",
+			"MIIEvQ" },
+		/* a scheme's word before a program's */
+		{ "AUTH=bearer run-me-now", "AUTH=bearer run-me-now", NULL },
+		{ "AUTH=token run-me-now --now", "run-me-now --now", NULL },
+		/* a name shaped like a key: what is installed, where, from whom */
+		{ "npm i sk-proj-runmerunmerunmerunme",
+			"sk-proj-runmerunmerunmerunme", NULL },
+		{ "sk-proj-runmerunmerunmerunme now", "sk-proj-runmerunmerunmerunme",
+			NULL },
+		/* sshpass, mysql and curl only as the command's own program */
+		{ "A=sshpass command -p run-me-now", "command -p run-me-now", NULL },
+		{ "A=mysql run-it -prun-me-now", "-prun-me-now", NULL },
+		{ "A=curl python -u run:me-now.py", "run:me-now.py", NULL },
+		{ "sshpass -f x command -p run-me-now", "-p run-me-now", NULL },
+		{ "sshpass -p \nrun-me-now", "run-me-now", NULL },
+		{ "echo sshpass; x -p run-me-now", "-p run-me-now", NULL },
+		{ "curl -o -u h:80/run-me", "h:80/run-me", NULL },
+		{ "/usr/bin/sshpass -v -p hunter2x ssh h", "-p [REDACTED] ssh h",
+			"hunter2x" },
+		/* the name of a variable, and a word that is no secret */
+		{ "curl -u \"$USER:$PASS\" https://h", "$USER:$PASS", NULL },
+		{ "mysql -p$MYSQL_PWD shop", "-p$MYSQL_PWD", NULL },
+		{ "sshpass -p \"$PW\" ssh h", "$PW", NULL },
+		{ "tool --token auto now", "--token auto", NULL },
+		{ "AUTH=none make x", "AUTH=none", NULL },
+		{ "tool --sort-key=created_at", "created_at", NULL },
+		{ "echo foreign_key: users.id", "users.id", NULL },
+		{ "TOKEN=\"$(run-me)\" x", "$(run-me)", NULL },
+		/* and an ordinary secret is still hidden */
+		{ "curl -H \"Authorization: Bearer hunter2xhunter2x\" "
+			"https://example.org", "https://example.org", "hunter2x" },
+		{ "curl -H 'X-Auth-Token: hunter2x' https://example.org",
+			"https://example.org", "hunter2x" },
+		{ "curl -d '{\"user\": \"u\", \"password\": \"hunter2x\"}' h",
+			"\\\"password\\\": ", "hunter2x" },
+		{ "bash -c \"curl -H 'Bearer hunter2x' h\"", "Bearer [REDACTED]",
+			"hunter2x" },
+		{ "curl -u bob:hunter2x https://example.org", "-u bob:[REDACTED]",
+			"hunter2x" }
+	};
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(JsonObject) arguments = json_object_new();
+		g_autofree gchar *shown = NULL;
+		g_autoptr(GString) seen = g_string_new(cases[i].seen);
+
+		json_object_set_string_member(arguments, "command",
+			cases[i].command);
+		shown = clawt_policy_describe_call("Bash", arguments);
+		assert_has(shown, seen->str);
+		if (cases[i].hidden != NULL) {
+			assert_has(shown, "[REDACTED]");
+			assert_lacks(shown, cases[i].hidden);
+		}
+	}
+
+	/*
+	 * In a message or a file a line is not a command line, so the word
+	 * after `password: ` is one; but syntax is no more hidden there.
+	 */
+	{
+		g_autofree gchar *said = describe(
+			"{\"message\":\"the password: hunter2x\"}");
+		g_autofree gchar *file = describe(
+			"{\"content\":\"#!/bin/sh\\nTOKEN=`run-me`\\n"
+			"TOKEN= run-me-too\\n\"}");
+
+		assert_lacks(said, "hunter2x");
+		assert_has(file, "TOKEN=`run-me`");
+		assert_has(file, "TOKEN= run-me-too");
+	}
+
+	/*
+	 * A PGP key and PuTTY's, in what is no command.  A header line of the
+	 * first can say anything, so it is left in.
+	 */
+	{
+		g_autofree gchar *pgp = describe(
+			"{\"content\":\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\n"
+			"Version: GnuPG v2\\nComment: then run-me-now\\n\\n"
+			"lQdGBGNotARealKeyNotARealKeyNotARealKeyNotARealKeyNotARealKey12\\n"
+			"=aB3d\\n-----END PGP PRIVATE KEY BLOCK-----\\nafter\"}");
+		g_autofree gchar *putty = describe(
+			"{\"content\":\"PuTTY-User-Key-File-3: ssh-ed25519\\n"
+			"Private-Lines: 1\\n"
+			"NotARealKeyNotARealKeyNotARealKeyNotARealKey12\\n"
+			"Private-MAC: 00\"}");
+
+		assert_lacks(pgp, "lQdGBGNotAReal");
+		assert_lacks(pgp, "=aB3d");
+		assert_has(pgp, "Comment: then run-me-now");
+		assert_has(pgp, "[REDACTED]\\nafter");
+		assert_lacks(putty, "NotARealKey");
+		assert_has(putty, "Private-MAC: 00");
+	}
+
+	/* Hidden for its name: that it holds syntax is said. */
+	{
+		g_autofree gchar *shown = describe(
+			"{\"password\":\"hunter2x;run-me\"}");
+
+		assert_lacks(shown, "hunter2x");
+		assert_has(shown, "[REDACTED][what is hidden holds shell syntax]");
+	}
+}
+
+/*
+ * What is masked is said, by kind and every time, on the last line; and
+ * the text without the masks is there for the person who asks (#1034).
+ */
+static void
+test_what_is_masked_is_said(void)
+{
+	static const struct {
+		const gchar *json;
+		const gchar *kind;
+	} cases[] = {
+		{ "{\"command\":\"curl -u bob:hunter2x h\"}", "password" },
+		{ "{\"text\":\"use " FAKE_KEY "\"}", "API key or token" },
+		{ "{\"password\":\"hunter2x\"}", "credential" },
+		{ "{\"text\":\"-----BEGIN PRIVATE KEY-----\\n"
+			"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\\n"
+			"-----END PRIVATE KEY-----\"}", "private key" }
+	};
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(JsonObject) arguments = parse(cases[i].json);
+		g_autofree gchar *plain = NULL;
+		g_autofree gchar *shown = clawt_policy_describe_call_full("tool",
+			arguments, &plain);
+		const gchar *notice = strstr(shown, CLAWT_POLICY_MASKED_NOTICE);
+
+		g_test_message("%s", shown);
+		g_assert_nonnull(notice);
+		g_assert_nonnull(strstr(notice, cases[i].kind));
+		g_assert_true(clawt_policy_text_is_masked(shown));
+		g_assert_nonnull(plain);
+		assert_lacks(plain, "[REDACTED]");
+		assert_lacks(plain, CLAWT_POLICY_MASKED_NOTICE);
+	}
+
+	/* What is hidden and could be run is said to be. */
+	{
+		static const struct {
+			const gchar *command;
+			gboolean     could_run;
+		} commands[] = {
+			{ "echo password=run-me-now | sed s/password=// | sh", TRUE },
+			{ "echo password=run-me-now | sed 's/.*=//e'", TRUE },
+			{ "echo password=run-me-now | ./x", TRUE },
+			{ "echo password=run-me-now | python3.11", TRUE },
+			{ "echo password=run-me-now | cut -d= -f2 | b\"\"ash", TRUE },
+			{ "echo password=run-me-now | awk -F= '{ system($2) }'", TRUE },
+			{ "echo password=run-me-now > f; chmod +x f; ./f", TRUE },
+			{ "echo $(echo password=run-me-now)", TRUE },
+			{ "curl -H 'Authorization: Bearer hunter2xhunter2x' h | head -5",
+				FALSE },
+			{ "curl -H 'Authorization: Bearer hunter2xhunter2x' h > f",
+				FALSE },
+			{ "PASSWORD=hunter2x psmake", FALSE }
+		};
+
+		for (i = 0; i < G_N_ELEMENTS(commands); i++) {
+			g_autoptr(JsonObject) arguments = json_object_new();
+			g_autofree gchar *shown = NULL;
+
+			json_object_set_string_member(arguments, "command",
+				commands[i].command);
+			shown = clawt_policy_describe_call_full("Bash", arguments, NULL);
+			g_test_message("%s", shown);
+			/* Either it is all there, or the card says what may be. */
+			if (clawt_policy_text_is_masked(shown))
+				g_assert_cmpint(strstr(shown, "may run what is hidden") !=
+					NULL, ==, commands[i].could_run);
+			else
+				assert_has(shown, "run-me-now");
+		}
+	}
+
+	/* Nothing masked: nothing said, and no second text. */
+	{
+		g_autoptr(JsonObject) arguments = parse("{\"to\":\"acct-9\"}");
+		g_autofree gchar *plain = NULL;
+		g_autofree gchar *shown = clawt_policy_describe_call_full("tool",
+			arguments, &plain);
+
+		g_assert_null(plain);
+		g_assert_false(clawt_policy_text_is_masked(shown));
+	}
+}
+
+/* Whether bash, given @command, starts the marker called @program. */
+static gboolean
+bash_starts(const gchar *command, const gchar *dir, const gchar *markers)
+{
+	const gchar *argv[] = { "timeout", "5", "bash", "--norc", "-c", NULL,
+		NULL };
+	g_autofree gchar *path = g_build_filename(dir, "bin", NULL);
+	g_autofree gchar *cwd = g_build_filename(dir, "w", NULL);
+	g_autofree gchar *timeout = g_find_program_in_path("timeout");
+	g_autofree gchar *bash = g_find_program_in_path("bash");
+	g_auto(GStrv) env = NULL;
+	g_autoptr(GError) error = NULL;
+
+	argv[0] = timeout;
+	argv[2] = bash;
+	argv[5] = command;
+	env = g_environ_setenv(NULL, "PATH", path, TRUE);
+	env = g_environ_setenv(env, "MARKERS", markers, TRUE);
+	g_unlink(markers);
+	g_spawn_sync(cwd, (gchar **)argv, env,
+		G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+		NULL, NULL, NULL, &error);
+	g_assert_no_error(error);
+
+	return g_file_test(markers, G_FILE_TEST_EXISTS);
+}
+
+/*
+ * Lines put together from what the masking looks at, each with a program's
+ * name in it.  Where the name is not in what a person would be shown, a
+ * real bash is asked whether it would have run -- the shell's own word for
+ * it, not this file's reading of its grammar.  The programs do nothing but
+ * leave a mark, and nothing else is on the PATH.  The seed is fixed, so a
+ * failure is the same one every time.
+ */
+static void
+test_no_program_is_hidden(void)
+{
+	static const gchar *const programs[] = {
+		"markme12", "markmemarkme123", "sk-proj-markmemarkme12345",
+		"ghp_markmemarkmemark12345",
+		"markmarkmarkmarkmarkmarkmarkmarkmarkmarkmark1234"
+	};
+	static const gchar *const pieces[] = {
+		"TOKEN", "PASSWORD", "auth", "bearer", "Bearer ", "Authorization",
+		"secret", "api_key", "A", "x", "pass", "DB_PW", "=", ":", "= ", ": ",
+		" ", " ", " ", "\"", "'", "\n", "\\\n", ";", "|", "&&", "`", "$(", ")",
+		"{", "}", "-u ", "--user ", "--user=", "u:", "http://", "@h",
+		"curl ", "mysql ", "-p", " -p", "docker ", "sudo ", "env ",
+		"bash -c ", "xargs ", "echo ", "eval ", "${", "$", "<<X\n", "X\n",
+		"#", "\\", "\t", "-----BEGIN PRIVATE KEY-----",
+		"-----END PRIVATE KEY-----", "AAAAAAAAAAAAAAAAAAAA",
+		"-----BEGIN PRIVATE KEY-----\n", "\n-----END PRIVATE KEY-----",
+		"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+		"X-Amz-Signature=", "?sig=", "https://a:", "--password ", "--token ",
+		"sshpass ", "cat ", "<<'X'\n", "\nX\n", "sh ", "-c ", "$SHELL ",
+		"! ", "time ", "echo \"", "\" ", "Comment: ", "alias ", "export ",
+		"case ", "in ", "esac", "read ", "<<<", ">&2", "Basic ", "token ",
+		"-H ", "$TOKEN", "$A", "function ", "() ", "[", "sk-", "sk-ant-",
+		"sshpass", "=sshpass ", "=mysql ", "=curl ", "command ", "-p ",
+		"-f ", "-o ", " -v "
+	};
+	const guint rounds = 40000;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-masked-XXXXXX", NULL);
+	g_autofree gchar *bin = g_build_filename(dir, "bin", NULL);
+	g_autofree gchar *cwd = g_build_filename(dir, "w", NULL);
+	g_autofree gchar *markers = g_build_filename(dir, "ran", NULL);
+	g_autoptr(GRand) random = g_rand_new_with_seed(1034);
+	guint hidden = 0;
+	guint n;
+
+	g_assert_cmpint(g_mkdir(bin, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir(cwd, 0700), ==, 0);
+	for (n = 0; n < G_N_ELEMENTS(programs); n++) {
+		g_autofree gchar *path = g_build_filename(bin, programs[n], NULL);
+
+		g_assert_true(g_file_set_contents(path,
+			"#!/bin/sh\n: > \"$MARKERS\"\n", -1, NULL));
+		g_assert_cmpint(g_chmod(path, 0700), ==, 0);
+	}
+
+	/* The question is one bash can answer. */
+	g_assert_true(bash_starts("x=1; markme12", dir, markers));
+	g_assert_false(bash_starts("echo markme12", dir, markers));
+
+	for (n = 0; n < rounds; n++) {
+		const gchar *program = programs[g_rand_int_range(random, 0,
+			G_N_ELEMENTS(programs))];
+		guint length = (guint)g_rand_int_range(random, 1, 9);
+		guint at = (guint)g_rand_int_range(random, 0, (gint32)length + 1);
+		g_autoptr(GString) command = g_string_new(NULL);
+		g_autofree gchar *shown = NULL;
+		guint i;
+
+		for (i = 0; i <= length; i++) {
+			if (i == at)
+				g_string_append(command, program);
+			else
+				g_string_append(command, pieces[g_rand_int_range(random, 0,
+					G_N_ELEMENTS(pieces))]);
+		}
+
+		shown = clawt_redact_for_approval(command->str, FALSE);
+		if (strstr(shown, program) != NULL)
+			continue;
+
+		hidden++;
+		assert_has(shown, "[REDACTED]");
+		if (bash_starts(command->str, dir, markers))
+			g_error("a person is shown: %s\nand this runs: %s", shown,
+				command->str);
+	}
+
+	/* It did look at some, or it showed nothing. */
+	g_test_message("%u of %u hid the name", hidden, rounds);
+	g_assert_cmpuint(hidden, >, 100);
+	clawt_test_remove_tree(dir);
+}
+
+/*
  * A value that would fill the card is cut where it stands, so the one
  * after it is still seen; and a call that fits nowhere says so first.
  */
@@ -717,6 +1088,10 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/approval/arguments", test_the_arguments_are_shown);
 	g_test_add_func("/approval/credentials", test_credentials_are_not);
+	g_test_add_func("/approval-shows-call/what-runs-is-never-hidden",
+		test_what_runs_is_never_hidden);
+	g_test_add_func("/approval/masked-is-said", test_what_is_masked_is_said);
+	g_test_add_func("/approval/no-program-hidden", test_no_program_is_hidden);
 	g_test_add_func("/approval/cut", test_a_cut_is_said);
 	g_test_add_func("/approval/plain", test_nothing_hides_in_the_text);
 	g_test_add_func("/approval/two-readings",

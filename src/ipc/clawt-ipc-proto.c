@@ -629,11 +629,23 @@ clawt_ipc_payload_boolean(JsonObject *payload, const gchar *key,
     return fallback;
 }
 
+/* The array called @name in @object, or %NULL when it has none. */
+static JsonArray *
+reply_array(JsonObject *object, const gchar *name)
+{
+    JsonNode *node = object != NULL ? json_object_get_member(object, name)
+                                    : NULL;
+
+    return node != NULL && JSON_NODE_HOLDS_ARRAY(node)
+        ? json_node_get_array(node) : NULL;
+}
+
 gchar *
 clawt_ipc_reply_refusal_text(JsonNode *payload, guint *n_refused)
 {
     JsonObject *object;
     JsonArray *refused;
+    JsonArray *stopped;
     g_autoptr(GString) text = NULL;
     guint length;
     guint i;
@@ -655,19 +667,31 @@ clawt_ipc_reply_refusal_text(JsonNode *payload, guint *n_refused)
      */
     object = json_node_get_object(payload);
 
-    if (object == NULL || !json_object_has_member(object, "refused"))
-        return NULL;
-
-    refused = json_object_get_array_member(object, "refused");
+    refused = reply_array(object, "refused");
+    stopped = reply_array(object, "helpers_stopped");
     length = (refused != NULL) ? json_array_get_length(refused) : 0;
 
-    if (length == 0)
+    if (length == 0 &&
+        (stopped == NULL || json_array_get_length(stopped) == 0))
         return NULL;
 
     if (n_refused != NULL)
         *n_refused = length;
 
     text = g_string_new(NULL);
+
+    for (i = 0; stopped != NULL && i < json_array_get_length(stopped); i++) {
+        JsonObject *entry = json_array_get_object_element(stopped, i);
+
+        g_string_append_printf(text, "%sThe helper %s was stopped: %s",
+                               i > 0 ? "\n" : "",
+                               clawt_ipc_payload_string(entry, "agent"),
+                               clawt_ipc_payload_string(entry, "message"));
+    }
+    if (length == 0)
+        return g_strdup(text->str);
+    if (text->len > 0)
+        g_string_append_c(text, '\n');
 
     for (i = 0; i < length; i++) {
         JsonObject *entry = json_array_get_object_element(refused, i);

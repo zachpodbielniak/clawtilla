@@ -345,6 +345,10 @@ declare -A AFFORDANCES=(
     # or attribute differently.
     #
     ["inline decision in chat"]="clawt_gtk_inline_decision_append|clawt_web_decision_inline|inline_card_append"
+    # What an approval masks, on an explicit action, in the inbox and in
+    # the conversation (decision.reveal).
+    ["reveal what is masked"]="clawt_decision_object_can_reveal|clawt_decision_object_can_reveal|clawt_decision_object_can_reveal"
+    ["reveal what is masked, inline"]="clawt_decision_can_reveal|clawt_decision_can_reveal|clawt_decision_can_reveal"
     ["inline decision placement"]="clawt_decision_precedes|clawt_decision_precedes|clawt_decision_precedes"
     ["inline decision outcome"]="clawt_decision_outcome_text|clawt_decision_outcome_text|clawt_decision_outcome_text"
     ["inline press says where"]="CLAWT_DECISION_VIA_CHAT|CLAWT_DECISION_VIA_CHAT|CLAWT_DECISION_VIA_CHAT"

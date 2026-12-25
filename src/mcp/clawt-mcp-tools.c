@@ -2740,6 +2740,7 @@ struct _ClawtMcpTools {
 
     ClawtMcpPolicyFunc      policy;
     gpointer                policy_data;
+    const gchar            *policy_plain;   /* during a call of it */
     GDestroyNotify          policy_destroy;
 
     /* Around a deferred tool's run (VENTURE #361): its posts captured. */
@@ -2993,6 +2994,14 @@ clawt_mcp_tools_set_policy_func(ClawtMcpTools      *self,
     self->policy = func;
     self->policy_data = user_data;
     self->policy_destroy = destroy;
+}
+
+const gchar *
+clawt_mcp_tools_get_policy_plain(ClawtMcpTools *self)
+{
+    g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), NULL);
+
+    return self->policy_plain;
 }
 
 void
@@ -5457,10 +5466,11 @@ policy_waits(ClawtPolicyMode mode)
 
 /* The call, for the person asked to approve it. */
 static gchar *
-policy_summary(const gchar *tool, JsonObject *arguments)
+policy_summary(const gchar *tool, JsonObject *arguments, gchar **out_plain)
 {
     const gchar *service = clawt_media_service_for_tool(tool);
-    g_autofree gchar *call = clawt_policy_describe_call(tool, arguments);
+    g_autofree gchar *call = clawt_policy_describe_call_full(tool, arguments,
+                                                             out_plain);
 
     /*
      * A paid generation says what it costs first: the question a person
@@ -17883,7 +17893,8 @@ call_async_judge(ClawtMcpTools *self,
 
         if (policy_waits(mode)) {
             PolicyCont *cont = g_new0(PolicyCont, 1);
-            g_autofree gchar *summary = policy_summary(tool, arguments);
+            g_autofree gchar *plain = NULL;
+            g_autofree gchar *summary = policy_summary(tool, arguments, &plain);
 
             cont->tools = g_object_ref(self);
             cont->agent_id = g_strdup(agent_id);
@@ -17894,8 +17905,10 @@ call_async_judge(ClawtMcpTools *self,
             if (self->main_context != NULL)
                 g_main_context_pop_thread_default(self->main_context);
 
+            self->policy_plain = plain;
             self->policy(agent_id, tool, action, mode, rule, summary,
                          on_policy_reply, cont, self->policy_data);
+            self->policy_plain = NULL;
             return;
         }
     }

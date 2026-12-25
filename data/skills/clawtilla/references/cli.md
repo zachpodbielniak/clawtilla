@@ -151,7 +151,7 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 | `clawtilla history [list] [config\|persona\|skill] [SUBJECT]` | versions of config, persona files (`<agent>/<file>`), skills |
 | `clawtilla history show <id>` / `diff <id> [<newer>]` / `restore <id>` | inspect, compare (one id = against now), restore (a new save) |
 | `clawtilla fleet export <dir>` | write a pack: agents, teams, routines, triggers, projects, personas, skills; secrets and paths listed to fill |
-| `clawtilla fleet import <dir> [--preview] [--skip K:ID] [--replace K:ID] [--rename K:ID=NEW] [--allow-dangerous]` | import; agents arrive held, skills disabled |
+| `clawtilla fleet import <dir> [--preview] [--skip K:ID] [--add K:ID] [--replace K:ID] [--rename K:ID=NEW] [--allow-dangerous]` | import; a project your agents would read waits for `--add`; places on the other machine are left out; a secret reference is refused; agents, routines and triggers arrive held, skills disabled; a K:ID not in the pack is refused; a skill that would not load refuses the whole import, and your copy stays |
 
 See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](tasks-and-projects.md).
 
@@ -178,5 +178,6 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla task retry <task\|inc-id> [reason]` | send a failed run round again; refused for a best-of group (delegate again) |
 | `clawtilla task incidents` | broken runs, and who was told |
 | `clawtilla decision [list [--all]]` | what agents asked you, with each one's `options:` when it has a fixed set |
+| `clawtilla decision reveal <id>` | operator only: the call an open approval is about, with nothing masked (kept in memory until it is settled; refused in an agent's shell) |
 | `clawtilla decision answer <id> "<free text>"` / `dismiss <id>` / `delete <id>` | answer; dismiss = agent uses its default; delete = remove for good. In an agent's shell the answer is recorded as yours; you cannot answer what you asked yourself (dismiss/delete it to withdraw), nor touch a `review-*` or `best-of-*` card, which is the operator's (use `task review` if you are the reviewer) |
 | `clawtilla wait list [agent]` / `wait cancel <id>` | what agents are waiting for |

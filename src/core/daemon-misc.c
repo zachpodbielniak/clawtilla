@@ -1151,6 +1151,68 @@ decision_fits(ClawtDaemon *self, JsonArray *out, gsize *size,
 }
 
 /*
+ * Whether the connection of @viewer, an agent, or of the operator (NULL),
+ * is shown @decision.  An agent sees what it asked itself: another's ask
+ * says what that one was about to run (#1031).
+ */
+static gboolean
+may_see_decision(const gchar *viewer, ClawtDecision *decision)
+{
+    return viewer == NULL ||
+           g_strcmp0(clawt_decision_get_agent(decision), viewer) == 0;
+}
+
+/* How many of the open ones @agent_id asked. */
+static gint64
+count_open_of(ClawtDaemon *self, const gchar *agent_id)
+{
+    g_autoptr(GPtrArray) open = clawt_decision_store_list(self->decisions, TRUE);
+    gint64 count = 0;
+    guint i;
+
+    for (i = 0; open != NULL && i < open->len; i++)
+        if (may_see_decision(agent_id, g_ptr_array_index(open, i)))
+            count++;
+
+    return count;
+}
+
+/*
+ * decision.reveal: what an open ask masks, to the operator who is asked.
+ *
+ * Not an agent's, whichever way it came: its own socket does not list the
+ * verb, and a CLI in its shell on the operator's socket is refused here.
+ * Nor another fleet's, which is let send fed.* frames only.
+ */
+static JsonNode *
+handle_decision_reveal(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
+{
+    g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *plain = NULL;
+
+    if (clawt_daemon_cli_agent() != NULL ||
+        (self->ipc_server != NULL &&
+         (clawt_ipc_server_get_current_agent(self->ipc_server) != NULL ||
+          clawt_ipc_server_get_current_fleet(self->ipc_server) != NULL)))
+        return clawt_ipc_error_new(request, CLAWT_ERROR_PERMISSION_DENIED,
+                                   "what an approval masks is shown only to "
+                                   "the operator");
+
+    plain = clawt_daemon_policy_reveal(
+        self, clawt_ipc_payload_string(payload, "decision"), &error);
+    if (plain == NULL)
+        return clawt_ipc_error_new(request, error->code, error->message);
+
+    json_builder_begin_object(builder);
+    json_builder_set_member_name(builder, "text");
+    json_builder_add_string_value(builder, plain);
+    json_builder_end_object(builder);
+
+    return clawt_ipc_response_new(request, json_builder_get_root(builder));
+}
+
+/*
  * decision.list: the open ones; with `open: false`, a page of the
  * settled ones after them, newest first; with `room`, that
  * conversation's view; with `decision`, that one alone.
@@ -1186,8 +1248,9 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
      * attack SAS exists to stop.  So an agent's decision.list has no
      * card, and does not count them either.
      */
-    gboolean operator_view = (self->ipc_server == NULL ||
-        clawt_ipc_server_get_current_agent(self->ipc_server) == NULL);
+    const gchar *viewer = self->ipc_server != NULL
+        ? clawt_ipc_server_get_current_agent(self->ipc_server) : NULL;
+    gboolean operator_view = (viewer == NULL);
 
     if (self->decisions == NULL)
         return clawt_ipc_error_new(request, CLAWT_ERROR_NOT_FOUND,
@@ -1205,7 +1268,7 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         g_autoptr(ClawtDecision) one = clawt_decision_store_get(
             self->decisions, only);
 
-        if (one != NULL)
+        if (one != NULL && may_see_decision(viewer, one))
             decision_fits(self, out, &size, one, now);
     } else if (room != NULL) {
         /*
@@ -1218,8 +1281,9 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
         /* From the newest, so what does not fit is the oldest. */
         for (i = asked != NULL ? asked->len : 0; i > 0; i--)
-            if (!decision_fits(self, out, &size,
-                               g_ptr_array_index(asked, i - 1), now))
+            if (may_see_decision(viewer, g_ptr_array_index(asked, i - 1)) &&
+                !decision_fits(self, out, &size, g_ptr_array_index(asked, i - 1),
+                               now))
                 break;
         backwards = TRUE;
     } else {
@@ -1229,8 +1293,8 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         g_autoptr(GPtrArray) settled = NULL;
 
         for (i = 0; open != NULL && i < open->len; i++)
-            if (!decision_fits(self, out, &size, g_ptr_array_index(open, i),
-                               now))
+            if (may_see_decision(viewer, g_ptr_array_index(open, i)) &&
+                !decision_fits(self, out, &size, g_ptr_array_index(open, i), now))
                 break;
 
         /* One more than asked for says whether there is a next page. */
@@ -1241,7 +1305,8 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         for (i = 0; settled != NULL && i < settled->len; i++) {
             ClawtDecision *one = g_ptr_array_index(settled, i);
 
-            if (i < limit && decision_fits(self, out, &size, one, now))
+            if (i < limit && (!may_see_decision(viewer, one) ||
+                              decision_fits(self, out, &size, one, now)))
                 continue;
 
             if (i > 0) {
@@ -1276,10 +1341,10 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     json_builder_end_array(builder);
     json_builder_set_member_name(builder, "open");
     json_builder_add_int_value(
-        builder, clawt_decision_store_count_open(self->decisions) +
-                 (operator_view
-                      ? clawt_daemon_matrix_verify_count_open(self)
-                      : 0));
+        builder, operator_view
+                     ? clawt_decision_store_count_open(self->decisions) +
+                           clawt_daemon_matrix_verify_count_open(self)
+                     : count_open_of(self, viewer));
 
     /* Only when there is more, so its absence is the end. */
     if (next != NULL) {
@@ -1496,6 +1561,9 @@ clawt_daemon_handle_misc(
 
     if (g_strcmp0(kind, "decision.list") == 0)
         return handle_decision_list(self, request, payload);
+
+    if (g_strcmp0(kind, "decision.reveal") == 0)
+        return handle_decision_reveal(self, request, payload);
 
     if (g_strcmp0(kind, "decision.answer") == 0) {
         const gchar *id = clawt_ipc_payload_string(payload, "decision");
@@ -1860,6 +1928,7 @@ clawt_daemon_handle_misc(
         const gchar *tool = clawt_ipc_payload_string(payload, "tool");
         const gchar *class_nick = clawt_ipc_payload_string(payload, "class");
         g_autofree gchar *summary = NULL;
+        g_autofree gchar *plain = NULL;
         ClawtAgentConfig *config;
         ClawtActionClass action = CLAWT_ACTION_EXEC;
         ClawtPolicyMode mode;
@@ -1890,6 +1959,11 @@ clawt_daemon_handle_misc(
          */
         if (clawt_ipc_payload_string(payload, "summary") != NULL) {
             const gchar *said = clawt_ipc_payload_string(payload, "summary");
+            const gchar *whole = clawt_ipc_payload_string(payload, "plain");
+
+            /* What it masks, bounded the same way and only ever kept. */
+            if (whole != NULL && clawt_policy_text_is_masked(said))
+                plain = clawt_utf8_cap(whole, CLAWT_POLICY_CALL_MAX_BYTES * 2);
 
             summary = clawt_utf8_cap(said, CLAWT_POLICY_CALL_MAX_BYTES * 2);
             if (strlen(said) > CLAWT_POLICY_CALL_MAX_BYTES * 2) {
@@ -2101,9 +2175,10 @@ clawt_daemon_handle_misc(
             return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
                                        "this request cannot be answered later");
 
-        clawt_daemon_policy_request(self, agent_id, tool, action, mode, rule,
-                                    summary != NULL ? summary : tool,
-                                    on_policy_check_reply, pending);
+        clawt_daemon_policy_request_masked(
+            self, agent_id, tool, action, mode, rule,
+            summary != NULL ? summary : tool, plain, on_policy_check_reply,
+            pending);
         return NULL;
     }
 

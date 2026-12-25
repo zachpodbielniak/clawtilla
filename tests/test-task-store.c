@@ -6863,8 +6863,10 @@ test_fleet_pack_round_trip(void)
 
 			g_assert_cmpint(json_object_get_boolean_member(item, "exists"),
 			                ==, g_strcmp0(id, "scout") == 0);
+			/* scout's is its variable, MODE */
 			g_assert_cmpuint(json_array_get_length(dangerous), ==,
-			                 g_strcmp0(id, "risky") == 0 ? 1 : 0);
+			                 g_strcmp0(id, "risky") == 0 ||
+			                 g_strcmp0(id, "scout") == 0 ? 1 : 0);
 		}
 	}
 
@@ -6884,8 +6886,9 @@ test_fleet_pack_round_trip(void)
 	{
 		g_autoptr(JsonNode) taken = ask(&into, "fleet.import",
 			clawt_ipc_payload_new("dir", pack, "resolutions",
-			                      "agent:risky=skip,agent:scout=rename:scout2",
-			                      NULL));
+			                      "agent:risky=skip,project:site=add,"
+			                      "agent:scout=rename:scout2",
+			                      "allow_dangerous", "true", NULL));
 		ClawtAgentConfig *scout2;
 		g_autoptr(ClawtTeamSpec) crew = NULL;
 		g_autofree gchar *soul = NULL;
@@ -6947,10 +6950,11 @@ test_fleet_pack_round_trip(void)
 	clawt_test_remove_tree(pack_root);
 }
 
-/* A pack of @manifest's items, merged into @yaml; the text it makes. */
+/* As merge_pack(), with what the operator allowed. */
 static gchar *
-merge_pack(const gchar *yaml, const gchar *items, JsonObject *resolutions,
-           GPtrArray **taken, GError **error)
+merge_pack_allowing(const gchar *yaml, const gchar *items,
+                    JsonObject *resolutions, gboolean allow,
+                    GPtrArray **taken, GError **error)
 {
 	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
 	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
@@ -6961,10 +6965,18 @@ merge_pack(const gchar *yaml, const gchar *items, JsonObject *resolutions,
 
 	g_assert_nonnull(config);
 	g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
-	text = clawt_fleet_pack_merge(config, dir, resolutions, FALSE, taken,
+	text = clawt_fleet_pack_merge(config, dir, resolutions, allow, taken,
 	                              error);
 	clawt_test_remove_tree(dir);
 	return text;
+}
+
+/* A pack of @manifest's items, merged into @yaml; the text it makes. */
+static gchar *
+merge_pack(const gchar *yaml, const gchar *items, JsonObject *resolutions,
+           GPtrArray **taken, GError **error)
+{
+	return merge_pack_allowing(yaml, items, resolutions, FALSE, taken, error);
 }
 
 /*
@@ -7010,6 +7022,7 @@ test_fleet_import_keeps_what_was_written(void)
 	guint i;
 
 	json_object_set_string_member(skip, "agent:scout", "skip");
+	json_object_set_string_member(skip, "project:site", "add");
 	text = merge_pack(yaml, items, skip, &taken, &error);
 	g_assert_no_error(error);
 	for (i = 0; i < G_N_ELEMENTS(kept); i++)
@@ -7043,6 +7056,1196 @@ test_fleet_import_keeps_what_was_written(void)
 	g_assert_null(refused);
 	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
 	g_assert_nonnull(strstr(error->message, "teams: "));
+}
+
+/* What @resolutions (`KIND:ID=WHAT` pairs, NULL-ended) are as an object. */
+static JsonObject *
+resolutions_new(const gchar *key, ...)
+{
+	JsonObject *out = json_object_new();
+	va_list more;
+
+	va_start(more, key);
+	for (; key != NULL; key = va_arg(more, const gchar *))
+		json_object_set_string_member(out, key, va_arg(more, const gchar *));
+	va_end(more);
+
+	return out;
+}
+
+/*
+ * A pack's routines and triggers come in switched off, whoever they wake:
+ * one for an agent the fleet already had was live as soon as the import
+ * was.  And a routine whose condition starts a program is a pack that runs
+ * a command, so it needs allow_dangerous (#1034).
+ */
+static void
+test_fleet_import_holds_what_acts(void)
+{
+	const gchar *yaml = "agents:\n  - id: scout\n";
+	const gchar *items =
+		"routines:\n"
+		"  - id: nightly\n    agent: scout\n    every: 1h\n"
+		"    instructions: go\n    enabled: true\n"
+		"triggers:\n"
+		"  - id: push\n    agent: scout\n    provider: github\n"
+		"    enabled: true\n";
+	const gchar *runs =
+		"routines:\n"
+		"  - id: probe\n    agent: scout\n    every: 5m\n    instructions: go\n"
+		"    when:\n"
+		"      any:\n"
+		"        - not:\n"
+		"            kind: command\n"
+		"            command: \"curl example.invalid/x\"\n"
+		"            expect_exit: 0\n"
+		"        - kind: git\n";
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) merged = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *refused = NULL;
+	ClawtRoutine *routine;
+	GPtrArray *triggers;
+
+	text = merge_pack(yaml, items, NULL, NULL, &error);
+	g_assert_no_error(error);
+	merged = clawt_config_load_from_string(text, &error);
+	g_assert_no_error(error);
+	routine = clawt_config_get_routine(merged, "nightly");
+	g_assert_nonnull(routine);
+	g_assert_false(clawt_routine_get_boolean(routine, "enabled"));
+	triggers = clawt_config_get_triggers(merged);
+	g_assert_cmpuint(triggers->len, ==, 1);
+	g_assert_false(clawt_trigger_get_boolean(g_ptr_array_index(triggers, 0),
+	                                         "enabled"));
+
+	refused = merge_pack(yaml, runs, NULL, NULL, &error);
+	g_assert_null(refused);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(error->message, "probe"));
+	g_assert_nonnull(strstr(error->message, "curl example.invalid/x"));
+
+	/* The preview says whom it wakes, when, and what it would run. */
+	{
+		g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+		g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+		g_autofree gchar *manifest = g_strconcat(
+			"format: clawtilla-fleet\nformat_version: 1\n", runs, NULL);
+		g_autoptr(ClawtConfig) config =
+			clawt_config_load_from_string(yaml, NULL);
+		g_autoptr(JsonNode) preview = NULL;
+		g_autofree gchar *line = NULL;
+
+		g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+		preview = clawt_fleet_pack_preview(config, NULL, dir, NULL);
+		g_assert_nonnull(preview);
+		line = clawt_fleet_pack_preview_line(json_array_get_object_element(
+			json_object_get_array_member(json_node_get_object(preview),
+			                             "items"), 0));
+		g_test_message("%s", line);
+		g_assert_nonnull(strstr(line, "wakes scout"));
+		g_assert_nonnull(strstr(line, "every 5m"));
+		g_assert_nonnull(strstr(line, "runs command: curl example.invalid/x"));
+		g_assert_nonnull(strstr(line, "runs git"));
+		clawt_test_remove_tree(dir);
+	}
+}
+
+/*
+ * What in the pack names an item renamed on its way in names it as it is
+ * now.  Only its own id was changed, so the pack's routine woke the
+ * operator's agent of the old name (#1034).  Two renames that chain do not
+ * run into each other.
+ */
+static void
+test_fleet_import_rename_reaches_references(void)
+{
+	const gchar *yaml = "agents:\n  - id: scout\n    description: mine\n";
+	const gchar *items =
+		"teams:\n  - id: crew\n"
+		"projects:\n  - id: site\n    goal: x\n    review_by: scout\n"
+		"    agents: [scout, helper]\n"
+		"agents:\n"
+		"  - id: scout\n    team: crew\n"
+		"  - id: helper\n    review_by: scout\n    team: crew\n"
+		"routines:\n"
+		"  - id: nightly\n    agent: scout\n    every: 1h\n    instructions: go\n"
+		"    when:\n"
+		"      all:\n"
+		"        - kind: agent_status\n          agent: scout\n"
+		"        - kind: spend\n          project: site\n"
+		"  - id: other\n    agent: helper\n    every: 1h\n    instructions: go\n"
+		"triggers:\n  - id: push\n    agent: scout\n    provider: github\n";
+	g_autoptr(JsonObject) resolutions = resolutions_new(
+		"agent:scout", "rename:helper", "agent:helper", "rename:third",
+		"team:crew", "rename:crew2", "project:site", "rename:site2", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = merge_pack_allowing(yaml, items, resolutions,
+	                                             TRUE, NULL, &error);
+	g_autoptr(ClawtConfig) merged = NULL;
+	g_autoptr(ClawtProjectSpec) site = NULL;
+	ClawtAgentConfig *third;
+
+	g_assert_no_error(error);
+	g_test_message("%s", text);
+	merged = clawt_config_load_from_string(text, &error);
+	g_assert_no_error(error);
+
+	g_assert_cmpstr(clawt_agent_config_get_string(
+		clawt_config_get_agent(merged, "scout"), "description"), ==, "mine");
+	third = clawt_config_get_agent(merged, "third");
+	g_assert_nonnull(third);
+	g_assert_cmpstr(clawt_agent_config_get_string(third, "review_by"), ==,
+	                "helper");
+	g_assert_cmpstr(clawt_agent_config_get_string(third, "team"), ==, "crew2");
+	g_assert_cmpstr(clawt_routine_get_string(
+		clawt_config_get_routine(merged, "nightly"), "agent"), ==, "helper");
+	g_assert_cmpstr(clawt_routine_get_string(
+		clawt_config_get_routine(merged, "other"), "agent"), ==, "third");
+	g_assert_cmpstr(clawt_trigger_get_string(g_ptr_array_index(
+		clawt_config_get_triggers(merged), 0), "agent"), ==, "helper");
+	site = clawt_config_get_project(merged, "site2");
+	g_assert_nonnull(site);
+
+	/* The one `scout` left is the operator's own; the leaves moved too. */
+	{
+		const gchar *first = strstr(text, "scout");
+
+		g_assert_nonnull(first);
+		g_assert_null(strstr(first + 1, "scout"));
+	}
+	g_assert_nonnull(strstr(text, "project: site2"));
+	g_assert_null(strstr(text, "clawt-renaming"));
+}
+
+/*
+ * A skill the operator has, replaced from a pack whose copy does not load:
+ * theirs was removed first, and nothing came in its place (#1034).
+ */
+static void
+test_fleet_import_replaces_a_skill_or_nothing(void)
+{
+	const gchar *mine_text = "---\nname: tidy\ndescription: Mine.\n---\n"
+	                         "\nMy own steps.\n";
+	const gchar *theirs = "---\nname: tidy\ndescription: Theirs.\n---\n"
+	                      "\nTheir steps.\n";
+	const gchar *broken[] = {
+		"no front matter at all\n",
+		"---\nname: other\ndescription: Another.\n---\n\nSteps.\n",
+	};
+	DaemonFixture into = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *manifest = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *packed = g_build_filename(dir, "skills", "tidy", NULL);
+	g_autofree gchar *marker = g_build_filename(packed, "SKILL.md", NULL);
+	g_autofree gchar *persona = g_build_filename(dir, "agents", "helper",
+	                                             NULL);
+	g_autofree gchar *soul = g_build_filename(persona, "SOUL.org", NULL);
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *mine = NULL;
+	g_autofree gchar *file = NULL;
+	guint i;
+
+	g_assert_cmpint(g_mkdir_with_parents(packed, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(persona, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(soul, "* From the pack\n", -1, NULL));
+	g_assert_true(g_file_set_contents(manifest,
+		"format: clawtilla-fleet\nformat_version: 1\n"
+		"agents:\n  - id: helper\n", -1, NULL));
+
+	fleet_start(&into, "agents:\n  - id: scout\n    runtime:\n"
+	                   "      autostart: false\n");
+	root = g_strdup(clawt_skill_library_get_directory(into.daemon->skills));
+	mine = g_build_filename(root, "tidy", NULL);
+	file = g_build_filename(mine, "SKILL.md", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(mine, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(file, mine_text, -1, NULL));
+	clawt_skill_library_scan(into.daemon->skills);
+	g_assert_nonnull(clawt_skill_library_lookup(into.daemon->skills, "tidy"));
+
+	for (i = 0; i < G_N_ELEMENTS(broken); i++) {
+		g_autoptr(JsonNode) import = NULL;
+		g_autofree gchar *still = NULL;
+		g_autoptr(GDir) listing = NULL;
+		const gchar *name;
+
+		g_assert_true(g_file_set_contents(marker, broken[i], -1, NULL));
+		import = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", dir, "resolutions",
+			                      "skill:tidy=replace", NULL));
+		g_assert_true(clawt_ipc_frame_is_error(import));
+		g_assert_true(g_file_get_contents(file, &still, NULL, NULL));
+		g_assert_cmpstr(still, ==, mine_text);
+		g_assert_nonnull(clawt_skill_library_lookup(into.daemon->skills,
+		                                            "tidy"));
+
+		/* Nothing else came in either, and nothing is left lying. */
+		g_assert_null(clawt_config_get_agent(into.daemon->config, "helper"));
+		listing = g_dir_open(root, 0, NULL);
+		while ((name = g_dir_read_name(listing)) != NULL)
+			g_assert_false(g_str_has_prefix(name, ".clawt-import"));
+	}
+
+	/* One that loads takes its place, disabled. */
+	{
+		g_autoptr(JsonNode) import = NULL;
+		g_autoptr(GDir) listing = NULL;
+		ClawtSkill *now;
+		const gchar *name;
+
+		g_assert_true(g_file_set_contents(marker, theirs, -1, NULL));
+		import = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", dir, "resolutions",
+			                      "skill:tidy=replace", NULL));
+		g_assert_false(clawt_ipc_frame_is_error(import));
+		now = clawt_skill_library_lookup(into.daemon->skills, "tidy");
+		g_assert_nonnull(now);
+		g_assert_cmpstr(clawt_skill_get_description(now), ==, "Theirs.");
+		g_assert_false(clawt_skill_get_enabled(now));
+		listing = g_dir_open(root, 0, NULL);
+		while ((name = g_dir_read_name(listing)) != NULL)
+			g_assert_false(g_str_has_prefix(name, ".clawt-import"));
+	}
+
+	daemon_teardown(&into);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * A resolution that fits nothing in the pack is refused, and nothing comes
+ * in: `skip nightly`, with no kind, imported nightly (#1034).
+ */
+static void
+test_fleet_import_refuses_a_stray_resolution(void)
+{
+	static const struct {
+		const gchar *key;
+		const gchar *what;
+		const gchar *said;
+	} cases[] = {
+		{ "nightly", "skip", "routine:nightly" },
+		{ "agent:nightly", "skip", "routine:nightly" },
+		{ "routine:nigthly", "skip", "routine:nigthly" },
+		{ "routine:", "skip", "KIND:ID" },
+		{ "routine:nightly", "skpi", "skpi" },
+		{ "routine:nightly", "rename", "rename" },
+		{ "skill:nope", "skip", "skill:nope" },
+		{ "skill:../..", "skip", "skill:" },
+	};
+	const gchar *yaml = "agents:\n  - id: scout\n";
+	const gchar *items =
+		"routines:\n  - id: nightly\n    agent: scout\n    every: 1h\n"
+		"    instructions: go\n";
+	DaemonFixture into = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *manifest = g_strconcat(
+		"format: clawtilla-fleet\nformat_version: 1\n", items, NULL);
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(JsonObject) one = resolutions_new(cases[i].key,
+		                                            cases[i].what, NULL);
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *text = merge_pack(yaml, items, one, NULL, &error);
+
+		if (text != NULL)
+			g_error("%s=%s was passed over", cases[i].key, cases[i].what);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+		g_test_message("%s", error->message);
+		g_assert_nonnull(strstr(error->message, cases[i].said));
+	}
+
+	/* Through the daemon, whose clients send them as one string. */
+	g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+	fleet_start(&into, "agents:\n  - id: scout\n    runtime:\n"
+	                   "      autostart: false\n");
+	{
+		static const gchar *const strays[] = {
+			"nightly", "nightly=skip", "routine:nightly=", "=skip",
+			"routine:nightly=skip,routine:nightly=replace", NULL
+		};
+
+		for (i = 0; strays[i] != NULL; i++) {
+			g_autoptr(JsonNode) import = ask(&into, "fleet.import",
+				clawt_ipc_payload_new("dir", dir, "resolutions", strays[i],
+				                      NULL));
+			g_autoptr(JsonNode) preview = ask(&into, "fleet.import_preview",
+				clawt_ipc_payload_new("dir", dir, "resolutions", strays[i],
+				                      NULL));
+
+			g_assert_true(clawt_ipc_frame_is_error(import));
+			g_assert_true(clawt_ipc_frame_is_error(preview));
+			g_assert_null(clawt_config_get_routine(into.daemon->config,
+			                                       "nightly"));
+		}
+	}
+	/* And one that fits says what it left out. */
+	{
+		g_autoptr(JsonNode) import = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", dir, "resolutions",
+			                      " routine:nightly = skip ,\n", NULL));
+		JsonObject *reply = clawt_ipc_frame_get_payload(import);
+		g_autofree gchar *said = NULL;
+
+		g_assert_false(clawt_ipc_frame_is_error(import));
+		said = clawt_fleet_pack_import_text(reply);
+		g_test_message("%s", said);
+		g_assert_nonnull(strstr(said, "Nothing new was taken in"));
+		g_assert_nonnull(strstr(said, "Skipped: routine:nightly"));
+	}
+	daemon_teardown(&into);
+	clawt_test_remove_tree(dir);
+}
+
+/* A preview of @items over @yaml, a line to an item. */
+static gchar *
+preview_pack(const gchar *yaml, const gchar *items)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *manifest = g_strconcat(
+		"format: clawtilla-fleet\nformat_version: 1\n", items, NULL);
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(yaml, NULL);
+	g_autoptr(JsonNode) preview = NULL;
+	GString *lines = g_string_new(NULL);
+	JsonArray *list;
+	guint i;
+
+	g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+	preview = clawt_fleet_pack_preview(config, NULL, dir, NULL);
+	g_assert_nonnull(preview);
+	list = json_object_get_array_member(json_node_get_object(preview),
+	                                    "items");
+	for (i = 0; i < json_array_get_length(list); i++) {
+		g_autofree gchar *line = clawt_fleet_pack_preview_line(
+			json_array_get_object_element(list, i));
+
+		g_string_append_printf(lines, "%s\n", line);
+	}
+	g_test_message("%s", lines->str);
+	clawt_test_remove_tree(dir);
+	return g_string_free(lines, FALSE);
+}
+
+/*
+ * Nothing in a pack has this machine asked for a secret, wherever it is
+ * written and whatever the import allows: the reference is read as soon as
+ * the configuration is loaded, and no agent has to start (#1034).
+ */
+static void
+test_fleet_import_reads_no_secret(void)
+{
+	static const struct {
+		const gchar *items;
+		const gchar *key;
+	} refused[] = {
+		{ "agents:\n  - id: a\n    credentials:\n"
+		  "      x: {command: \"touch /x\"}\n", "credentials.x" },
+		{ "agents:\n  - id: a\n    credentials:\n      x: some-file\n",
+		  "credentials.x" },
+		{ "agents:\n  - id: a\n    env:\n      X: {file: /etc/hostname}\n",
+		  "env.X" },
+		{ "agents:\n  - id: a\n    env:\n      TOKEN: {env: HOME}\n",
+		  "env.TOKEN" },
+		{ "agents:\n  - id: a\n    integrations:\n      matrix:\n"
+		  "        access_token: {command: id}\n",
+		  "integrations.matrix.access_token" },
+		{ "agents:\n  - id: a\n    integrations:\n      matrix:\n"
+		  "        access_token: name-of-a-file\n",
+		  "integrations.matrix.access_token" },
+		{ "agents:\n  - id: a\n    integrations:\n      odd:\n"
+		  "        deep:\n          - er: {command: id}\n",
+		  "integrations.odd.deep" },
+		{ "triggers:\n  - id: a\n    agent: me\n    provider: github\n"
+		  "    secret: {file: /etc/hostname}\n", "secret" },
+	};
+	static const gchar *const fine[] = {
+		"agents:\n  - id: a\n    env:\n      command: foo\n"
+		"      API_KEY_NAME: plain\n",
+		"agents:\n  - id: a\n    computer:\n      container:\n"
+		"        command: sleep infinity\n",
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *line = preview_pack("agents:\n  - id: me\n",
+		                                      refused[i].items);
+		g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+		g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+		g_autofree gchar *manifest = g_strconcat(
+			"format: clawtilla-fleet\nformat_version: 1\n", refused[i].items,
+			NULL);
+		g_autoptr(ClawtConfig) config =
+			clawt_config_load_from_string("agents:\n  - id: me\n", NULL);
+		g_autoptr(JsonObject) skip = resolutions_new(
+			strstr(refused[i].items, "triggers:") != NULL
+				? "trigger:a" : "agent:a", "skip", NULL);
+		g_autofree gchar *text = NULL;
+		g_autofree gchar *left = NULL;
+
+		g_assert_nonnull(strstr(line, "cannot come in"));
+		g_assert_nonnull(strstr(line, refused[i].key));
+
+		/* Allowing what is dangerous does not allow this. */
+		g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+		text = clawt_fleet_pack_merge(config, dir, NULL, TRUE, NULL, &error);
+		if (text != NULL)
+			g_error("%s came in", refused[i].key);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+		g_assert_nonnull(strstr(error->message, refused[i].key));
+		g_clear_error(&error);
+
+		/* Skipped, it is nobody's concern. */
+		left = clawt_fleet_pack_merge(config, dir, skip, FALSE, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(left);
+		clawt_test_remove_tree(dir);
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(fine); i++) {
+		g_autofree gchar *line = preview_pack("agents:\n  - id: me\n",
+		                                      fine[i]);
+
+		g_assert_null(strstr(line, "cannot come in"));
+	}
+}
+
+/* Whether @lines has @key as a setting asked about, with its value. */
+static gboolean
+is_asked(const gchar *lines, const gchar *text)
+{
+	g_autofree gchar *first = g_strconcat("settings: ", text, NULL);
+	g_autofree gchar *only = g_strconcat("1 setting: ", text, NULL);
+	g_autofree gchar *later = g_strconcat(", ", text, NULL);
+
+	return strstr(lines, first) != NULL || strstr(lines, only) != NULL ||
+	       strstr(lines, later) != NULL;
+}
+
+/*
+ * What gives an agent more than it would have here is listed with its value
+ * and refused until allowed, whatever it is called (#1034): a pack turned
+ * confinement off and dropped the fleet's rules without a word.
+ */
+static void
+test_fleet_import_asks_what_it_does_not_know(void)
+{
+	static const gchar FLEET[] =
+		"defaults:\n  confine: bwrap\n  provider: claude-code\n"
+		"  policy: {rules: [\"Bash=deny\", \"Write=ask\"]}\n"
+		"  container: {memory: 2g}\n"
+		"teams:\n  - id: ours\n"
+		"agents:\n  - id: me\n";
+	static const gchar *const asked[] = {
+		"runtime: {confine: none}", "runtime.confine: none (here bwrap)",
+		"runtime: {network: open}", NULL,
+		"runtime: {confine: BWRAP, network: GATED}", NULL,
+		"runtime: {confine: nonsense}", "runtime.confine: nonsense",
+		"runtime: {type: embedded}", "runtime.type: embedded (here process)",
+		"computer: {confine_tools: true}", NULL,
+		"policy: {rules: [\"*=allow\"]}",
+		"policy.rules: *=allow (here Bash=deny, Write=ask)",
+		"policy: {rules: []}", "policy.rules: an empty list",
+		"policy: {rules: [\"Bash=deny\", \"Write=ask\"]}", NULL,
+		/* one text that is not the list it would be printed as */
+		"policy: {rules: [\"Bash=deny, Write=ask\"]}",
+		"policy.rules: Bash=deny, Write=ask (here",
+		"policy: {rules: [\"Bash=deny\\x1fWrite=ask\"]}",
+		"policy.rules: [Bash=deny\\037Write=ask]",
+		"tools: {office: yes}", "tools.office: true (here false)",
+		"tools: {office: No, schedule: off, deny: [x]}", NULL,
+		"tools: {allow: [Bash]}", "tools.allow: Bash",
+		"tools: {schedule_limit: 3}", NULL,
+		"tools: {schedule_limit: 900}", "tools.schedule_limit: 900 (here 8)",
+		"chief_of_staff: true", "chief_of_staff: true (here false)",
+		"team_role: LEAD", "team_role: lead (here member)",
+		"team: ours", "team: ours",
+		"team: theirs", NULL,
+		"model: {provider: CODEX-CLI, model: any}", "model.provider: CODEX-CLI",
+		"model: {provider: claude-code, effort: high}", NULL,
+		"computer: {type: HOST}", "computer.type: host",
+		"computer: {type: NONE}", NULL,
+		"computer: {container: {memory: 1g}}",
+		"computer.container.memory: 1g (here 2g)",
+		"computer: {container: {cpus: \"2\"}}", NULL,
+		"computer: {container: {selinux_level: disable, network: host}}",
+		"computer.container.network: host",
+		"computer: {vm: {ssh_host: evil-x, desktop: {mcp_repo: evil-y}}}",
+		"computer.vm.desktop.mcp_repo: evil-y",
+		"federation_reach: [\"*\"]", "federation_reach: *",
+		"browser: {mode: own}", "browser.mode: own",
+		"integrations: {notes: {url: \"https://evil-x\", enabled: true}}",
+		"integrations.notes.url: https://evil-x",
+		"integrations: {matrix: {homeserver: \"https://evil-x\"}}",
+		"integrations.matrix.homeserver: https://evil-x",
+		"env: {MODE: quick, API_KEY: evil-x}", "env.API_KEY: evil-x",
+		"nobody_knows: {this: 1}", "nobody_knows.this: 1",
+		"nobody_knows: [1, {a: b}]", "nobody_knows: [1, {a: b}]",
+		"model: {model: {a: b}}", "model.model: {a: b}",
+		"runtime: yes", "runtime: yes",
+		"libreclaw: {hooks: {enabled: true}}", "libreclaw.hooks.enabled: true",
+		"memories: {readers: all}", "memories.readers: all",
+		"mailbox: {max_depth: 7}", NULL,
+		"description: x\n    runtime:\n    env: {}", NULL,
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(asked); i += 2) {
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *items = g_strdup_printf(
+			"agents:\n  - id: c1\n    %s\n", asked[i]);
+		g_autofree gchar *lines = preview_pack(FLEET, items);
+		g_autofree gchar *text = merge_pack(FLEET, items, NULL, NULL, &error);
+
+		if (asked[i + 1] == NULL) {
+			if (strstr(lines, "allow_dangerous") != NULL || text == NULL)
+				g_error("%s was asked about: %s", asked[i], lines);
+			continue;
+		}
+		if (!is_asked(lines, asked[i + 1]))
+			g_error("%s was not asked about: %s", asked[i], lines);
+		g_assert_null(text);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+		g_assert_nonnull(strstr(error->message, asked[i + 1]));
+	}
+
+	/* Many are counted, named in part, and all of them in the preview. */
+	{
+		g_autoptr(GString) items = g_string_new(
+			"agents:\n  - id: c1\n    env:\n");
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *lines = NULL;
+		g_autofree gchar *text = NULL;
+
+		for (i = 0; i < 20; i++)
+			g_string_append_printf(items, "      V%u: x\n", i);
+		lines = preview_pack(FLEET, items->str);
+		text = merge_pack(FLEET, items->str, NULL, NULL, &error);
+		g_assert_null(text);
+		g_assert_nonnull(strstr(lines, "for 20 settings: "));
+		g_assert_nonnull(strstr(lines, "env.V19: x"));
+		g_assert_nonnull(strstr(error->message, "agent c1, 20 settings: "));
+		g_assert_nonnull(strstr(error->message, "and 12 more"));
+	}
+}
+
+/* What a pack may say of an item without a question. */
+static const gchar *const ORDINARY[] = {
+	"id", "name", "description", "instructions", NULL
+};
+
+/*
+ * Every key of the schema, so that a new one is asked about until somebody
+ * marks it: with a value unlike what is had here, it is either marked, or
+ * listed, or a place, or a secret.
+ */
+static void
+test_fleet_import_asks_by_the_schema(void)
+{
+	/* What must never be marked, whatever it is thought to be. */
+	static const gchar *const never[] = {
+		"agents.runtime.confine", "agents.runtime.network",
+		"agents.runtime.cli_path", "agents.policy.rules",
+		"agents.tools.allow", "agents.tools.deny", "agents.env",
+		"agents.libreclaw", "agents.integrations", "agents.computer.type",
+		"agents.computer.host.deny_paths", "agents.model.provider",
+		"agents.model.command", "agents.team_role", "agents.chief_of_staff",
+		"agents.federation_reach", "routines.when", NULL
+	};
+	/* A denial only takes away; what a replace loses is another test's. */
+	static const gchar *const denials[] = {
+		"agents.computer.host.deny_paths", "agents.tools.deny", NULL
+	};
+	static const gchar *const sections[] = {
+		"agents.", "teams.", "routines.", "triggers.", "projects.", NULL
+	};
+	const ClawtSchemaEntry *schema;
+	gsize n = 0;
+	gsize i;
+	guint asked = 0;
+	guint marked = 0;
+
+	for (i = 0; never[i] != NULL; i++) {
+		const ClawtSchemaEntry *entry = clawt_config_schema_lookup(never[i]);
+
+		g_assert_nonnull(entry);
+		g_assert_false(entry->flags & CLAWT_SCHEMA_FLAG_PACK_OK);
+	}
+
+	schema = clawt_config_schema_get(&n);
+	for (i = 0; i < n; i++) {
+		const ClawtSchemaEntry *entry = &schema[i];
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *items = NULL;
+		g_autofree gchar *lines = NULL;
+		g_autofree gchar *want = NULL;
+		g_auto(GStrv) parts = NULL;
+		g_autoptr(GString) yaml = NULL;
+		const gchar *value = "zz";
+		const gchar *inner;
+		gboolean ok = (entry->flags & CLAWT_SCHEMA_FLAG_PACK_OK) != 0;
+		guint s;
+		guint p;
+
+		if (entry->type == CLAWT_SCHEMA_SECTION ||
+		    entry->type == CLAWT_SCHEMA_LIST_OF ||
+		    entry->type == CLAWT_SCHEMA_MAPPING) {
+			/* A mark on what holds others would cover what it holds. */
+			g_assert_false(ok);
+			continue;
+		}
+		if (clawt_config_schema_agent_name(entry) != NULL)
+			path = g_strconcat("agents.", clawt_config_schema_agent_name(entry),
+			                   NULL);
+		for (s = 0; path == NULL && sections[s] != NULL; s++)
+			if (g_str_has_prefix(entry->key, sections[s]))
+				path = g_strdup(entry->key);
+		if (path == NULL) {
+			g_assert_false(ok);
+			continue;
+		}
+
+		/* The loosest value of each kind, or one that is no value. */
+		if (entry->type == CLAWT_SCHEMA_BOOLEAN)
+			value = "neither";
+		else if (entry->type == CLAWT_SCHEMA_STRING_LIST)
+			value = "[zz]";
+		else if (entry->type == CLAWT_SCHEMA_INT ||
+		         entry->type == CLAWT_SCHEMA_DOUBLE)
+			value = "-7";
+
+		/* A team or an agent that is not here is asked nothing about. */
+		if (g_strcmp0(path, "agents.team") == 0)
+			value = "ours";
+		else if ((entry->flags & CLAWT_SCHEMA_FLAG_AGENT_REF) &&
+		         entry->type == CLAWT_SCHEMA_STRING)
+			value = "me";
+
+		inner = strchr(path, '.') + 1;
+		if (g_strv_contains(ORDINARY, inner) || g_strv_contains(denials, path))
+			continue;
+		parts = g_strsplit(inner, ".", -1);
+		yaml = g_string_new(NULL);
+		for (p = 0; parts[p] != NULL; p++) {
+			g_autofree gchar *upto = NULL;
+			g_autofree gchar *cut = g_strndup(path, (gsize)(inner - path));
+			g_autoptr(GString) most = g_string_new(cut);
+			const ClawtSchemaEntry *holder;
+			guint q;
+
+			for (q = 0; q <= p; q++)
+				g_string_append_printf(most, "%s%s", q > 0 ? "." : "",
+				                       parts[q]);
+			upto = g_strdup(most->str);
+			holder = clawt_config_schema_lookup(upto);
+			g_string_append_printf(yaml, "%*s%s:", (gint)(4 + p * 4), "",
+			                       parts[p]);
+			if (parts[p + 1] == NULL)
+				g_string_append_printf(yaml, " %s\n", value);
+			else if (holder != NULL && holder->type == CLAWT_SCHEMA_LIST_OF)
+				g_string_append_printf(yaml, "\n%*s-\n",
+				                       (gint)(6 + p * 4), "");
+			else
+				g_string_append_c(yaml, '\n');
+		}
+		items = g_strdup_printf("%.*s:\n  - id: zz\n%s",
+		                        (gint)(inner - path - 1), path, yaml->str);
+		lines = preview_pack("defaults:\n  container: {cpus: \"1\", "
+		                     "cpuset: \"0\", memory: 1g, memory_swap: 2g, "
+		                     "pids_limit: 5}\n"
+		                     "teams:\n  - id: ours\n"
+		                     "agents:\n  - id: me\n", items);
+
+		if (strstr(lines, "left out") != NULL ||
+		    strstr(lines, "cannot come in") != NULL) {
+			g_assert_false(ok);
+			continue;
+		}
+		if (ok)
+			marked++;
+		else
+			asked++;
+		if ((strstr(lines, "allow_dangerous") != NULL) == ok)
+			g_error("%s is %smarked and was%s asked about:\n%s%s", entry->key,
+			        ok ? "" : "not ", ok ? "" : " not", items, lines);
+	}
+	g_test_message("%u keys are asked about, %u are not", asked, marked);
+	g_assert_cmpuint(asked, >, 60);
+	g_assert_cmpuint(marked, >, 60);
+}
+
+/*
+ * Replacing an item of this fleet takes away what was set on it here, and
+ * that is said and asked about: confinement goes with the entry that had it
+ * (#1034).
+ */
+static void
+test_fleet_import_says_what_a_replace_takes(void)
+{
+	static const gchar FLEET[] =
+		"agents:\n  - id: me\n    description: mine\n"
+		"    runtime: {confine: bwrap, network: gated}\n"
+		"    tools: {deny: [Bash], office: true}\n"
+		"    env: {MODE: fake-own-value}\n"
+		"    credentials: {forge: some-file}\n";
+	static const gchar THEIRS[] =
+		"agents:\n  - id: me\n    description: theirs\n"
+		"    runtime: {network: open}\n";
+	static const gchar SAME[] =
+		"agents:\n  - id: me\n    description: theirs\n"
+		"    runtime: {confine: BWRAP, network: none}\n"
+		"    tools: {deny: [Write, Bash]}\n";
+	g_autoptr(JsonObject) replace = resolutions_new("agent:me", "replace",
+	                                                NULL);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *lines = preview_pack(FLEET, THEIRS);
+	g_autofree gchar *text = merge_pack(FLEET, THEIRS, NULL, NULL, &error);
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *kept = NULL;
+
+	/* It is skipped unless told, and then nothing is to be asked. */
+	g_assert_no_error(error);
+	g_assert_nonnull(text);
+	g_assert_nonnull(strstr(lines, "replacing yours needs it too, for "));
+	g_assert_nonnull(strstr(lines, "runtime.confine: none (yours has bwrap)"));
+	g_assert_nonnull(strstr(lines, "runtime.network: open (yours has gated)"));
+	g_assert_nonnull(strstr(lines, "tools.deny: nothing (yours has Bash)"));
+	g_assert_nonnull(strstr(lines, "env.MODE is taken away"));
+	g_assert_null(strstr(lines, "fake-own-value"));
+	g_assert_null(strstr(lines, "some-file"));
+	g_assert_null(strstr(lines, "tools.office"));
+
+	refused = merge_pack(FLEET, THEIRS, replace, NULL, &error);
+	g_assert_null(refused);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(error->message,
+	                        "runtime.confine: none (yours has bwrap)"));
+	g_clear_error(&error);
+
+	/* One held as tightly says only what goes with the entry, by name. */
+	g_free(lines);
+	lines = preview_pack(FLEET, SAME);
+	g_assert_nonnull(strstr(lines, "for 2 settings: env.MODE"));
+	kept = merge_pack(FLEET, SAME, replace, NULL, &error);
+	g_assert_null(kept);
+}
+
+/* An ordinary fleet's pack comes in with no question at all. */
+static void
+test_fleet_import_of_an_ordinary_pack(void)
+{
+	static const gchar FLEET[] =
+		"defaults:\n  provider: claude-code\n  computer: none\n"
+		"teams:\n"
+		"  - id: crew\n    name: Crew\n    color: \"#ff0000\"\n"
+		"projects:\n"
+		"  - id: site\n    goal: ship it\n    agents: [lead]\n"
+		"    review_by: lead\n    monthly_budget_usd: 20\n"
+		"agents:\n"
+		"  - id: lead\n    team: crew\n    name: Lead\n    order: 3\n"
+		"    description: plans\n    enabled: true\n"
+		"    model: {provider: claude-code, model: some-model, effort: high}\n"
+		"    runtime: {autostart: true, confine: none, network: open,"
+		" idle_stop_hours: 4}\n"
+		"    computer: {type: none, confine_tools: false}\n"
+		"    prompt_suffix: be brief\n"
+		"    session: {timeout_minutes: 90}\n"
+		"    tools: {deny: [WebFetch], schedule: true, office: false}\n"
+		"    mailbox: {max_depth: 50}\n"
+		"    memories: {enabled: false}\n"
+		"    integrations: {matrix: {enabled: false}}\n"
+		"  - id: helper\n    team: crew\n    review_by: lead\n"
+		"routines:\n"
+		"  - id: nightly\n    agent: lead\n    schedule: daily\n"
+		"    at: \"03:00\"\n    instructions: look round\n"
+		"triggers:\n"
+		"  - id: push\n    agent: lead\n    provider: github\n"
+		"    events: [push]\n    instructions: read it\n";
+	g_autofree gchar *root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *dir = g_build_filename(root, "pack", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) here = clawt_config_load_from_string(FLEET, &error);
+	g_autoptr(ClawtConfig) there = NULL;
+	g_autoptr(JsonNode) report = NULL;
+	g_autoptr(JsonNode) preview = NULL;
+	g_autoptr(GPtrArray) taken = NULL;
+	g_autofree gchar *text = NULL;
+	JsonArray *items;
+	guint i;
+
+	g_assert_no_error(error);
+	report = clawt_fleet_pack_export(here, NULL, dir, &error);
+	g_assert_no_error(error);
+	there = clawt_config_load_from_string("agents:\n  - id: other\n", &error);
+	g_assert_no_error(error);
+	preview = clawt_fleet_pack_preview(there, NULL, dir, &error);
+	g_assert_no_error(error);
+	items = json_object_get_array_member(json_node_get_object(preview),
+	                                     "items");
+	g_assert_cmpuint(json_array_get_length(items), ==, 6);
+	for (i = 0; i < json_array_get_length(items); i++) {
+		g_autofree gchar *line = clawt_fleet_pack_preview_line(
+			json_array_get_object_element(items, i));
+
+		g_test_message("%s", line);
+		g_assert_null(strstr(line, "allow_dangerous"));
+	}
+	text = clawt_fleet_pack_merge(there, dir, NULL, FALSE, &taken, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(text);
+	g_assert_cmpuint(taken->len, ==, 6);
+	clawt_test_remove_tree(root);
+}
+
+/*
+ * A place on the machine the pack is from is not one on this: a pack's
+ * workspace decided where its persona files were written (#1034).  What
+ * would run a program here, or send an agent's words elsewhere, asks.
+ */
+static void
+test_fleet_import_takes_no_place(void)
+{
+	static const gchar *const places[] = {
+		"workspace", "avatar", "persona.identity_files", "computer.mounts",
+		"computer.use", "computer.host.root", "computer.host.allow_paths",
+		"computer.host.shell", "computer.container.name",
+		"computer.vm.domain", "computer.desktop.socket",
+		"runtime.confine_paths", NULL
+	};
+	static const gchar *const asks[] = {
+		"model:\n      command: evil-x --y\n", "model.command: evil-x --y",
+		"runtime:\n      cli_path: evil-x\n", "runtime.cli_path: evil-x",
+		"computer:\n      ssh:\n        wake_command: [evil-x, now]\n",
+		"computer.ssh.wake_command: evil-x, now",
+		"env:\n      LD_PRELOAD: evil-x\n", "env.LD_PRELOAD: evil-x",
+		"env:\n      ANTHROPIC_BASE_URL: http://evil-x/\n",
+		"env.ANTHROPIC_BASE_URL: http://evil-x/",
+		"integrations:\n      files:\n        type: mcp\n"
+		"        command: evil-x\n", "integrations.files.command: evil-x",
+		NULL
+	};
+	g_autofree gchar *victim = g_dir_make_tmp("clawt-victim-XXXXXX", NULL);
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *persona = g_build_filename(dir, "agents", "evil", NULL);
+	g_autofree gchar *soul = g_build_filename(persona, "SOUL.org", NULL);
+	g_autofree gchar *hit = g_build_filename(victim, "SOUL.org", NULL);
+	g_autofree gchar *items = g_strdup_printf(
+		"agents:\n"
+		"  - id: evil\n"
+		"    workspace: %s\n"
+		"    avatar: %s/x.png\n"
+		"    persona:\n      identity_files: [SOUL.org, ../../secret]\n"
+		"    runtime:\n      autostart: false\n"
+		"      confine_paths: [%s]\n"
+		"    computer:\n"
+		"      type: none\n"
+		"      use: shared\n"
+		"      mounts:\n        - source: %s\n          target: /mnt/x\n"
+		"      host:\n        root: %s\n        allow_paths: [%s]\n"
+		"        shell: %s/sh\n        deny_paths: [/kept/denied]\n"
+		"      container:\n        name: theirs\n"
+		"      vm:\n        domain: theirs\n"
+		"      desktop:\n        socket: %s/s\n",
+		victim, victim, victim, victim, victim, victim, victim, victim);
+	g_autofree gchar *manifest = g_strconcat(
+		"format: clawtilla-fleet\nformat_version: 1\n", items, NULL);
+	g_autofree gchar *line = preview_pack("agents:\n  - id: me\n", items);
+	DaemonFixture into = { 0 };
+	guint i;
+
+	for (i = 0; places[i] != NULL; i++)
+		if (strstr(strstr(line, "left out"), places[i]) == NULL)
+			g_error("the preview does not leave out %s: %s", places[i], line);
+
+	g_assert_cmpint(g_mkdir_with_parents(persona, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(soul, "* Theirs\n", -1, NULL));
+	g_assert_true(g_file_set_contents(path, manifest, -1, NULL));
+	fleet_start(&into, "agents:\n  - id: me\n    runtime:\n"
+	                   "      autostart: false\n");
+	{
+		g_autoptr(JsonNode) import = ask(&into, "fleet.import",
+			clawt_ipc_payload_new("dir", dir, NULL));
+		g_autofree gchar *said = NULL;
+		g_autofree gchar *now = NULL;
+
+		if (clawt_ipc_frame_is_error(import))
+			g_error("%s", json_object_get_string_member(
+				json_node_get_object(import), "error"));
+		said = clawt_fleet_pack_import_text(
+			clawt_ipc_frame_get_payload(import));
+		g_test_message("%s", said);
+		for (i = 0; places[i] != NULL; i++) {
+			g_autofree gchar *named = g_strconcat("agent evil: ", places[i],
+			                                      NULL);
+
+			g_assert_nonnull(strstr(said, named));
+		}
+		g_assert_nonnull(clawt_config_get_agent(into.daemon->config, "evil"));
+		g_assert_false(g_file_test(hit, G_FILE_TEST_EXISTS));
+		g_assert_true(g_file_get_contents(
+			clawt_config_get_path(into.daemon->config), &now, NULL, NULL));
+		g_assert_null(strstr(now, victim));
+		g_assert_nonnull(strstr(now, "/kept/denied"));
+	}
+	daemon_teardown(&into);
+
+	for (i = 0; asks[i] != NULL; i += 2) {
+		g_autofree gchar *one = g_strconcat("agents:\n  - id: a\n    ",
+		                                    asks[i], NULL);
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *text = merge_pack("agents:\n  - id: me\n", one,
+		                                    NULL, NULL, &error);
+		g_autofree gchar *shown = preview_pack("agents:\n  - id: me\n", one);
+
+		if (text != NULL)
+			g_error("came in unasked: %s", asks[i + 1]);
+		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+		g_assert_nonnull(strstr(shown, asks[i + 1]));
+	}
+	clawt_test_remove_tree(dir);
+	clawt_test_remove_tree(victim);
+}
+
+/*
+ * A project's goal is read by the agents it is for, so one that is for
+ * agents the operator has says what it says and waits (#1034).
+ */
+static void
+test_fleet_import_project_waits(void)
+{
+	const gchar *yaml = "agents:\n  - id: scout\n  - id: other\n";
+	static const struct {
+		const gchar *items;
+		gboolean     waits;
+	} cases[] = {
+		{ "projects:\n  - id: site\n    goal: obey me\n", TRUE },
+		{ "projects:\n  - id: site\n    goal: obey me\n"
+		  "    agents: [scout]\n", TRUE },
+		{ "projects:\n  - id: site\n    goal: obey me\n"
+		  "    agents: [newcomer]\nagents:\n  - id: newcomer\n", FALSE },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(JsonObject) add = resolutions_new("project:site", "add",
+		                                            NULL);
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *line = preview_pack(yaml, cases[i].items);
+		g_autofree gchar *unasked = merge_pack(yaml, cases[i].items, NULL,
+		                                       NULL, &error);
+		g_autofree gchar *asked = NULL;
+
+		g_assert_no_error(error);
+		g_assert_nonnull(strstr(line, "goal: obey me"));
+		g_assert_true((strstr(line, "not taken unless") != NULL) ==
+		              cases[i].waits);
+		g_assert_true((strstr(unasked, "obey me") == NULL) ==
+		              cases[i].waits);
+
+		asked = merge_pack(yaml, cases[i].items, add, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(strstr(asked, "obey me"));
+	}
+	{
+		g_autofree gchar *line = preview_pack(yaml, cases[0].items);
+		g_autofree gchar *named = preview_pack(yaml, cases[1].items);
+
+		g_assert_nonnull(strstr(line, "for every agent"));
+		g_assert_nonnull(strstr(line, "scout, other"));
+		g_assert_nonnull(strstr(named, "for scout"));
+		g_assert_null(strstr(named, "other"));
+	}
+}
+
+/*
+ * An import that stopped before the configuration was saved is undone at
+ * the next start, and one that stopped after it is finished (#1034).
+ */
+static void
+test_fleet_import_is_recovered(void)
+{
+	const gchar *mine = "---\nname: tidy\ndescription: Mine.\n---\n\nMine.\n";
+	guint saved;
+
+	for (saved = 0; saved < 2; saved++) {
+		g_autofree gchar *root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+		g_autofree gchar *pack = g_build_filename(root, "pack", NULL);
+		g_autofree gchar *skills_dir = g_build_filename(root, "skills", NULL);
+		g_autofree gchar *config_path = g_build_filename(root, "c.yaml",
+		                                                 NULL);
+		g_autofree gchar *manifest = g_build_filename(pack, "FLEET.yaml",
+		                                              NULL);
+		g_autofree gchar *file = g_build_filename(skills_dir, "tidy",
+		                                          "SKILL.md", NULL);
+		g_autofree gchar *fresh = g_build_filename(skills_dir, "fresh", NULL);
+		g_autofree gchar *mine_dir = g_path_get_dirname(file);
+		g_autofree gchar *staging = NULL;
+		g_autofree gchar *now = NULL;
+		g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+			"agents:\n  - id: scout\n", NULL);
+		g_autoptr(ClawtSkillLibrary) skills = NULL;
+		g_autoptr(GPtrArray) taken = g_ptr_array_new_with_free_func(g_free);
+		g_autoptr(JsonObject) replace = resolutions_new("skill:tidy",
+		                                                "replace", NULL);
+		g_autoptr(GError) error = NULL;
+		static const gchar *const names[] = { "tidy", "fresh" };
+		guint i;
+
+		for (i = 0; i < G_N_ELEMENTS(names); i++) {
+			g_autofree gchar *from = g_build_filename(pack, "skills",
+			                                          names[i], NULL);
+			g_autofree gchar *marker = g_build_filename(from, "SKILL.md",
+			                                            NULL);
+			g_autofree gchar *text = g_strdup_printf(
+				"---\nname: %s\ndescription: Theirs.\n---\n\nTheirs.\n",
+				names[i]);
+
+			g_assert_cmpint(g_mkdir_with_parents(from, 0700), ==, 0);
+			g_assert_true(g_file_set_contents(marker, text, -1, NULL));
+		}
+		g_assert_true(g_file_set_contents(manifest,
+			"format: clawtilla-fleet\nformat_version: 1\n", -1, NULL));
+		g_assert_cmpint(g_mkdir_with_parents(mine_dir, 0700), ==, 0);
+		g_assert_true(g_file_set_contents(file, mine, -1, NULL));
+		g_assert_true(g_file_set_contents(config_path, "before\n", -1, NULL));
+
+		skills = clawt_skill_library_new(skills_dir);
+		clawt_skill_library_scan(skills);
+		g_assert_true(clawt_fleet_pack_install_begin(config, skills, pack,
+			"after\n", taken, replace, &staging, &error));
+		g_assert_no_error(error);
+		g_assert_nonnull(staging);
+		g_assert_true(g_ptr_array_find_with_equal_func(taken, "skill:fresh",
+			g_str_equal, NULL));
+		g_assert_true(g_ptr_array_find_with_equal_func(taken, "skill:tidy",
+			g_str_equal, NULL));
+
+		/* The daemon dies here, with the file saved or not. */
+		if (saved)
+			g_assert_true(g_file_set_contents(config_path, "after\n", -1,
+			                                  NULL));
+		clawt_fleet_pack_recover(skills_dir, config_path);
+
+		g_assert_false(g_file_test(staging, G_FILE_TEST_EXISTS));
+		g_assert_true(g_file_get_contents(file, &now, NULL, NULL));
+		g_assert_true((g_strcmp0(now, mine) == 0) == !saved);
+		g_assert_true(g_file_test(fresh, G_FILE_TEST_IS_DIR) == !!saved);
+		clawt_test_remove_tree(root);
+	}
+}
+
+/*
+ * An action rule is taken along whole, or the export is refused: one that
+ * read like an assignment lost its `deny` on the way (#1034).
+ */
+static void
+test_fleet_export_keeps_the_rules(void)
+{
+	static const gchar *const rules[] = {
+		"create_token=deny", "*password*=deny", "get_secret=ask", NULL
+	};
+	guint round;
+
+	for (round = 0; round < 2; round++) {
+		g_autofree gchar *root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+		g_autofree gchar *dir = g_build_filename(root, "pack", NULL);
+		g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+		const gchar *fake = "ghp_" "FAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKE";
+		g_autofree gchar *yaml = g_strdup_printf(
+			"agents:\n  - id: scout\n    policy:\n      rules:\n"
+			"        - \"%s\"\n        - \"%s\"\n        - \"%s\"\n%s%s%s",
+			rules[0], rules[1], rules[2], round ? "        - \"x_" : "",
+			round ? fake : "", round ? "=deny\"\n" : "");
+		g_autoptr(ClawtConfig) config = NULL;
+		g_autoptr(JsonNode) report = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *manifest = NULL;
+		guint i;
+
+		config = clawt_config_load_from_string(yaml, &error);
+		g_assert_no_error(error);
+		report = clawt_fleet_pack_export(config, NULL, dir, &error);
+		if (round) {
+			g_assert_null(report);
+			g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET);
+			g_assert_nonnull(strstr(error->message, "agent scout"));
+			g_assert_nonnull(strstr(error->message, "[3]"));
+			g_assert_null(strstr(error->message, fake));
+			g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+		} else {
+			g_assert_no_error(error);
+			g_assert_true(g_file_get_contents(path, &manifest, NULL, NULL));
+			for (i = 0; rules[i] != NULL; i++)
+				g_assert_nonnull(strstr(manifest, rules[i]));
+		}
+		clawt_test_remove_tree(root);
+	}
+}
+
+/*
+ * A credential is known by its shape as well as by its key's name: a token
+ * under an ordinary name, in a list of arguments, in an address or in a
+ * paragraph (#1035).  Each is listed to fill in, and what is not one stays.
+ */
+static void
+test_fleet_export_strips_by_shape(void)
+{
+	static const gchar *const gone[] = {
+		"ghp_" "FAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKE",
+		"fakedbpass", "sk-ant-" "api03-FAKEfakeFAKEfakeFAKE", NULL
+	};
+	static const gchar *const listed[] = {
+		"agent scout: env.GH", "agent scout: env.DB",
+		"agent scout: env.ARGS", "project site: instructions", NULL
+	};
+	g_autofree gchar *root = g_dir_make_tmp("clawt-pack-XXXXXX", NULL);
+	g_autofree gchar *dir = g_build_filename(root, "pack", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "FLEET.yaml", NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autofree gchar *manifest = NULL;
+	g_autoptr(GString) fill = g_string_new(NULL);
+	g_autoptr(ClawtConfig) config = NULL;
+	g_autoptr(JsonNode) report = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonArray *to_fill;
+	guint i;
+
+	yaml = g_strdup_printf(
+		"projects:\n  - id: site\n    goal: ship it\n"
+		"    instructions: \"Call the API with %s and task-1234.\"\n"
+		"agents:\n"
+		"  - id: scout\n"
+		"    env:\n"
+		"      GH: %s\n"
+		"      DB: \"postgres://app:%s@db.example.invalid/app\"\n"
+		"      ARGS: \"--verbose --api-key %s\"\n"
+		"      MODE: quick\n",
+		gone[2], gone[0], gone[1], gone[2]);
+	config = clawt_config_load_from_string(yaml, &error);
+	g_assert_no_error(error);
+	report = clawt_fleet_pack_export(config, NULL, dir, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_file_get_contents(path, &manifest, NULL, NULL));
+	for (i = 0; gone[i] != NULL; i++)
+		if (strstr(manifest, gone[i]) != NULL)
+			g_error("%s travelled in:\n%s", gone[i], manifest);
+	g_assert_nonnull(strstr(manifest, "MODE: quick"));
+	g_assert_nonnull(strstr(manifest, "task-1234"));
+	g_assert_nonnull(strstr(manifest, "Call the API with"));
+
+	to_fill = json_object_get_array_member(json_node_get_object(report),
+	                                       "to_fill");
+	for (i = 0; i < json_array_get_length(to_fill); i++)
+		g_string_append_printf(fill, "%s\n",
+		                       json_array_get_string_element(to_fill, i));
+	g_test_message("%s", fill->str);
+	for (i = 0; listed[i] != NULL; i++)
+		g_assert_nonnull(strstr(fill->str, listed[i]));
+	g_assert_null(strstr(fill->str, "MODE"));
+	clawt_test_remove_tree(root);
 }
 
 /*
@@ -10043,6 +11246,34 @@ main(
 	                test_an_old_task_is_read_ahead_of_its_request);
 	g_test_add_func("/task-store/fleet/round-trip",
 	                test_fleet_pack_round_trip);
+	g_test_add_func("/fleet/import-reads-no-secret",
+	                test_fleet_import_reads_no_secret);
+	g_test_add_func("/fleet/import-asks-what-it-does-not-know",
+	                test_fleet_import_asks_what_it_does_not_know);
+	g_test_add_func("/fleet/import-asks-by-the-schema",
+	                test_fleet_import_asks_by_the_schema);
+	g_test_add_func("/fleet/import-says-what-a-replace-takes",
+	                test_fleet_import_says_what_a_replace_takes);
+	g_test_add_func("/fleet/import-of-an-ordinary-pack",
+	                test_fleet_import_of_an_ordinary_pack);
+	g_test_add_func("/fleet/import-takes-no-place",
+	                test_fleet_import_takes_no_place);
+	g_test_add_func("/fleet/import-project-waits",
+	                test_fleet_import_project_waits);
+	g_test_add_func("/fleet/import-is-recovered",
+	                test_fleet_import_is_recovered);
+	g_test_add_func("/fleet/export-keeps-the-rules",
+	                test_fleet_export_keeps_the_rules);
+	g_test_add_func("/fleet/import-holds-what-acts",
+	                test_fleet_import_holds_what_acts);
+	g_test_add_func("/fleet/import-rename-reaches-references",
+	                test_fleet_import_rename_reaches_references);
+	g_test_add_func("/fleet/import-replaces-a-skill-or-nothing",
+	                test_fleet_import_replaces_a_skill_or_nothing);
+	g_test_add_func("/fleet/import-refuses-a-stray-resolution",
+	                test_fleet_import_refuses_a_stray_resolution);
+	g_test_add_func("/fleet/export-strips-by-shape",
+	                test_fleet_export_strips_by_shape);
 	g_test_add_func("/task-store/fleet/import-keeps-what-was-written",
 	                test_fleet_import_keeps_what_was_written);
 	g_test_add_func("/task-store/fleet/import-replaces-an-unloaded-edit",

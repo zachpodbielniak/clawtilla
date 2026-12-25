@@ -4476,6 +4476,22 @@ clawt_web_manifest_response(void)
     return response;
 }
 
+/* Here, not with the inbox: the card in a room draws the same button. */
+HtmxElement *
+clawt_web_decision_reveal(const gchar *id)
+{
+    g_autoptr(HtmxForm) form = clawt_web_form("/decisions/reveal");
+    g_autoptr(HtmxButton) show = clawt_web_button(CLAWT_DECISION_REVEAL_LABEL,
+                                                  "default");
+
+    htmx_element_add_class(HTMX_ELEMENT(form), "decision-reveal");
+    htmx_element_set_attribute(HTMX_ELEMENT(show), "type", "submit");
+    clawt_web_add(form, clawt_web_hidden("decision", id));
+    htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(show));
+
+    return HTMX_ELEMENT(g_steal_pointer(&form));
+}
+
 /*
  * One decision, drawn inline in the room it was asked from.
  *
@@ -4521,6 +4537,10 @@ clawt_web_decision_inline(JsonObject *object, const gchar *notice)
 
     if (notice != NULL && *notice != '\0')
         clawt_web_add(card, clawt_web_text(notice, "error"));
+
+    if (clawt_decision_can_reveal(decision))
+        clawt_web_add(card, clawt_web_decision_reveal(
+                                clawt_decision_get_id(decision)));
 
     if (clawt_decision_get_state(decision) != CLAWT_DECISION_OPEN) {
         g_autofree gchar *outcome = clawt_decision_outcome_text(decision);

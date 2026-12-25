@@ -123,6 +123,7 @@ typed, dashes and all.
 | ~activity~ | every turn running across the fleet, with its age and last step |
 | ~decision list [--all [--limit N] [--before NEXT]]~ | choices agents are waiting on you for; ~--all~ adds the settled ones, newest first, 200 a page |
 | ~decision answer <id> <answer>~ | free text, quoted or not; it routes back to the agent |
+| ~decision reveal <id>~ | the call an approval is about with nothing masked, while it waits; the list says which cards have a value masked |
 | ~decision dismiss <id>~ | it carries on with its default |
 | ~decision delete <id>~ | gone from the inbox for good, answered or not; an open one is withdrawn first |
 | ~skill proposals~ | skills agents have proposed, each printed in full (the draft, or a change's diff) |
@@ -1111,7 +1112,7 @@ where a team is changed as part of a wider edit.
 
 *** Export & import
 
-The Export & import page in Settings (since 0.42.0) takes a directory on the daemon's machine and offers *Export*, *Preview import* -- each item, new or existing, and any dangerous setting it would turn on, then what is to fill in -- and *Import*, with resolutions (=agent:scout=rename:scout2=, =team:crew=replace=) and *Allow dangerous settings*.  See [[file:maintenance.org::#fleet-pack][fleet packs]].
+The Export & import page in Settings (since 0.42.0) takes a directory on the daemon's machine and offers *Export*, *Preview import* -- each item, new or existing, whom a routine or trigger wakes and when, a project's agents and goal, how many of its settings need *Allow dangerous settings* and each with its value and yours, what replacing one of yours would loosen, and what is left out of it or refused, then what is to fill in -- and *Import*, with resolutions (=agent:scout=rename:scout2=, =team:crew=replace=, =project:site=add=) and *Allow the settings the preview lists as needing it*.  Once it is done the page lists what was taken in, skills too, what was skipped and what was left out.  See [[file:maintenance.org::#fleet-pack][fleet packs]].
 
 *** History
 
