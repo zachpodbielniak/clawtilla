@@ -305,12 +305,219 @@ attribute_escape(const gchar *text)
 	return g_string_free(out, FALSE);
 }
 
+/*
+ * What clawtilla runs in a view before any of the view's own code.
+ *
+ * The content policy says what a view may fetch, and two things that reach
+ * the network are not a fetch to it in every browser: a peer connection,
+ * and a hint to connect somewhere early.  Chromium follows both whatever
+ * the policy says.  So the constructors are taken off the window, and an
+ * element that carries such a hint is not let into the page, by any of the
+ * calls that put one there.  A frame is not either: the page's policy
+ * leaves it blank, and a blank one is a window with everything put back.
+ *
+ * It is in the page it guards.  A view that sets out to get round it has
+ * the whole of the DOM to look for a way in, so this is said to be in the
+ * way of one and not to be a wall (docs/security.org).
+ *
+ * Built-ins are taken here and called by reference, since the view may
+ * replace its own.  Never the closing tag of a script in here.
+ */
+static const gchar view_guard[] =
+	"(function(){"
+	"var w=window,d=document,R=Reflect.apply,D=Object.getOwnPropertyDescriptor,P=Object.defineProperty,"
+	"N=Node.prototype,E=Element.prototype,L=HTMLLinkElement.prototype,A=Attr.prototype,"
+	"rep=String.prototype.replace,low=String.prototype.toLowerCase,mat=String.prototype.match,srch=String.prototype.search,sli=String.prototype.slice,tst=RegExp.prototype.test,"
+	"Q=E.querySelectorAll,G=E.getAttribute,X=E.removeAttribute,rem=E.remove,mk=d.createComment.bind(d),"
+	"nam=D(E,'localName').get,own=D(A,'ownerElement').get,typ=D(N,'nodeType').get,shr=D(E,'shadowRoot').get,"
+	"FQ=DocumentFragment.prototype.querySelectorAll,DQ=Document.prototype.querySelectorAll,"
+	"OK=/^[ \\t\\n\\f\\r]*((stylesheet|alternate|icon|shortcut|apple-touch-icon|mask-icon|canonical|license|author|help|manifest)([ \\t\\n\\f\\r]+|$))+$/i,"
+	"FR=/^(iframe|frame|frameset|object|embed|fencedframe|portal)$/,"
+	"T1=/<(\\/?)(iframe|frameset|fencedframe|portal)(?=[ \\t\\n\\f\\r\\/>])/gi,"
+	"T2=/<(object|embed)(?=[ \\t\\n\\f\\r]*>|[ \\t\\n\\f\\r]+[a-z-]+[ \\t\\n\\f\\r]*=|\\/)/gi,"
+	"T3=/<link(?=[ \\t\\n\\f\\r\\/>])((?:[ \\t\\n\\f\\r]+[a-z:-]+(?:[ \\t\\n\\f\\r]*=[ \\t\\n\\f\\r]*(?:\"[^\"<>]*\"|'[^'<>]*'|[^ \\t\\n\\f\\r\"'<>=`]+))?)*[ \\t\\n\\f\\r]*\\/?>)?/gi,"
+	"T4=/[ \\t\\n\\f\\r]rel[ \\t\\n\\f\\r]*=[ \\t\\n\\f\\r]*(\"[^\"<>]*\"|'[^'<>]*'|[^ \\t\\n\\f\\r\"'<>=`]+)/gi,"
+	"T5=/^[ \\t\\n\\f\\r]rel[ \\t\\n\\f\\r]*=[ \\t\\n\\f\\r]*[\"']?|[\"']$/gi;"
+	"['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCIceTransport','RTCDataChannel'].forEach(function(n){"
+	"try{delete w[n];P(w,n,{value:undefined});}catch(x){}});"
+	"function ok(v){return R(tst,OK,[String(v)]);}"
+	"function text(v){v=String(v);"
+	"v=R(rep,v,[T1,'<$1x-$2']);v=R(rep,v,[T2,'<x-$1']);"
+	"return R(rep,v,[T3,function(m,a){var r=a?R(mat,a,[T4]):null;"
+	"return r&&r.length===1&&ok(R(rep,r[0],[T5,'']))?m:'<x-link'+(a||'');}]);}"
+	"function bad(n){var l;if(R(typ,n,[])!==1){return false;}l=R(low,R(nam,n,[]),[]);"
+	"if(l==='link'){var r=R(G,n,['rel']);return r!==null&&!ok(r);}"
+	"if(l==='script'){var t=R(G,n,['type']);return t!==null&&/speculationrules/i.test(t);}"
+	"return R(tst,FR,[l]);}"
+	"function clean(n){var t=R(typ,n,[]),q,i,s;if(t!==1&&t!==11&&t!==9){return;}"
+	"q=R(t===1?Q:t===9?DQ:FQ,n,['*']);"
+	"for(i=0;i<q.length;i++){if(bad(q[i])){R(rem,q[i],[]);}else if((s=R(shr,q[i],[]))){clean(s);}}"
+	"if(t===1&&(s=R(shr,n,[]))){clean(s);}}"
+	"function nodes(o,k){var f=o&&o[k];if(typeof f!=='function'){return;}"
+	"P(o,k,{configurable:true,writable:true,value:function(){var a=[],i,b=false;"
+	"for(i=0;i<arguments.length;i++){a[i]=arguments[i];"
+	"if(a[i] instanceof Node&&!(i>0&&(k==='insertBefore'||k==='replaceChild'||k==='moveBefore'))){"
+	"if(bad(a[i])){a[i]=mk('');b=true;}else{clean(a[i]);}}}"
+	"var r=R(f,this,a);return b&&k!=='replaceChild'&&r!==undefined?arguments[0]:r;}});}"
+	"function texts(o,k,at){var f=o&&o[k];if(typeof f!=='function'){return;}"
+	"P(o,k,{configurable:true,writable:true,value:function(){var a=[],i;"
+	"for(i=0;i<arguments.length;i++){a[i]=at===undefined||at===i?text(arguments[i]):arguments[i];}"
+	"return R(f,this,a);}});}"
+	"function setter(o,k,g){var p=o&&D(o,k);if(!p||!p.set){return;}"
+	"P(o,k,{configurable:true,enumerable:p.enumerable,get:p.get,set:function(v){g(this,v,p.set);}});}"
+	"['appendChild','insertBefore','replaceChild','moveBefore'].forEach(function(k){nodes(N,k);});"
+	"[E,Document.prototype,DocumentFragment.prototype].forEach(function(o){"
+	"['append','prepend','replaceChildren','moveBefore'].forEach(function(k){if(D(o,k)){nodes(o,k);}});});"
+	"[E,CharacterData.prototype,DocumentType.prototype].forEach(function(o){"
+	"['before','after','replaceWith'].forEach(function(k){nodes(o,k);});});"
+	"nodes(E,'insertAdjacentElement');nodes(Range.prototype,'insertNode');nodes(Range.prototype,'surroundContents');"
+	"[E,ShadowRoot.prototype].forEach(function(o){"
+	"['innerHTML','outerHTML'].forEach(function(k){setter(o,k,function(t,v,f){R(f,t,[v===null?'':text(v)]);});});"
+	"['setHTMLUnsafe','setHTML'].forEach(function(k){texts(o,k,0);});});"
+	"texts(E,'insertAdjacentHTML',1);"
+	"texts(Document.prototype,'execCommand',2);texts(Document,'parseHTMLUnsafe',0);"
+	"var W=Document.prototype,wr=W.write,cs=W.close,late='',"
+	"TL=/<(\\/?[a-z]{0,10}|(link|iframe|frameset|fencedframe|portal|object|embed)[ \\t\\n\\f\\r\\/][^>]*)$/i;"
+	"['write','writeln'].forEach(function(k){P(W,k,{configurable:true,writable:true,value:function(){"
+	"var v=late,i,c;for(i=0;i<arguments.length;i++){v+=String(arguments[i]);}if(k==='writeln'){v+='\\n';}"
+	"c=R(srch,v,[TL]);late=c<0?'':R(sli,v,[c]);R(wr,this,[text(c<0?v:R(sli,v,[0,c]))]);}});});"
+	"P(W,'close',{configurable:true,writable:true,value:function(){"
+	"if(late){var v=late;late='';R(wr,this,[text(v)]);}return R(cs,this,[]);}});"
+	"function isrel(t,n){return t&&R(low,R(nam,t,[]),[])==='link'&&R(low,String(n),[])==='rel';}"
+	"setter(L,'rel',function(t,v,f){if(ok(v)){R(f,t,[v]);}else{R(X,t,['rel']);}});"
+	"['setAttribute','setAttributeNS'].forEach(function(k,s){var f=E[k];"
+	"P(E,k,{configurable:true,writable:true,value:function(){"
+	"if(isrel(this,arguments[s])&&!ok(arguments[s+1])){R(X,this,['rel']);return;}"
+	"return R(f,this,arguments);}});});"
+	"[[E,'setAttributeNode'],[E,'setAttributeNodeNS'],[NamedNodeMap.prototype,'setNamedItem'],[NamedNodeMap.prototype,'setNamedItemNS']].forEach(function(o){"
+	"var f=o[0][o[1]];P(o[0],o[1],{configurable:true,writable:true,value:function(a){"
+	"if(a instanceof Attr&&R(low,a.name,[])==='rel'&&!ok(a.value)){return null;}return R(f,this,arguments);}});});"
+	"[[A,'value'],[N,'nodeValue'],[N,'textContent']].forEach(function(o){setter(o[0],o[1],function(t,v,f){"
+	"if(t instanceof Attr&&isrel(R(own,t,[]),t.name)&&!ok(v)){return;}R(f,t,[v]);});});"
+	"var rl=D(L,'relList');if(rl){P(L,'relList',{configurable:true,get:function(){return R(rl.get,R(N.cloneNode,this,[false]),[]);},set:function(v){this.rel=v;}});}"
+	"new MutationObserver(function(m){for(var i=0;i<m.length;i++){"
+	"if(m[i].type==='attributes'){if(bad(m[i].target)){R(rem,m[i].target,[]);}continue;}"
+	"for(var j=0,a=m[i].addedNodes;j<a.length;j++){if(bad(a[j])){R(rem,a[j],[]);}else{clean(a[j]);}}}"
+	"}).observe(d,{childList:true,subtree:true,attributes:true,attributeFilter:['rel']});"
+	"})();";
+
+/* Whether every word of a link's `rel` is one that connects to nothing. */
+static gboolean
+rel_is_quiet(const gchar *rel)
+{
+	static const gchar *const quiet[] = {
+		"stylesheet", "alternate", "icon", "shortcut", "apple-touch-icon",
+		"mask-icon", "canonical", "license", "author", "help", "manifest",
+		NULL
+	};
+	g_autofree gchar *low = g_ascii_strdown(rel, -1);
+	g_auto(GStrv) words = g_strsplit_set(low, " \t\n\f\r", -1);
+	gboolean any = FALSE;
+	gsize i;
+
+	for (i = 0; words[i] != NULL; i++) {
+		if (*words[i] == '\0')
+			continue;
+
+		if (!g_strv_contains(quiet, words[i]))
+			return FALSE;
+
+		any = TRUE;
+	}
+
+	return any;
+}
+
+#define WS "[ \\t\\n\\f\\r]"
+#define VALUE "(?:\"[^\"<>]*\"|'[^'<>]*'|[^ \\t\\n\\f\\r\"'<>=`]+)"
+
+/* One `<link`, with the rest of its tag when that is plainly written. */
+static gboolean
+judge_link(const GMatchInfo *match, GString *out, gpointer user_data)
+{
+	GRegex *rel = user_data;
+	g_autofree gchar *whole = g_match_info_fetch(match, 0);
+	g_autofree gchar *rest = g_match_info_fetch(match, 1);
+	g_autoptr(GMatchInfo) found = NULL;
+	g_autofree gchar *value = NULL;
+
+	if (rest != NULL && g_regex_match(rel, rest, 0, &found)) {
+		value = g_match_info_fetch(found, 1);
+
+		/* Said twice, the first counts: neither is worth working out. */
+		if (g_match_info_next(found, NULL))
+			g_clear_pointer(&value, g_free);
+	}
+
+	if (value != NULL) {
+		gsize length = strlen(value);
+
+		if (length >= 2 && (*value == '"' || *value == '\'')) {
+			value[length - 1] = '\0';
+			memmove(value, value + 1, length - 1);
+		}
+	}
+
+	if (value != NULL && rel_is_quiet(value))
+		g_string_append(out, whole);
+	else
+		g_string_append_printf(out, "<x-link%s", rest != NULL ? rest : "");
+
+	return FALSE;
+}
+
+/*
+ * @html with the tags the guard keeps out renamed.  A browser reads ahead
+ * of the scripts for what it can connect to early, so for what is written
+ * in the page itself the guard comes too late.  The same expressions are
+ * in the guard, for what a view writes later.
+ */
+static gchar *
+rename_tags(const gchar *html)
+{
+	g_autoptr(GRegex) frames = NULL;
+	g_autoptr(GRegex) embeds = NULL;
+	g_autoptr(GRegex) links = NULL;
+	g_autoptr(GRegex) rel = NULL;
+	g_autofree gchar *one = NULL;
+	g_autofree gchar *two = NULL;
+	gchar *out;
+
+	frames = g_regex_new(
+		"<(/?)(iframe|frameset|fencedframe|portal)(?=[ \\t\\n\\f\\r/>])",
+		G_REGEX_CASELESS | G_REGEX_RAW, 0, NULL);
+	embeds = g_regex_new(
+		"<(object|embed)(?=" WS "*>|" WS "+[a-z-]+" WS "*=|/)",
+		G_REGEX_CASELESS | G_REGEX_RAW, 0, NULL);
+	links = g_regex_new(
+		"<link(?=[ \\t\\n\\f\\r/>])"
+		"((?:" WS "+[a-z:-]+(?:" WS "*=" WS "*" VALUE ")?)*+" WS "*/?>)?",
+		G_REGEX_CASELESS | G_REGEX_RAW, 0, NULL);
+	rel = g_regex_new(WS "rel" WS "*=" WS "*(" VALUE ")",
+	                  G_REGEX_CASELESS | G_REGEX_RAW, 0, NULL);
+
+	g_return_val_if_fail(frames != NULL && embeds != NULL &&
+	                     links != NULL && rel != NULL, NULL);
+
+	one = g_regex_replace(frames, html, -1, 0, "<\\1x-\\2", 0, NULL);
+
+	if (one != NULL)
+		two = g_regex_replace(embeds, one, -1, 0, "<x-\\1", 0, NULL);
+
+	out = two != NULL
+		? g_regex_replace_eval(links, two, -1, 0, 0, judge_link, rel, NULL)
+		: NULL;
+
+	return out;
+}
+
 gchar *
 clawt_mcp_app_build_document(
 	const gchar *html,
 	const gchar *csp
 ){
 	g_autofree gchar *escaped = NULL;
+	g_autofree gchar *view = NULL;
 	const gchar *p;
 
 	g_return_val_if_fail(csp != NULL, NULL);
@@ -338,9 +545,15 @@ clawt_mcp_app_build_document(
 
 	escaped = attribute_escape(csp);
 
+	/* One that cannot be gone through is not shown as it was. */
+	view = rename_tags(p);
+
 	return g_strdup_printf("<!DOCTYPE html><meta http-equiv=\"Content-Security-"
-	                       "Policy\" content=\"%s\"><meta name=\"referrer\" "
-	                       "content=\"no-referrer\">%s", escaped, p);
+	                       "Policy\" content=\"%s\"><meta http-equiv=\""
+	                       "x-dns-prefetch-control\" content=\"off\">"
+	                       "<meta name=\"referrer\" content=\"no-referrer\">"
+	                       "<script>%s</script>%s", escaped, view_guard,
+	                       view != NULL ? view : "");
 }
 
 /* ── Ids, links and the store ────────────────────────────────────── */
@@ -1076,19 +1289,22 @@ result_for_record(JsonNode *result)
 	}
 }
 
-static void
-report(ClawtMcpApps *self, AppCall *call, JsonNode *result, AppView *view)
+/* What the daemon is told of one call; NULL when nobody is listening. */
+static JsonObject *
+build_report(ClawtMcpApps *self, AppCall *call, JsonNode *result,
+             AppView *view)
 {
-	g_autoptr(JsonObject) out = json_object_new();
+	JsonObject *out;
 	g_auto(GStrv) refused = NULL;
 	g_autofree gchar *csp = NULL;
-	JsonArray *refused_array = json_array_new();
+	JsonArray *refused_array;
 	gsize i;
 
-	if (self->seen == NULL) {
-		json_array_unref(refused_array);
-		return;
-	}
+	if (self->seen == NULL)
+		return NULL;
+
+	out = json_object_new();
+	refused_array = json_array_new();
 
 	if (self->connector != NULL)
 		json_object_set_string_member(out, "connector", self->connector);
@@ -1125,7 +1341,18 @@ report(ClawtMcpApps *self, AppCall *call, JsonNode *result, AppView *view)
 	if (result != NULL)
 		json_object_set_member(out, "result", result_for_record(result));
 
-	self->seen(out, self->seen_data);
+	return out;
+}
+
+/*
+ * Hands @out over.  The last thing anything here does: the receiver may
+ * turn the loop, and this module is entered again from inside it.
+ */
+static void
+report(ClawtMcpApps *self, JsonObject *out)
+{
+	if (out != NULL)
+		self->seen(out, self->seen_data);
 }
 
 /* The answer to the relay's own resources/read, turned into a view. */
@@ -1227,12 +1454,23 @@ clawt_mcp_apps_inbound(
 
 	/* Our own read coming back: kept from the client, turned into a report. */
 	if (id != NULL && g_str_has_prefix(id, "\"" READ_ID_PREFIX)) {
-		AppWait *wait = g_hash_table_lookup(self->waits, id);
+		g_autofree gchar *stolen_key = NULL;
+		AppWait *wait = NULL;
 
-		if (wait != NULL) {
+		/*
+		 * Everything here is settled before the report goes out.  Whoever
+		 * it goes to may turn the loop while it waits for the daemon, and
+		 * the next message -- the same answer again, if the server likes --
+		 * is judged by this function inside that.  Left in the table, the
+		 * wait was freed there and used here.
+		 */
+		if (g_hash_table_steal_extended(self->waits, id,
+		                                (gpointer *)&stolen_key,
+		                                (gpointer *)&wait)) {
+			g_autoptr(JsonObject) out = NULL;
 			AppView *view = read_view(message);
 
-			report(self, wait->call, wait->result, view);
+			out = build_report(self, wait->call, wait->result, view);
 
 			if (wait->call->resource_uri != NULL && view->html != NULL)
 				g_hash_table_replace(self->views,
@@ -1240,7 +1478,8 @@ clawt_mcp_apps_inbound(
 			else
 				app_view_free(view);
 
-			g_hash_table_remove(self->waits, id);
+			app_wait_free(wait);
+			report(self, out);
 		}
 
 		return NULL;
@@ -1273,8 +1512,11 @@ clawt_mcp_apps_inbound(
 		JsonNode *result_node = json_object_get_member(message, "result");
 
 		if (view != NULL || call->resource_uri == NULL) {
-			report(self, call, result_node, view);
+			g_autoptr(JsonObject) out = build_report(self, call, result_node,
+			                                         view);
+
 			app_call_free(call);
+			report(self, out);
 		} else {
 			g_autoptr(JsonObject) read = json_object_new();
 			JsonObject *params = json_object_new();

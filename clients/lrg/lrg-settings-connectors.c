@@ -610,8 +610,8 @@ apps_toggle(ClawtLrgApp *app, const gchar *name, gboolean current)
     clawt_lrg_take(box, toggle);
     clawt_lrg_take(box, clawt_lrg_paragraph(
         "When one of its tools ships an interactive view, the call appears "
-        "in the conversation as an app. The view is the server's own code; "
-        "the web client runs it in a sandboxed frame, and here it opens in "
+        "in the conversation as an app. The view is the server's own code, "
+        "and may tell the server what it is shown; the web client runs it in a sandboxed frame, and here it opens in "
         "the browser.", "muted"));
 
     return box;
@@ -753,6 +753,8 @@ on_discovered(ClawtLrgApp *app, JsonNode *reply, const GError *error,
               gpointer user_data)
 {
     JsonObject *root = clawt_ipc_reply_object(reply);
+    g_autofree gchar *note = NULL;
+    g_autofree gchar *said = NULL;
 
     refresh(app);
 
@@ -761,8 +763,9 @@ on_discovered(ClawtLrgApp *app, JsonNode *reply, const GError *error,
         return;
     }
 
-    clawt_lrg_toast(app, "Added. It publishes no sign-in; open it to paste "
-                         "a token.");
+    note = clawt_connector_no_sign_in_note(reply);
+    said = g_strconcat("Added. ", note, NULL);
+    clawt_lrg_toast(app, said);
 }
 
 static void

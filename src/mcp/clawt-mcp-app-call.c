@@ -15,6 +15,7 @@
 #include "clawtilla.h"
 #include "mcp/clawt-mcp-app-call.h"
 
+#include <signal.h>
 #include <string.h>
 
 /* How much is read from the relay at a time. */
@@ -86,14 +87,25 @@ call_job_free(
 
 /*
  * The relay is given its stdin's end, which is how it is told to stop,
- * and a few seconds to do so before it is killed.  Held on its own, so
- * the call's answer does not wait for a relay to exit.
+ * and a few seconds to do so before it is asked by signal, which it takes
+ * its server down for, and only then killed.  Held on its own, so the
+ * call's answer does not wait for a relay to exit.
  */
 static gboolean
 on_reap_timeout(
 	gpointer data
 ){
-	g_subprocess_force_exit(G_SUBPROCESS(data));
+	GSubprocess *process = G_SUBPROCESS(data);
+
+	if (g_object_get_data(G_OBJECT(process), "clawt-asked") == NULL) {
+		g_object_set_data(G_OBJECT(process), "clawt-asked",
+			GINT_TO_POINTER(1));
+		g_subprocess_send_signal(process, SIGTERM);
+
+		return G_SOURCE_CONTINUE;
+	}
+
+	g_subprocess_force_exit(process);
 
 	return G_SOURCE_REMOVE;
 }

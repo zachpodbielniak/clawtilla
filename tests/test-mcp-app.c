@@ -190,7 +190,7 @@ test_document(void)
 		g_autofree gchar *hostile = clawt_mcp_app_build_document(
 			"x", "default-src 'none'\"><script>alert(1)</script>");
 
-		g_assert_null(strstr(hostile, "\"><script>"));
+		g_assert_null(strstr(hostile, "<script>alert(1)"));
 		g_assert_nonnull(strstr(hostile, "&quot;&gt;&lt;script&gt;"));
 	}
 }
@@ -386,6 +386,116 @@ test_relay_flow(void)
 	g_ptr_array_unref(seen.reports);
 }
 
+typedef struct {
+	ClawtMcpApps *apps;
+	const gchar  *again;
+	guint         reports;
+} Impatient;
+
+/* The server answers again while the daemon is still being told. */
+static void
+on_seen_twice(JsonObject *report, gpointer user_data)
+{
+	Impatient *self = user_data;
+	const gchar *again = g_steal_pointer(&self->again);
+
+	g_assert_true(json_object_has_member(report, "html"));
+	self->reports++;
+
+	if (again != NULL) {
+		g_autofree gchar *to_server = NULL;
+		g_autofree gchar *line = clawt_mcp_apps_inbound(self->apps, again,
+		                                                &to_server);
+
+		g_assert_null(to_server);
+	}
+}
+
+/*
+ * Reporting a view turns the loop, and the same answer can come in again
+ * meanwhile.  The call is off the books by then: it is reported once.
+ */
+static void
+test_a_view_answered_twice(void)
+{
+	g_autoptr(ClawtMcpApps) apps = clawt_mcp_apps_new("draw", FALSE);
+	Impatient self = { apps, VIEW_ANSWER("clawtilla-app-read-1"), 0 };
+	g_autofree gchar *list = NULL;
+	g_autofree gchar *call = NULL;
+	g_autofree gchar *result = NULL;
+	g_autofree gchar *read = NULL;
+	g_autofree gchar *none = NULL;
+
+	clawt_mcp_apps_set_seen_func(apps, on_seen_twice, &self);
+	list = clawt_mcp_apps_inbound(apps, TOOL_LIST, &none);
+	clawt_mcp_apps_outbound(apps,
+	                        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":"
+	                        "\"tools/call\",\"params\":{\"name\":\"draw\"}}",
+	                        &call, &none);
+	result = clawt_mcp_apps_inbound(apps,
+	                                "{\"jsonrpc\":\"2.0\",\"id\":9,"
+	                                "\"result\":{\"content\":[]}}", &read);
+	g_assert_nonnull(read);
+	g_clear_pointer(&result, g_free);
+
+	result = clawt_mcp_apps_inbound(apps,
+	                                VIEW_ANSWER("clawtilla-app-read-1"),
+	                                &none);
+	g_assert_null(result);
+	g_assert_null(self.again);
+	g_assert_cmpuint(self.reports, ==, 1);
+}
+
+/*
+ * What the content policy does not stop: clawtilla's own script is the
+ * first thing in a view after the policy, and the tags that would reach
+ * out while the page is still being read are not the tags they were.
+ */
+static void
+test_document_reaches_out_less(void)
+{
+	static const struct {
+		const gchar *view;
+		gboolean     kept;
+	} cases[] = {
+		{ "<link rel=stylesheet href=a.css>", TRUE },
+		{ "<link href=\"a.css?b=1&c\" rel=\"stylesheet\" />", TRUE },
+		{ "<LINK rel='shortcut icon' href=x>", TRUE },
+		{ "<object-list a=b>", TRUE },
+		{ "a < b <linked>", TRUE },
+		{ "<link rel=preconnect href=//x>", FALSE },
+		{ "<link\nrel=\"stylesheet prerender\" href=//x>", FALSE },
+		{ "<link rel=stylesheet rel=preconnect href=//x>", FALSE },
+		{ "<link rel=\"pre&#99;onnect\" href=//x>", FALSE },
+		{ "<link title=\">\" rel=preconnect href=//x>", FALSE },
+		{ "<link/rel=preconnect/href=//x>", FALSE },
+		{ "<link href=//x", FALSE },
+		{ "<iframe>", FALSE },
+		{ "<IFrame srcdoc=x>", FALSE },
+		{ "<object data=x>", FALSE },
+		{ "<embed src=x>", FALSE },
+	};
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *document =
+			clawt_mcp_app_build_document(cases[i].view, "x");
+		const gchar *script = strstr(document, "<script>");
+		const gchar *end = strstr(document, "</script>");
+
+		g_assert_nonnull(script);
+		g_assert_nonnull(end);
+		g_assert_nonnull(strstr(script, "RTCPeerConnection"));
+
+		/* one script, and all the view's markup is after it */
+		g_assert_null(strstr(end + 1, "</script>"));
+
+		if (g_str_equal(end + strlen("</script>"), cases[i].view) !=
+		    cases[i].kept)
+			g_error("%s became %s", cases[i].view, end);
+	}
+}
+
 static void
 test_blocked_views(void)
 {
@@ -523,6 +633,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/mcp-app/ids-and-links", test_ids_and_links);
 	g_test_add_func("/mcp-app/relay-flow", test_relay_flow);
 	g_test_add_func("/mcp-app/blocked-views", test_blocked_views);
+	g_test_add_func("/mcp-app/a-view-answered-twice",
+	                test_a_view_answered_twice);
+	g_test_add_func("/mcp-app/document-reaches-out-less",
+	                test_document_reaches_out_less);
 	g_test_add_func("/mcp-app/store", test_store);
 
 	return g_test_run();

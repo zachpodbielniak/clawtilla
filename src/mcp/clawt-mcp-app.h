@@ -163,8 +163,12 @@ gchar *clawt_mcp_app_build_csp(JsonObject   *ui,
  * @csp: its policy, from clawt_mcp_app_build_csp()
  *
  * The iframe's `srcdoc`: a doctype, then the policy as a `<meta>` --
- * before a single byte of the server's -- then the view with its own
- * byte-order mark and doctype taken off.
+ * before a single byte of the server's -- then clawtilla's own script,
+ * then the view with its own byte-order mark and doctype taken off.
+ *
+ * The script and the renaming of a few of the view's tags are for what a
+ * policy does not stop in every browser: early connections and WebRTC.
+ * They are in a view's way and not a wall (docs/security.org).
  *
  * Returns: (transfer full): the document
  */

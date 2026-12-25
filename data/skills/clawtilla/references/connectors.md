@@ -32,7 +32,7 @@ What that buys depends on where the agent runs: container/VM agent -- a real bou
 | `rm <name>` | remove the connector entirely |
 | `registry-refresh` | import the open MCP registry now (needs `connectors.registry_enabled: true`) |
 
-`add` options: `--provider`, `--account LABEL`, `--client-id`, `--instance URL`, `--scopes "a b"`, `--scope all|selected|none` (default **none**), `--agents a,b`, `--command CMD`, `--url URL`, `--tools a,b`, `--apply-writes off|all` (VENTURE). Any other `--some-key V` passes through as the schema key `some_key` (e.g. `--credential-name OPENWEATHER_KEY`). A `--url` with no `--provider` is the built-in `remote` entry.
+`add` options: `--provider`, `--account LABEL`, `--client-id`, `--instance URL`, `--scopes "a b"`, `--scope all|selected|none` (default **none**), `--agents a,b`, `--command CMD`, `--url URL`, `--tools a,b`, `--apply-writes off|all` (VENTURE). Any other `--some-key V` passes through as the schema key `some_key` (e.g. `--credential-name OPENWEATHER_KEY`). A `--url` with no `--provider` is the built-in `remote` entry. A `url` that is not a whole http(s) address is refused by add, set and update, except a path (`/api/v4/mcp`) for a provider with a `default_instance` (gitlab, gitea, matrix), taken on the connector's `instance`; `connector discover` answers `reached: false` when the server could not be asked at all (check the URL, a token will not help).
 
 ```bash
 clawtilla connector add gh --provider github --account work --command github-mcp-server --scope all
@@ -64,6 +64,14 @@ Built-ins plus YAML in `connectors.dir` (default `$XDG_CONFIG_HOME/clawtilla/con
 
 Pack fields: `id`, `name`, `summary`, `category`, `auth` (`none|device|pkce|api_key`), `auth_url`, `token_url`, `revoke_url`, `scopes`, `client_id_help`, `docs_url`, `default_instance`, `server_command`, `server_args`, `server_url`, `known_tools`, `placement` (`env|header`), `credential_name`, `credential_format` (one `%s`), and optionally `identity_keys` / `identity_note`. With `default_instance` set every URL field is a path joined to `instance:`; `server_url` needs `placement: header`. Generic entries `api-key` and `bearer` cover any key-in-env or bearer-on-HTTP server. The open MCP registry (off by default) only fills gaps, ids prefixed `registry:`.
 
+## When a call goes wrong
+
+- "could not reach its tool server" / "answered HTTP N, so nothing ran": the request was not carried out; safe to ask again once fixed.
+- "was sent this request but did not answer it ... not known": a write may have happened. Look before calling again. The relay waits up to an hour of silence (a minute for a notification, two minutes once the CLI has closed).
+- "did not relay that call: its client had closed before it was let through": the approval came after the turn was over. Nothing ran; ask again.
+- A stdio server's process group ends with the relay. What it put in a session of its own (`setsid`) stays, unless its environment still carries the credential clawtilla gave the server (Linux): then it ends too. An `ssh` in the background always stays. A helper that must stay is started outside the connector or without that variable. "left process N (name) running" on stderr: its environment could not be read.
+- A stdio server is ended (its whole process group: SIGTERM, then SIGKILL) shortly after the agent's CLI closes or signals the relay, so a server must not count on outliving the session.
+
 ## Grants and narrowing
 
 - Scope as any integration: `--scope all`, `--scope selected --agents a,b`, or inline. Sharing one connector is fine (one account the fleet reads through) except where the entry declares identity keys (VENTURE: one token = one actor; give each agent its own).
@@ -93,11 +101,11 @@ clawtilla integration set forge directory=always
 
 ## Result budgets
 
-`connectors.max_result_bytes` (65536) fleet default; `integrations.max_result_bytes` per connector (-1 = fleet's, 0 = none; values under 1024 read as 1024). An over-budget result is trimmed structurally (JSON stays valid, UTF-8 safe), framed by `[clawtilla] TRIMMED` / `END OF TRIMMED RESULT` notes, and held whole at `<state_dir>/agents/<id>/mcp-results/<result_id>.json` (a day, 64 per agent, only that agent can read; a symlink, hard link or FIFO planted under a result's name is "no held result" -- the file is opened O_NOFOLLOW, VENTURE #847). The agent reads the rest with `clawtilla_mcp_result_query` (`result_id`, `path`, `search`, `offset`, `limit`) rather than calling the tool again. Hard ceiling 64 MiB per message whatever the budget.
+`connectors.max_result_bytes` (65536) fleet default; `integrations.max_result_bytes` per connector (-1 = fleet's, 0 = none; values under 1024 read as 1024). An over-budget result is trimmed structurally (JSON stays valid, UTF-8 safe), framed by `[clawtilla] TRIMMED` / `END OF TRIMMED RESULT` notes, and held whole at `<state_dir>/agents/<id>/mcp-results/<result_id>.json` (a day, 64 per agent and 1 GiB together, only that agent can read; a symlink, hard link or FIFO planted under a result's name is "no held result" -- the file is opened O_NOFOLLOW, VENTURE #847). The agent reads the rest with `clawtilla_mcp_result_query` (`result_id`, `path`, `search`, `offset`, `limit`) rather than calling the tool again. Hard ceiling 64 MiB in memory whatever the budget (per message; over HTTP for all answers arriving at once); a result still arriving is `<result_id>.part` and counts against the 1 GiB; the rest goes to the held result, and at 256 MiB the message is ended and its server let go ("stopped by clawtilla before its end"). With under 256 MiB of disk free nothing is held and the note says so.
 
 ## MCP apps
 
-`integrations.show_apps` (off): a tool with a `ui://` view appears in chat as an app, drawn only by the web client in `sandbox="allow-scripts"` with a daemon-built CSP; GTK and lrg link to it via `connectors.apps_web_url` (default `http://127.0.0.1:8790`). A view may call its own server's tools only if the server marks them app-visible; the call goes through the same rules and approvals ("asked by an app in chat"). Refused for confined agents.
+`integrations.show_apps` (off): a tool with a `ui://` view appears in chat as an app, drawn only by the web client in `sandbox="allow-scripts"` with a daemon-built CSP; GTK and lrg link to it via `connectors.apps_web_url` (default `http://127.0.0.1:8790`). A view may call its own server's tools only if the server marks them app-visible; the call goes through the same rules and approvals ("asked by an app in chat"). Refused for confined agents. The frame cannot reach the page, but assume the view can tell its server what it is shown: turn it on only for a server that may know it.
 
 ## Higgsfield (closed, paid)
 

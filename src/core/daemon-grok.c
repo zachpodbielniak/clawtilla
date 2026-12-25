@@ -6595,7 +6595,8 @@ handle_setup(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     json_object_set_string_member(fields, "secret_locator",
                                   ask->token_locator);
 
-    if (!clawt_daemon_apply_integration_fields(instance, fields, &error) ||
+    if (!clawt_daemon_apply_integration_fields(self->config, instance, fields,
+                                               &error) ||
         !clawt_config_save(self->config, &error)) {
         g_autoptr(GError) undo = NULL;
 

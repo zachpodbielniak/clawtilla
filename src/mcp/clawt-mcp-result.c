@@ -13,7 +13,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -287,6 +289,24 @@ meta_path(const gchar *dir, const gchar *id)
 	return g_build_filename(dir, name, NULL);
 }
 
+/*
+ * Where a result is while it is still arriving.  Its writer holds a lock
+ * on it, so one nobody holds is what a relay that was killed left behind;
+ * finished, it takes the name clawt_mcp_result_path() gives.
+ */
+static gchar *
+part_path(const gchar *dir, const gchar *id)
+{
+	g_autofree gchar *name = NULL;
+
+	if (dir == NULL || !clawt_mcp_result_id_is_valid(id))
+		return NULL;
+
+	name = g_strconcat(id, ".part", NULL);
+
+	return g_build_filename(dir, name, NULL);
+}
+
 gboolean
 clawt_mcp_result_write_meta(
 	const gchar  *dir,
@@ -340,6 +360,25 @@ clawt_mcp_result_write_meta(
 	}
 }
 
+/*
+ * Whether the filesystem @fd is on can take @more bytes and still have
+ * @reserve left.  One that cannot be asked is not a reason to refuse: the
+ * write itself says when it is full.
+ */
+static gboolean
+disk_has_room(gint fd, guint64 more, guint64 reserve)
+{
+	struct statvfs st;
+	guint64 available;
+
+	if (fstatvfs(fd, &st) != 0)
+		return TRUE;
+
+	available = (guint64)st.f_bavail * (guint64)st.f_frsize;
+
+	return available >= reserve && available - reserve >= more;
+}
+
 gboolean
 clawt_mcp_result_spill(
 	const gchar  *dir,
@@ -353,6 +392,8 @@ clawt_mcp_result_spill(
 ){
 	g_autofree gchar *path = clawt_mcp_result_path(dir, id);
 	g_autofree gchar *root = NULL;
+	gboolean room;
+	gint fd;
 
 	g_return_val_if_fail(data != NULL || length == 0, FALSE);
 
@@ -374,6 +415,20 @@ clawt_mcp_result_spill(
 	    !clawt_beneath_mkdir(root, dir, FALSE, 0700, error))
 		return FALSE;
 
+	fd = clawt_beneath_open_dir(root, dir, FALSE, error);
+
+	if (fd < 0)
+		return FALSE;
+
+	room = disk_has_room(fd, length, CLAWT_MCP_RESULT_DISK_RESERVE);
+	close(fd);
+
+	if (!room) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "the disk holding %s is nearly full", dir);
+		return FALSE;
+	}
+
 	if (!clawt_beneath_write(root, path, FALSE, data, (gssize)length, 0600,
 	                         error))
 		return FALSE;
@@ -390,8 +445,10 @@ clawt_mcp_result_spill(
 }
 
 typedef struct {
-	gchar  *id;
-	gint64  mtime;
+	gchar   *id;
+	gint64   mtime;
+	guint64  size;
+	ino_t    inode;
 } HeldEntry;
 
 static void
@@ -419,27 +476,130 @@ static void
 remove_held(const gchar *dir, const gchar *id)
 {
 	g_autofree gchar *path = clawt_mcp_result_path(dir, id);
+	g_autofree gchar *part = part_path(dir, id);
 	g_autofree gchar *meta = meta_path(dir, id);
 
 	if (path != NULL)
 		(void)g_unlink(path);
 
+	if (part != NULL)
+		(void)g_unlink(part);
+
 	if (meta != NULL)
 		(void)g_unlink(meta);
 }
 
-guint
-clawt_mcp_result_sweep(
+/* The id in @name when it is one this file makes ending in @suffix. */
+static gchar *
+name_id(const gchar *name, const gchar *suffix)
+{
+	g_autofree gchar *id = NULL;
+
+	if (!g_str_has_suffix(name, suffix))
+		return NULL;
+
+	id = g_strndup(name, strlen(name) - strlen(suffix));
+
+	return clawt_mcp_result_id_is_valid(id)
+		? (gchar *)g_steal_pointer(&id) : NULL;
+}
+
+/*
+ * Whether the partial result @name in @dir_fd is still being written.  One
+ * that is not is removed, while its lock is held here and only if the name
+ * is still that file's: finished in the meantime, it has another.
+ */
+static gboolean
+part_is_written(gint dir_fd, const gchar *name)
+{
+	gint fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+	                               O_CLOEXEC);
+	gboolean held;
+
+	if (fd < 0)
+		return FALSE;
+
+	held = flock(fd, LOCK_EX | LOCK_NB) != 0;
+
+	if (!held) {
+		struct stat ours;
+		struct stat named;
+
+		if (fstat(fd, &ours) == 0 &&
+		    fstatat(dir_fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    ours.st_dev == named.st_dev && ours.st_ino == named.st_ino)
+			(void)unlinkat(dir_fd, name, 0);
+	}
+
+	close(fd);
+
+	return held;
+}
+
+/*
+ * What is in the held-results directory @dir, in bytes: everything kept
+ * and everything still arriving, whichever relay is writing it.  An agent
+ * has a relay for each connector, and they share the one directory.
+ */
+static guint64
+held_bytes(const gchar *dir)
+{
+	g_autofree gchar *root = g_path_get_dirname(dir);
+	g_autofree gchar *held = NULL;
+	g_autoptr(GDir) handle = NULL;
+	const gchar *name;
+	guint64 bytes = 0;
+	gint fd = clawt_beneath_open_dir(root, dir, FALSE, NULL);
+
+	if (fd < 0)
+		return 0;
+
+	held = g_strdup_printf("/proc/self/fd/%d", fd);
+	handle = g_dir_open(held, 0, NULL);
+
+	while (handle != NULL && (name = g_dir_read_name(handle)) != NULL) {
+		g_autofree gchar *whole = name_id(name, ".json");
+		g_autofree gchar *part = name_id(name, ".part");
+		struct stat st;
+
+		if ((whole != NULL || part != NULL) &&
+		    fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISREG(st.st_mode))
+			bytes += (guint64)MAX(st.st_size, 0);
+	}
+
+	close(fd);
+
+	return bytes;
+}
+
+/* Whether what @entry was listed as is what its name still is. */
+static gboolean
+entry_is_same(const gchar *dir, const HeldEntry *entry)
+{
+	g_autofree gchar *path = clawt_mcp_result_path(dir, entry->id);
+	GStatBuf st;
+
+	return path != NULL && g_lstat(path, &st) == 0 &&
+	       S_ISREG(st.st_mode) && st.st_ino == entry->inode &&
+	       (gint64)st.st_mtime == entry->mtime;
+}
+
+/* clawt_mcp_result_sweep(), to a total of @keep_bytes. */
+static guint
+sweep_to(
 	const gchar *dir,
 	gint64       now,
 	guint        keep_count,
-	gint64       keep_seconds
+	gint64       keep_seconds,
+	guint64      keep_bytes
 ){
 	g_autoptr(GDir) handle = NULL;
 	g_autoptr(GPtrArray) entries = NULL;
 	g_autofree gchar *root = NULL;
 	g_autofree gchar *held = NULL;
 	const gchar *name;
+	guint64 kept = 0;
 	guint removed = 0;
 	guint i;
 	gint fd;
@@ -476,12 +636,18 @@ clawt_mcp_result_sweep(
 		GStatBuf st;
 		HeldEntry *entry;
 
-		if (!g_str_has_suffix(name, ".json"))
-			continue;
+		g_autofree gchar *part = name_id(name, ".part");
+		g_autofree gchar *fresh = name_id(name, ".new");
 
-		id = g_strndup(name, strlen(name) - strlen(".json"));
+		id = name_id(name, ".json");
 
-		if (!clawt_mcp_result_id_is_valid(id))
+		/* Empty, and has that name for a moment: a relay died in it. */
+		if (fresh != NULL && fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+		    S_ISREG(st.st_mode) && now - (gint64)st.st_mtime > keep_seconds &&
+		    !part_is_written(fd, name))
+			removed++;
+
+		if (id == NULL && part == NULL)
 			continue;
 
 		path = g_build_filename(dir, name, NULL);
@@ -489,9 +655,22 @@ clawt_mcp_result_sweep(
 		if (g_lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
 			continue;
 
+		/* One still arriving is room taken; one abandoned is not kept. */
+		if (part != NULL) {
+			if (part_is_written(fd, name)) {
+				kept += (guint64)MAX(st.st_size, 0);
+			} else {
+				removed++;
+			}
+
+			continue;
+		}
+
 		entry = g_new0(HeldEntry, 1);
 		entry->id = g_steal_pointer(&id);
 		entry->mtime = (gint64)st.st_mtime;
+		entry->size = (guint64)MAX(st.st_size, 0);
+		entry->inode = st.st_ino;
 		g_ptr_array_add(entries, entry);
 	}
 
@@ -500,15 +679,38 @@ clawt_mcp_result_sweep(
 	for (i = 0; i < entries->len; i++) {
 		HeldEntry *entry = g_ptr_array_index(entries, i);
 
-		if (i >= keep_count || now - entry->mtime > keep_seconds) {
-			remove_held(dir, entry->id);
-			removed++;
+		/*
+		 * Counted by size as well: sixty-four files is no limit at all
+		 * when the server decides how big each one is.
+		 */
+		if (i >= keep_count || now - entry->mtime > keep_seconds ||
+		    kept + entry->size > keep_bytes) {
+			/* Looked at again: the list was made a while ago. */
+			if (entry_is_same(dir, entry)) {
+				remove_held(dir, entry->id);
+				removed++;
+			}
+
+			continue;
 		}
+
+		kept += entry->size;
 	}
 
 	close(fd);
 
 	return removed;
+}
+
+guint
+clawt_mcp_result_sweep(
+	const gchar *dir,
+	gint64       now,
+	guint        keep_count,
+	gint64       keep_seconds
+){
+	return sweep_to(dir, now, keep_count, keep_seconds,
+	                CLAWT_MCP_RESULT_KEEP_BYTES);
 }
 
 /* ── Trimming ────────────────────────────────────────────────────── */
@@ -1267,13 +1469,35 @@ clawt_mcp_result_oversized_reply(
 	const gchar *tool,
 	const gchar *result_id
 ){
+	ClawtMcpOversized oversized = { 0 };
+
+	oversized.total = total;
+	oversized.id_json = id_json;
+	oversized.head = head;
+	oversized.head_length = head_length;
+	oversized.result_id = result_id;
+
+	return clawt_mcp_result_oversized_answer(&oversized, budget, connector,
+	                                         tool);
+}
+
+gchar *
+clawt_mcp_result_oversized_answer(
+	const ClawtMcpOversized *oversized,
+	gsize                    budget,
+	const gchar             *connector,
+	const gchar             *tool
+){
+	const gchar *id_json = oversized->id_json;
+	const gchar *result_id = oversized->result_id;
+	const gchar *kept_note;
 	g_autoptr(JsonObject) reply = json_object_new();
 	JsonObject *result = json_object_new();
 	JsonArray *content = json_array_new();
 	g_autoptr(JsonParser) parser = json_parser_new();
 	g_autofree gchar *shown = NULL;
 	g_autofree gchar *escaped = NULL;
-	g_autofree gchar *total_text = format_count(total);
+	g_autofree gchar *total_text = format_count(oversized->total);
 	g_autofree gchar *kept_text = NULL;
 	g_autofree gchar *header = NULL;
 	g_autofree gchar *footer = NULL;
@@ -1281,8 +1505,9 @@ clawt_mcp_result_oversized_reply(
 	gsize room = (budget > 0) ? budget : CLAWT_MCP_RESULT_MIN_BUDGET;
 	gsize cut;
 
-	cut = clawt_mcp_result_safe_cut(head, head_length, room);
-	shown = g_strndup(head, cut);
+	cut = clawt_mcp_result_safe_cut(oversized->head, oversized->head_length,
+	                                room);
+	shown = g_strndup(oversized->head, cut);
 
 	/* Raw bytes off the wire, so not necessarily UTF-8: make it so. */
 	if (!g_utf8_validate(shown, -1, NULL)) {
@@ -1295,19 +1520,29 @@ clawt_mcp_result_oversized_reply(
 	escaped = clawt_preamble_escape_all(shown);
 	kept_text = format_count(cut);
 
+	if (result_id == NULL)
+		kept_note = "It could not be kept, so narrow the call to see the "
+		            "rest.";
+	else if (oversized->cut)
+		kept_note = "What had arrived by then is held; read it with "
+		            CLAWT_MCP_RESULT_QUERY_TOOL " using \"search\" or "
+		            "\"offset\" (a path cannot be followed into a result "
+		            "this big), or narrow the call.";
+	else
+		kept_note = "The whole of it is held; read it with "
+		            CLAWT_MCP_RESULT_QUERY_TOOL " using \"search\" or "
+		            "\"offset\" (a path cannot be followed into a result "
+		            "this big), or narrow the call.";
+
 	header = g_strdup_printf(
-		"[clawtilla] TRIMMED: this result%s was %s bytes, more than "
+		"[clawtilla] TRIMMED: this result%s was %s%s bytes, more than "
 		"clawtilla reads into memory, so it was never parsed. What follows "
 		"is its first %s bytes of raw JSON. The rest was NOT shown -- do not "
 		"assume you have seen everything. %s",
-		source, total_text, kept_text,
-		result_id != NULL
-			? "The whole of it is held; read it with "
-			  CLAWT_MCP_RESULT_QUERY_TOOL " using \"search\" or "
-			  "\"offset\" (a path cannot be followed into a result this "
-			  "big), or narrow the call."
-			: "It could not be kept, so narrow the call to see the rest.");
-	footer = footer_note(total, cut, result_id);
+		source,
+		oversized->cut ? "stopped by clawtilla before its end, after " : "",
+		total_text, kept_text, kept_note);
+	footer = footer_note(oversized->total, cut, result_id);
 
 	json_array_add_element(content, text_block(header));
 	json_array_add_element(content, text_block(escaped));
@@ -2317,6 +2552,16 @@ clawt_mcp_result_query(
 	return g_string_free(out, FALSE);
 }
 
+/* How much of a message goes by between two looks at the free disk. */
+#define SPILL_ASK_EVERY ((gsize)8 * 1024 * 1024)
+
+/*
+ * What a reader may hold however much its neighbours do, so an ordinary
+ * answer is never cut for want of memory; and how much of one that is
+ * written out stays behind for the reply.
+ */
+#define ALWAYS_HOLD ((gsize)1024 * 1024)
+
 /* ── The reader ──────────────────────────────────────────────────── */
 
 struct _ClawtMcpReader {
@@ -2329,10 +2574,24 @@ struct _ClawtMcpReader {
 	GByteArray         *buffer;
 	gsize               total;
 
+	/* What several readers hold between them, and this one's share. */
+	ClawtMcpMemory     *memory;
+	gsize               counted;
+
 	/* Past the ceiling: where the rest goes, and under what id. */
 	FILE               *spill;
 	gchar              *spill_id;
 	gboolean            over;
+
+	/*
+	 * How much of one message is taken at all, how much free disk is
+	 * left alone, and how far the message was when the disk was last
+	 * asked.  @stopped once a message reached the first.
+	 */
+	gsize               most;
+	guint64             reserve;
+	gsize               asked_at;
+	gboolean            stopped;
 
 	/*
 	 * SSE: the first bytes of a line, held until it can be told whether
@@ -2372,6 +2631,8 @@ clawt_mcp_reader_new(
 
 	self->framing = framing;
 	self->ceiling = MAX(ceiling, (gsize)1024);
+	self->most = MAX((gsize)CLAWT_MCP_RESULT_MESSAGE_MAX, self->ceiling);
+	self->reserve = CLAWT_MCP_RESULT_DISK_RESERVE;
 	self->spill_dir = g_strdup(spill_dir);
 	self->func = func;
 	self->user_data = user_data;
@@ -2381,6 +2642,75 @@ clawt_mcp_reader_new(
 	self->id_value = g_string_new(NULL);
 
 	return self;
+}
+
+void
+clawt_mcp_reader_set_limits(
+	ClawtMcpReader *self,
+	gsize           most,
+	guint64         reserve
+){
+	g_return_if_fail(self != NULL);
+
+	self->most = MAX(most, self->ceiling);
+	self->reserve = reserve;
+}
+
+void
+clawt_mcp_reader_share_memory(
+	ClawtMcpReader *self,
+	ClawtMcpMemory *memory
+){
+	g_return_if_fail(self != NULL);
+	g_return_if_fail(self->memory == NULL && self->buffer->len == 0);
+
+	self->memory = memory;
+}
+
+/* The buffer is @length long now: only that much is still held. */
+static void
+buffer_cut(ClawtMcpReader *self, gsize length)
+{
+	/* A shorter array keeps its room; a new one gives it back. */
+	if (self->buffer->len > ALWAYS_HOLD) {
+		GByteArray *kept = g_byte_array_new();
+
+		g_byte_array_append(kept, self->buffer->data, (guint)length);
+		g_byte_array_unref(self->buffer);
+		self->buffer = kept;
+	} else {
+		g_byte_array_set_size(self->buffer, (guint)length);
+	}
+
+	if (self->counted > length) {
+		self->memory->held -= self->counted - length;
+		self->counted = length;
+	}
+}
+
+/* How many of @wanted more bytes may be held. */
+static gsize
+buffer_room(ClawtMcpReader *self, gsize wanted)
+{
+	gsize most = self->ceiling;
+
+	if (self->memory != NULL) {
+		gsize spare = self->memory->limit > self->memory->held
+			? self->memory->limit - self->memory->held : 0;
+
+		most = MIN(most, MAX(ALWAYS_HOLD, self->buffer->len + spare));
+	}
+
+	return most > self->buffer->len
+		? MIN(wanted, most - self->buffer->len) : 0;
+}
+
+gboolean
+clawt_mcp_reader_is_stopped(ClawtMcpReader *self)
+{
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	return self->stopped;
 }
 
 static void
@@ -2483,12 +2813,81 @@ scan_byte(ClawtMcpReader *self, gchar c)
 	}
 }
 
+/*
+ * Gives up holding the current message.  What was written goes: a file
+ * with a hole or no end, offered to the agent as the whole of it, is worse
+ * than saying it could not be kept.
+ */
+static void
+drop_spill(ClawtMcpReader *self, const gchar *why)
+{
+	g_printerr("clawtilla: relay: a large result is not being held: %s\n",
+	           why);
+
+	if (self->spill != NULL) {
+		(void)fclose(self->spill);
+		self->spill = NULL;
+	}
+
+	if (self->spill_id != NULL)
+		remove_held(self->spill_dir, self->spill_id);
+
+	g_clear_pointer(&self->spill_id, g_free);
+}
+
+/*
+ * Whether the held results have room for @more, with older ones let go
+ * for it.  Counted as it is written: each relay swept only once its own
+ * was whole, so several at once went as far past the limit as they liked.
+ */
+static gboolean
+store_has_room(ClawtMcpReader *self, guint64 more)
+{
+	if (held_bytes(self->spill_dir) + more <= CLAWT_MCP_RESULT_KEEP_BYTES)
+		return TRUE;
+
+	(void)sweep_to(self->spill_dir, g_get_real_time() / G_USEC_PER_SEC,
+	               CLAWT_MCP_RESULT_KEEP_COUNT, CLAWT_MCP_RESULT_KEEP_SECONDS,
+	               CLAWT_MCP_RESULT_KEEP_BYTES -
+	                   MIN(more, CLAWT_MCP_RESULT_KEEP_BYTES));
+
+	return held_bytes(self->spill_dir) + more <= CLAWT_MCP_RESULT_KEEP_BYTES;
+}
+
+/* The next bytes of a message being held, while the disk has room. */
+static void
+spill_write(ClawtMcpReader *self, const gchar *data, gsize length)
+{
+	if (self->spill == NULL || length == 0)
+		return;
+
+	/* Asked again as it grows: others are writing to the same disk. */
+	if (self->total - self->asked_at >= SPILL_ASK_EVERY) {
+		self->asked_at = self->total;
+
+		if (!disk_has_room(fileno(self->spill), SPILL_ASK_EVERY,
+		                   self->reserve)) {
+			drop_spill(self, "the disk is nearly full");
+			return;
+		}
+
+		if (!store_has_room(self, SPILL_ASK_EVERY)) {
+			drop_spill(self, "this agent's kept results are full");
+			return;
+		}
+	}
+
+	if (fwrite(data, 1, length, self->spill) != length)
+		drop_spill(self, g_strerror(errno));
+}
+
 static void
 start_spill(ClawtMcpReader *self)
 {
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *root = NULL;
 	g_autofree gchar *name = NULL;
+	g_autofree gchar *fresh = NULL;
 	gint dir;
 	gint fd;
 
@@ -2503,17 +2902,36 @@ start_spill(ClawtMcpReader *self)
 		return;
 
 	self->spill_id = clawt_mcp_result_new_id();
-	path = clawt_mcp_result_path(self->spill_dir, self->spill_id);
+	path = part_path(self->spill_dir, self->spill_id);
 
 	if (path == NULL) {
 		g_clear_pointer(&self->spill_id, g_free);
 		return;
 	}
 
+	/*
+	 * Under a name no sweep looks at until its lock is held: between the
+	 * two, another relay's sweep took it for one abandoned.
+	 */
 	name = g_path_get_basename(path);
+	fresh = g_strconcat(self->spill_id, ".new", NULL);
 	dir = clawt_beneath_open_dir(root, self->spill_dir, FALSE, NULL);
-	fd = dir >= 0 ? openat(dir, name, O_WRONLY | O_CREAT | O_EXCL |
+	fd = dir >= 0 ? openat(dir, fresh, O_WRONLY | O_CREAT | O_EXCL |
 	                       O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+
+	if (fd >= 0) {
+		(void)flock(fd, LOCK_EX | LOCK_NB);
+
+		if (renameat(dir, fresh, dir, name) != 0) {
+			gint saved = errno;
+
+			(void)unlinkat(dir, fresh, 0);
+			close(fd);
+			fd = -1;
+			errno = saved;
+		}
+	}
+
 	if (dir >= 0) {
 		gint saved = errno;
 
@@ -2536,49 +2954,102 @@ start_spill(ClawtMcpReader *self)
 		return;
 	}
 
+	self->asked_at = self->total;
+
+	if (!disk_has_room(fd, (guint64)self->buffer->len + SPILL_ASK_EVERY,
+	                   self->reserve)) {
+		drop_spill(self, "the disk is nearly full");
+		return;
+	}
+
+	if (!store_has_room(self, (guint64)self->buffer->len + SPILL_ASK_EVERY)) {
+		drop_spill(self, "this agent's kept results are full");
+		return;
+	}
+
 	/* What was held so far goes first; the rest follows as it arrives. */
-	if (fwrite(self->buffer->data, 1, self->buffer->len, self->spill)
-	    != self->buffer->len)
-		g_printerr("clawtilla: relay: short write holding a result\n");
+	spill_write(self, (const gchar *)self->buffer->data, self->buffer->len);
 }
+
+/* It is all there: named for what it is before its lock is let go. */
+static void
+finish_spill(ClawtMcpReader *self)
+{
+	g_autofree gchar *root = g_path_get_dirname(self->spill_dir);
+	g_autofree gchar *part = part_path(self->spill_dir, self->spill_id);
+	g_autofree gchar *path = clawt_mcp_result_path(self->spill_dir,
+	                                               self->spill_id);
+	g_autoptr(GError) error = NULL;
+	FILE *spill;
+
+	/* The last of it is written here, and can fail here. */
+	if (fflush(self->spill) != 0) {
+		drop_spill(self, g_strerror(errno));
+		return;
+	}
+
+	if (!clawt_beneath_rename(root, part, path, FALSE, &error)) {
+		drop_spill(self, error->message);
+		return;
+	}
+
+	spill = g_steal_pointer(&self->spill);
+
+	if (fclose(spill) != 0)
+		drop_spill(self, g_strerror(errno));
+}
+
+static void deliver(ClawtMcpReader *self);
 
 /* One payload byte run of the current message. */
 static void
 take(ClawtMcpReader *self, const gchar *data, gsize length)
 {
+	gboolean cut = length > self->most - self->total;
 	gsize i;
+
+	/* No further than the most: what is counted here is what is written. */
+	if (cut)
+		length = self->most - self->total;
 
 	for (i = 0; i < length; i++)
 		scan_byte(self, data[i]);
 
 	self->total += length;
 
-	if (!self->over && self->buffer->len + length <= self->ceiling) {
-		g_byte_array_append(self->buffer, (const guint8 *)data, (guint)length);
-		return;
-	}
-
 	/*
-	 * Past the ceiling.  The head stays in memory for the reply; the
+	 * Past the ceiling, the head stays in memory for the reply and the
 	 * rest is written out and never held.
 	 */
 	if (!self->over) {
-		gsize room = self->ceiling - self->buffer->len;
+		gsize room = buffer_room(self, length);
 
 		g_byte_array_append(self->buffer, (const guint8 *)data, (guint)room);
-		start_spill(self);
 		data += room;
 		length -= room;
 
-		if (self->spill != NULL && length > 0 &&
-		    fwrite(data, 1, length, self->spill) != length)
-			g_printerr("clawtilla: relay: short write holding a result\n");
+		if (self->memory != NULL) {
+			self->memory->held += room;
+			self->counted += room;
+		}
 
-		return;
+		if (length > 0 || cut) {
+			start_spill(self);
+			buffer_cut(self, MIN(self->buffer->len, ALWAYS_HOLD));
+		}
 	}
 
-	if (self->spill != NULL && fwrite(data, 1, length, self->spill) != length)
-		g_printerr("clawtilla: relay: short write holding a result\n");
+	spill_write(self, data, length);
+
+	/*
+	 * A message with no end in sight is ended here.  Whoever runs the
+	 * server chose its length, and the disk it was going to is the
+	 * fleet's.
+	 */
+	if (cut) {
+		self->stopped = TRUE;
+		deliver(self);
+	}
 }
 
 static void
@@ -2599,12 +3070,11 @@ deliver(ClawtMcpReader *self)
 
 		end_capture(self);
 
-		if (self->spill != NULL) {
-			fclose(self->spill);
-			self->spill = NULL;
-		}
+		if (self->spill != NULL)
+			finish_spill(self);
 
 		oversized.total = self->total;
+		oversized.cut = self->stopped;
 		oversized.id_json = self->have_id ? self->id_value->str : NULL;
 		oversized.head = (const gchar *)self->buffer->data;
 		oversized.head_length = self->buffer->len;
@@ -2613,7 +3083,7 @@ deliver(ClawtMcpReader *self)
 		self->func(NULL, 0, &oversized, self->user_data);
 	}
 
-	g_byte_array_set_size(self->buffer, 0);
+	buffer_cut(self, 0);
 	g_clear_pointer(&self->spill_id, g_free);
 	self->total = 0;
 	self->over = FALSE;
@@ -2643,7 +3113,7 @@ end_line(ClawtMcpReader *self)
 	if (keep)
 		deliver(self);
 	else {
-		g_byte_array_set_size(self->buffer, 0);
+		buffer_cut(self, 0);
 		self->total = 0;
 		scan_reset(self);
 	}
@@ -2693,11 +3163,13 @@ clawt_mcp_reader_feed(
 	g_return_if_fail(self != NULL);
 
 	if (self->framing == CLAWT_MCP_FRAMING_WHOLE) {
-		take(self, data, length);
+		if (!self->stopped)
+			take(self, data, length);
+
 		return;
 	}
 
-	while (length > 0) {
+	while (length > 0 && !self->stopped) {
 		const gchar *newline = memchr(data, '\n', length);
 		gsize run = (newline != NULL) ? (gsize)(newline - data) : length;
 		const gchar *part = data;
@@ -2709,7 +3181,7 @@ clawt_mcp_reader_feed(
 		if (!self->skipping && part_length > 0)
 			take(self, part, part_length);
 
-		if (newline == NULL)
+		if (newline == NULL || self->stopped)
 			return;
 
 		end_line(self);
@@ -2725,6 +3197,10 @@ clawt_mcp_reader_finish(ClawtMcpReader *self)
 
 	g_return_val_if_fail(self != NULL, FALSE);
 
+	/* Delivered already, as far as it was taken. */
+	if (self->stopped)
+		return TRUE;
+
 	/*
 	 * A message whose braces are still open is the front of one: the
 	 * server died or the connection dropped.  Passed on, it is a line the
@@ -2734,13 +3210,10 @@ clawt_mcp_reader_finish(ClawtMcpReader *self)
 	         (self->depth > 0 || self->in_string);
 
 	if (broken) {
-		if (self->spill != NULL) {
-			fclose(self->spill);
-			self->spill = NULL;
-			remove_held(self->spill_dir, self->spill_id);
-		}
+		if (self->spill != NULL)
+			drop_spill(self, "it broke off");
 
-		g_byte_array_set_size(self->buffer, 0);
+		buffer_cut(self, 0);
 		g_clear_pointer(&self->spill_id, g_free);
 		self->total = 0;
 		self->over = FALSE;
@@ -2762,9 +3235,11 @@ clawt_mcp_reader_free(ClawtMcpReader *self)
 	if (self == NULL)
 		return;
 
+	/* Let go in the middle of a message: the front of one is not kept. */
 	if (self->spill != NULL)
-		fclose(self->spill);
+		drop_spill(self, "it was not finished");
 
+	buffer_cut(self, 0);
 	g_byte_array_unref(self->buffer);
 	g_string_free(self->key, TRUE);
 	g_string_free(self->last_key, TRUE);
@@ -3087,8 +3562,7 @@ clawt_mcp_results_oversized(
 		              MIN(budget, oversized->head_length),
 		              oversized->result_id, self->trimmed_data);
 
-	return clawt_mcp_result_oversized_reply(
-		oversized->id_json, oversized->total, oversized->head,
-		oversized->head_length, budget, self->connector,
-		(tool != NULL && *tool != '\0') ? tool : NULL, oversized->result_id);
+	return clawt_mcp_result_oversized_answer(
+		oversized, budget, self->connector,
+		(tool != NULL && *tool != '\0') ? tool : NULL);
 }

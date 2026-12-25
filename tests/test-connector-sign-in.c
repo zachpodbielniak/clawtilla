@@ -765,6 +765,67 @@ test_a_changed_url_is_discovered_again(
 	fixture_teardown(&fixture);
 }
 
+/* What connector.discover answers for "plain". */
+static JsonNode *
+discover_plain(
+	Fixture *fixture
+){
+	g_autofree gchar *socket_path = g_build_filename(fixture->dir, "d.sock",
+	                                                 NULL);
+	g_autoptr(ClawtClient) client = clawt_client_new(socket_path);
+	g_autoptr(GError) error = NULL;
+	JsonNode *reply;
+
+	g_assert_true(clawt_client_connect(client, &error));
+	g_assert_no_error(error);
+	reply = clawt_client_request_full(client, "connector.discover",
+	                                  json_from_string("{\"name\":\"plain\"}",
+	                                                   NULL), 30, &error);
+	g_assert_no_error(error);
+	clawt_client_disconnect(client);
+
+	return reply;
+}
+
+/*
+ * A server that did not answer is not one that publishes no sign-in: the
+ * second takes a token, the first most likely has its address wrong.
+ */
+static void
+test_no_answer_is_not_no_sign_in(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) none = NULL;
+	g_autoptr(JsonNode) gone = NULL;
+	g_autofree gchar *none_note = NULL;
+	g_autofree gchar *gone_note = NULL;
+
+	fixture_setup(&fixture);
+
+	/* It answers 404 to everything under a host nobody mocks. */
+	soup_server_remove_handler(fixture.server, NULL);
+	none = discover_plain(&fixture);
+	none_note = clawt_connector_no_sign_in_note(none);
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(none), "sign_in"));
+	g_assert_true(json_object_get_boolean_member(
+		json_node_get_object(none), "reached"));
+	g_assert_nonnull(strstr(none_note, "paste a token"));
+
+	soup_server_disconnect(fixture.server);
+	gone = discover_plain(&fixture);
+	gone_note = clawt_connector_no_sign_in_note(gone);
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(gone), "sign_in"));
+	g_assert_false(json_object_get_boolean_member(
+		json_node_get_object(gone), "reached"));
+	g_assert_null(strstr(gone_note, "token"));
+	g_assert_nonnull(strstr(gone_note, "Check its URL"));
+
+	fixture_teardown(&fixture);
+}
+
 /* connector.revoke for "plain"; whether the reply says the provider knows. */
 static gboolean
 revoke_plain(
@@ -871,6 +932,8 @@ main(
 	                test_a_renewal_is_asked_for_once);
 	g_test_add_func("/connector-sign-in/a-changed-url-is-discovered-again",
 	                test_a_changed_url_is_discovered_again);
+	g_test_add_func("/connector-sign-in/no-answer-is-not-no-sign-in",
+	                test_no_answer_is_not_no_sign_in);
 	g_test_add_func("/connector-sign-in/a-revocation-is-the-whole-grant",
 	                test_a_revocation_is_the_whole_grant);
 	g_test_add_func("/connector-sign-in/a-revocation-can-use-basic",

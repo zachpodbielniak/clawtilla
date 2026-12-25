@@ -99,7 +99,7 @@ clawtilla-web --allow-host fleet.example.org
 
 The port is not compared, since a proxy or a tunnel changes it. The flag repeats. A proxy that rewrites ~Host~ to the address it forwards to needs nothing here, though browsers' posts are then judged by ~Sec-Fetch-Site~ alone.
 
-No other site's page may show one of these pages in a frame: every answer carries ~X-Frame-Options: DENY~ and ~frame-ancestors 'none'~. The gate is ~clients/web/web-guard.c~, installed before every route.
+No other site's page may show one of these pages in a frame: every answer carries ~X-Frame-Options: DENY~ and ~frame-ancestors 'none'~. None of these pages frames an address either, and ~frame-src 'none'~ says so: the one frame there is, an MCP app's view, is written into the page, and the browser does not load any other page in it.  Chromium still connects to an address such a view tries to go to, and the host name in it can carry data out ([[file:security.org][security.org]]). The gate is ~clients/web/web-guard.c~, installed before every route.
 
 *** Which writes it takes
 :PROPERTIES:
@@ -213,7 +213,7 @@ The panel carries =hx-trigger="sse:spend delay:1500ms"=.  =web-app.c= sends the 
 
 The first card is the integration broker: its name and state in =clawt_broker_state_label()='s word, what it is doing or why it was refused, its image, an *Open the dashboard* link (a new tab) while it runs, and Start, Stop and Restart posting to =/settings/connectors/broker/start=, =/stop= and =/restart= (~broker.start~, ~broker.stop~, ~broker.restart~) wherever each can do something.  Those three routes are registered before every =/settings/connectors/:connector= route, so "broker" is never read as a connector's name.  The broker's own connectors are cards below like any other.
 
-The add form opens on "Remote MCP server" (the catalogue sorts it first) and takes a *Server URL*, a *Name* (from the URL's host when empty, ~clawt_connector_name_for_url()~), an *Account label* the form says is required for a second account, and a client id.  An add with a URL asks ~connector.discover~ at once and says where it signs in, or that it publishes no sign-in.
+The add form opens on "Remote MCP server" (the catalogue sorts it first) and takes a *Server URL*, a *Name* (from the URL's host when empty, ~clawt_connector_name_for_url()~), an *Account label* the form says is required for a second account, and a client id.  An add with a URL asks ~connector.discover~ at once and says where it signs in, or that it publishes no sign-in, or that the server could not be asked and its URL is worth checking (~clawt_connector_no_sign_in_note()~, the same words in every client).
 
 The page that answers it reads the members ~connector.begin~ sends -- ~authorize_url~, else ~verification_uri_complete~ or ~verification_uri~ -- and names ~auth_server~ above the link.  It read a member called ~url~ before, which the daemon has never sent, so neither flow ever showed the page to open.
 

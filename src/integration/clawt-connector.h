@@ -110,6 +110,20 @@ gchar *clawt_connector_row_subtitle(const gchar *provider,
 gchar *clawt_connector_sign_in_label(const gchar *auth_server);
 
 /**
+ * clawt_connector_no_sign_in_note:
+ * @reply: (nullable): what `connector.discover` answered, or %NULL when
+ *   it answered nothing
+ *
+ * What to tell the person who has just added a server by its URL and
+ * whose sign-in was not found.  A server that answered and publishes none
+ * takes a token.  One that could not be asked is most likely a wrong
+ * address, and a token would not help it.
+ *
+ * Returns: (transfer full): one or two sentences
+ */
+gchar *clawt_connector_no_sign_in_note(JsonNode *reply);
+
+/**
  * ClawtConnectorInfo: (copy-func clawt_connector_info_copy) (free-func clawt_connector_info_free)
  * @id: the `provider:` value, stable and lowercase
  * @name: what to call it on screen
@@ -301,6 +315,24 @@ gchar *clawt_connector_default_overlay_dir(void);
 gchar *clawt_connector_resolve_url(const ClawtConnectorInfo *info,
                                    const gchar              *endpoint,
                                    const gchar              *instance);
+
+/**
+ * clawt_connector_check_url:
+ * @config: the configuration, for the connectors it adds to the catalogue
+ * @provider: (nullable): the connector's `provider`
+ * @url: (nullable): the connector's `url`
+ * @error: (out) (optional): why it was refused
+ *
+ * Whether clawt_connector_resolve_url() makes something that can be dialled
+ * of @url: a whole http or https address always does, and anything shorter
+ * only on a service that has instances, whose address it is joined onto.
+ *
+ * Returns: %TRUE when it does
+ */
+gboolean clawt_connector_check_url(ClawtConfig  *config,
+                                   const gchar  *provider,
+                                   const gchar  *url,
+                                   GError      **error);
 
 /**
  * clawt_connector_format_credential:

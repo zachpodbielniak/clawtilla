@@ -84,6 +84,10 @@ gint clawt_mcp_relay_run(GStrv argv, GStrv envp, GStrv permitted,
  * race it prevented. Every real permission gate in clawtilla fails
  * closed; this is not one of them, and the difference is the point.
  *
+ * One that waits for a person watches g_cancellable_get_current(): the
+ * relay cancels it once the client has been gone for long enough that no
+ * answer can matter, and the gate then returns, whatever it answers.
+ *
  * Returns: %TRUE if the call may go through
  */
 typedef gboolean (*ClawtMcpRelayGate)(const gchar  *tool,
@@ -291,6 +295,12 @@ gchar *clawt_mcp_relay_filter_inbound(const gchar *line,
  *   calls outward is answered here with a synthetic success and never
  *   reaches the server -- judged in this process, with nobody to ask,
  *   so it cannot fail open the way @gate must
+ * @credential: (nullable): the variable a stdio server is given its secret
+ *   in.  What the server leaves in a session of its own ends with the
+ *   relay when it still has that secret, and is left alone otherwise
+ * @gone_timeout_ms: how long a stdio server that owes an answer, or a gate
+ *   still asking, has once the client has closed; 0 for
+ *   %CLAWT_MCP_RELAY_GONE_BUSY_SECONDS
  *
  * Everything the relay decides about a message, in one place, so the
  * stdio relay and the HTTP bridge decide it the same way.
@@ -314,6 +324,8 @@ typedef struct {
     ClawtMcpResults   *results;
     ClawtMcpApps      *apps;
     const gchar       *rehearsal_id;
+    const gchar       *credential;
+    guint              gone_timeout_ms;
 } ClawtMcpRelayPolicy;
 
 /**
@@ -361,6 +373,10 @@ void clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
  * a tool call's answer and keeps the whole of it; then the permitted
  * list, then the directory, so the directory is built from exactly the
  * tools the list allows; the account prefix last.
+ *
+ * One message.  A transport hands what it read to
+ * clawt_mcp_relay_policy_receive(), which takes a batch apart and drops
+ * answers nobody asked for; a batch that comes here is dropped whole.
  */
 void clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
                                     const gchar                *line,
@@ -395,6 +411,18 @@ gint clawt_mcp_relay_run_policy(GStrv                      argv,
 gchar *clawt_mcp_relay_request_id(const gchar *line);
 
 /**
+ * clawt_mcp_relay_cancelled_id: (skip)
+ * @line: one JSON-RPC message, no newline
+ *
+ * The request a `notifications/cancelled` names, spelled as
+ * clawt_mcp_relay_request_id() spells the request's own id.
+ *
+ * Returns: (transfer full) (nullable): the id, or %NULL when @line is no
+ *   cancellation
+ */
+gchar *clawt_mcp_relay_cancelled_id(const gchar *line);
+
+/**
  * clawt_mcp_relay_line_answers: (skip)
  * @line: one message from the server, or a batch of them
  * @id: from clawt_mcp_relay_request_id()
@@ -411,12 +439,109 @@ gboolean clawt_mcp_relay_line_answers(const gchar *line, const gchar *id);
  * @oversized: what a #ClawtMcpReader saw of a message too big to hold
  *
  * The line to hand the client instead of a message too big to hold: the
- * budget's reply when there is one, the bare reply otherwise.
+ * budget's reply when there is one, the bare reply otherwise.  It is
+ * clawtilla's own and within the budget, so it goes on through
+ * clawt_mcp_relay_policy_inbound_own().
  *
  * Returns: (transfer full) (nullable): one JSON-RPC line, or %NULL when
  *   the message had no id to answer
  */
 gchar *clawt_mcp_relay_oversized_line(const ClawtMcpRelayPolicy *policy,
                                       const ClawtMcpOversized   *oversized);
+
+/**
+ * clawt_mcp_relay_policy_inbound_own: (skip)
+ * @policy: what to enforce
+ * @line: from clawt_mcp_relay_oversized_line()
+ * @to_client: (out) (transfer full) (nullable): what to send the client
+ * @to_server: (out) (transfer full) (nullable): a request of the relay's
+ *   own for the server
+ *
+ * As clawt_mcp_relay_policy_inbound(), without the result budget.  The
+ * line is already the budget's answer: budgeted again, its two notes
+ * count against it, the head is held as though it were the whole result,
+ * and the real size and id are escaped as something the server wrote.
+ */
+void clawt_mcp_relay_policy_inbound_own(const ClawtMcpRelayPolicy  *policy,
+                                        const gchar                *line,
+                                        gchar                     **to_client,
+                                        gchar                     **to_server);
+
+/**
+ * CLAWT_MCP_RELAY_GONE_BUSY_SECONDS: (skip)
+ *
+ * How long a server that still owes an answer has for it once the client
+ * has closed its end, whichever way the server is reached.
+ */
+#define CLAWT_MCP_RELAY_GONE_BUSY_SECONDS 120
+
+/**
+ * ClawtMcpRelayAskedFunc: (skip)
+ * @id: an id, spelled as clawt_mcp_relay_request_id() spells it
+ * @user_data: the caller's
+ *
+ * Whether a request with @id is with the server and unanswered.  Asked
+ * once for each answer, which from here has been given.
+ *
+ * Returns: %TRUE when it is
+ */
+typedef gboolean (*ClawtMcpRelayAskedFunc)(const gchar *id,
+                                           gpointer     user_data);
+
+/**
+ * ClawtMcpRelayJudgedFunc: (skip)
+ * @to_client: (nullable): what to send the client
+ * @to_server: (nullable): a request of the relay's own for the server
+ * @user_data: the caller's
+ *
+ * Takes what is left of one message from the server.
+ */
+typedef void (*ClawtMcpRelayJudgedFunc)(const gchar *to_client,
+                                        const gchar *to_server,
+                                        gpointer     user_data);
+
+/**
+ * clawt_mcp_relay_policy_receive: (skip)
+ * @policy: what to enforce
+ * @line: one line from the server
+ * @own: whether it came from clawt_mcp_relay_oversized_line()
+ * @asked: which answers are wanted
+ * @judged: takes what is left
+ * @user_data: for both
+ *
+ * Everything that is decided about a line from the server, for either
+ * transport.  A batch is taken apart and each member judged as
+ * clawt_mcp_relay_policy_inbound() judges one message, and an answer to
+ * something nobody asked is dropped.  @judged may be called many times or
+ * not at all.
+ */
+void clawt_mcp_relay_policy_receive(const ClawtMcpRelayPolicy *policy,
+                                    const gchar               *line,
+                                    gboolean                   own,
+                                    ClawtMcpRelayAskedFunc     asked,
+                                    ClawtMcpRelayJudgedFunc    judged,
+                                    gpointer                   user_data);
+
+/**
+ * clawt_mcp_relay_held_past_end: (skip)
+ * @began: when a line was given to clawt_mcp_relay_policy_outbound()
+ * @ended: when the client closed its end, or 0
+ *
+ * Whether the policy held a line for so long after the client had gone
+ * that it must not be sent any more: a person was asked, and nobody is
+ * left to be told what came of it.  Both times are monotonic.
+ *
+ * Returns: %TRUE when it is too late
+ */
+gboolean clawt_mcp_relay_held_past_end(gint64 began, gint64 ended);
+
+/**
+ * clawt_mcp_relay_gone_reply: (skip)
+ * @line: a line clawt_mcp_relay_held_past_end() was true of
+ *
+ * Returns: (transfer full) (nullable): what is said of it, or %NULL when
+ *   it wants no answer
+ */
+gchar *clawt_mcp_relay_gone_reply(const gchar *line);
 
 G_END_DECLS

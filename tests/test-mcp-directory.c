@@ -685,6 +685,93 @@ test_pages_are_gathered(void)
 	g_assert_cmpuint(clawt_mcp_directory_get_tool_count(directory), ==, 6);
 }
 
+static void
+on_catalogued_count(ClawtMcpDirectory *directory, gpointer user_data)
+{
+	guint *count = user_data;
+
+	g_assert_cmpuint(clawt_mcp_directory_get_tool_count(directory), ==, 6);
+	(*count)++;
+}
+
+/*
+ * Two clients' lists at once -- the CLI asks again before it is answered
+ * -- each of two pages, whose pages arrive in turn.  Neither gets a page
+ * of the other's, and each is answered under its own id.
+ */
+static void
+test_two_paged_lists_at_once(void)
+{
+	g_autoptr(ClawtMcpDirectory) directory = clawt_mcp_directory_new(
+		"forge", CLAWT_TOOL_DIRECTORY_AUTO, FALSE, 100, 100000);
+	g_autoptr(JsonArray) all = forge_tools();
+	JsonArray *half[2] = { json_array_new(), json_array_new() };
+	static const gchar *const ids[] = { "a", "b" };
+	ClawtMcpRelayPolicy policy = { 0 };
+	gchar *more[2] = { NULL, NULL };
+	guint catalogued = 0;
+	guint i;
+
+	for (i = 0; i < json_array_get_length(all); i++)
+		json_array_add_element(half[i < 3 ? 0 : 1],
+				       json_node_copy(json_array_get_element(all,
+									      i)));
+
+	policy.directory = directory;
+	g_signal_connect(directory, "catalogued",
+			 G_CALLBACK(on_catalogued_count), &catalogued);
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *ask = g_strdup_printf(
+			"{\"jsonrpc\":\"2.0\",\"id\":\"%s\",\"method\":"
+			"\"tools/list\"}", ids[i]);
+		g_autofree gchar *to_server = NULL;
+		g_autofree gchar *to_client = NULL;
+
+		clawt_mcp_relay_policy_outbound(&policy, ask, &to_server,
+						&to_client);
+		g_assert_nonnull(to_server);
+	}
+
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *quoted = g_strdup_printf("\"%s\"", ids[i]);
+		g_autofree gchar *page = list_reply(quoted, half[0], "after-3");
+		g_autofree gchar *answer = NULL;
+
+		clawt_mcp_relay_policy_inbound(&policy, page, &answer, &more[i]);
+		g_assert_null(answer);
+		g_assert_nonnull(more[i]);
+	}
+
+	for (i = 0; i < 2; i++) {
+		g_autoptr(JsonObject) request = parse(more[i]);
+		g_autofree gchar *quoted = g_strdup_printf(
+			"\"%s\"", json_object_get_string_member(request, "id"));
+		g_autofree gchar *page = list_reply(quoted, half[1], NULL);
+		g_autofree gchar *answer = NULL;
+		g_autofree gchar *again = NULL;
+		g_autoptr(JsonObject) finished = NULL;
+
+		clawt_mcp_relay_policy_inbound(&policy, page, &answer, &again);
+		g_assert_null(again);
+		g_assert_nonnull(answer);
+		finished = parse(answer);
+		g_assert_cmpstr(json_object_get_string_member(finished, "id"),
+				==, ids[i]);
+		g_assert_cmpuint(json_array_get_length(
+			json_object_get_array_member(
+				json_object_get_object_member(finished, "result"),
+				"tools")), ==, 6);
+	}
+
+	for (i = 0; i < 2; i++) {
+		json_array_unref(half[i]);
+		g_free(more[i]);
+	}
+
+	g_assert_cmpuint(catalogued, >=, 1);
+}
+
 /* ── What clients and the daemon keep ────────────────────────────── */
 
 static void
@@ -978,6 +1065,8 @@ main(int argc, char *argv[])
 			test_approval_names_inner_tool);
 	g_test_add_func("/mcp-directory/pages-are-gathered",
 			test_pages_are_gathered);
+	g_test_add_func("/mcp-directory/two-paged-lists-at-once",
+			test_two_paged_lists_at_once);
 	g_test_add_func("/mcp-directory/census-round-trip",
 			test_census_round_trip);
 	g_test_add_func("/mcp-directory/a-signature-stays-text",

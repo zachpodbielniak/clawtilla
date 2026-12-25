@@ -1134,6 +1134,33 @@ clawt_connector_resolve_url(const ClawtConnectorInfo *info,
     return g_strconcat(trimmed, endpoint[0] == '/' ? "" : "/", endpoint, NULL);
 }
 
+gboolean
+clawt_connector_check_url(ClawtConfig  *config,
+                          const gchar  *provider,
+                          const gchar  *url,
+                          GError      **error)
+{
+    g_autoptr(GPtrArray) catalog = NULL;
+    g_autofree gchar *dir = NULL;
+    const ClawtConnectorInfo *info;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), FALSE);
+
+    /* `mcp` takes a whole address and nothing else, as here. */
+    if (clawt_integration_check_value("mcp", "url", url, NULL))
+        return TRUE;
+
+    dir = clawt_config_get_path_value(config, "connectors.dir");
+    catalog = clawt_connector_catalog_load(dir, NULL);
+    info = clawt_connector_catalog_find(catalog, provider);
+
+    if (info != NULL && info->default_instance != NULL &&
+        strstr(url, "://") == NULL && strpbrk(url, " \t") == NULL)
+        return TRUE;
+
+    return clawt_integration_check_value("mcp", "url", url, error);
+}
+
 gchar *
 clawt_connector_format_credential(const ClawtConnectorInfo *info,
                                   const gchar              *value)
@@ -1320,6 +1347,30 @@ clawt_connector_row_subtitle(const gchar *provider, const gchar *account)
                                account);
 
     return g_strdup(provider != NULL ? provider : "");
+}
+
+gchar *
+clawt_connector_no_sign_in_note(JsonNode *reply)
+{
+    JsonObject *root = (reply != NULL && JSON_NODE_HOLDS_OBJECT(reply))
+        ? json_node_get_object(reply) : NULL;
+    const gchar *reason = NULL;
+
+    if (root != NULL) {
+        /* A daemon that does not say whether it was reached means it was. */
+        if (json_object_get_boolean_member_with_default(root, "reached", TRUE))
+            return g_strdup("It publishes no sign-in; paste a token for it.");
+
+        reason = json_object_get_string_member_with_default(root, "reason",
+                                                            NULL);
+    }
+
+    if (reason == NULL)
+        return g_strdup("Its server could not be asked how to sign in. Check "
+                        "its URL.");
+
+    return g_strdup_printf("Its server could not be asked how to sign in: "
+                           "%s. Check its URL.", reason);
 }
 
 gchar *

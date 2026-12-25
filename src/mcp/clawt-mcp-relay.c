@@ -9,8 +9,10 @@
 
 #include "clawtilla.h"
 #include "mcp/clawt-mcp-relay.h"
+#include "mcp/clawt-mcp-relay-child-private.h"
 #include "integration/clawt-connector-accounts.h"
 
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -28,6 +30,21 @@
 #define RELAY_BUFFER_BYTES (64 * 1024)
 
 /*
+ * How long a server has to notice and exit once the client has closed its
+ * end.  While it owes an answer it has CLAWT_MCP_RELAY_GONE_BUSY_SECONDS.
+ */
+#define CLIENT_GONE_SECONDS 3
+
+/*
+ * How long a call may still be with the gate after the client closed and
+ * go to the server all the same.  An action rule answers in no time, and a
+ * script that writes its calls and closes is reading for the answers; a
+ * wait longer than this is for a person, who is approving something nobody
+ * is there to be told about.
+ */
+#define HELD_PAST_END_USEC (3 * G_USEC_PER_SEC)
+
+/*
  * JSON-RPC's code for a method the peer refused.  Chosen over a custom
  * code so a client that already knows the protocol reports something
  * sensible rather than an unknown number.
@@ -38,6 +55,13 @@
 #define JSONRPC_SERVER_GONE (-32000)
 #define JSONRPC_INVALID_REQUEST  (-32600)
 #define JSONRPC_METHOD_NOT_FOUND (-32601)
+
+/* One line from the client that has not gone to the server. */
+typedef struct {
+    gchar    *line;
+    gchar    *id;           /* a request's */
+    gboolean  cancelled;    /* while it was with the policy */
+} HeldLine;
 
 typedef struct {
     GMainLoop      *loop;
@@ -63,22 +87,40 @@ typedef struct {
     GOutputStream     *to_client;
     GOutputStream     *to_guest;
 
-    GSubprocess    *child;
-
     /*
-     * The client going away does not stop the loop by itself: what the
+     * The client going away does not stop the loop at once: what the
      * server was still writing is delivered first, and its own EOF ends
-     * it.  The server going away does, since nothing can be answered
-     * after that (guest_gone()).
+     * it, or @deadline does.  The server going away does, since nothing
+     * can be answered after that (guest_gone()).
      */
-    gint            open_directions;
+    gboolean        client_gone;
+    GSource        *deadline;
 
     /*
      * The client's requests with no answer yet: the id as JSON text to
      * the id itself.
      */
     GHashTable     *waiting;
-    gint            status;
+
+    /*
+     * The ids of everything the server was asked and has not answered,
+     * the relay's own requests among them.
+     */
+    GHashTable     *asked;
+
+    /*
+     * What the client has said that is not judged yet, and the line that
+     * is with the policy now.  The policy may wait there for a person with
+     * the loop turning, and what the client says meanwhile -- that it has
+     * changed its mind, or gone -- is about that line.
+     */
+    GQueue          held;
+    HeldLine       *judging;
+    gint64          ended_at;   /* when the client closed; 0 before */
+
+    /* Cancelled when a gate still asking somebody should stop. */
+    GCancellable *gave_up;
+    GSource      *patience;
 } Relay;
 
 static gboolean
@@ -347,10 +389,8 @@ clawt_mcp_relay_oversized_line(const ClawtMcpRelayPolicy *policy,
     if (oversized->id_json == NULL)
         return NULL;
 
-    return clawt_mcp_result_oversized_reply(
-        oversized->id_json, oversized->total, oversized->head,
-        oversized->head_length, CLAWT_MCP_RESULT_MIN_BUDGET, NULL, NULL,
-        oversized->result_id);
+    return clawt_mcp_result_oversized_answer(
+        oversized, CLAWT_MCP_RESULT_MIN_BUDGET, NULL, NULL);
 }
 
 gchar *
@@ -522,6 +562,40 @@ strip_stub_mark(const gchar *line)
     return render(object);
 }
 
+/*
+ * An id as what requests are told apart by.  Some servers answer "id":"1"
+ * to "id":1, and that is an answer.
+ */
+static gchar *
+id_text(JsonNode *id)
+{
+    if (JSON_NODE_HOLDS_VALUE(id) &&
+        json_node_get_value_type(id) == G_TYPE_STRING)
+        return g_strdup(json_node_get_string(id));
+
+    return json_to_string(id, FALSE);
+}
+
+/*
+ * Whether @policy looks inside a message at all.  A relay with no policy
+ * is a plain pipe and stays one.
+ */
+static gboolean
+policy_judges(const ClawtMcpRelayPolicy *policy)
+{
+    return policy->filter || policy->gate != NULL ||
+           policy->directory != NULL || policy->accounts ||
+           policy->rehearsal_id != NULL || policy->apps != NULL ||
+           policy->results != NULL;
+}
+
+/* Whether @line is a JSON array, whatever is in it. */
+static gboolean
+line_is_batch(const gchar *line)
+{
+    return line[strspn(line, " \t\r\n")] == '[';
+}
+
 gboolean
 clawt_mcp_relay_filter_outbound(const gchar  *line,
                                 GStrv         permitted,
@@ -601,12 +675,7 @@ clawt_mcp_relay_filter_inbound(const gchar *line, GStrv permitted)
     guint length;
     gboolean removed_any = FALSE;
 
-    /*
-     * A batch is passed through here, unlike outbound.  It is refused on
-     * the way out, so a batched reply can only re-advertise a tool the
-     * agent will still be refused when it calls it -- untidy, not a way
-     * past the gate.
-     */
+    /* One message: clawt_mcp_relay_policy_receive() takes a batch apart. */
     parse_object(line, &object, NULL);
 
     if (object == NULL)
@@ -745,12 +814,9 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
      * prefix read one call per line from what json-glib parsed; a line it
      * cannot parse carries its call past all of them, to a server that
      * may read it differently (VENTURE #739: a CR before trailing junk,
-     * split by a Python server's universal newlines).  A relay with no
-     * policy at all is a plain pipe and stays one.
+     * split by a Python server's universal newlines).
      */
-    if (policy->filter || policy->gate != NULL || policy->directory != NULL ||
-        policy->accounts || policy->rehearsal_id != NULL ||
-        policy->apps != NULL || policy->results != NULL) {
+    if (policy_judges(policy)) {
         g_autoptr(JsonObject) object = NULL;
         gboolean batch = FALSE;
 
@@ -916,11 +982,16 @@ clawt_mcp_relay_policy_outbound(const ClawtMcpRelayPolicy  *policy,
         clawt_mcp_results_note_outbound(policy->results, *to_server);
 }
 
-void
-clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
-                               const gchar                *line,
-                               gchar                     **to_client,
-                               gchar                     **to_server)
+/*
+ * @own is a line clawtilla built in place of the server's, which has been
+ * through the budget already.
+ */
+static void
+policy_inbound(const ClawtMcpRelayPolicy  *policy,
+               const gchar                *line,
+               gboolean                    own,
+               gchar                     **to_client,
+               gchar                     **to_server)
 {
     g_autofree gchar *filtered = NULL;
     g_autofree gchar *observed = NULL;
@@ -934,6 +1005,13 @@ clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
     *to_server = NULL;
 
     g_return_if_fail(policy != NULL);
+
+    /* Every step below reads one object, and would let an array by. */
+    if (policy_judges(policy) && line_is_batch(line)) {
+        g_printerr("clawtilla: relay: a batch was not taken apart, and was "
+                   "dropped\n");
+        return;
+    }
 
     /*
      * A rehearsal's relay: the stub mark is the relay's alone, so a
@@ -964,7 +1042,7 @@ clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
     }
 
     /* The budget, on what the agent would otherwise read whole. */
-    if (policy->results != NULL) {
+    if (policy->results != NULL && !own) {
         budgeted = clawt_mcp_results_inbound(policy->results, effective);
 
         if (budgeted != NULL)
@@ -1011,6 +1089,149 @@ clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
     }
 }
 
+void
+clawt_mcp_relay_policy_inbound(const ClawtMcpRelayPolicy  *policy,
+                               const gchar                *line,
+                               gchar                     **to_client,
+                               gchar                     **to_server)
+{
+    policy_inbound(policy, line, FALSE, to_client, to_server);
+}
+
+void
+clawt_mcp_relay_policy_inbound_own(const ClawtMcpRelayPolicy  *policy,
+                                   const gchar                *line,
+                                   gchar                     **to_client,
+                                   gchar                     **to_server)
+{
+    policy_inbound(policy, line, TRUE, to_client, to_server);
+}
+
+/*
+ * Whether one message from the server may be judged and passed on at all:
+ * an answer only when something asked for it.  The client would otherwise
+ * be handed a result for a call of its own the server has not finished, or
+ * for one it never made, past what notes each call on its way out.
+ *
+ * An error naming no request is let through.  It is how a server refuses
+ * what it could not read.
+ */
+static gboolean
+answer_is_asked(const gchar            *line,
+                ClawtMcpRelayAskedFunc  asked,
+                gpointer                user_data)
+{
+    g_autoptr(JsonObject) object = NULL;
+    g_autofree gchar *id = NULL;
+    JsonNode *node;
+
+    parse_object(line, &object, NULL);
+
+    /* Not a message; or a request or a notification of the server's own. */
+    if (object == NULL ||
+        (json_object_has_member(object, "method") &&
+         !json_object_has_member(object, "result") &&
+         !json_object_has_member(object, "error")))
+        return TRUE;
+
+    node = json_object_get_member(object, "id");
+
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+        return !json_object_has_member(object, "result");
+
+    id = id_text(node);
+
+    return asked(id, user_data);
+}
+
+static void
+receive_one(const ClawtMcpRelayPolicy *policy,
+            const gchar               *line,
+            gboolean                   own,
+            ClawtMcpRelayAskedFunc     asked,
+            ClawtMcpRelayJudgedFunc    judged,
+            gpointer                   user_data)
+{
+    g_autofree gchar *to_client = NULL;
+    g_autofree gchar *to_server = NULL;
+
+    if (!answer_is_asked(line, asked, user_data)) {
+        g_printerr("clawtilla: relay: the tool server answered something it "
+                   "was not asked; dropped\n");
+        return;
+    }
+
+    policy_inbound(policy, line, own, &to_client, &to_server);
+    judged(to_client, to_server, user_data);
+}
+
+void
+clawt_mcp_relay_policy_receive(const ClawtMcpRelayPolicy *policy,
+                               const gchar               *line,
+                               gboolean                   own,
+                               ClawtMcpRelayAskedFunc     asked,
+                               ClawtMcpRelayJudgedFunc    judged,
+                               gpointer                   user_data)
+{
+    g_autoptr(JsonNode) batch = NULL;
+    JsonArray *members;
+    guint i;
+
+    g_return_if_fail(policy != NULL && line != NULL);
+    g_return_if_fail(asked != NULL && judged != NULL);
+
+    if (!policy_judges(policy)) {
+        judged(line, NULL, user_data);
+        return;
+    }
+
+    if (!line_is_batch(line)) {
+        receive_one(policy, line, own, asked, judged, user_data);
+        return;
+    }
+
+    /*
+     * A batch, taken apart: every member is a message of its own, judged
+     * as one and passed on as one.  No client of this relay sent a batch,
+     * since those are refused, so none is waiting for an array.
+     */
+    batch = json_from_string(line, NULL);
+
+    if (batch == NULL || !JSON_NODE_HOLDS_ARRAY(batch)) {
+        g_printerr("clawtilla: relay: the tool server sent a batch that "
+                   "cannot be read; dropped\n");
+        return;
+    }
+
+    members = json_node_get_array(batch);
+
+    for (i = 0; i < json_array_get_length(members); i++) {
+        JsonNode *member = json_array_get_element(members, i);
+        g_autofree gchar *one = NULL;
+
+        if (!JSON_NODE_HOLDS_OBJECT(member))
+            continue;
+
+        one = json_to_string(member, FALSE);
+        receive_one(policy, one, own, asked, judged, user_data);
+    }
+}
+
+gboolean
+clawt_mcp_relay_held_past_end(gint64 began, gint64 ended)
+{
+    return ended > 0 &&
+           g_get_monotonic_time() - MAX(began, ended) > HELD_PAST_END_USEC;
+}
+
+gchar *
+clawt_mcp_relay_gone_reply(const gchar *line)
+{
+    return clawt_mcp_relay_build_refusal(
+        line, "clawtilla did not relay that call: its client had closed "
+              "before it was let through, so nothing ran.");
+}
+
 /*
  * Writes one framed message.
  *
@@ -1030,13 +1251,72 @@ static void relay_read_next(Relay             *relay,
                             GDataInputStream  *source);
 static void relay_read_guest(Relay *relay);
 
-static void
-direction_closed(Relay *relay)
+static gboolean
+on_deadline(gpointer user_data)
 {
-    relay->open_directions--;
+    Relay *relay = user_data;
 
-    if (relay->open_directions <= 0)
-        g_main_loop_quit(relay->loop);
+    g_printerr("clawtilla: relay: the tool server did not stop when its "
+               "client went; ending it\n");
+    g_main_loop_quit(relay->loop);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* How long what is still going on has once the client has closed. */
+static guint
+busy_ms(Relay *relay)
+{
+    return relay->policy->gone_timeout_ms > 0
+        ? relay->policy->gone_timeout_ms
+        : CLAWT_MCP_RELAY_GONE_BUSY_SECONDS * 1000;
+}
+
+/* Nobody is coming back for what a person is still being asked. */
+static gboolean
+on_patience(gpointer user_data)
+{
+    Relay *relay = user_data;
+
+    g_cancellable_cancel(relay->gave_up);
+
+    return G_SOURCE_REMOVE;
+}
+
+static void
+arm_deadline(Relay *relay)
+{
+    if (relay->deadline != NULL) {
+        g_source_destroy(relay->deadline);
+        g_source_unref(relay->deadline);
+    }
+
+    relay->deadline = g_timeout_source_new(
+        g_hash_table_size(relay->waiting) > 0
+            ? busy_ms(relay) : CLIENT_GONE_SECONDS * 1000);
+    g_source_set_callback(relay->deadline, on_deadline, relay, NULL);
+    g_source_attach(relay->deadline, g_main_loop_get_context(relay->loop));
+}
+
+/*
+ * The client has gone, or can no longer be written to; or the server has
+ * stopped reading, so nothing more can be asked of it.
+ *
+ * The server's stdin is closed, which is how a stdio MCP server is told
+ * to exit, and it is given a moment to.  One that ignores it -- it holds
+ * a timer, a socket, an ssh session -- is ended when that is up: waiting
+ * for a stdout that would never close left the pair running after the
+ * agent that started them had gone, holding a live credential.
+ */
+static void
+wind_down(Relay *relay)
+{
+    if (relay->client_gone)
+        return;
+
+    relay->client_gone = TRUE;
+    g_output_stream_close(relay->to_guest, NULL, NULL);
+    arm_deadline(relay);
 }
 
 /*
@@ -1063,12 +1343,7 @@ message_id(const gchar *line, gboolean answer, JsonNode **out_id)
     if (out_id != NULL)
         *out_id = json_node_copy(id);
 
-    /* Some servers answer "id":"1" to "id":1, and that is an answer. */
-    if (JSON_NODE_HOLDS_VALUE(id) &&
-        json_node_get_value_type(id) == G_TYPE_STRING)
-        return g_strdup(json_node_get_string(id));
-
-    return json_to_string(id, FALSE);
+    return id_text(id);
 }
 
 gchar *
@@ -1077,6 +1352,31 @@ clawt_mcp_relay_request_id(const gchar *line)
     g_return_val_if_fail(line != NULL, NULL);
 
     return message_id(line, FALSE, NULL);
+}
+
+gchar *
+clawt_mcp_relay_cancelled_id(const gchar *line)
+{
+    g_autoptr(JsonObject) object = NULL;
+    JsonObject *params;
+    JsonNode *id;
+
+    g_return_val_if_fail(line != NULL, NULL);
+
+    parse_object(line, &object, NULL);
+
+    if (object == NULL ||
+        g_strcmp0(json_object_get_string_member_with_default(object, "method",
+                                                             ""),
+                  "notifications/cancelled") != 0 ||
+        !json_object_has_member(object, "params") ||
+        !JSON_NODE_HOLDS_OBJECT(json_object_get_member(object, "params")))
+        return NULL;
+
+    params = json_object_get_object_member(object, "params");
+    id = json_object_get_member(params, "requestId");
+
+    return id != NULL && JSON_NODE_HOLDS_VALUE(id) ? id_text(id) : NULL;
 }
 
 gboolean
@@ -1127,8 +1427,10 @@ write_client(Relay *relay, const gchar *line)
     if (g_hash_table_size(relay->waiting) > 0) {
         g_autofree gchar *id = message_id(line, TRUE, NULL);
 
-        if (id != NULL)
-            g_hash_table_remove(relay->waiting, id);
+        /* The last thing owed: from here it has only to exit. */
+        if (id != NULL && g_hash_table_remove(relay->waiting, id) &&
+            relay->client_gone && g_hash_table_size(relay->waiting) == 0)
+            arm_deadline(relay);
     }
 
     return write_line(relay->to_client, line);
@@ -1143,7 +1445,7 @@ write_client(Relay *relay, const gchar *line)
  * silent hang for the CLI's own timeout.
  */
 static void
-guest_gone(Relay *relay)
+answer_waiting(Relay *relay)
 {
     GHashTableIter iter;
     gpointer id;
@@ -1170,7 +1472,150 @@ guest_gone(Relay *relay)
     }
 
     g_hash_table_remove_all(relay->waiting);
-    g_main_loop_quit(relay->loop);
+}
+
+static void
+held_line_free(HeldLine *self)
+{
+    g_free(self->line);
+    g_free(self->id);
+    g_free(self);
+}
+
+/* What the server is asked is noted before it is written. */
+static gboolean
+write_guest(Relay *relay, const gchar *line)
+{
+    gchar *id = message_id(line, FALSE, NULL);
+
+    if (id != NULL)
+        g_hash_table_add(relay->asked, id);
+
+    return write_line(relay->to_guest, line);
+}
+
+/* Judges one line and sends what is left of it.  Takes @item. */
+static void
+judge_line(Relay *relay, HeldLine *item)
+{
+    HeldLine *before = relay->judging;
+    gint64 began = g_get_monotonic_time();
+    g_autofree gchar *to_client = NULL;
+    g_autofree gchar *to_server = NULL;
+
+    relay->judging = item;
+    g_cancellable_push_current(relay->gave_up);
+    clawt_mcp_relay_policy_outbound(relay->policy, item->line, &to_server,
+                                    &to_client);
+    g_cancellable_pop_current(relay->gave_up);
+    relay->judging = before;
+
+    /*
+     * Let through too late.  The client has withdrawn it, and does not
+     * read an answer to it; or it is not there to read one.
+     */
+    if (item->cancelled) {
+        g_clear_pointer(&to_server, g_free);
+        g_clear_pointer(&to_client, g_free);
+    } else if (g_cancellable_is_cancelled(relay->gave_up) ||
+               (to_server != NULL &&
+                clawt_mcp_relay_held_past_end(began, relay->ended_at))) {
+        HeldLine *later;
+
+        g_clear_pointer(&to_server, g_free);
+        g_free(to_client);
+        to_client = clawt_mcp_relay_gone_reply(item->line);
+
+        /* Nor is anybody asked about the rest of what it said. */
+        while ((later = g_queue_pop_head(&relay->held)) != NULL) {
+            g_autofree gchar *reply = clawt_mcp_relay_gone_reply(later->line);
+
+            if (reply != NULL)
+                (void)write_line(relay->to_client, reply);
+
+            held_line_free(later);
+        }
+    }
+
+    /*
+     * Answered here rather than forwarded when it is a refusal: the
+     * guest would run it, and the point is that it must not.
+     */
+    if (to_client != NULL && !write_line(relay->to_client, to_client)) {
+        wind_down(relay);
+        g_clear_pointer(&to_server, g_free);
+    }
+
+    /* Before the write: a server already gone still owes this one. */
+    if (to_server != NULL && to_client == NULL) {
+        JsonNode *id = NULL;
+        gchar *key = message_id(item->line, FALSE, &id);
+
+        if (key != NULL)
+            g_hash_table_replace(relay->waiting, key, id);
+    }
+
+    if (to_server != NULL && !write_guest(relay, to_server))
+        wind_down(relay);
+
+    held_line_free(item);
+}
+
+/* Judges what is waiting, a line at a time, then sees the client off. */
+static void
+judge_held(Relay *relay)
+{
+    HeldLine *item;
+
+    if (relay->judging != NULL)
+        return;
+
+    while (!relay->client_gone &&
+           (item = g_queue_pop_head(&relay->held)) != NULL)
+        judge_line(relay, item);
+
+    if (relay->ended_at > 0)
+        wind_down(relay);
+}
+
+/*
+ * The client has withdrawn @id.  One that has not reached the server is
+ * simply not sent, and neither is the cancellation, which would name a
+ * request the server never saw -- or arrive ahead of it.
+ */
+static gboolean
+cancel_held(Relay *relay, const gchar *id)
+{
+    GList *link;
+
+    if (relay->judging != NULL && relay->judging->id != NULL &&
+        g_str_equal(relay->judging->id, id)) {
+        relay->judging->cancelled = TRUE;
+        return TRUE;
+    }
+
+    for (link = relay->held.head; link != NULL; link = link->next) {
+        HeldLine *one = link->data;
+
+        if (one->id != NULL && g_str_equal(one->id, id)) {
+            g_queue_delete_link(&relay->held, link);
+            held_line_free(one);
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/* Whether @line is the client's reply to something the server asked it. */
+static gboolean
+line_is_reply(const gchar *line)
+{
+    g_autoptr(JsonObject) object = NULL;
+
+    parse_object(line, &object, NULL);
+
+    return object != NULL && !json_object_has_member(object, "method");
 }
 
 static void
@@ -1179,7 +1624,9 @@ on_line(GObject *source, GAsyncResult *result, gpointer user_data)
     GDataInputStream *stream = G_DATA_INPUT_STREAM(source);
     Relay *relay = user_data;
     g_autofree gchar *line = NULL;
+    g_autofree gchar *cancels = NULL;
     g_autoptr(GError) error = NULL;
+    HeldLine *item;
     gsize length = 0;
 
     line = g_data_input_stream_read_line_finish(stream, result, &length,
@@ -1189,56 +1636,41 @@ on_line(GObject *source, GAsyncResult *result, gpointer user_data)
         if (error != NULL)
             g_printerr("clawtilla: relay: %s\n", error->message);
 
-        /*
-         * The client going away has to take the server with it.
-         *
-         * A stdio MCP server exits when its stdin closes, and nothing
-         * else tells it to -- so without this the relay sat waiting for
-         * a stdout that would never close, and the pair stayed alive for
-         * ever after the agent that started them had gone.  For a
-         * connector that means an abandoned process holding a live
-         * credential; measured before the fix as a relay still running
-         * two minutes after its client exited.
-         */
-        if (stream == relay->from_client && relay->to_guest != NULL)
-            g_output_stream_close(relay->to_guest, NULL, NULL);
+        relay->ended_at = MAX(g_get_monotonic_time(), 1);
 
-        direction_closed(relay);
+        /* A yes from here runs nothing, so it is not waited for long. */
+        if (relay->judging != NULL && relay->patience == NULL) {
+            relay->patience = g_timeout_source_new(busy_ms(relay));
+            g_source_set_callback(relay->patience, on_patience, relay, NULL);
+            g_source_attach(relay->patience,
+                            g_main_loop_get_context(relay->loop));
+        }
+
+        judge_held(relay);
         return;
     }
 
-    {
-        g_autofree gchar *to_client = NULL;
-        g_autofree gchar *to_server = NULL;
+    /* The next one is asked for first: this one may wait for a person. */
+    relay_read_next(relay, stream);
 
-        clawt_mcp_relay_policy_outbound(relay->policy, line, &to_server,
-                                        &to_client);
+    cancels = clawt_mcp_relay_cancelled_id(line);
 
-        /*
-         * Answered here rather than forwarded when it is a refusal: the
-         * guest would run it, and the point is that it must not.
-         */
-        if (to_client != NULL && !write_line(relay->to_client, to_client)) {
-            direction_closed(relay);
-            return;
-        }
+    if (cancels != NULL && cancel_held(relay, cancels))
+        return;
 
-        /* Before the write: a server already gone still owes this one. */
-        if (to_server != NULL && to_client == NULL) {
-            JsonNode *id = NULL;
-            gchar *key = message_id(line, FALSE, &id);
+    item = g_new0(HeldLine, 1);
+    item->id = message_id(line, FALSE, NULL);
+    item->line = g_steal_pointer(&line);
 
-            if (key != NULL)
-                g_hash_table_replace(relay->waiting, key, id);
-        }
-
-        if (to_server != NULL && !write_line(relay->to_guest, to_server)) {
-            direction_closed(relay);
-            return;
-        }
+    /* Never behind an approval: the server is waiting for it. */
+    if (relay->judging != NULL && !relay->client_gone &&
+        line_is_reply(item->line)) {
+        judge_line(relay, item);
+        return;
     }
 
-    relay_read_next(relay, stream);
+    g_queue_push_tail(&relay->held, item);
+    judge_held(relay);
 }
 
 static void
@@ -1246,6 +1678,27 @@ relay_read_next(Relay *relay, GDataInputStream *source)
 {
     g_data_input_stream_read_line_async(source, G_PRIORITY_DEFAULT, NULL,
                                         on_line, relay);
+}
+
+static gboolean
+was_asked(const gchar *id, gpointer user_data)
+{
+    Relay *relay = user_data;
+
+    return g_hash_table_remove(relay->asked, id);
+}
+
+static void
+on_judged(const gchar *to_client, const gchar *to_server, gpointer user_data)
+{
+    Relay *relay = user_data;
+
+    /* A client that is not there to be answered is one that has gone. */
+    if (to_client != NULL && !write_client(relay, to_client))
+        wind_down(relay);
+
+    if (to_server != NULL)
+        (void)write_guest(relay, to_server);
 }
 
 /*
@@ -1262,8 +1715,6 @@ on_guest_message(const gchar             *message,
 {
     Relay *relay = user_data;
     g_autofree gchar *line = NULL;
-    g_autofree gchar *to_client = NULL;
-    g_autofree gchar *to_server = NULL;
 
     (void)length;
 
@@ -1274,14 +1725,8 @@ on_guest_message(const gchar             *message,
     if (line == NULL)
         return;
 
-    clawt_mcp_relay_policy_inbound(relay->policy, line, &to_client,
-                                   &to_server);
-
-    if (to_client != NULL)
-        (void)write_client(relay, to_client);
-
-    if (to_server != NULL)
-        (void)write_line(relay->to_guest, to_server);
+    clawt_mcp_relay_policy_receive(relay->policy, line, message == NULL,
+                                   was_asked, on_judged, relay);
 }
 
 static void
@@ -1304,12 +1749,24 @@ on_guest_bytes(GObject *source, GAsyncResult *result, gpointer user_data)
             g_printerr("clawtilla: relay: the tool server's last message "
                        "broke off and was dropped\n");
 
-        guest_gone(relay);
+        g_main_loop_quit(relay->loop);
         return;
     }
 
     data = g_bytes_get_data(bytes, &length);
     clawt_mcp_reader_feed(relay->guest_reader, data, length);
+
+    /*
+     * A message past the most that is taken of one: answered already, and
+     * there is nothing after it to wait for but more of it.
+     */
+    if (clawt_mcp_reader_is_stopped(relay->guest_reader)) {
+        g_printerr("clawtilla: relay: the tool server sent more than %d MiB "
+                   "as one message and was stopped\n",
+                   CLAWT_MCP_RESULT_MESSAGE_MAX / (1024 * 1024));
+        g_main_loop_quit(relay->loop);
+        return;
+    }
 
     relay_read_guest(relay);
 }
@@ -1328,53 +1785,31 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
                            const ClawtMcpRelayPolicy *policy)
 {
     Relay relay = { 0 };
-    g_autoptr(GSubprocessLauncher) launcher = NULL;
-    g_autoptr(GSubprocess) child = NULL;
+    ClawtMcpRelayChild *child;
+    g_autoptr(GOutputStream) to_guest = NULL;
+    g_autoptr(GInputStream) from_guest = NULL;
     g_autoptr(GInputStream) stdin_stream = NULL;
     g_autoptr(GOutputStream) stdout_stream = NULL;
     g_autoptr(GDataInputStream) from_client = NULL;
     g_autoptr(ClawtMcpReader) guest_reader = NULL;
     g_autoptr(GMainLoop) loop = NULL;
     g_autoptr(GHashTable) waiting = NULL;
+    g_autoptr(GHashTable) asked = NULL;
+    g_autoptr(GCancellable) gave_up = g_cancellable_new();
     g_autoptr(GError) error = NULL;
+    HeldLine *item;
 
     g_return_val_if_fail(argv != NULL && argv[0] != NULL, EXIT_FAILURE);
     g_return_val_if_fail(policy != NULL, EXIT_FAILURE);
 
     /*
-     * The child's stderr is inherited rather than piped.  It carries ssh's
-     * own diagnostics -- a refused connection, an unreachable host, a
-     * changed host key -- and those are the messages somebody debugging
-     * this needs to see, in the place they are already looking.
+     * A client that has gone is an error from a write, and the server is
+     * ended for it.  As a signal it ended the relay alone.
      */
-    launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
-                                         G_SUBPROCESS_FLAGS_STDOUT_PIPE);
+    (void)signal(SIGPIPE, SIG_IGN);
 
-    /*
-     * Added to the inherited environment rather than replacing it.  The
-     * server still needs PATH, HOME and the rest to run at all, and the
-     * one variable being added here is the whole point of the relay.
-     *
-     * It is set on the child alone.  Putting it in the agent's .mcp.json
-     * would leave it in a file the agent reads; putting it on this
-     * process's own environment would leave it in /proc for anything
-     * that thought to look.
-     */
-    if (envp != NULL) {
-        gsize i;
-
-        for (i = 0; envp[i] != NULL; i++) {
-            g_auto(GStrv) pair = g_strsplit(envp[i], "=", 2);
-
-            if (pair[0] != NULL && pair[1] != NULL)
-                g_subprocess_launcher_setenv(launcher, pair[0], pair[1],
-                                             TRUE);
-        }
-    }
-
-    child = g_subprocess_launcher_spawnv(launcher,
-                                         (const gchar * const *)argv,
-                                         &error);
+    child = clawt_mcp_relay_child_spawn(argv, envp, policy->credential,
+                                        &to_guest, &from_guest, &error);
 
     if (child == NULL) {
         g_printerr("clawtilla: could not start the tool server: %s\n",
@@ -1401,30 +1836,40 @@ clawt_mcp_relay_run_policy(GStrv                      argv,
     waiting = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                     (GDestroyNotify)json_node_unref);
 
+    asked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+
     relay.waiting = waiting;
+    relay.asked = asked;
+    relay.gave_up = gave_up;
+    g_queue_init(&relay.held);
     relay.loop = loop;
     relay.policy = policy;
     relay.from_client = from_client;
-    relay.from_guest = g_subprocess_get_stdout_pipe(child);
+    relay.from_guest = from_guest;
     relay.guest_reader = guest_reader;
     relay.to_client = stdout_stream;
-    relay.to_guest = g_subprocess_get_stdin_pipe(child);
-    relay.child = child;
-    relay.open_directions = 2;
+    relay.to_guest = to_guest;
 
     relay_read_next(&relay, from_client);
     relay_read_guest(&relay);
 
     g_main_loop_run(loop);
 
-    /*
-     * The child is asked to go before it is waited for.  When the MCP
-     * client closes our stdin the server on the other side has no reason
-     * to notice -- an ssh into a VM certainly does not -- and waiting on
-     * it would hang the relay for as long as that server stays up.
-     */
-    g_subprocess_force_exit(child);
-    g_subprocess_wait(child, NULL, NULL);
+    if (relay.deadline != NULL) {
+        g_source_destroy(relay.deadline);
+        g_source_unref(relay.deadline);
+    }
+
+    if (relay.patience != NULL) {
+        g_source_destroy(relay.patience);
+        g_source_unref(relay.patience);
+    }
+
+    while ((item = g_queue_pop_head(&relay.held)) != NULL)
+        held_line_free(item);
+
+    answer_waiting(&relay);
+    clawt_mcp_relay_child_end(child);
 
     return EXIT_SUCCESS;
 }

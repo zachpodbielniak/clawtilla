@@ -470,6 +470,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/clawt-sd-notify.c \
 	$(SRCDIR)/integration/clawt-connector.c \
 	$(SRCDIR)/integration/clawt-connector-relay.c \
+	$(SRCDIR)/integration/clawt-connector-bridge.c \
 	$(SRCDIR)/integration/clawt-connector-repos.c \
 	$(SRCDIR)/integration/clawt-connector-registry.c \
 	$(SRCDIR)/integration/clawt-integration.c \
@@ -705,6 +706,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/interfaces/clawt-integration-provider.c \
 	$(SRCDIR)/mcp/clawt-mcp-directory.c \
 	$(SRCDIR)/mcp/clawt-mcp-relay.c \
+	$(SRCDIR)/mcp/clawt-mcp-relay-child.c \
 	$(SRCDIR)/mcp/clawt-mcp-result.c \
 	$(SRCDIR)/mcp/clawt-mcp-app.c \
 	$(SRCDIR)/mcp/clawt-mcp-app-call.c \

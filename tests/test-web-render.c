@@ -3154,6 +3154,13 @@ test_the_app_host_bridge_checks_the_source(void)
 
     g_assert_nonnull(strstr(html, "f[i].contentWindow===src"));
     g_assert_nonnull(strstr(html, "ui/notifications/tool-result"));
+
+    /*
+     * And goes on trusting it when it loads again: a view that reloads or
+     * rewrites itself is still the view.
+     */
+    g_assert_nonnull(strstr(html, "f[i].contentWindow===src){return f[i];}"));
+    g_assert_null(strstr(html, "addEventListener('load'"));
     g_assert_nonnull(strstr(html, "not supported by clawtilla"));
 
     /*

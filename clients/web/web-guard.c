@@ -248,10 +248,17 @@ guard_request(HtmxContext *context, HtmxMiddlewareNext next,
      * On the message rather than on the response, so a stream, a file and
      * a refusal carry them as well as a page.  A handler that sends a
      * policy of its own replaces the second; the first still holds.
+     *
+     * No page here frames a URL.  The one frame there is, an MCP app's
+     * view, is written into the page (`srcdoc`), which `frame-src` does
+     * not govern; what it does govern is where that frame can then take
+     * itself.  The view's own policy limits what it may fetch and says
+     * nothing about navigating, so a view could carry what it was handed
+     * to an address nobody approved simply by going there.
      */
     soup_message_headers_replace(answer, "X-Frame-Options", "DENY");
     soup_message_headers_replace(answer, "Content-Security-Policy",
-                                 "frame-ancestors 'none'");
+                                 "frame-ancestors 'none'; frame-src 'none'");
 
     /*
      * Our own pages must say where they are when they post back here: a

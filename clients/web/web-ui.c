@@ -3830,12 +3830,18 @@ open_document(HtmxBuilder *builder, const gchar *title,
      * request -- opening links, writing into the conversation -- is
      * refused.  On `window`, which exists in the head; `document.body`
      * does not.
+     *
+     * Nothing here asks whether the frame has loaded twice.  That was once
+     * read as the view having gone somewhere else, and it is also what a
+     * view that reloads or rewrites itself does, which then got no answer
+     * again and never learnt why.  The page's `frame-src` stops the going.
      */
     htmx_builder_begin(builder, "script");
     htmx_builder_raw_html(builder,
         "(function(){"
         "function find(src){var f=document.querySelectorAll('iframe.app-view');"
-        "for(var i=0;i<f.length;i++){if(f[i].contentWindow===src){return f[i];}}"
+        "for(var i=0;i<f.length;i++){if(f[i].contentWindow===src){"
+        "return f[i];}}"
         "return null;}"
         "function data(f,k){var h=f.closest('.app-frame');"
         "try{return JSON.parse(h.getAttribute(k)||'null');}catch(x){return null;}}"
@@ -4651,7 +4657,8 @@ clawt_web_apps_form(const gchar *escaped, gboolean on)
         "When one of its tools ships an interactive view, the call appears "
         "in the conversation as an app you can open. It runs in a sandboxed "
         "frame with no access to this page; it is the server's own code, "
-        "which is why this is off until you turn it on.", on));
+        "and may tell the server what it is shown, which is why this is off "
+        "until you turn it on.", on));
     add_save_row(form);
     clawt_web_form_track(form);
 
@@ -4880,7 +4887,8 @@ clawt_web_app_frame(JsonObject *app)
 
     {
         g_autofree gchar *note = g_strdup_printf(
-            "%s It runs sandboxed, with no access to this page.", source);
+            "%s It runs sandboxed, with no access to this page. That does "
+            "not keep what it is shown from the server it came from.", source);
 
         clawt_web_add(box, clawt_web_text(note, "small muted"));
     }
