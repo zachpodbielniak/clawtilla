@@ -1134,6 +1134,7 @@ clawt_daemon_handle_connector(
         const ClawtConnectorInfo *connector = NULL;
         g_autoptr(ClawtIntegrationBinding) binding = NULL;
         g_autoptr(ClawtSecretRef) secret_ref = NULL;
+        JsonNode *later = NULL;
         g_autofree gchar *used_by = NULL;
         g_autofree gchar *auth_url = NULL;
         g_autofree gchar *token_url = NULL;
@@ -1161,8 +1162,9 @@ clawt_daemon_handle_connector(
         secret_ref = clawt_daemon_connector_secret_ref(binding);
         used_by = g_strdup_printf("connector '%s'", name);
 
-        if (clawt_daemon_secret_defer(self, request, secret_ref, used_by))
-            return NULL;
+        if (clawt_daemon_secret_defer(self, request, secret_ref, used_by,
+                                      &later))
+            return later;
 
         /*
          * A catalogue entry that names its endpoints is a decision
@@ -1472,6 +1474,7 @@ clawt_daemon_handle_connector(
         g_autofree gchar *resource = NULL;
         g_autofree gchar *revoke_url = NULL;
         g_autoptr(ClawtSecretRef) secret_ref = NULL;
+        JsonNode *later = NULL;
         g_autofree gchar *used_by = NULL;
         gboolean basic = FALSE;
         ClawtIpcPending *pending;
@@ -1498,8 +1501,9 @@ clawt_daemon_handle_connector(
         secret_ref = clawt_daemon_connector_secret_ref(binding);
         used_by = g_strdup_printf("connector '%s'", name);
 
-        if (clawt_daemon_secret_defer(self, request, secret_ref, used_by))
-            return NULL;
+        if (clawt_daemon_secret_defer(self, request, secret_ref, used_by,
+                                      &later))
+            return later;
 
         if (!clawt_daemon_connector_endpoints(self, binding, connector,
                                               &token_url, &client_id, &secret,

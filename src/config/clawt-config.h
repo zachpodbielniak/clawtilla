@@ -437,6 +437,23 @@ const gchar *clawt_config_get_string(ClawtConfig *self, const gchar *key);
 ClawtSecretRef *clawt_config_get_secret(ClawtConfig *self, const gchar *key);
 
 /**
+ * clawt_config_get_secret_refs:
+ * @self: a #ClawtConfig
+ *
+ * Everything in the file that a secret could be read by.  Not a list of
+ * the keys that hold one, which would be wrong the day one is added: every
+ * `{file: ...}`, `{env: ...}` and `{command: ...}`, and every plain string
+ * as a reference in the default backend.  So one that is not here is
+ * named by nothing.
+ *
+ * Returns: (transfer container) (element-type ClawtSecretRef): the
+ *   references
+ *
+ * Since: 0.106.0
+ */
+GPtrArray *clawt_config_get_secret_refs(ClawtConfig *self);
+
+/**
  * clawt_config_get_port:
  * @self: a #ClawtConfig
  * @key: a dotted key whose value is a port
@@ -450,7 +467,7 @@ ClawtSecretRef *clawt_config_get_secret(ClawtConfig *self, const gchar *key);
  * Returns: %TRUE with @port set, or %FALSE when the value is not 0 to
  *   65535
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 gboolean
 clawt_config_get_port(ClawtConfig  *self,

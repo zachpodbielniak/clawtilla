@@ -67,6 +67,35 @@ clawt_daemon_secret_expire(ClawtDaemon *self)
         clawt_secret_cache_expire(self->secrets);
 }
 
+gboolean
+clawt_daemon_secret_is_current(ClawtDaemon *self, ClawtSecretRef *ref)
+{
+    g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+    g_return_val_if_fail(ref != NULL, FALSE);
+
+    return clawt_secret_cache_is_current(secrets(self), ref);
+}
+
+void
+clawt_daemon_secret_forget(ClawtDaemon *self)
+{
+    g_autoptr(GPtrArray) named = NULL;
+    g_autoptr(GHashTable) used = NULL;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->secrets == NULL || self->config == NULL)
+        return;
+
+    named = clawt_config_get_secret_refs(self->config);
+    used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (i = 0; i < named->len; i++)
+        g_hash_table_add(used, clawt_secret_ref_describe(
+                                   g_ptr_array_index(named, i)));
+    clawt_secret_cache_keep(self->secrets, used);
+}
+
 typedef struct {
     ClawtDaemon           *daemon;    /* owned */
     ClawtDaemonSecretFunc  func;
@@ -112,9 +141,12 @@ serve_again(JsonNode *request, gpointer user_data)
 
 /*
  * The request, served again now that its secret is in hand -- the whole
- * of it, so that what it was allowed to do and what it is about are
- * judged as they are now.  NULL from the handler means that it deferred
- * in its own right, and this token is released without a word.
+ * of it, so that what it is about is judged as it is now.  Not at all
+ * when whoever sent it hung up or was revoked while it waited:
+ * clawt_ipc_server_dispatch_pending() answers for that, since the checks
+ * of the first time were made before the handler was reached.  NULL from
+ * the handler means that it deferred in its own right.  Either way this
+ * token is released without a word.
  */
 static void
 on_request_secret(ClawtDaemon *self, gboolean stopped, gpointer data)
@@ -129,25 +161,35 @@ on_request_secret(ClawtDaemon *self, gboolean stopped, gpointer data)
     clawt_ipc_pending_respond(pending, reply);
 }
 
+typedef struct {
+    gboolean answered;
+    gboolean stopped;
+} Turned;
+
 static void
 on_turned(ClawtDaemon *self, gboolean stopped, gpointer data)
 {
-    gboolean *answered = data;
+    Turned *turned = data;
 
     (void)self;
-    (void)stopped;
 
-    *answered = TRUE;
+    turned->stopped = stopped;
+    turned->answered = TRUE;
 }
 
 gboolean
 clawt_daemon_secret_defer(ClawtDaemon *self, JsonNode *request,
-                          ClawtSecretRef *ref, const gchar *used_by)
+                          ClawtSecretRef *ref, const gchar *used_by,
+                          JsonNode **reply)
 {
     GMainContext *context;
-    gboolean answered = FALSE;
+    Turned turned = { FALSE, FALSE };
 
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), FALSE);
+
+    g_return_val_if_fail(reply != NULL, FALSE);
+
+    *reply = NULL;
 
     if (clawt_daemon_secret_is_ready(self, ref))
         return FALSE;
@@ -163,19 +205,28 @@ clawt_daemon_secret_defer(ClawtDaemon *self, JsonNode *request,
     /*
      * In-process, with nobody to answer later: waited for by turning the
      * daemon's own loop, as a config save is (saves_wait_in_process()),
-     * so that everything else on it runs meanwhile.  A failure, or a
-     * thread that cannot turn it, is found by the read that follows.
+     * so that everything else on it runs meanwhile.  Everything includes
+     * a reload, so the handler's agent, integration and the rest may be
+     * gone when it returns: the request is served again from the top, as
+     * a deferred one is, and that is its reply.  A thread that cannot
+     * turn the loop goes on, and the read that follows says what it had.
      */
     context = self->main_context != NULL ? self->main_context
                                          : g_main_context_default();
-    if (g_main_context_acquire(context)) {
-        g_main_context_push_thread_default(context);
-        clawt_daemon_secret_ask(self, ref, used_by, on_turned, &answered);
-        while (!answered)
-            g_main_context_iteration(context, TRUE);
-        g_main_context_pop_thread_default(context);
-        g_main_context_release(context);
-    }
+    if (!g_main_context_acquire(context))
+        return FALSE;
 
-    return FALSE;
+    g_main_context_push_thread_default(context);
+    clawt_daemon_secret_ask(self, ref, used_by, on_turned, &turned);
+    while (!turned.answered)
+        g_main_context_iteration(context, TRUE);
+    g_main_context_pop_thread_default(context);
+    g_main_context_release(context);
+
+    *reply = turned.stopped
+        ? clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,
+                              "the daemon is stopping")
+        : clawt_daemon_handle_request(self, request);
+
+    return TRUE;
 }

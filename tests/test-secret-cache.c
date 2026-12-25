@@ -14,6 +14,7 @@
 
 #include "clawtilla.h"
 #include "clawt-test-util.h"
+#include "config/clawt-secret-cache-private.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -230,10 +231,18 @@ test_a_failure_keeps_what_worked(void)
     g_assert_error(answer.error, CLAWT_ERROR, CLAWT_ERROR_SECRET);
     /* Ready while it is handed out, or whoever asked would ask for ever. */
     g_assert_true(answer.ready);
-    g_assert_false(clawt_secret_cache_is_ready(fixture.cache, fixture.ref));
     g_assert_cmpuint(fixture.warnings, ==, 1);
 
+    /* And left alone for a moment: a burst does not run it once each. */
     put(fixture.value, "s3cret\n");
+    ask(&fixture, &answer);
+    g_assert_cmpuint(answer.calls, ==, 2);
+    g_assert_null(answer.value);
+    g_assert_cmpuint(runs(&fixture), ==, 1);
+
+    clawt_secret_cache_test_age(fixture.cache, 15 * G_USEC_PER_SEC);
+    g_assert_false(clawt_secret_cache_is_ready(fixture.cache, fixture.ref));
+    answer.calls = 1;
     ask(&fixture, &answer);
     wait_for(&answer, 2);
     g_assert_cmpstr(answer.value, ==, "s3cret");
@@ -244,8 +253,10 @@ test_a_failure_keeps_what_worked(void)
     wait_for(&answer, 3);
     g_assert_cmpstr(answer.value, ==, "s3cret");
     g_assert_cmpuint(fixture.warnings, ==, 2);
+    g_assert_false(clawt_secret_cache_is_current(fixture.cache, fixture.ref));
 
     put(fixture.value, "another\n");
+    clawt_secret_cache_test_age(fixture.cache, 15 * G_USEC_PER_SEC);
     ask(&fixture, &answer);
     wait_for(&answer, 4);
     g_assert_cmpstr(answer.value, ==, "another");
@@ -276,8 +287,8 @@ test_a_refresh_under_way_runs_again(void)
     g_assert_cmpstr(answer.value, ==, "s3cret");
     g_assert_cmpuint(runs(&fixture), ==, 2);
 
-    clawt_secret_cache_keep(fixture.cache, none);
-    g_assert_false(clawt_secret_cache_is_ready(fixture.cache, fixture.ref));
+    /* It has been handed out, so it goes: nothing names it. */
+    g_assert_false(clawt_secret_cache_is_current(fixture.cache, fixture.ref));
 
     answer_clear(&answer);
     teardown(&fixture);
@@ -313,6 +324,80 @@ test_a_file_is_read_at_once(void)
     teardown(&fixture);
 }
 
+/*
+ * How long a secret that was taken away goes on being used.  A file that
+ * is missing or empty, or a program that answers with nothing, is gone at
+ * the reload somebody asked for; a program that fails may be locked, and
+ * is bridged for a day.  Emptying one never replaces it with "".
+ */
+static void
+test_taken_away(void)
+{
+    static const struct {
+        const gchar *what;
+        gboolean     program;
+        const gchar *leaves;     /* NULL: no file at all */
+        gboolean     reload;
+        guint        hours;
+        const gchar *value;
+    } ways[] = {
+        { "file gone",            FALSE, NULL, FALSE, 0,  "s3cret" },
+        { "file gone, a day",     FALSE, NULL, FALSE, 24, NULL },
+        { "file gone, reload",    FALSE, NULL, TRUE,  0,  NULL },
+        { "file empty",           FALSE, "\n", FALSE, 0,  "s3cret" },
+        { "file empty, reload",   FALSE, "\n", TRUE,  0,  NULL },
+        { "program locked, reload", TRUE, NULL, TRUE, 0,  "s3cret" },
+        { "program locked, a day", TRUE, NULL, TRUE,  24, NULL },
+        { "program empty",        TRUE,  "\n", FALSE, 0,  "s3cret" },
+        { "program empty, reload", TRUE, "\n", TRUE,  0,  NULL }
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(ways); i++) {
+        Fixture fixture = { 0 };
+        Answer answer = { 0 };
+
+        g_test_message("%s", ways[i].what);
+        setup(&fixture);
+        put(fixture.release, "");
+        put(fixture.value, "s3cret\n");
+        if (!ways[i].program) {
+            clawt_secret_ref_free(fixture.ref);
+            fixture.ref = clawt_secret_ref_new(CLAWT_SECRET_BACKEND_FILE,
+                                               fixture.value);
+        }
+        ask(&fixture, &answer);
+        wait_for(&answer, 1);
+        g_assert_cmpstr(answer.value, ==, "s3cret");
+
+        if (ways[i].leaves != NULL)
+            put(fixture.value, ways[i].leaves);
+        else
+            g_assert_cmpint(g_unlink(fixture.value), ==, 0);
+        if (ways[i].reload)
+            clawt_secret_cache_expire(fixture.cache);
+        clawt_secret_cache_test_age(fixture.cache, 60 * G_USEC_PER_SEC);
+
+        ask(&fixture, &answer);
+        wait_for(&answer, 2);
+        if (ways[i].hours > 0) {
+            g_assert_cmpstr(answer.value, ==, "s3cret");
+            clawt_secret_cache_test_age(fixture.cache,
+                                        ways[i].hours * G_TIME_SPAN_HOUR);
+            ask(&fixture, &answer);
+            wait_for(&answer, 3);
+        }
+        g_assert_cmpstr(answer.value, ==, ways[i].value);
+        if (ways[i].value == NULL)
+            g_assert_nonnull(answer.error);
+        g_assert_false(clawt_secret_cache_is_current(fixture.cache,
+                                                     fixture.ref));
+
+        answer_clear(&answer);
+        teardown(&fixture);
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -326,6 +411,8 @@ main(int argc, char *argv[])
                     test_a_refresh_under_way_runs_again);
     g_test_add_func("/secret-cache/file-is-read-at-once",
                     test_a_file_is_read_at_once);
+
+    g_test_add_func("/secret-cache/taken-away", test_taken_away);
 
     return g_test_run();
 }

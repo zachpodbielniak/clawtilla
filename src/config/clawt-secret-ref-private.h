@@ -1,5 +1,5 @@
 /*
- * clawt-secret-ref-private.h - Test seams for the command secret backend
+ * clawt-secret-ref-private.h - How a secret failed, and test seams
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -7,7 +7,8 @@
  * This file is part of clawtilla.
  *
  * Deliberately absent from <clawtilla.h> and from PUBLIC_HEADERS: nothing
- * here is API, and nothing in the daemon calls it.  It exists for
+ * here is API.  clawt_secret_ref_resolve_finish_full() is for those that
+ * keep a value past a failure; the rest is for
  * tests/test-secret-ref.c, which needs to see what a resolution does to
  * processes without racing the kernel for it:
  *
@@ -29,9 +30,23 @@
 #error "Only <clawtilla.h> can be included directly."
 #endif
 
-#include <glib.h>
+#include <gio/gio.h>
 
 G_BEGIN_DECLS
+
+/**
+ * clawt_secret_ref_resolve_finish_full: (skip)
+ * @result: what clawt_secret_ref_resolve_async() answered with
+ * @unanswered: (out): whether a failure may be only for now -- a command
+ *   that timed out or left with an error, as a locked store's does -- and
+ *   not a file, a variable or a command that says there is no secret
+ * @error: (out) (optional): why there is none
+ *
+ * Returns: (transfer full) (nullable): the secret, for the caller to wipe
+ */
+gchar *clawt_secret_ref_resolve_finish_full(GAsyncResult *result,
+                                            gboolean     *unanswered,
+                                            GError      **error);
 
 /**
  * ClawtSecretKillRecord: (skip)

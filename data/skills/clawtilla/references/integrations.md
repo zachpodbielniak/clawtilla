@@ -80,7 +80,7 @@ integrations:
 | `matrix-rooms <name> [--agent ID]` | `integration.matrix_rooms` | the account's joined rooms, by id and name |
 | `health <agent> [integration]` | `integration.health` | connectivity checks; non-zero exit on any failure |
 
-`key=value` follows the schema (`integrations.<key>` must exist or it is refused): lists comma-separated, and a secret key takes a **reference only** -- `token=file:PATH`, `access_token=env:NAME`, `password=command:"pass show x"`. A literal is refused. A `command:` runs beside the daemon's loop when it is needed and its answer is kept for a minute; if it fails, the value that last worked stays in use (the log warns), and with none the request is refused (since 0.105.1). An empty secret field in a client means "keep what is set"; an empty number means the default (JSON null in the payload, never 0).
+`key=value` follows the schema (`integrations.<key>` must exist or it is refused): lists comma-separated, and a secret key takes a **reference only** -- `token=file:PATH`, `access_token=env:NAME`, `password=command:"pass show x"`. A literal is refused. A `command:` runs beside the daemon's loop when it is needed, at most once a minute, and not for 15 s after a failure. If it cannot be read, the value that last worked is used for up to a day (the log warns); with none the request is refused. **To stop a credential's use: remove the file or variable, then `clawtilla config reload`** (an inbox running on it stops too). A `command:` that exits with an error counts as a locked store, not as removed: take the reference out of the config as well. An empty file is no secret; 64 KiB is the most one may be (all since 0.106.0). An empty secret field in a client means "keep what is set"; an empty number means the default (JSON null in the payload, never 0).
 
 Health is `integration health <agent>`.
 
@@ -200,7 +200,7 @@ No `events` key means the defaults below; `events: []` means none at all. An emp
 
 - `quiet_hours: "23:00-07:00"` (local, wraps midnight) silences that instance fully; an unparseable range is refused when set (0.105.0+, as is any `events`, `priority`, `backend` or other choice the type does not have); one already in the file silences nothing. Two instances with different `events`/quiet hours = buzz for errors at night but not questions.
 - Muted agents (`clawtilla mute <agent> [--for 2h]`) are skipped by every notifier.
-- Credentials resolve at config load and on reload, off the main loop (0.105.1). A failed resolve keeps the credential that worked (a warning says so); with none, sends are refused with "could not be resolved" and it is retried at a later notification or at once by `integration test` -- no reload needed.
+- Credentials resolve at config load and on reload, off the main loop (0.106.0). A failed resolve keeps the credential that worked (a warning says so); with none, sends are refused with "could not be resolved" and it is retried at a later notification or at once by `integration test` -- no reload needed.
 - `integration health` says nothing useful about a notifier (always "ok"); `integration test` is the check.
 - Apprise URL is never on argv: written to a fresh 0600 temp file per send.
 

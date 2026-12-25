@@ -3900,7 +3900,12 @@ void clawt_daemon_change_notes_rebase(ClawtDaemon *self);
  */
 void clawt_daemon_inbox_setup(ClawtDaemon *self);
 void clawt_daemon_inbox_teardown(ClawtDaemon *self);
-void clawt_daemon_inbox_sync(ClawtDaemon *self);
+/*
+ * The accounts as the configuration has them.  @asked for a reload
+ * somebody asked for: each credential is read again too, and an account
+ * whose credential has been taken away is stopped.
+ */
+void clawt_daemon_inbox_sync(ClawtDaemon *self, gboolean asked);
 gchar *clawt_daemon_mailserver_jmap_url(ClawtDaemon  *self,
                                         GError      **error);
 JsonNode *
@@ -6117,23 +6122,43 @@ gboolean clawt_daemon_secret_is_ready(ClawtDaemon *self, ClawtSecretRef *ref);
 gchar *clawt_daemon_secret_read(ClawtDaemon *self, ClawtSecretRef *ref,
                                 const gchar *used_by, GError **error);
 
+/*
+ * Whether what clawt_daemon_secret_read() just returned is what @ref is,
+ * and not what it last was: something kept with it in is kept only then.
+ */
+gboolean clawt_daemon_secret_is_current(ClawtDaemon *self, ClawtSecretRef *ref);
+
 /* A reload somebody asked for: every program is run again when next needed. */
 void clawt_daemon_secret_expire(ClawtDaemon *self);
 
-/* The same for the triggers', which are kept apart (daemon-trigger.c). */
-void clawt_daemon_trigger_secrets_expire(ClawtDaemon *self);
+/* Any reload: what the configuration names no longer is wiped. */
+void clawt_daemon_secret_forget(ClawtDaemon *self);
+
+/*
+ * The same for the triggers', which are kept apart (daemon-trigger.c):
+ * those of triggers that are gone, and, when a reload was @asked for,
+ * every one, with whatever is being resolved for them.
+ */
+void clawt_daemon_trigger_secrets_forget(ClawtDaemon *self, gboolean asked);
+
+/* Test only: they were read @usec longer ago. */
+void clawt_daemon_trigger_secrets_test_age(ClawtDaemon *self, gint64 usec);
 
 void clawt_daemon_secret_ask(ClawtDaemon *self, ClawtSecretRef *ref,
                              const gchar *used_by, ClawtDaemonSecretFunc func,
                              gpointer data);
 
 /*
- * For a request handler, before it does anything: %TRUE when @request was
- * deferred until @ref (nullable) answers, when it is served again from
- * the top; the handler returns %NULL.  %FALSE when it can go on.
+ * For a request handler, before it does anything: %FALSE when it can go
+ * on.  %TRUE when @request is served again from the top once @ref
+ * (nullable) has answered, and the handler returns @reply: %NULL when
+ * that is later, or, in-process, what serving it again just gave.  The
+ * loop has then been turned, so nothing the handler had looked up may be
+ * used after it.
  */
 gboolean clawt_daemon_secret_defer(ClawtDaemon *self, JsonNode *request,
-                                   ClawtSecretRef *ref, const gchar *used_by);
+                                   ClawtSecretRef *ref, const gchar *used_by,
+                                   JsonNode **reply);
 const gchar *clawt_daemon_shared_computer_id(ClawtDaemon *self, const gchar *agent_id);
 GPtrArray *clawt_daemon_shared_users(ClawtDaemon *self, const gchar *computer_id,
                                      gboolean running_only, const gchar *except);
@@ -6318,6 +6343,9 @@ void clawt_daemon_search_teardown(ClawtDaemon *self);
  * whose token a `command:` answered only with @commands.
  */
 void clawt_daemon_search_forget(ClawtDaemon *self, gboolean commands);
+
+/* The same for the media services' clients (daemon-media.c). */
+void clawt_daemon_media_forget(ClawtDaemon *self, gboolean commands);
 
 /*
  * The libresearch client @agent_id's tools use.

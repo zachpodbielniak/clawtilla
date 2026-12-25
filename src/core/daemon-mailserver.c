@@ -158,7 +158,7 @@ on_configured(
 		clawt_event_bus_emit(self->bus, "mailserver.changed", "configured");
 
 	/* an inbox that failed against a server not yet up is built now */
-	clawt_daemon_inbox_sync(self);
+	clawt_daemon_inbox_sync(self, FALSE);
 }
 
 static void
@@ -648,11 +648,12 @@ clawt_daemon_handle_mailserver(
 			clawt_daemon_mailserver_admin_ref(self);
 		g_autofree gchar *authorization = NULL;
 		g_autofree gchar *base = NULL;
+		JsonNode *later = NULL;
 		Job *job;
 
 		if (clawt_daemon_secret_defer(self, request, admin,
-		                              "mailserver.admin"))
-			return NULL;
+		                              "mailserver.admin", &later))
+			return later;
 
 		authorization = admin_authorization(self, &error);
 		base = authorization != NULL

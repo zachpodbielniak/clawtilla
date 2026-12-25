@@ -45,7 +45,7 @@ G_DECLARE_FINAL_TYPE(ClawtSecretCache, clawt_secret_cache, CLAWT,
  * For as long as it runs clawt_secret_cache_is_ready() is %TRUE for that
  * secret, and clawt_secret_cache_read() has the value or the reason.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 typedef void (*ClawtSecretCacheFunc)(ClawtSecretCache *cache,
                                      gpointer          user_data);
@@ -58,7 +58,7 @@ typedef void (*ClawtSecretCacheFunc)(ClawtSecretCache *cache,
  *
  * Returns: (transfer full): a new #ClawtSecretCache
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 ClawtSecretCache *
 clawt_secret_cache_new(void);
@@ -71,7 +71,7 @@ clawt_secret_cache_new(void);
  * What is kept stays: it is kept under its reference, so an edit that
  * points something at another secret can never be given the old one.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 void
 clawt_secret_cache_set_config(ClawtSecretCache *self,
@@ -84,15 +84,33 @@ clawt_secret_cache_set_config(ClawtSecretCache *self,
  *
  * Whether clawt_secret_cache_read() has a current answer.  Always for a
  * file or an environment variable; for a program, when it answered in
- * the last minute or its answer is being handed out right now.
+ * the last minute, failed in the last fifteen seconds, or is having its
+ * answer handed out right now.
  *
  * Returns: %FALSE when it should be asked for first
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 gboolean
 clawt_secret_cache_is_ready(ClawtSecretCache *self,
                             ClawtSecretRef   *ref);
+
+/**
+ * clawt_secret_cache_is_current:
+ * @self: a #ClawtSecretCache
+ * @ref: the secret
+ *
+ * Whether the last attempt to read it worked, so that what
+ * clawt_secret_cache_read() returned is what it is and not what it was.
+ * Something that keeps the value for longer than one use asks this first.
+ *
+ * Returns: %FALSE for one that failed or was never read
+ *
+ * Since: 0.106.0
+ */
+gboolean
+clawt_secret_cache_is_current(ClawtSecretCache *self,
+                              ClawtSecretRef   *ref);
 
 /**
  * clawt_secret_cache_is_asking:
@@ -101,7 +119,7 @@ clawt_secret_cache_is_ready(ClawtSecretCache *self,
  *
  * Returns: whether its program is running now
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 gboolean
 clawt_secret_cache_is_asking(ClawtSecretCache *self,
@@ -118,9 +136,13 @@ clawt_secret_cache_is_asking(ClawtSecretCache *self,
  * that has never been asked, or that failed more than fifteen seconds
  * ago, is started in the background, so a later call can have it.
  *
+ * What last worked is given through a failure for a day after the first
+ * one, and after clawt_secret_cache_expire() only while the failure may
+ * be for now: a program that timed out or left with an error.
+ *
  * Returns: (transfer full) (nullable): the secret, for the caller to wipe
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 gchar *
 clawt_secret_cache_read(ClawtSecretCache  *self,
@@ -140,7 +162,7 @@ clawt_secret_cache_read(ClawtSecretCache  *self,
  * this returns when it is ready, else on the cache's context.  Everybody
  * who asks while a program runs waits for that one run.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 void
 clawt_secret_cache_ask(ClawtSecretCache     *self,
@@ -158,7 +180,7 @@ clawt_secret_cache_ask(ClawtSecretCache     *self,
  * Reads it again because it may have changed: at once, or once more
  * after the run under way.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 void
 clawt_secret_cache_refresh(ClawtSecretCache *self,
@@ -169,10 +191,12 @@ clawt_secret_cache_refresh(ClawtSecretCache *self,
  * clawt_secret_cache_expire:
  * @self: a #ClawtSecretCache
  *
- * Makes every answer kept an old one: it is asked for again before it is
- * next used, and is still what a failure falls back on.
+ * Makes every answer kept an old one, because somebody asked for the
+ * configuration to be read again: each is asked for before it is next
+ * used.  One that turns out to be gone -- no file, no variable, a program
+ * that answers with nothing -- is then gone here as well.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 void
 clawt_secret_cache_expire(ClawtSecretCache *self);
@@ -183,10 +207,10 @@ clawt_secret_cache_expire(ClawtSecretCache *self);
  * @used: (element-type utf8 utf8): the secrets still named, as
  *   clawt_secret_ref_describe() spells them
  *
- * Forgets every other secret.  One being asked for stays until its answer
- * has been handed out.
+ * Forgets every other secret, wiping it.  One being asked for goes when
+ * its answer has been handed out.
  *
- * Since: 0.105.1
+ * Since: 0.106.0
  */
 void
 clawt_secret_cache_keep(ClawtSecretCache *self,

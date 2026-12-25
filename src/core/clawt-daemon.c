@@ -15553,10 +15553,11 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
      */
     clawt_agent_manager_set_config(self->agents, self->config);
     clawt_daemon_search_forget(self, asked);
-    if (asked) {
+    clawt_daemon_media_forget(self, asked);
+    if (asked)
         clawt_daemon_secret_expire(self);
-        clawt_daemon_trigger_secrets_expire(self);
-    }
+    clawt_daemon_secret_forget(self);
+    clawt_daemon_trigger_secrets_forget(self, asked);
     /* office.enabled may have changed */
     clawt_daemon_office_reconfigure(self);
     clawt_agent_manager_load(self->agents, NULL);
@@ -15635,7 +15636,7 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
     clawt_daemon_mailserver_sync(self, asked);
 
     /* inboxes added, changed or removed in the file */
-    clawt_daemon_inbox_sync(self);
+    clawt_daemon_inbox_sync(self, asked);
 
     clawt_event_bus_emit(self->bus, "daemon.reloaded", NULL);
     g_signal_emit(self, signals[SIGNAL_RELOADED], 0);

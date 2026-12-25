@@ -7065,6 +7065,64 @@ clawt_config_get_secret(ClawtConfig *self, const gchar *key)
     return ref;
 }
 
+static void
+collect_secret_refs(YamlNode *node, ClawtSecretBackend backend,
+                    GPtrArray *refs)
+{
+    ClawtSecretRef *ref;
+    guint i;
+
+    if (node == NULL)
+        return;
+
+    switch (yaml_node_get_node_type(node)) {
+    case YAML_NODE_MAPPING: {
+        YamlMapping *mapping = yaml_node_get_mapping(node);
+
+        for (i = 0; i < yaml_mapping_get_size(mapping); i++)
+            collect_secret_refs(yaml_mapping_get_value(mapping, i), backend,
+                                refs);
+        break;
+    }
+
+    case YAML_NODE_SEQUENCE: {
+        YamlSequence *sequence = yaml_node_get_sequence(node);
+
+        for (i = 0; i < yaml_sequence_get_length(sequence); i++)
+            collect_secret_refs(yaml_sequence_get_element(sequence, i),
+                                backend, refs);
+        return;
+    }
+
+    case YAML_NODE_SCALAR:
+        break;
+
+    case YAML_NODE_NULL:
+        return;
+    }
+
+    /* Most of a file is not one, which is not an error here. */
+    ref = clawt_secret_ref_parse(node, backend, NULL);
+    if (ref != NULL)
+        g_ptr_array_add(refs, ref);
+}
+
+GPtrArray *
+clawt_config_get_secret_refs(ClawtConfig *self)
+{
+    GPtrArray *refs;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    refs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)clawt_secret_ref_free);
+    collect_secret_refs(self->root, (ClawtSecretBackend)
+                        clawt_config_get_enum(self, "secrets.default_backend"),
+                        refs);
+
+    return refs;
+}
+
 gchar *
 clawt_config_get_path_value(ClawtConfig *self, const gchar *key)
 {

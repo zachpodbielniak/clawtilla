@@ -1305,6 +1305,82 @@ test_a_cursor_does_not_outlive_its_mailbox(
 }
 
 /*
+ * A running account and its credential, at a reload somebody asked for:
+ * the same one leaves the account and its stream alone, a new one is
+ * taken up, a locked store changes nothing, and one that was taken away
+ * stops the account.  It read mail with the old one until a restart.
+ */
+static void
+test_a_reload_reads_the_credential_again(
+	void
+){
+	enum { SAME, ROTATED, LOCKED, GONE };
+	guint program;
+	guint what;
+
+	for (program = 0; program < 2; program++) {
+		for (what = SAME; what <= GONE; what++) {
+			Fixture fixture = { 0 };
+			g_autofree gchar *dir = g_dir_make_tmp("clawt-inbox-key-XXXXXX",
+			                                       NULL);
+			g_autofree gchar *key = g_build_filename(dir, "key", NULL);
+			g_autofree gchar *token = program
+				? g_strdup_printf("    token: {command: \"cat %s\"}\n", key)
+				: g_strdup_printf("    token: {file: \"%s\"}\n", key);
+			g_autoptr(ClawtInboxBackend) before = NULL;
+			g_autoptr(GPtrArray) labels = NULL;
+			g_autofree gchar *label = NULL;
+			ClawtInboxBackend *after;
+			GLogLevelFlags fatal;
+
+			/* a file that is missing has been taken away, not locked */
+			if (!program && what == LOCKED) {
+				clawt_test_remove_tree(dir);
+				continue;
+			}
+
+			g_test_message("%u %u", program, what);
+			g_assert_true(g_file_set_contents(key, KEY, -1, NULL));
+			token_yaml = token;
+			setup(&fixture, "");
+			wait_for_resolutions(&fixture);
+			labels = clawt_inbox_service_labels_for(
+				fixture.daemon->inbox_service, "alpha");
+			g_assert_cmpuint(labels->len, ==, 1);
+			label = g_strdup(g_ptr_array_index(labels, 0));
+			before = g_object_ref(clawt_inbox_service_get_backend(
+				fixture.daemon->inbox_service, "alpha", label));
+
+			if (what == ROTATED)
+				g_assert_true(g_file_set_contents(key, "another", -1, NULL));
+			else if (what == LOCKED || (what == GONE && !program))
+				g_assert_cmpint(g_unlink(key), ==, 0);
+			else if (what == GONE)
+				g_assert_true(g_file_set_contents(key, "\n", -1, NULL));
+
+			fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+			g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+			wait_for_resolutions(&fixture);
+			g_log_set_always_fatal(fatal);
+
+			after = clawt_inbox_service_get_backend(
+				fixture.daemon->inbox_service, "alpha", label);
+			if (what == SAME || what == LOCKED)
+				g_assert_true(after == before);
+			else if (what == ROTATED)
+				g_assert_true(after != NULL && after != before);
+			else
+				g_assert_null(after);
+
+			token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+			g_clear_object(&before);
+			teardown(&fixture);
+			clawt_test_remove_tree(dir);
+		}
+	}
+}
+
+/*
  * A credential that fails the first time is tried again: a password
  * manager still locked at daemon start left the inbox off until somebody
  * reloaded, while an account already running was retried every minute.
@@ -1469,6 +1545,8 @@ main(
 	                test_a_message_date_does_not_hide_mail);
 	g_test_add_func("/inbox-agentmail/command-credential-off-the-loop",
 	                test_a_command_credential_does_not_hold_the_loop);
+	g_test_add_func("/inbox-agentmail/reload-reads-the-credential-again",
+	                test_a_reload_reads_the_credential_again);
 	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",
 	                test_a_failed_rebuild_keeps_the_running_account);
 	g_test_add_func("/inbox-agentmail/cursor-does-not-outlive-its-mailbox",

@@ -1025,9 +1025,9 @@ Since 0.52.0 an agent can be muted -- from any client's agent list, or with =cla
 
 *** Credentials
 
-Resolved when the configuration loads and on every reload, not on every notification.  A =command= reference to a locked password manager waits until it times out, so it runs beside the daemon, never on its main loop (since 0.105.1): a start or a reload does not wait for it, and a notification raised meanwhile goes out when the answer is there.
+Resolved when the configuration loads and on every reload, not on every notification.  A =command= reference to a locked password manager waits until it times out, so it runs beside the daemon, never on its main loop (since 0.106.0): a start or a reload does not wait for it, and a notification raised meanwhile goes out when the answer is there.
 
-- *It fails, and there was one before.*  The credential that worked stays in use, and the log warns, naming the reference and never the value.
+- *It fails, and there was one before.*  The credential that worked stays in use for up to a day, and the log warns, naming the reference and never the value.  A credential that is /gone/ at a reload -- no file, an empty one, an unset variable, a command that prints nothing -- is not used any more.
 - *It fails, and there is none.*  Nothing is sent through *that notifier*, and each refusal says that the credential could not be resolved and why.  It is never sent without: a server that wants a token would refuse it after clawtilla had called it delivered.  Being unable to buzz a phone is not a reason to stop a fleet.
 - *It is tried again* by itself, at the next notification at least 15 seconds after the failure, and at once by =integration test=.  Unlocking the password manager is enough; no reload is needed.
 

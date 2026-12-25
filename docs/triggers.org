@@ -67,7 +67,7 @@ port: it is refused when it is set, ~clawtilla config validate~ reports
 one already in the file, and the receiver does not start with it.  The
 same goes for every port in the file; with ~daemon.tcp_enabled~ on, a
 ~daemon.tcp_port~ that is none stops the daemon from starting (since
-0.105.1; before, 70001 was listened on as 4465).
+0.106.0; before, 70001 was listened on as 4465).
 
 With it off, ~clawtilla trigger list~ says so once at the top rather
 than once per row:
@@ -1035,13 +1035,23 @@ delivery to another trigger, which GitHub does not retry (VENTURE
 #858).  A changed reference is noticed at once; a rotated value behind
 the same reference within the minute.
 
-When it cannot be resolved -- the password manager is locked -- the
-secret that last worked *from that same reference* goes on checking
-signatures, with a warning in the log that names the reference (since
-0.105.1).  With none to fall back on, every delivery is refused with a
-401: a signature nobody can check is never taken for a good one.  A
-~clawtilla config reload~ has every trigger's command run again at its
-next delivery.
+When it cannot be resolved, every delivery is refused with a 401: a
+signature nobody can check is never taken for a good one, and a secret
+that was withdrawn stops working (since 0.106.0).  Withdraw one by
+removing its file or variable: it is refused within a minute, and from
+the next delivery on after a ~clawtilla config reload~, which forgets
+every trigger's secret.
+
+One case is bridged.  A =command:= that times out or exits with an error
+may be a password manager that is locked, so the secret that last worked
+*from that same reference* goes on checking signatures for five minutes
+after it was last read, with a warning in the log that names the
+reference.  Not after a reload somebody asked for: that ends it, so
+unlock the password manager before you reload.
+
+A delivery that waited for its secret is judged as things are when the
+secret is in.  A trigger switched off or removed meanwhile answers 404,
+and one whose secret was changed is checked with the new one.
 
 There is deliberately no way to supply your own:
 

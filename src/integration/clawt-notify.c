@@ -1373,6 +1373,12 @@ send_through(ClawtNotifier *self, ClawtIntegrationBinding *binding,
         }
     }
 
+    /* Not the refusal of a moment ago, which is_ready() would settle for. */
+    if (thorough &&
+        !clawt_secret_cache_is_current(self->credentials, ref) &&
+        !clawt_secret_cache_is_asking(self->credentials, ref))
+        clawt_secret_cache_refresh(self->credentials, ref, used_by);
+
     held = g_new0(HeldSend, 1);
     held->notifier = g_object_ref(self);
     held->binding = clawt_integration_binding_ref(binding);
@@ -1421,6 +1427,7 @@ clawt_notifier_reload(ClawtNotifier *self, ClawtConfig *config)
 
     g_set_object(&self->config, config);
     clawt_secret_cache_set_config(self->credentials, config);
+    clawt_secret_cache_expire(self->credentials);
 
     used = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     instances = clawt_config_get_integrations(config);

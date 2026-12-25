@@ -15,6 +15,8 @@
 #include "clawtilla.h"
 
 #include "clawt-secret-cache.h"
+#include "config/clawt-secret-cache-private.h"
+#include "config/clawt-secret-ref-private.h"
 
 #include <string.h>
 
@@ -33,6 +35,14 @@
  */
 #define RETRY_USEC (15 * G_USEC_PER_SEC)
 
+/*
+ * How long after it first fails a secret's last good value goes on being
+ * used.  Long enough for a password manager locked overnight; not for
+ * ever, because one that leaves with an error may as well have had the
+ * entry deleted from it.
+ */
+#define KEEP_USEC (G_GINT64_CONSTANT(24) * 60 * 60 * G_USEC_PER_SEC)
+
 typedef struct {
     ClawtSecretCacheFunc func;
     gpointer             user_data;
@@ -45,7 +55,10 @@ typedef struct {
     gchar          *value;        /* the last one that resolved */
     gint64          answered_at;  /* monotonic, of @value; 0 for expired */
     GError         *problem;      /* why the last attempt failed */
-    gint64          failed_at;    /* monotonic, of that attempt */
+    gint64          failed_at;    /* monotonic, of that attempt; 0: go again */
+    gint64          failing_since; /* of the first since it last worked, or 0 */
+    gboolean        recheck;      /* expired, and not answered since */
+    gboolean        forgotten;    /* named no more: goes when it answers */
     gboolean        asking;       /* its program is running */
     gboolean        again;        /* and may answer with an old value */
     guint           handing_out;  /* its waiters are being called */
@@ -157,30 +170,51 @@ entry_ensure(ClawtSecretCache *self, ClawtSecretRef *ref,
         g_hash_table_insert(self->entries, g_steal_pointer(&key), entry);
     }
 
+    /* Not by the waiter it is being handed to, which asked before. */
+    if (entry->handing_out == 0)
+        entry->forgotten = FALSE;
+
     return entry;
 }
 
-/* Keeps an answer, or keeps what there was and says why. */
+/*
+ * Keeps an answer, or says why there is none and what is used meanwhile.
+ *
+ * What last worked goes on being used through a failure, but not for
+ * ever: a day, and not past a reload when the failure is an answer.  A
+ * reload after the secret was taken away is how somebody takes it away.
+ */
 static void
-entry_note(Entry *entry, gchar *value, const GError *error)
+entry_note(Entry *entry, gchar *value, gboolean unanswered,
+           const GError *error)
 {
-    g_autofree gchar *described = NULL;
+    gint64 now = g_get_monotonic_time();
 
     if (value != NULL) {
         wipe(entry->value);
         entry->value = value;
-        entry->answered_at = g_get_monotonic_time();
+        entry->answered_at = now;
+        entry->failing_since = 0;
+        entry->recheck = FALSE;
         g_clear_error(&entry->problem);
         return;
     }
+
+    if (entry->failing_since == 0)
+        entry->failing_since = now;
+
+    if ((entry->recheck && !unanswered) ||
+        now - entry->failing_since >= KEEP_USEC)
+        g_clear_pointer(&entry->value, wipe);
 
     /*
      * Said once per episode for a file, which is read at every use; each
      * run of a program is a thing somebody may have been prompted for,
      * and says so itself.
      */
-    if (entry->problem == NULL || runs_a_program(entry->ref)) {
-        described = clawt_secret_ref_describe(entry->ref);
+    if (entry->problem == NULL || entry->recheck ||
+        runs_a_program(entry->ref)) {
+        g_autofree gchar *described = clawt_secret_ref_describe(entry->ref);
 
         /* Named by reference, never by value. */
         g_warning("%s: could not resolve %s: %s; %s", entry->used_by,
@@ -190,9 +224,12 @@ entry_note(Entry *entry, gchar *value, const GError *error)
                       : "nothing is done with it until it can be");
     }
 
+    if (!unanswered)
+        entry->recheck = FALSE;
+
     g_clear_error(&entry->problem);
     entry->problem = g_error_copy(error);
-    entry->failed_at = g_get_monotonic_time();
+    entry->failed_at = now;
 }
 
 static void begin(ClawtSecretCache *self, Entry *entry);
@@ -210,20 +247,26 @@ on_resolved(GObject *source, GAsyncResult *result, gpointer user_data)
     /* Still there: clawt_secret_cache_keep() leaves one being asked for. */
     Entry *entry = g_hash_table_lookup(self->entries, job->key);
     g_autoptr(GError) error = NULL;
-    gchar *value = clawt_secret_ref_resolve_finish(result, &error);
+    gboolean unanswered = FALSE;
+    gchar *value = clawt_secret_ref_resolve_finish_full(result, &unanswered,
+                                                        &error);
     GQueue waiting = G_QUEUE_INIT;
     Waiter *waiter;
 
     (void)source;
 
     entry->asking = FALSE;
-    entry_note(entry, value, error);
 
     if (entry->again) {
-        /* Asked for once more meanwhile: that is the answer they want. */
+        /*
+         * Asked for once more meanwhile: that is the answer they want,
+         * and this one is from before whatever changed.
+         */
         entry->again = FALSE;
+        wipe(value);
         begin(self, entry);
     } else {
+        entry_note(entry, value, unanswered, error);
         /*
          * Taken off first: a waiter may ask for the same secret again,
          * and is answered at once rather than put back on this list.
@@ -238,6 +281,9 @@ on_resolved(GObject *source, GAsyncResult *result, gpointer user_data)
         }
 
         entry->handing_out--;
+
+        if (entry->forgotten && !entry->asking && entry->handing_out == 0)
+            g_hash_table_remove(self->entries, job->key);
     }
 
     g_object_unref(job->cache);
@@ -293,7 +339,7 @@ begin(ClawtSecretCache *self, Entry *entry)
         g_autoptr(GError) error = NULL;
         gchar *value = clawt_secret_ref_resolve(entry->ref, dir, 0, &error);
 
-        entry_note(entry, value, error);
+        entry_note(entry, value, FALSE, error);
     }
 }
 
@@ -304,8 +350,19 @@ entry_is_ready(Entry *entry)
         return TRUE;
 
     /* One being read again has an old answer, not a current one. */
-    return !entry->asking && entry->value != NULL &&
-           entry->problem == NULL && entry->answered_at != 0 &&
+    if (entry->asking)
+        return FALSE;
+
+    /*
+     * A failure is an answer too, for as long as it is left alone: every
+     * request in a burst would otherwise run the program again, each
+     * after the last one's whole timeout.
+     */
+    if (entry->problem != NULL)
+        return entry->failed_at != 0 &&
+               g_get_monotonic_time() - entry->failed_at < RETRY_USEC;
+
+    return entry->value != NULL && entry->answered_at != 0 &&
            g_get_monotonic_time() - entry->answered_at < FRESH_USEC;
 }
 
@@ -322,6 +379,19 @@ clawt_secret_cache_is_ready(ClawtSecretCache *self, ClawtSecretRef *ref)
     entry = entry_find(self, ref);
 
     return entry != NULL && entry_is_ready(entry);
+}
+
+gboolean
+clawt_secret_cache_is_current(ClawtSecretCache *self, ClawtSecretRef *ref)
+{
+    Entry *entry;
+
+    g_return_val_if_fail(CLAWT_IS_SECRET_CACHE(self), FALSE);
+    g_return_val_if_fail(ref != NULL, FALSE);
+
+    entry = entry_find(self, ref);
+
+    return entry != NULL && entry->value != NULL && entry->problem == NULL;
 }
 
 gboolean
@@ -353,6 +423,11 @@ clawt_secret_cache_read(ClawtSecretCache *self, ClawtSecretRef *ref,
         (entry->problem != NULL && entry->handing_out == 0 &&
          g_get_monotonic_time() - entry->failed_at >= RETRY_USEC))
         begin(self, entry);
+
+    /* A program left alone since it failed has nobody to say it is old. */
+    if (entry->failing_since != 0 &&
+        g_get_monotonic_time() - entry->failing_since >= KEEP_USEC)
+        g_clear_pointer(&entry->value, wipe);
 
     if (entry->value != NULL)
         return g_strdup(entry->value);
@@ -422,6 +497,8 @@ clawt_secret_cache_expire(ClawtSecretCache *self)
         Entry *entry = value;
 
         entry->answered_at = 0;
+        entry->failed_at = 0;
+        entry->recheck = TRUE;
         /* What is running began before whatever made them old. */
         if (entry->asking)
             entry->again = TRUE;
@@ -442,8 +519,39 @@ clawt_secret_cache_keep(ClawtSecretCache *self, GHashTable *used)
     while (g_hash_table_iter_next(&iter, &key, &value)) {
         Entry *entry = value;
 
-        if (!entry->asking && entry->handing_out == 0 &&
-            !g_hash_table_contains(used, key))
+        if (g_hash_table_contains(used, key))
+            continue;
+
+        /* One that somebody waits for goes when they have been told. */
+        if (entry->asking || entry->handing_out > 0)
+            entry->forgotten = TRUE;
+        else
             g_hash_table_iter_remove(&iter);
+    }
+}
+
+static void
+age(gint64 *when, gint64 usec)
+{
+    /* Zero is "never" in each of them. */
+    if (*when != 0 && (*when -= usec) == 0)
+        *when = -1;
+}
+
+void
+clawt_secret_cache_test_age(ClawtSecretCache *self, gint64 usec)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_if_fail(CLAWT_IS_SECRET_CACHE(self));
+
+    g_hash_table_iter_init(&iter, self->entries);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        Entry *entry = value;
+
+        age(&entry->answered_at, usec);
+        age(&entry->failed_at, usec);
+        age(&entry->failing_since, usec);
     }
 }

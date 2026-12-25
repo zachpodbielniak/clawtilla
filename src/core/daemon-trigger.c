@@ -22,6 +22,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "config/clawt-secret-ref-private.h"
 
 /*
  * How long a receipt is worth keeping, and therefore how long a retry
@@ -780,16 +781,25 @@ delivery_with_secret(ClawtDaemon  *self,
 
 typedef struct _SecretResolve SecretResolve;
 
+/*
+ * How long a secret that was read is still good for checking signatures
+ * with, when its program does not answer.  It checks what somebody else
+ * sends, so one that was taken away has to stop working: a locked
+ * password manager is bridged, for a moment, and nothing else is.
+ */
+#define TRIGGER_SECRET_BRIDGE_US (5 * 60 * G_USEC_PER_SEC)
+
 /* What the daemon knows of one trigger's secret. */
 typedef struct {
     gchar         *secret;      /* NULL until resolved */
     gchar         *described;   /* the reference it was resolved from */
-    gint64         expires;     /* monotonic microseconds */
+    gint64         read_at;     /* monotonic microseconds, when it was */
     SecretResolve *inflight;    /* borrowed: the resolve under way */
 } TriggerSecret;
 
 /* One delivery, paused, waiting on its trigger's secret. */
 typedef struct {
+    gchar       *endpoint;
     GHashTable  *headers;
     gchar       *presented;
     GBytes      *body;
@@ -801,7 +811,7 @@ struct _SecretResolve {
     ClawtDaemon *daemon;    /* reffed */
     gchar       *trigger_id;
     gchar       *described;
-    GPtrArray   *waiters;   /* DeliveryWait */
+    GPtrArray   *waiters;   /* DeliveryWait, each taken when answered */
 };
 
 static void
@@ -819,6 +829,7 @@ delivery_wait_free(gpointer data)
 {
     DeliveryWait *wait = data;
 
+    g_free(wait->endpoint);
     g_hash_table_unref(wait->headers);
     g_free(wait->presented);
     g_bytes_unref(wait->body);
@@ -835,49 +846,20 @@ secret_resolve_free(SecretResolve *job)
     g_free(job);
 }
 
-/* Authenticate and deliver one waiter, on the daemon's loop. */
 static void
-answer_waiter(ClawtDaemon  *self,
-              const gchar  *trigger_id,
-              DeliveryWait *wait,
-              const gchar  *secret)
+slot_wipe(TriggerSecret *slot)
 {
-    g_autofree gchar *text = NULL;
-    ClawtTrigger *trigger;
-    guint status = 404;
-    gsize length = 0;
-    gconstpointer bytes = g_bytes_get_data(wait->body, &length);
-
-    /* Read again: the configuration may have moved on while it waited. */
-    trigger = self->config != NULL
-        ? clawt_config_get_trigger(self->config, trigger_id) : NULL;
-    if (self->trigger_store == NULL) {
-        /*
-         * The daemon stopped while the secret resolved.  Nothing can
-         * record this delivery any more, so nothing may act on it, and
-         * the forge shows it as one that failed and can be sent again.
-         */
-        status = 503;
-        text = g_strdup("stopping; try again\n");
-    } else if (trigger == NULL)
-        text = g_strdup("no such endpoint\n");
-    else
-        text = delivery_with_secret(self, trigger, trigger_id, wait->headers,
-                                    wait->presented, bytes, length, secret,
-                                    &status);
-
-    clawt_webhook_ingress_answer(wait->message, status, text);
+    g_clear_pointer(&slot->secret, wipe);
+    g_clear_pointer(&slot->described, g_free);
+    slot->read_at = 0;
 }
 
-/*
- * Every kept secret is resolved again at the next delivery.  The value
- * stays until then: it is what a resolve that fails falls back on.
- */
 void
-clawt_daemon_trigger_secrets_expire(ClawtDaemon *self)
+clawt_daemon_trigger_secrets_forget(ClawtDaemon *self, gboolean asked)
 {
     GHashTableIter iter;
-    gpointer slot;
+    gpointer id;
+    gpointer value;
 
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
@@ -885,8 +867,176 @@ clawt_daemon_trigger_secrets_expire(ClawtDaemon *self)
         return;
 
     g_hash_table_iter_init(&iter, self->trigger_secrets);
-    while (g_hash_table_iter_next(&iter, NULL, &slot))
-        ((TriggerSecret *)slot)->expires = 0;
+    while (g_hash_table_iter_next(&iter, &id, &value)) {
+        TriggerSecret *slot = value;
+
+        if (clawt_config_get_trigger(self->config, id) == NULL) {
+            g_hash_table_iter_remove(&iter);
+        } else if (asked) {
+            /*
+             * Nothing to fall back on, and one being resolved was asked
+             * for before whatever the reload is about: its deliveries
+             * wait for another (answer_waiter()).
+             */
+            slot_wipe(slot);
+            slot->inflight = NULL;
+        }
+    }
+}
+
+void
+clawt_daemon_trigger_secrets_test_age(ClawtDaemon *self, gint64 usec)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->trigger_secrets == NULL)
+        return;
+
+    g_hash_table_iter_init(&iter, self->trigger_secrets);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        ((TriggerSecret *)value)->read_at -= usec;
+}
+
+/* One delivery, decided with @secret; it is over with. */
+static void
+deliver_now(ClawtDaemon *self, ClawtTrigger *trigger, const gchar *trigger_id,
+            DeliveryWait *wait, const gchar *secret)
+{
+    guint status = 0;
+    gsize length = 0;
+    gconstpointer bytes = g_bytes_get_data(wait->body, &length);
+    g_autofree gchar *text = delivery_with_secret(self, trigger, trigger_id,
+                                                  wait->headers,
+                                                  wait->presented, bytes,
+                                                  length, secret, &status);
+
+    clawt_webhook_ingress_answer(wait->message, status, text);
+    delivery_wait_free(wait);
+}
+
+static void on_delivery_secret(GObject *source, GAsyncResult *result,
+                               gpointer data);
+
+/*
+ * One delivery that got past step 1, taken: decided now when its
+ * trigger's secret is in hand, and when it has been read otherwise.
+ */
+static void
+deliver_when_read(ClawtDaemon *self, ClawtTrigger *trigger,
+                  const gchar *trigger_id, DeliveryWait *wait)
+{
+    g_autoptr(ClawtSecretRef) ref = clawt_trigger_get_secret(trigger,
+                                                             "secret");
+    g_autofree gchar *secrets_dir = NULL;
+    g_autofree gchar *described = NULL;
+    TriggerSecret *slot;
+    SecretResolve *job;
+
+    /* No secret to fetch: nothing waits, so it is decided now. */
+    if (ref == NULL) {
+        deliver_now(self, trigger, trigger_id, wait, NULL);
+        return;
+    }
+
+    if (self->trigger_secrets == NULL)
+        self->trigger_secrets = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, trigger_secret_free);
+
+    described = clawt_secret_ref_describe(ref);
+    slot = g_hash_table_lookup(self->trigger_secrets, trigger_id);
+    if (slot == NULL) {
+        slot = g_new0(TriggerSecret, 1);
+        g_hash_table_insert(self->trigger_secrets, g_strdup(trigger_id), slot);
+    }
+
+    /* Kept, but from a reference the configuration names no longer. */
+    if (slot->secret != NULL && g_strcmp0(slot->described, described) != 0)
+        slot_wipe(slot);
+
+    if (slot->secret != NULL &&
+        g_get_monotonic_time() - slot->read_at < TRIGGER_SECRET_TTL_US) {
+        deliver_now(self, trigger, trigger_id, wait, slot->secret);
+        return;
+    }
+
+    /* A resolve of a reference since replaced is not waited on. */
+    job = slot->inflight;
+    if (job != NULL && g_strcmp0(job->described, described) != 0)
+        job = NULL;
+
+    if (job != NULL && job->waiters->len >= TRIGGER_SECRET_WAITERS_MAX) {
+        clawt_webhook_ingress_answer(wait->message, 503, "busy; try again\n");
+        delivery_wait_free(wait);
+        return;
+    }
+
+    if (job != NULL) {
+        g_ptr_array_add(job->waiters, wait);
+        return;
+    }
+
+    job = g_new0(SecretResolve, 1);
+    job->daemon = g_object_ref(self);
+    job->trigger_id = g_strdup(trigger_id);
+    job->described = g_steal_pointer(&described);
+    job->waiters = g_ptr_array_new();
+    g_ptr_array_add(job->waiters, wait);
+    slot->inflight = job;
+
+    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
+    g_main_context_push_thread_default(self->main_context);
+    clawt_secret_ref_resolve_async(ref, secrets_dir,
+        (guint)clawt_config_get_int(self->config,
+                                    "secrets.command_timeout_seconds"),
+        NULL, on_delivery_secret, job);
+    g_main_context_pop_thread_default(self->main_context);
+}
+
+/*
+ * One waiter, once a secret has been read.  Step 1 is asked again: the
+ * trigger may have been removed, switched off or given another secret
+ * while the delivery waited, and it is judged as if it arrived now.
+ * @current is whether the secret is still the one to judge it with; if
+ * not, it waits for that one.
+ */
+static void
+answer_waiter(ClawtDaemon *self, SecretResolve *job, DeliveryWait *wait,
+              const gchar *secret, gboolean current)
+{
+    g_autofree gchar *trigger_id = NULL;
+    g_autofree gchar *described = NULL;
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    Answer answer = { 503, "stopping; try again\n" };
+    ClawtTrigger *trigger = NULL;
+
+    /*
+     * With no store the daemon stopped while the secret resolved.
+     * Nothing can record this delivery any more, so nothing may act on
+     * it, and the forge shows it as one that failed and can be sent
+     * again.
+     */
+    if (self->trigger_store != NULL && self->config != NULL)
+        trigger = delivery_trigger(self, wait->endpoint, &trigger_id, &answer);
+
+    if (trigger == NULL) {
+        clawt_webhook_ingress_answer(wait->message, answer.status,
+                                     answer.body);
+        delivery_wait_free(wait);
+        return;
+    }
+
+    ref = clawt_trigger_get_secret(trigger, "secret");
+    if (ref != NULL)
+        described = clawt_secret_ref_describe(ref);
+
+    if (current && g_strcmp0(trigger_id, job->trigger_id) == 0 &&
+        g_strcmp0(described, job->described) == 0)
+        deliver_now(self, trigger, trigger_id, wait, secret);
+    else
+        deliver_when_read(self, trigger, trigger_id, wait);
 }
 
 /* The secret is in: keep it, then answer everybody who waited for it. */
@@ -896,49 +1046,54 @@ on_delivery_secret(GObject *source, GAsyncResult *result, gpointer data)
     SecretResolve *job = data;
     ClawtDaemon *self = job->daemon;
     g_autoptr(GError) error = NULL;
-    gchar *secret = clawt_secret_ref_resolve_finish(result, &error);
+    gboolean unanswered = FALSE;
+    gchar *secret = clawt_secret_ref_resolve_finish_full(result, &unanswered,
+                                                         &error);
     TriggerSecret *slot;
+    gboolean current;
     guint i;
 
     (void)source;
 
     slot = self->trigger_secrets != NULL
         ? g_hash_table_lookup(self->trigger_secrets, job->trigger_id) : NULL;
+    current = slot != NULL && slot->inflight == job;
 
-    if (slot != NULL && slot->inflight == job) {
+    if (current) {
         slot->inflight = NULL;
 
-        /* A failure is not kept: the next delivery tries again. */
         if (secret != NULL) {
-            wipe(slot->secret);
-            g_free(slot->described);
+            slot_wipe(slot);
             slot->secret = g_strdup(secret);
             slot->described = g_strdup(job->described);
-            slot->expires = g_get_monotonic_time() + TRIGGER_SECRET_TTL_US;
+            slot->read_at = g_get_monotonic_time();
+        } else {
+            /*
+             * A failure is not kept: the next delivery tries again.  The
+             * secret is, for a moment, if the program may only have been
+             * locked; a file or a variable that is gone has been taken
+             * away, and with nothing to check a signature against every
+             * waiter is refused.
+             */
+            if (!unanswered || slot->secret == NULL ||
+                g_strcmp0(slot->described, job->described) != 0 ||
+                g_get_monotonic_time() - slot->read_at >=
+                    TRIGGER_SECRET_BRIDGE_US)
+                slot_wipe(slot);
+            else
+                secret = g_strdup(slot->secret);
+
+            g_warning("trigger '%s': could not resolve %s: %s; %s",
+                      job->trigger_id, job->described, error->message,
+                      secret != NULL
+                          ? "still using the one it had, for a few minutes"
+                          : "its deliveries are refused until it can be");
         }
     }
 
-    if (secret == NULL) {
-        /*
-         * The one that last worked, from this same reference: a password
-         * manager locked for an hour is no reason to refuse an hour of
-         * a forge's deliveries.  With none there is nothing to check a
-         * signature against, and every waiter is refused.
-         */
-        if (slot != NULL && slot->secret != NULL &&
-            g_strcmp0(slot->described, job->described) == 0)
-            secret = g_strdup(slot->secret);
-
-        g_warning("trigger '%s': could not resolve %s: %s; %s",
-                  job->trigger_id, job->described, error->message,
-                  secret != NULL ? "still using the one it had"
-                                 : "its deliveries are refused until it can "
-                                   "be");
-    }
-
     for (i = 0; i < job->waiters->len; i++)
-        answer_waiter(self, job->trigger_id,
-                      g_ptr_array_index(job->waiters, i), secret);
+        answer_waiter(self, job, g_ptr_array_index(job->waiters, i), secret,
+                      current);
 
     wipe(secret);
     secret_resolve_free(job);
@@ -967,14 +1122,9 @@ on_delivery_async(const gchar *endpoint,
 {
     ClawtDaemon *self = user_data;
     g_autofree gchar *trigger_id = NULL;
-    g_autoptr(ClawtSecretRef) ref = NULL;
-    g_autofree gchar *secrets_dir = NULL;
-    g_autofree gchar *described = NULL;
     Answer answer = { 0, NULL };
     ClawtTrigger *trigger = delivery_trigger(self, endpoint, &trigger_id,
                                              &answer);
-    TriggerSecret *slot;
-    SecretResolve *job;
     DeliveryWait *wait;
 
     if (trigger == NULL) {
@@ -984,90 +1134,14 @@ on_delivery_async(const gchar *endpoint,
         return;
     }
 
-    ref = clawt_trigger_get_secret(trigger, "secret");
-
-    /* No secret to fetch: nothing waits, so it is decided now. */
-    if (ref == NULL) {
-        guint status = 0;
-        gsize length = 0;
-        gconstpointer bytes = g_bytes_get_data(body, &length);
-        g_autofree gchar *text = delivery_with_secret(self, trigger,
-                                                      trigger_id, headers,
-                                                      presented, bytes, length,
-                                                      NULL, &status);
-
-        clawt_webhook_ingress_answer(message, status, text);
-        g_hash_table_unref(headers);
-        g_bytes_unref(body);
-        return;
-    }
-
-    if (self->trigger_secrets == NULL)
-        self->trigger_secrets = g_hash_table_new_full(
-            g_str_hash, g_str_equal, g_free, trigger_secret_free);
-
-    described = clawt_secret_ref_describe(ref);
-    slot = g_hash_table_lookup(self->trigger_secrets, trigger_id);
-    if (slot == NULL) {
-        slot = g_new0(TriggerSecret, 1);
-        g_hash_table_insert(self->trigger_secrets, g_strdup(trigger_id), slot);
-    }
-
-    /* Kept, fresh, and from the reference the config names now. */
-    if (slot->secret != NULL && g_get_monotonic_time() < slot->expires
-        && g_strcmp0(slot->described, described) == 0) {
-        guint status = 0;
-        gsize length = 0;
-        gconstpointer bytes = g_bytes_get_data(body, &length);
-        g_autofree gchar *text = delivery_with_secret(self, trigger,
-                                                      trigger_id, headers,
-                                                      presented, bytes, length,
-                                                      slot->secret, &status);
-
-        clawt_webhook_ingress_answer(message, status, text);
-        g_hash_table_unref(headers);
-        g_bytes_unref(body);
-        return;
-    }
-
-    /* A resolve of a reference since replaced is not waited on. */
-    job = slot->inflight;
-    if (job != NULL && g_strcmp0(job->described, described) != 0)
-        job = NULL;
-
-    if (job != NULL && job->waiters->len >= TRIGGER_SECRET_WAITERS_MAX) {
-        clawt_webhook_ingress_answer(message, 503, "busy; try again\n");
-        g_hash_table_unref(headers);
-        g_bytes_unref(body);
-        return;
-    }
-
     wait = g_new0(DeliveryWait, 1);
+    wait->endpoint = g_strdup(endpoint);
     wait->headers = headers;
     wait->presented = g_strdup(presented);
     wait->body = body;
     wait->message = message;
 
-    if (job != NULL) {
-        g_ptr_array_add(job->waiters, wait);
-        return;
-    }
-
-    job = g_new0(SecretResolve, 1);
-    job->daemon = g_object_ref(self);
-    job->trigger_id = g_steal_pointer(&trigger_id);
-    job->described = g_steal_pointer(&described);
-    job->waiters = g_ptr_array_new_with_free_func(delivery_wait_free);
-    g_ptr_array_add(job->waiters, wait);
-    slot->inflight = job;
-
-    secrets_dir = clawt_config_get_path_value(self->config, "secrets.dir");
-    g_main_context_push_thread_default(self->main_context);
-    clawt_secret_ref_resolve_async(ref, secrets_dir,
-        (guint)clawt_config_get_int(self->config,
-                                    "secrets.command_timeout_seconds"),
-        NULL, on_delivery_secret, job);
-    g_main_context_pop_thread_default(self->main_context);
+    deliver_when_read(self, trigger, trigger_id, wait);
 }
 
 /*

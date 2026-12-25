@@ -40,6 +40,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* set on a client whose key came from a `command:` reference */
+#define KEY_FROM_COMMAND "clawt-key-from-command"
+
 /* ── Which agents have which service ─────────────────────────────── */
 
 /* The agent's binding of @service, or NULL.  one_per_agent: the first. */
@@ -349,8 +352,13 @@ media_client(
 	g_main_context_pop_thread_default(self->main_context);
 	wipe_token(g_steal_pointer(&token));
 
-	g_hash_table_insert(self->media_clients, g_steal_pointer(&key),
-	                    g_object_ref(client));
+	if (clawt_secret_ref_get_backend(ref) == CLAWT_SECRET_BACKEND_COMMAND)
+		g_object_set_data(G_OBJECT(client), KEY_FROM_COMMAND,
+		                  GINT_TO_POINTER(1));
+	/* one made with a key that cannot be read again is for this use only */
+	if (clawt_daemon_secret_is_current(self, ref))
+		g_hash_table_insert(self->media_clients, g_steal_pointer(&key),
+		                    g_object_ref(client));
 	clawt_integration_binding_unref(binding);
 
 	return client;
@@ -2193,6 +2201,35 @@ clawt_daemon_media_setup(
 
 	if (self->mcp_tools != NULL)
 		clawt_mcp_tools_set_media_hooks(self->mcp_tools, &hooks, self, NULL);
+}
+
+/*
+ * A client is kept under where its key is, so one made before a reload
+ * went on using a key that had been taken away until the daemon was
+ * restarted.  As clawt_daemon_search_forget().
+ */
+static gboolean
+client_is_stale(
+	gpointer key,
+	gpointer client,
+	gpointer commands
+){
+	(void)key;
+
+	return GPOINTER_TO_INT(commands) ||
+	       g_object_get_data(G_OBJECT(client), KEY_FROM_COMMAND) == NULL;
+}
+
+void
+clawt_daemon_media_forget(
+	ClawtDaemon *self,
+	gboolean     commands
+){
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->media_clients != NULL)
+		g_hash_table_foreach_remove(self->media_clients, client_is_stale,
+		                            GINT_TO_POINTER(commands));
 }
 
 void

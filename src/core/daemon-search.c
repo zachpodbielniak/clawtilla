@@ -121,7 +121,13 @@ clawt_daemon_search_client(ClawtDaemon *self, const gchar *agent_id,
         clawt_secret_ref_get_backend(ref) == CLAWT_SECRET_BACKEND_COMMAND)
         g_object_set_data(G_OBJECT(client), TOKEN_FROM_COMMAND,
                           GINT_TO_POINTER(1));
-    g_hash_table_insert(self->search_clients, g_steal_pointer(&key), g_object_ref(client));
+    /*
+     * One made with a token that could not be read again just now is for
+     * this call: kept, it would outlast every limit on using that token.
+     */
+    if (ref == NULL || clawt_daemon_secret_is_current(self, ref))
+        g_hash_table_insert(self->search_clients, g_steal_pointer(&key),
+                            g_object_ref(client));
 
     return client;
 }

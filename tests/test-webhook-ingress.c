@@ -1448,7 +1448,8 @@ test_a_trigger_with_no_secret_refuses(void)
             g_assert_true(g_file_set_contents(value, "s3cret", -1, NULL));
         else
             g_unlink(value);
-        clawt_daemon_trigger_secrets_expire(fixture.daemon);
+        clawt_daemon_trigger_secrets_test_age(fixture.daemon,
+                                              61 * G_USEC_PER_SEC);
 
         g_test_message("step %u", i);
         g_assert_cmpuint(post(&fixture, path, headers, body), ==,
@@ -1471,6 +1472,232 @@ test_a_trigger_with_no_secret_refuses(void)
     g_log_set_always_fatal(fatal);
 
     end_to_end_teardown(&fixture);
+}
+
+/* A trigger called "ci" whose secret is @locator; its path. */
+static gchar *
+trigger_with_secret(EndToEnd *fixture, ClawtSecretBackend backend,
+                    const gchar *locator)
+{
+    g_autofree gchar *endpoint = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_free(add_trigger(fixture,
+                       "{\"id\": \"ci\", \"agent\": \"builder\","
+                       " \"instructions\": \"go\","
+                       " \"provider\": \"forgejo\"}"));
+    clawt_trigger_set_secret(
+        clawt_config_get_trigger(fixture->daemon->config, "ci"), "secret",
+        backend, locator);
+    g_assert_true(clawt_config_save(fixture->daemon->config, &error));
+    g_assert_no_error(error);
+    endpoint = clawt_trigger_store_endpoint_for(fixture->daemon->trigger_store,
+                                                "ci", TRUE, NULL);
+    return g_strdup_printf("/hooks/%s", endpoint);
+}
+
+/* On, once its first delivery has been looked at; until then it is held. */
+static void
+switch_on(EndToEnd *fixture)
+{
+    g_autoptr(JsonNode) frame = clawt_ipc_request_new("trigger.update", "on");
+    g_autoptr(JsonNode) reply = NULL;
+
+    clawt_ipc_frame_set_payload(frame, json_from_string(
+        "{\"id\": \"ci\", \"enabled\": true}", NULL));
+    reply = clawt_daemon_handle_request(fixture->daemon, frame);
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+}
+
+#define PUSH \
+    "{\"ref\": \"refs/heads/master\"," \
+    " \"repository\": {\"full_name\": \"zach/clawtilla\"}}"
+
+/*
+ * A secret that was withdrawn stops opening its trigger: at once after a
+ * reload, and when the kept minute is over without one.  Only a program
+ * that fails is bridged, as a locked password manager is, for five
+ * minutes since it last answered.
+ */
+static void
+test_a_withdrawn_secret_refuses(void)
+{
+    static const struct {
+        const gchar        *what;
+        ClawtSecretBackend  backend;
+        gboolean            emptied;    /* rather than removed */
+        gboolean            reload;
+        guint               seconds;
+        guint               status;
+    } ways[] = {
+        { "file, reload", CLAWT_SECRET_BACKEND_FILE, FALSE, TRUE, 0, 401 },
+        { "file, a minute", CLAWT_SECRET_BACKEND_FILE, FALSE, FALSE, 61, 401 },
+        { "file emptied", CLAWT_SECRET_BACKEND_FILE, TRUE, TRUE, 0, 401 },
+        { "env, reload", CLAWT_SECRET_BACKEND_ENV, FALSE, TRUE, 0, 401 },
+        { "env, a minute", CLAWT_SECRET_BACKEND_ENV, FALSE, FALSE, 61, 401 },
+        { "command, reload", CLAWT_SECRET_BACKEND_COMMAND, FALSE, TRUE, 0,
+          401 },
+        { "command, a minute", CLAWT_SECRET_BACKEND_COMMAND, FALSE, FALSE, 61,
+          200 },
+        { "command, five", CLAWT_SECRET_BACKEND_COMMAND, FALSE, FALSE, 301,
+          401 },
+        { "command emptied", CLAWT_SECRET_BACKEND_COMMAND, TRUE, FALSE, 61,
+          401 }
+    };
+    GLogLevelFlags fatal;
+    guint said = 0;
+    guint handler;
+    guint i;
+
+    if (!integration_enabled()) {
+        g_test_skip("needs CLAWT_TEST_INTEGRATION; opens a loopback socket");
+        return;
+    }
+
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING,
+                                count_unresolved, &said);
+
+    for (i = 0; i < G_N_ELEMENTS(ways); i++) {
+        EndToEnd fixture = { 0 };
+        g_autofree gchar *value = NULL;
+        g_autofree gchar *command = NULL;
+        g_autofree gchar *path = NULL;
+        g_autoptr(GHashTable) before = signed_headers("s3cret", PUSH, "d-1");
+        g_autoptr(GHashTable) after = signed_headers("s3cret", PUSH, "d-2");
+
+        g_test_message("%s", ways[i].what);
+        end_to_end_setup(&fixture, NULL);
+        value = g_build_filename(fixture.dir, "value", NULL);
+        command = g_strdup_printf("cat %s", value);
+        g_assert_true(g_file_set_contents(value, "s3cret", -1, NULL));
+        g_setenv("CLAWT_TEST_HOOK_SECRET", "s3cret", TRUE);
+        path = trigger_with_secret(
+            &fixture, ways[i].backend,
+            ways[i].backend == CLAWT_SECRET_BACKEND_FILE ? value
+            : ways[i].backend == CLAWT_SECRET_BACKEND_ENV
+                ? "CLAWT_TEST_HOOK_SECRET" : command);
+        g_assert_cmpuint(post(&fixture, path, before, PUSH), ==, 200);
+        switch_on(&fixture);
+
+        g_unsetenv("CLAWT_TEST_HOOK_SECRET");
+        if (ways[i].emptied)
+            g_assert_true(g_file_set_contents(value, "\n", -1, NULL));
+        else
+            g_assert_cmpint(g_unlink(value), ==, 0);
+        if (ways[i].reload)
+            g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+        clawt_daemon_trigger_secrets_test_age(
+            fixture.daemon, ways[i].seconds * G_USEC_PER_SEC);
+
+        g_assert_cmpuint(post(&fixture, path, after, PUSH), ==,
+                         ways[i].status);
+        end_to_end_teardown(&fixture);
+    }
+
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(fatal);
+    g_assert_cmpuint(said, ==, G_N_ELEMENTS(ways));
+}
+
+/*
+ * A delivery that waited for its trigger's secret is judged as things are
+ * when that is in: a trigger switched off or removed meanwhile answers as
+ * one that is, and one given another secret, or reloaded, is checked with
+ * what the secret is now.
+ */
+static void
+test_a_waiting_delivery_is_judged_anew(void)
+{
+    enum { OFF, REMOVED, ANOTHER, RELOADED };
+    static const guint statuses[] = { 404, 404, 401, 401 };
+    guint what;
+
+    if (!integration_enabled()) {
+        g_test_skip("needs CLAWT_TEST_INTEGRATION; opens a loopback socket");
+        return;
+    }
+
+    for (what = OFF; what <= RELOADED; what++) {
+        EndToEnd fixture = { 0 };
+        Burst waiting = { 0, 0 };
+        g_autofree gchar *value = NULL;
+        g_autofree gchar *runs = NULL;
+        g_autofree gchar *command = NULL;
+        g_autofree gchar *path = NULL;
+        g_autoptr(GHashTable) headers = signed_headers("s3cret", PUSH, "d-1");
+        g_autoptr(SoupMessage) message = NULL;
+        g_autoptr(JsonNode) frame = NULL;
+        g_autoptr(JsonNode) reply = NULL;
+        ClawtTrigger *trigger;
+        gint64 until;
+
+        g_test_message("%u", what);
+        end_to_end_setup(&fixture, NULL);
+        value = g_build_filename(fixture.dir, "value", NULL);
+        runs = g_build_filename(fixture.dir, "runs", NULL);
+        /* read first, and slow to say so */
+        command = g_strdup_printf(
+            "sh -c 'v=$(cat %s); echo run >> %s; sleep 1; echo $v'", value,
+            runs);
+        g_assert_true(g_file_set_contents(value, "s3cret", -1, NULL));
+
+        /*
+         * Looked at and switched on first: one still waiting for its
+         * first delivery takes it while it is off.
+         */
+        path = trigger_with_secret(&fixture, CLAWT_SECRET_BACKEND_FILE, value);
+        {
+            g_autoptr(GHashTable) hello = signed_headers("s3cret", PUSH,
+                                                         "d-0");
+
+            g_assert_cmpuint(post(&fixture, path, hello, PUSH), ==, 200);
+        }
+        switch_on(&fixture);
+        clawt_trigger_set_secret(
+            clawt_config_get_trigger(fixture.daemon->config, "ci"), "secret",
+            CLAWT_SECRET_BACKEND_COMMAND, command);
+        g_assert_true(clawt_config_save(fixture.daemon->config, NULL));
+
+        message = burst_post(&fixture, &waiting, path, headers, PUSH);
+        until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+        while (runs_in(runs) == 0 && g_get_monotonic_time() < until) {
+            g_main_context_iteration(fixture.context, FALSE);
+            g_usleep(1000);
+        }
+        g_assert_cmpuint(runs_in(runs), ==, 1);
+
+        trigger = clawt_config_get_trigger(fixture.daemon->config, "ci");
+        switch (what) {
+        case OFF:
+            frame = clawt_ipc_request_new("trigger.update", "t");
+            clawt_ipc_frame_set_payload(frame, json_from_string(
+                "{\"id\": \"ci\", \"enabled\": false}", NULL));
+            break;
+        case REMOVED:
+            frame = clawt_ipc_request_new("trigger.remove", "t");
+            clawt_ipc_frame_set_payload(frame, json_from_string(
+                "{\"id\": \"ci\"}", NULL));
+            break;
+        case ANOTHER:
+            clawt_trigger_set_secret(trigger, "secret",
+                                     CLAWT_SECRET_BACKEND_COMMAND,
+                                     "echo another");
+            break;
+        default:
+            g_assert_true(g_file_set_contents(value, "another", -1, NULL));
+            g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+            break;
+        }
+        if (frame != NULL) {
+            reply = clawt_daemon_handle_request(fixture.daemon, frame);
+            g_assert_false(clawt_ipc_frame_is_error(reply));
+        }
+
+        g_assert_true(burst_wait(&fixture, &waiting));
+        g_assert_cmpuint(waiting.status, ==, statuses[what]);
+        end_to_end_teardown(&fixture);
+    }
 }
 
 /*
@@ -1561,6 +1788,10 @@ main(int argc, char *argv[])
                     test_a_command_secret_keeps_the_loop);
     g_test_add_func("/webhook/no-secret-refuses",
                     test_a_trigger_with_no_secret_refuses);
+    g_test_add_func("/webhook/withdrawn-secret-refuses",
+                    test_a_withdrawn_secret_refuses);
+    g_test_add_func("/webhook/waiting-delivery-is-judged-anew",
+                    test_a_waiting_delivery_is_judged_anew);
     g_test_add_func("/webhook/capability-url",
                     test_a_capability_url_opens_a_generic_trigger);
 

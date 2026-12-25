@@ -590,6 +590,238 @@ test_a_failure_is_said(
 	teardown(&fixture);
 }
 
+/* ── Whoever asked has gone ──────────────────────────────────────── */
+
+static ClawtSecretRef *
+the_program(
+	Fixture *fixture
+){
+	g_autofree gchar *script = g_build_filename(fixture->dir, "secret", NULL);
+
+	return clawt_secret_ref_new(CLAWT_SECRET_BACKEND_COMMAND, script);
+}
+
+static JsonNode *
+in_process(
+	Fixture     *fixture,
+	const gchar *kind,
+	const gchar *payload
+){
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new(kind, "t");
+
+	clawt_ipc_frame_set_payload(frame, json_from_string(payload, NULL));
+	return clawt_daemon_handle_request(fixture->daemon, frame);
+}
+
+static void
+on_secret_is_in(
+	ClawtDaemon *daemon,
+	gboolean     stopped,
+	gpointer     user_data
+){
+	(void)daemon;
+	(void)stopped;
+	*(gboolean *)user_data = TRUE;
+}
+
+static void
+turn_until(
+	Fixture        *fixture,
+	const gboolean *done
+){
+	static const Door here = { "the request", NULL, FALSE, FALSE };
+	GSource *watchdog = every(fixture, 30000, on_watchdog, (gpointer)&here);
+
+	while (!*done)
+		g_main_context_iteration(fixture->context, TRUE);
+	g_source_destroy(watchdog);
+	g_source_unref(watchdog);
+}
+
+static gboolean
+set_flag(
+	gpointer user_data
+){
+	*(gboolean *)user_data = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * A request that waits for its secret is not run once the device that
+ * sent it has been revoked, or has hung up; from one still there it is.
+ */
+static void
+test_a_request_goes_with_its_sender(
+	void
+){
+	enum { STAYS, REVOKED, HUNG_UP };
+	guint what;
+
+	for (what = STAYS; what <= HUNG_UP; what++) {
+		Fixture fixture;
+		g_autoptr(JsonNode) paired = NULL;
+		g_autoptr(ClawtClient) phone = NULL;
+		g_autoptr(ClawtSecretRef) ref = NULL;
+		g_autoptr(GError) error = NULL;
+		gboolean asked = FALSE;
+		gboolean settled = FALSE;
+		GSource *later;
+
+		g_test_message("%u", what);
+		setup(&fixture, TRUE);
+		ref = the_program(&fixture);
+
+		paired = in_process(&fixture, "device.pair", "{\"name\":\"phone\"}");
+		{
+			g_autofree gchar *socket = g_build_filename(fixture.dir,
+			                                            "d.sock", NULL);
+
+			phone = clawt_client_new(socket);
+		}
+		clawt_client_set_auto_reconnect(phone, FALSE);
+		clawt_client_set_pairing_code(phone, json_object_get_string_member(
+			clawt_ipc_frame_get_payload(paired), "code"), "phone");
+		g_assert_true(clawt_client_connect(phone, &error));
+		g_assert_no_error(error);
+
+		clawt_client_request_async(phone, "inbox.provision",
+			json_from_string("{\"agent\":\"alpha\","
+			                 "\"integration\":\"post\"}", NULL),
+			NULL, on_reply, &fixture);
+		while (fixture.daemon->secrets == NULL ||
+		       !clawt_secret_cache_is_asking(fixture.daemon->secrets, ref))
+			g_main_context_iteration(fixture.context, TRUE);
+
+		if (what == REVOKED) {
+			g_autofree gchar *body = g_strdup_printf("{\"id\":\"%s\"}",
+				clawt_client_get_device_id(phone));
+			g_autoptr(JsonNode) revoked = in_process(&fixture,
+			                                         "device.revoke", body);
+
+			g_assert_false(clawt_ipc_frame_is_error(revoked));
+		} else if (what == HUNG_UP) {
+			clawt_client_disconnect(phone);
+			later = every(&fixture, 200, set_flag, &settled);
+			turn_until(&fixture, &settled);
+			g_source_unref(later);
+			settled = FALSE;
+		}
+
+		/* Told after the request is, which asked first. */
+		clawt_daemon_secret_ask(fixture.daemon, ref, "a test",
+		                        on_secret_is_in, &asked);
+		g_assert_true(g_file_set_contents(fixture.release, "", -1, NULL));
+		turn_until(&fixture, &asked);
+		later = every(&fixture, 300, set_flag, &settled);
+		turn_until(&fixture, &settled);
+		g_source_unref(later);
+
+		if (what == STAYS)
+			g_assert_nonnull(strstr(fixture.seen->str, SECRET));
+		else
+			g_assert_cmpstr(fixture.seen->str, ==, "");
+
+		clawt_client_disconnect(phone);
+		teardown(&fixture);
+	}
+}
+
+static gboolean
+take_it_out(
+	gpointer user_data
+){
+	Fixture *fixture = user_data;
+	g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+	                                          NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GString) edited = NULL;
+
+	g_assert_true(g_file_get_contents(path, &yaml, NULL, NULL));
+	edited = g_string_new(yaml);
+	g_assert_cmpuint(g_string_replace(edited, "name: post", "name: gone", 1),
+	                 ==, 1);
+	g_assert_true(g_file_set_contents(path, edited->str, -1, NULL));
+	g_assert_true(clawt_daemon_reload(fixture->daemon, NULL));
+	return let_it_answer(fixture);
+}
+
+/*
+ * In-process there is nobody to answer later, so the loop is turned, and
+ * a reload on it takes away the integration the request is about: it is
+ * looked up again, not used from before.
+ */
+static void
+test_in_process_looks_again(
+	void
+){
+	Fixture fixture;
+	GSource *reload;
+	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *text = NULL;
+
+	setup(&fixture, TRUE);
+	reload = every(&fixture, 100, take_it_out, &fixture);
+	reply = in_process(&fixture, "inbox.provision",
+	                   "{\"agent\":\"alpha\",\"integration\":\"post\"}");
+	g_source_destroy(reload);
+	g_source_unref(reload);
+
+	g_assert_nonnull(reply);
+	text = json_to_string(reply, FALSE);
+	g_test_message("%s", text);
+	g_assert_true(clawt_ipc_frame_is_error(reply));
+	g_assert_nonnull(strstr(text, "no integration called"));
+	g_assert_cmpstr(fixture.seen->str, ==, "");
+	teardown(&fixture);
+}
+
+/*
+ * A client is made with a credential in it, so it goes when the
+ * configuration is reloaded, or the credential would outlive its removal;
+ * and what the configuration stops naming is not kept in memory.
+ */
+static void
+test_a_reload_lets_go(
+	void
+){
+	Fixture fixture;
+	g_autoptr(ClawtSecretRef) ref = NULL;
+	g_autofree gchar *path = NULL;
+
+	setup(&fixture, TRUE);
+	ref = the_program(&fixture);
+	path = g_build_filename(fixture.dir, "config.yaml", NULL);
+	g_assert_true(g_file_set_contents(fixture.release, "", -1, NULL));
+
+	open_media(&fixture);
+	turn_until(&fixture, &fixture.done);
+	g_clear_pointer(&fixture.text, g_free);
+	fixture.done = FALSE;
+	open_web_search(&fixture);
+	turn_until(&fixture, &fixture.done);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->media_clients), ==, 1);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->search_clients), ==, 1);
+
+	g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->media_clients), ==, 0);
+	g_assert_cmpuint(g_hash_table_size(fixture.daemon->search_clients), ==, 0);
+	g_assert_true(clawt_secret_cache_is_current(fixture.daemon->secrets, ref));
+
+	/* Named by nothing any more. */
+	{
+		g_autofree gchar *yaml = NULL;
+		g_autoptr(GString) edited = NULL;
+
+		g_assert_true(g_file_get_contents(path, &yaml, NULL, NULL));
+		edited = g_string_new(yaml);
+		g_string_replace(edited, "/secret\"}", "/other\"}", 0);
+		g_assert_true(g_file_set_contents(path, edited->str, -1, NULL));
+	}
+	g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+	g_assert_false(clawt_secret_cache_is_current(fixture.daemon->secrets, ref));
+	teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -608,6 +840,12 @@ main(
 		g_test_add_data_func(slow, &doors[i], test_the_loop_runs_meanwhile);
 		g_test_add_data_func(fails, &doors[i], test_a_failure_is_said);
 	}
+
+	g_test_add_func("/secret-doors/request-goes-with-its-sender",
+	                test_a_request_goes_with_its_sender);
+	g_test_add_func("/secret-doors/in-process-looks-again",
+	                test_in_process_looks_again);
+	g_test_add_func("/secret-doors/reload-lets-go", test_a_reload_lets_go);
 
 	return g_test_run();
 }
