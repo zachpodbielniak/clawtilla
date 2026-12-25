@@ -971,6 +971,24 @@ test_a_rule_is_added_to_the_rules_there_are(void)
     g_assert_null(rules_written());
 }
 
+/* What a task is held for, and whom one waits on: a list, and a name. */
+static void
+test_a_task_says_what_it_waits_for(void)
+{
+    set_up();
+    answers("task.list",
+            "{\"tasks\":["
+            "{\"id\":\"t1\",\"title\":\"One\",\"state\":\"pending\","
+            "\"assignee\":\"ann\",\"after\":[\"t0\"],\"waiting_on\":[\"t0\"]},"
+            "{\"id\":\"t2\",\"title\":\"Two\",\"state\":\"blocked\","
+            "\"assignee\":\"ann\",\"waiting_on\":\"operator\","
+            "\"question\":\"red <or> blue?\"}]}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_TASKS);
+    settle();
+    g_assert_true(shows("waiting for t0 to complete"));
+    g_assert_true(shows("waiting on operator: red"));
+}
+
 /* Skips the first *@data of the Remove buttons. */
 static gboolean
 is_nth_remove(LrgWidget *widget, gconstpointer data)
@@ -2291,6 +2309,8 @@ main(int argc, char *argv[])
                     test_the_screen_page_says_why);
     g_test_add_func("/lrgui/replies/a-reload-keeps-the-place-on-the-page",
                     test_a_reload_keeps_the_place_on_the_page);
+    g_test_add_func("/lrgui/replies/a-task-says-what-it-waits-for",
+                    test_a_task_says_what_it_waits_for);
     g_test_add_func("/lrgui/replies/the-rule-pressed-is-the-rule-removed",
                     test_the_rule_pressed_is_the_rule_removed);
     g_test_add_func("/lrgui/replies/an-older-profile-is-not-written",

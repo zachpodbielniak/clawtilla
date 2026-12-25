@@ -3032,6 +3032,35 @@ test_a_pasted_picture_is_its_agents(void)
 	fixture_stop(&f);
 }
 
+static const FakeAnswer WAITING_TASKS[] = {
+	{ "agent.list", FLEET, 0 },
+	{ "agent.show", SHOWN, 0 },
+	{ "task.list", "{\"tasks\":["
+	  "{\"id\":\"t1\",\"title\":\"One\",\"state\":\"pending\","
+	  "\"assignee\":\"scout\",\"after\":[\"t0\"],\"waiting_on\":[\"t0\"]},"
+	  "{\"id\":\"t2\",\"title\":\"Two\",\"state\":\"blocked\","
+	  "\"assignee\":\"scout\",\"waiting_on\":\"operator\","
+	  "\"question\":\"red <or> blue?\"}]}", 0 },
+	{ NULL, NULL, 0 }
+};
+
+/* What a task is held for, and whom one waits on: a list, and a name. */
+static void
+test_a_task_says_what_it_waits_for(void)
+{
+	Fixture f;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = WAITING_TASKS;
+	clawt_gtk_show_page(f.window, CLAWT_PAGE_TASKS);
+	settle(300);
+	g_assert_true(page_says(GTK_WIDGET(f.window),
+	                        "waiting for t0 to complete"));
+	g_assert_true(page_says(GTK_WIDGET(f.window),
+	                        "waiting on operator: red <or> blue?"));
+	fixture_stop(&f);
+}
+
 /*
  * A form that was open on one daemon is closed with it, and one about
  * this machine is not.
@@ -3252,6 +3281,8 @@ main(int argc, char **argv)
 	                test_an_older_profile_is_not_written_over_a_newer);
 	g_test_add_func("/gtk/lifetimes/a-pasted-picture-is-its-agents",
 	                test_a_pasted_picture_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-task-says-what-it-waits-for",
+	                test_a_task_says_what_it_waits_for);
 	g_test_add_func("/gtk/lifetimes/a-form-goes-with-its-daemon",
 	                test_a_form_goes_with_its_daemon);
 	g_test_add_func("/gtk/lifetimes/a-silent-daemon-can-be-left",

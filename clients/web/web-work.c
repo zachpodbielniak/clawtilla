@@ -743,17 +743,12 @@ clawt_web_tasks_body(ClawtWebApp *app, const gchar *agent_id)
                 clawt_web_add(row, clawt_web_text(chip, "small muted"));
             }
 
-            /* A held task says what it is waiting for. */
+            /* A held task says what, or whom, it is waiting for. */
             {
-                JsonArray *waiting = clawt_web_member_array(task,
-                                                            "waiting_on");
+                g_autofree gchar *caption = clawt_task_waits_caption(task);
 
-                if (waiting != NULL && json_array_get_length(waiting) > 0) {
-                    g_autofree gchar *caption =
-                        clawt_task_waiting_caption(waiting);
-
+                if (*caption != '\0')
                     clawt_web_add(row, clawt_web_notice(caption, "warn"));
-                }
             }
 
             /* Off the backlog: who does it, and the work goes to them. */

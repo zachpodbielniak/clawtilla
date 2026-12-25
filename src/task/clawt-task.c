@@ -2065,6 +2065,44 @@ clawt_task_waiting_caption(JsonArray *waiting_on)
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
+/* The most of a question a row's one line shows, in characters. */
+#define WAITS_QUESTION_MAX (160)
+
+gchar *
+clawt_task_waits_caption(JsonObject *task)
+{
+    JsonNode *on = (task != NULL)
+        ? json_object_get_member(task, "waiting_on") : NULL;
+    const gchar *question;
+    g_autofree gchar *line = NULL;
+    g_autofree gchar *cut = NULL;
+
+    if (on == NULL)
+        return g_strdup("");
+
+    if (JSON_NODE_HOLDS_ARRAY(on))
+        return clawt_task_waiting_caption(json_node_get_array(on));
+
+    if (!JSON_NODE_HOLDS_VALUE(on) ||
+        json_node_get_value_type(on) != G_TYPE_STRING ||
+        *json_node_get_string(on) == '\0')
+        return g_strdup("");
+
+    question = clawt_ipc_payload_string(task, "question");
+
+    if (question == NULL || *question == '\0')
+        return g_strdup_printf("waiting on %s", json_node_get_string(on));
+
+    line = g_strstrip(g_strdelimit(g_strdup(question), "\r\n\t", ' '));
+
+    if (g_utf8_strlen(line, -1) > WAITS_QUESTION_MAX)
+        cut = g_utf8_substring(line, 0, WAITS_QUESTION_MAX);
+
+    return g_strdup_printf("waiting on %s: %s%s", json_node_get_string(on),
+                           cut != NULL ? cut : line,
+                           cut != NULL ? "\xe2\x80\xa6" : "");
+}
+
 const gchar *
 clawt_task_get_reviewer(ClawtTask *self)
 {

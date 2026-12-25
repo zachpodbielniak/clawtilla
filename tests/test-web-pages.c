@@ -893,6 +893,30 @@ test_a_refused_action_says_why(void)
 	fixture_teardown(&fixture);
 }
 
+/* What a task is held for, and whom one waits on: a list, and a name. */
+static void
+test_a_task_says_what_it_waits_for(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(HtmxElement) body = NULL;
+	g_autofree gchar *page = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "task.list",
+	     "{\"tasks\":["
+	     "{\"id\":\"t1\",\"title\":\"One\",\"state\":\"pending\","
+	     "\"assignee\":\"beta\",\"after\":[\"t0\"],\"waiting_on\":[\"t0\"]},"
+	     "{\"id\":\"t2\",\"title\":\"Two\",\"state\":\"blocked\","
+	     "\"assignee\":\"beta\",\"waiting_on\":\"operator\","
+	     "\"question\":\"red <or> blue?\"}]}");
+	body = clawt_web_tasks_body(fixture.app, "beta");
+	page = htmx_element_render(body);
+	g_assert_nonnull(strstr(page, "waiting for t0 to complete"));
+	g_assert_nonnull(strstr(page,
+	                        "waiting on operator: red &lt;or&gt; blue?"));
+	fixture_teardown(&fixture);
+}
+
 /* A save that was taken with something refused says the something. */
 static void
 test_a_routine_saved_in_part_says_so(void)
@@ -2997,6 +3021,8 @@ main(int argc, char *argv[])
 	                test_a_refused_action_says_why);
 	g_test_add_func("/web-pages/new-routine-shows-its-time",
 	                test_a_new_routine_shows_its_time);
+	g_test_add_func("/web-pages/a-task-says-what-it-waits-for",
+	                test_a_task_says_what_it_waits_for);
 	g_test_add_func("/web-pages/said/routine-in-part",
 	                test_a_routine_saved_in_part_says_so);
 	g_test_add_func("/web-pages/said/sidebar",

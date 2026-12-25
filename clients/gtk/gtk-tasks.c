@@ -1693,6 +1693,7 @@ refresh_tasks_once(ClawtWindow *self)
         JsonObject *task = json_array_get_object_element(tasks, i);
         GtkWidget *row = adw_action_row_new();
         g_autofree gchar *title = NULL;
+        g_autofree gchar *waits = NULL;
 
         /*
          * The task's title (given, or the prompt's first line), with who
@@ -1755,15 +1756,12 @@ refresh_tasks_once(ClawtWindow *self)
                 adw_action_row_add_suffix(ADW_ACTION_ROW(row), chip);
             }
 
-            /* A held task says what it is waiting for. */
-            if (json_object_has_member(task, "waiting_on") &&
-                json_array_get_length(json_object_get_array_member(
-                    task, "waiting_on")) > 0) {
-                g_autofree gchar *waits = clawt_task_waiting_caption(
-                    json_object_get_array_member(task, "waiting_on"));
+            /* A held task says what, or whom, it is waiting for. */
+            waits = clawt_task_waits_caption(task);
 
+            if (*waits != '\0')
                 adw_action_row_set_subtitle(ADW_ACTION_ROW(row), waits);
-            } else if (clawt_json_string(task, "progress_note", NULL) != NULL)
+            else if (clawt_json_string(task, "progress_note", NULL) != NULL)
                 adw_action_row_set_subtitle(
                     ADW_ACTION_ROW(row),
                     clawt_json_string(task, "progress_note", ""));

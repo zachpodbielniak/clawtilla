@@ -829,7 +829,7 @@ A task delegated with ~thread: new~ carries an *Open room* button and =clawt_tas
 | Changes: Why? | ~provenance.why~ | the caret's line of the diff: who wrote it and why, hop by hop, with Task, Room and Agent buttons (since 0.82.0; docs/provenance.org) |
 | VENTURE: Open in VENTURE, Retry | ~task.show~'s ~venture~, ~task.venture_retry~ | in Details for a task the VENTURE mirror has looked at; Retry when it was skipped or given up on (0.44.0) |
 | Review: Accept, Request changes | ~task.review~ | in Details while the task is in ~review~; the notes are the comment box's text |
-| Waits for: Stop waiting, Wait for it | ~task.unlink~, ~task.link~ | in Details; a held card shows =clawt_task_waiting_caption()= |
+| Waits for: Stop waiting, Wait for it | ~task.unlink~, ~task.link~ | in Details; a held card shows =clawt_task_waits_caption()= |
 | Rehearse (in Details) | ~rehearsal.start~ with ~task_id~ | the task replayed against a copy of its assignee (VENTURE #148); toasts the new rehearsal's id |
 | New task / Assign… / Details and Comment | ~task.create~, ~task.assign~, ~task.show~ with ~journal~, ~task.comment~ | the operator's own tasks |
 | Cancel (anything not ended, and a stalled task, =clawt_task_state_nick_is_cancellable()=) | ~task.cancel~ | asks first, because cancelling cascades to everything the task handed on; toasts how many were cancelled |
