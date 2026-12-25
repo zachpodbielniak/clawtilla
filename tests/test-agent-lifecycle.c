@@ -1331,6 +1331,163 @@ test_a_refused_rename_is_undone(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * What an agent with computer.confine_tools is started from is under
+ * <state_dir>/launch/<id>/, and nowhere else (VENTURE #1030).
+ */
+static void
+assert_launched_from(Fixture *fixture, const gchar *id)
+{
+    static const gchar *const files[] = {
+        "config.yaml", "claude-settings.json", "mcp.json"
+    };
+    g_autofree gchar *launch = g_build_filename(fixture->dir, "state",
+                                                "launch", id, NULL);
+    g_autofree gchar *config = g_build_filename(launch, "config.yaml", NULL);
+    g_autofree gchar *settings = g_build_filename(launch,
+                                                  "claude-settings.json",
+                                                  NULL);
+    g_autofree gchar *servers = g_build_filename(launch, "mcp.json", NULL);
+    g_autofree gchar *text = NULL;
+    g_autoptr(LcConfig) parsed = lc_config_new();
+    g_autoptr(GError) error = NULL;
+    guint i;
+
+    clawt_daemon_render_flush(fixture->daemon);
+
+    for (i = 0; i < G_N_ELEMENTS(files); i++) {
+        g_autofree gchar *here = g_build_filename(launch, files[i], NULL);
+        g_autofree gchar *beside = g_build_filename(
+            fixture->dir, "state", "agents", id, files[i], NULL);
+
+        g_test_message("%s", here);
+        g_assert_true(g_file_test(here, G_FILE_TEST_IS_REGULAR));
+        g_assert_false(g_file_test(beside, G_FILE_TEST_EXISTS));
+    }
+
+    g_assert_true(lc_config_load_from_path(parsed, config, &error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(lc_config_get_ai_claude_settings(parsed), ==,
+                    settings);
+    g_assert_true(g_file_get_contents(config, &text, NULL, NULL));
+    g_assert_nonnull(strstr(text, "mcp_config:"));
+    g_assert_nonnull(strstr(text, servers));
+}
+
+static void
+test_a_confined_agents_files_are_apart(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *box_name = NULL;
+    g_autofree gchar *old_config = NULL;
+    g_autofree gchar *old_settings = NULL;
+    g_autofree gchar *old_launch = NULL;
+    g_autofree gchar *new_launch = NULL;
+
+    /* A default fleet: a workspace is its agent's state directory. */
+    fixture.workspaces = "state/agents";
+    fixture_setup(&fixture, BOXED_AGENT);
+    box_name = fake_podman(&fixture, FALSE);
+    old_config = g_build_filename(fixture.dir, "state", "agents", "kudu",
+                                  "config.yaml", NULL);
+    old_settings = g_build_filename(fixture.dir, "state", "agents", "kudu",
+                                    "claude-settings.json", NULL);
+    old_launch = g_build_filename(fixture.dir, "state", "launch", "kudu",
+                                  NULL);
+    g_assert_true(g_file_test(old_config, G_FILE_TEST_EXISTS));
+
+    /* turned on later */
+    ask_ok(&fixture, "agent.set",
+           "{\"agent\":\"kudu\",\"key\":\"computer.confine_tools\","
+           "\"value\":\"true\"}");
+    assert_launched_from(&fixture, "kudu");
+
+    /* the first start after an upgrade, from the old release's layout */
+    fixture_down(&fixture);
+    clawt_test_remove_tree(old_launch);
+    write_file(old_config, "ai: {}\n");
+    write_file(old_settings, "{}\n");
+    fixture_up(&fixture);
+    assert_launched_from(&fixture, "kudu");
+
+    /* and under another name */
+    ask_ok(&fixture, "agent.rename", "{\"from\":\"kudu\",\"to\":\"zebra\"}");
+    assert_launched_from(&fixture, "zebra");
+    new_launch = g_build_filename(old_launch, "claude-settings.json", NULL);
+    g_assert_false(g_file_test(new_launch, G_FILE_TEST_EXISTS));
+
+    clawt_daemon_rename_set_podman(NULL);
+    fixture_teardown(&fixture);
+}
+
+/*
+ * An agent that could write in a login directory is refused at each door
+ * the reach or the switch comes through, and at the start.
+ */
+static void
+test_a_login_in_reach_is_refused(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *box_name = NULL;
+    g_autofree gchar *login = NULL;
+    g_autofree gchar *folder = NULL;
+    g_autofree gchar *mount = NULL;
+    g_autofree gchar *shared = NULL;
+    g_autofree gchar *readable = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *on = "{\"agent\":\"kudu\",\"key\":"
+                      "\"computer.confine_tools\",\"value\":\"true\"}";
+
+    fixture_setup(&fixture, BOXED_AGENT
+                  "  - id: oryx\n    computer:\n      type: host\n"
+                  "      confine_tools: true\n      host:\n"
+                  "        confirm_host_control: true\n");
+    box_name = fake_podman(&fixture, FALSE);
+    folder = g_build_filename(fixture.dir, "keep", NULL);
+    login = g_build_filename(folder, "login", NULL);
+    g_assert_cmpint(g_mkdir_with_parents(login, 0700), ==, 0);
+    g_assert_true(clawt_config_add_account(fixture.daemon->config, "spare",
+                                           "claude-code", login, NULL,
+                                           &error));
+    g_assert_no_error(error);
+
+    mount = g_strdup_printf("{\"agent\":\"kudu\",\"source\":\"%s\","
+                            "\"target\":\"/x\",\"mode\":\"rw\"}", folder);
+    readable = g_strdup_printf("{\"agent\":\"kudu\",\"source\":\"%s\","
+                               "\"target\":\"/y\",\"mode\":\"ro\"}", folder);
+    shared = g_strdup_printf("{\"source\":\"%s\",\"target\":\"/z\","
+                             "\"mode\":\"rw\"}", folder);
+
+    /* the folder first, then the switch */
+    ask_ok(&fixture, "agent.mount.add", mount);
+    ask_refused(&fixture, "agent.set", on, "account 'spare'");
+    ask_ok(&fixture, "agent.mount.remove",
+           "{\"agent\":\"kudu\",\"target\":\"/x\"}");
+
+    /* the switch first, then the folder */
+    ask_ok(&fixture, "agent.set", on);
+    ask_refused(&fixture, "agent.mount.add", mount, "account 'spare'");
+    ask_refused(&fixture, "defaults.mount.add", shared, "agent kudu:");
+    ask_ok(&fixture, "agent.mount.add", readable);
+
+    /* and a link that arrives after the configuration was read */
+    {
+        g_autofree gchar *workspace = clawt_agent_config_get_workspace(
+            config_of(&fixture, "oryx"));
+        g_autofree gchar *aside = g_strconcat(workspace, "-aside", NULL);
+
+        g_assert_cmpint(g_rename(workspace, aside), ==, 0);
+        g_assert_cmpint(symlink(folder, workspace), ==, 0);
+        ask_refused(&fixture, "agent.start", "{\"agent\":\"oryx\"}",
+                    "account 'spare'");
+        g_assert_cmpint(g_unlink(workspace), ==, 0);
+        g_assert_cmpint(g_rename(aside, workspace), ==, 0);
+    }
+
+    clawt_daemon_rename_set_podman(NULL);
+    fixture_teardown(&fixture);
+}
+
 static void
 note_written(gpointer data)
 {
@@ -3799,6 +3956,10 @@ main(int argc, char **argv)
                     test_a_helper_has_its_own_container_name);
     g_test_add_func("/agent-lifecycle/skill-test/stops-its-machine",
                     test_a_skill_test_stops_its_machine);
+    g_test_add_func("/agent-lifecycle/confined/files-are-apart",
+                    test_a_confined_agents_files_are_apart);
+    g_test_add_func("/agent-lifecycle/confined/a-login-in-reach-is-refused",
+                    test_a_login_in_reach_is_refused);
     g_test_add_func("/agent-lifecycle/daemon/a-failed-start-lets-go",
                     test_a_failed_start_lets_go);
 

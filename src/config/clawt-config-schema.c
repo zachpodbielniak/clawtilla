@@ -2465,8 +2465,10 @@ static const ClawtSchemaEntry schema[] = {
 
 { "accounts.config_dir", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_REQUIRED,
   NULL, NULL,
-  "The directory the CLI keeps this login in. ~ is expanded. A directory\n"
-  "that would expose the daemon's sockets is refused.", "0.2.0" },
+  "The directory the CLI keeps this login in: a whole path, or one from\n"
+  "~/. A directory that would expose the daemon's sockets is refused, and\n"
+  "so is computer.confine_tools for an agent that can write in it.",
+  "0.2.0" },
 
 { "accounts.description", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL,
@@ -5679,6 +5681,10 @@ static const ClawtSchemaEntry schema[] = {
   "and a container or VM with computer.workspace off -- neither can see\n"
   "the agent's task checkouts -- are refused: the agent is disabled with\n"
   "the reason, never run with its tools.\n"
+  "\n"
+  "So is one that could write in a CLI's login directory -- the usual one\n"
+  "or an account's -- because its workspace, a shared folder, a host path\n"
+  "or the exchange holds it: the hooks in there run on the host.\n"
   "\n"
   "The CLI's flags and the agent's prompt change, so it takes effect at\n"
   "the agent's next reset. The agent's own, not the shared machine's,\n"

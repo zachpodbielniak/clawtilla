@@ -1202,6 +1202,10 @@ and a container or VM with computer.workspace off -- neither can see
 the agent's task checkouts -- are refused: the agent is disabled with
 the reason, never run with its tools.
 
+So is one that could write in a CLI's login directory -- the usual one
+or an account's -- because its workspace, a shared folder, a host path
+or the exchange holds it: the hooks in there run on the host.
+
 The CLI's flags and the agent's prompt change, so it takes effect at
 the agent's next reset. The agent's own, not the shared machine's,
 when computer.use is set.

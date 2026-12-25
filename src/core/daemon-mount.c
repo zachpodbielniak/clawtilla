@@ -89,6 +89,16 @@ clawt_daemon_handle_mount(
                 return clawt_ipc_error_new(request, error->code,
                                            error->message);
 
+            {
+                g_autofree gchar *why =
+                    clawt_agent_confine_tools_mount_refusal(agent_config,
+                                                            mount, FALSE);
+
+                if (why != NULL)
+                    return clawt_ipc_error_new(
+                        request, CLAWT_ERROR_INVALID_ARGUMENT, why);
+            }
+
             if (!clawt_agent_config_add_mount(agent_config, mount))
                 return clawt_ipc_error_new(
                     request, CLAWT_ERROR_FAILED,
@@ -148,6 +158,28 @@ clawt_daemon_handle_mount(
             if (mount == NULL)
                 return clawt_ipc_error_new(request, error->code,
                                            error->message);
+
+            {
+                GPtrArray *agents = clawt_config_get_agents(self->config);
+                guint i;
+
+                for (i = 0; agents != NULL && i < agents->len; i++) {
+                    ClawtAgentConfig *one = g_ptr_array_index(agents, i);
+                    g_autofree gchar *why =
+                        clawt_agent_confine_tools_mount_refusal(one, mount,
+                                                                TRUE);
+                    g_autofree gchar *message = NULL;
+
+                    if (why == NULL)
+                        continue;
+
+                    message = g_strdup_printf("agent %s: %s",
+                                              clawt_agent_config_get_id(one),
+                                              why);
+                    return clawt_ipc_error_new(
+                        request, CLAWT_ERROR_INVALID_ARGUMENT, message);
+                }
+            }
 
             if (!clawt_config_add_default_mount(self->config, mount))
                 return clawt_ipc_error_new(request, CLAWT_ERROR_FAILED,

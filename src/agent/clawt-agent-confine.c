@@ -353,6 +353,443 @@ clawt_confine_tools_computer_refusal(ClawtComputerType type)
     return "this computer type has not been checked for confined tools";
 }
 
+/* Whether the agent can write in directory @dir. */
+typedef gboolean (*WritesIn)(const gchar *dir, gpointer data);
+
+/*
+ * Whether @path goes through a link that is somewhere the agent can
+ * write, so that where it leads is the agent's choice and not that of
+ * whoever named the path.  Followed one component at a time, since the
+ * link can be in the middle, or behind another link.
+ */
+static gboolean
+goes_through_a_link(const gchar *path, WritesIn writes, gpointer data)
+{
+    g_autoptr(GPtrArray) rest = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gchar *here = g_strdup("/");
+    g_auto(GStrv) parts = NULL;
+    guint links = 0;
+    gint i;
+
+    if (path == NULL || !g_path_is_absolute(path))
+        return FALSE;
+
+    /* The next component is the last of @rest. */
+    parts = g_strsplit(path, "/", -1);
+    for (i = (gint)g_strv_length(parts) - 1; i >= 0; i--)
+        g_ptr_array_add(rest, g_strdup(parts[i]));
+
+    while (rest->len > 0) {
+        g_autofree gchar *name = g_ptr_array_steal_index(rest,
+                                                         rest->len - 1);
+        g_autofree gchar *next = NULL;
+        g_autofree gchar *target = NULL;
+
+        if (*name == '\0' || g_strcmp0(name, ".") == 0)
+            continue;
+
+        next = (g_strcmp0(name, "..") == 0)
+            ? g_path_get_dirname(here)
+            : g_build_filename(here, name, NULL);
+        target = (g_strcmp0(name, "..") == 0)
+            ? NULL : g_file_read_link(next, NULL);
+
+        if (target == NULL) {
+            g_free(here);
+            here = g_steal_pointer(&next);
+            continue;
+        }
+
+        if (writes(here, data))
+            return TRUE;
+
+        /* The kernel's own limit; past it nothing opens the path. */
+        if (++links > 40)
+            return FALSE;
+
+        g_strfreev(parts);
+        parts = g_strsplit(target, "/", -1);
+        for (i = (gint)g_strv_length(parts) - 1; i >= 0; i--)
+            g_ptr_array_add(rest, g_strdup(parts[i]));
+
+        if (g_path_is_absolute(target)) {
+            g_free(here);
+            here = g_strdup("/");
+        }
+    }
+
+    return FALSE;
+}
+
+/* ── A login directory within the agent's reach ──────────────────── */
+
+/* Somewhere the agent can write, and how the operator would say so. */
+typedef struct {
+    gchar *path;   /* as it is written */
+    gchar *real;   /* its links followed */
+    gchar *what;
+    gchar *cure;
+} Place;
+
+static void
+place_free(gpointer data)
+{
+    Place *place = data;
+
+    g_free(place->path);
+    g_free(place->real);
+    g_free(place->what);
+    g_free(place->cure);
+    g_free(place);
+}
+
+static void
+add_place(GPtrArray *places, const gchar *path, const gchar *what,
+          const gchar *cure)
+{
+    Place *place;
+
+    if (path == NULL || *path == '\0')
+        return;
+
+    place = g_new0(Place, 1);
+    place->path = clawt_expand_path(path);
+    place->real = clawt_canonicalize_missing(path);
+    place->what = g_strdup(what);
+    place->cure = g_strdup(cure);
+    g_ptr_array_add(places, place);
+}
+
+/*
+ * The shared folders among @mounts the agent can write in.  With @shared
+ * they are `defaults.mounts`.  On a host computer a folder is a path its
+ * commands may name, and only bubblewrap holds it read-only.
+ */
+static void
+add_mount_places(GPtrArray *places, ClawtAgentConfig *config,
+                 GPtrArray *mounts, gboolean shared)
+{
+    ClawtComputerType type = (ClawtComputerType)clawt_agent_config_get_enum(
+        config, "computer.type");
+    gboolean host = type == CLAWT_COMPUTER_HOST ||
+                    type == CLAWT_COMPUTER_DISPLAY;
+    gboolean any_mode = !shared && host &&
+        clawt_agent_config_get_enum(config, "computer.host.confine") !=
+            CLAWT_CONFINE_BWRAP;
+    guint i;
+
+    if (shared && (!clawt_computer_type_takes_mounts(type) ||
+                   !clawt_agent_config_get_boolean(config,
+                                                   "computer.default_mounts")))
+        return;
+
+    for (i = 0; mounts != NULL && i < mounts->len; i++) {
+        ClawtMount *mount = g_ptr_array_index(mounts, i);
+        ClawtMountType kind = clawt_mount_get_mount_type(mount);
+
+        if (kind == CLAWT_MOUNT_VOLUME || kind == CLAWT_MOUNT_TMPFS ||
+            (!any_mode &&
+             clawt_mount_get_mode(mount) != CLAWT_MOUNT_MODE_RW) ||
+            (shared &&
+             !clawt_mount_covers(mount, clawt_agent_config_get_id(config),
+                                 clawt_agent_config_get_string(config,
+                                                               "team"))))
+            continue;
+
+        add_place(places, clawt_mount_get_source(mount),
+                  shared ? "a folder in defaults.mounts"
+                         : "a folder in computer.mounts",
+                  any_mode
+                      ? "share a directory that does not hold it"
+                      : "share a directory that does not hold it, or share "
+                        "it with mode ro");
+    }
+}
+
+/* Every place on this host that the agent can write in. */
+static GPtrArray *
+places_of(ClawtAgentConfig *config)
+{
+    GPtrArray *places = g_ptr_array_new_with_free_func(place_free);
+    ClawtConfig *fleet = clawt_agent_config_get_config(config);
+    ClawtComputerType type = (ClawtComputerType)clawt_agent_config_get_enum(
+        config, "computer.type");
+    g_autofree gchar *workspace = clawt_agent_config_get_workspace(config);
+    g_autoptr(GPtrArray) mounts = NULL;
+
+    add_place(places, workspace, "its workspace",
+              "give the agent a workspace that does not hold it");
+
+    clawt_config_mount_warnings_push();
+    mounts = clawt_agent_config_get_mounts(config);
+    add_mount_places(places, config, mounts, FALSE);
+    if (fleet != NULL) {
+        g_autoptr(GPtrArray) defaults = clawt_config_get_default_mounts(fleet);
+
+        add_mount_places(places, config, defaults, TRUE);
+    }
+    clawt_config_mount_warnings_pop();
+
+    if (type == CLAWT_COMPUTER_HOST || type == CLAWT_COMPUTER_DISPLAY) {
+        g_auto(GStrv) allow = clawt_agent_config_get_string_list(
+            config, "computer.host.allow_paths");
+        guint i;
+
+        add_place(places,
+                  clawt_agent_config_get_string(config, "computer.host.root"),
+                  "computer.host.root",
+                  "set computer.host.root to a directory that does not hold "
+                  "it");
+        for (i = 0; allow != NULL && allow[i] != NULL; i++)
+            add_place(places, allow[i], "computer.host.allow_paths",
+                      "take it out of computer.host.allow_paths");
+    }
+
+    if (fleet != NULL &&
+        clawt_agent_config_get_boolean(config, "computer.exchange")) {
+        g_autofree gchar *exchange =
+            clawt_config_get_path_value(fleet, "defaults.exchange_dir");
+
+        add_place(places, exchange, "defaults.exchange_dir",
+                  "set defaults.exchange_dir to a directory that does not "
+                  "hold it");
+    }
+
+    return places;
+}
+
+static gboolean
+place_holds(const gchar *dir, gpointer data)
+{
+    const Place *place = data;
+
+    return clawt_path_is_within(dir, place->real);
+}
+
+/*
+ * Whether an agent that writes in @place decides what is at @path: it is
+ * in there, or @place is a part of it, or a link on the way to it is.
+ */
+static gboolean
+place_reaches(Place *place, const gchar *path)
+{
+    g_autofree gchar *real = clawt_canonicalize_missing(path);
+
+    return clawt_path_is_within(real, place->real) ||
+           clawt_path_is_within(place->real, real) ||
+           goes_through_a_link(path, place_holds, place);
+}
+
+/* The refusal when one of @places reaches @path, which is @what. */
+static gchar *
+path_refusal(GPtrArray *places, const gchar *path, const gchar *what)
+{
+    guint i;
+
+    for (i = 0; i < places->len; i++) {
+        Place *place = g_ptr_array_index(places, i);
+
+        if (!place_reaches(place, path))
+            continue;
+
+        return g_strdup_printf(
+            "computer.confine_tools: the agent can write in %s (%s), and so "
+            "in %s, %s, which decides what runs on this host; %s, or turn "
+            "computer.confine_tools off", place->path, place->what, path,
+            what, place->cure);
+    }
+
+    return NULL;
+}
+
+/*
+ * The directories that @cli reads as its login because of @env, the
+ * agent's own environment, or of the daemon's.  The variables are
+ * ai-glib's, `NAME` or `NAME=part`; a relative value is looked for from
+ * the workspace, which is where the CLI runs.
+ */
+static gchar *
+login_by_environment(GPtrArray *places, GHashTable *env, const gchar *cli,
+                     const gchar *workspace, const gchar *what)
+{
+    g_autoptr(AiCliClient) probe =
+        lc_client_factory_new(cli, NULL, NULL, NULL, FALSE);
+    const gchar *const *names = probe != NULL
+        ? AI_CLI_CLIENT_GET_CLASS(probe)->config_dir_env : NULL;
+    const gchar *home = g_hash_table_lookup(env, "HOME");
+    gchar *why = NULL;
+    guint i;
+
+    for (i = 0; why == NULL && names != NULL && names[i] != NULL; i++) {
+        g_auto(GStrv) pair = g_strsplit(names[i], "=", 2);
+        const gchar *value = g_hash_table_lookup(env, pair[0]);
+        g_autofree gchar *dir = NULL;
+
+        if (value == NULL)
+            value = g_getenv(pair[0]);
+        if (value == NULL || *value == '\0')
+            continue;
+
+        dir = g_canonicalize_filename(value, workspace);
+        /* A base directory, in which the CLI has one of its own name. */
+        if (pair[1] != NULL) {
+            gchar *own = g_build_filename(dir, cli, NULL);
+
+            g_free(dir);
+            dir = own;
+        }
+        why = path_refusal(places, dir, what);
+    }
+
+    /* And the directories in a home directory of the agent's own. */
+    if (why == NULL && home != NULL && *home != '\0') {
+        g_auto(GStrv) usual = clawt_agent_confine_default_login_paths(cli);
+
+        for (i = 0; why == NULL && usual[i] != NULL; i++) {
+            g_autofree gchar *dir = NULL;
+
+            if (!clawt_path_is_within(usual[i], g_get_home_dir()))
+                continue;
+
+            dir = g_build_filename(home,
+                                   usual[i] + strlen(g_get_home_dir()),
+                                   NULL);
+            if (!g_path_is_absolute(dir)) {
+                gchar *whole = g_canonicalize_filename(dir, workspace);
+
+                g_free(dir);
+                dir = whole;
+            }
+            why = path_refusal(places, dir, what);
+        }
+    }
+
+    return why;
+}
+
+/* Whether the agent runs on @cli, or falls back to it. */
+static gboolean
+agent_runs_on(ClawtAgentConfig *config, GPtrArray *fallbacks,
+              const gchar *cli)
+{
+    guint i;
+
+    if (g_strcmp0(lc_provider_type_normalize(
+                      clawt_agent_config_get_string(config, "model.provider"),
+                      "agent"), cli) == 0)
+        return TRUE;
+
+    for (i = 0; i < fallbacks->len; i++) {
+        const ClawtModelFallback *entry = g_ptr_array_index(fallbacks, i);
+
+        if (g_strcmp0(lc_provider_type_normalize(entry->provider, "agent"),
+                      cli) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/*
+ * Why @config cannot be confined because of @places: a CLI's hooks,
+ * settings and MCP servers come out of its login directory and run on
+ * this host, so an agent that can write there is behind no wall.
+ *
+ * Every CLI's directory and every account, not only this agent's: another
+ * agent, or the operator, runs on the others.  A CLI's usual directory
+ * that is not there, and that this agent does not use, is nobody's.
+ */
+static gchar *
+login_refusal(ClawtAgentConfig *config, GPtrArray *places)
+{
+    ClawtConfig *fleet = clawt_agent_config_get_config(config);
+    g_autofree gchar *workspace = clawt_agent_config_get_workspace(config);
+    g_autoptr(GPtrArray) fallbacks = clawt_agent_config_get_fallbacks(config);
+    g_autoptr(GHashTable) env = clawt_agent_config_get_env(config);
+    const ClawtProviderInfo *providers;
+    gsize n_providers = 0;
+    gsize i;
+
+    if (places->len == 0)
+        return NULL;
+
+    providers = clawt_model_catalog_get(&n_providers);
+    for (i = 0; i < n_providers; i++) {
+        const gchar *cli;
+        g_auto(GStrv) usual = NULL;
+        g_autofree gchar *what = NULL;
+        gboolean ours;
+        guint p;
+
+        if (!providers[i].agent)
+            continue;
+
+        cli = lc_provider_type_normalize(providers[i].id, "agent");
+        if (cli == NULL)
+            continue;
+
+        ours = agent_runs_on(config, fallbacks, cli);
+        what = g_strdup_printf("where %s keeps its login, settings and hooks",
+                               cli);
+        usual = clawt_agent_confine_default_login_paths(cli);
+
+        for (p = 0; usual[p] != NULL; p++) {
+            gchar *why;
+
+            if (!ours && !g_file_test(usual[p], G_FILE_TEST_EXISTS))
+                continue;
+
+            why = path_refusal(places, usual[p], what);
+            if (why != NULL)
+                return why;
+        }
+
+        if (ours) {
+            gchar *why = login_by_environment(places, env, cli, workspace,
+                                              what);
+
+            if (why != NULL)
+                return why;
+        }
+    }
+
+    if (fleet != NULL) {
+        g_autoptr(GPtrArray) accounts = clawt_config_get_accounts(fleet);
+        g_autofree gchar *state =
+            clawt_config_get_path_value(fleet, "daemon.state_dir");
+        guint a;
+
+        for (a = 0; accounts != NULL && a < accounts->len; a++) {
+            const ClawtAccountSpec *account = g_ptr_array_index(accounts, a);
+            g_autofree gchar *what = NULL;
+            gchar *why;
+
+            /* A relative one is refused by clawt_account_check(). */
+            if (account->config_dir == NULL ||
+                !g_path_is_absolute(account->config_dir))
+                continue;
+
+            what = g_strdup_printf("the login directory of account '%s'",
+                                   account->id);
+            why = path_refusal(places, account->config_dir, what);
+            if (why != NULL)
+                return why;
+        }
+
+        /* What clawtilla itself writes for the CLI to start from. */
+        if (state != NULL) {
+            g_autofree gchar *launch = g_build_filename(state, "launch",
+                                                        NULL);
+
+            return path_refusal(places, launch,
+                                "where clawtilla keeps what the agent's CLI "
+                                "is started from");
+        }
+    }
+
+    return NULL;
+}
+
 gchar *
 clawt_agent_confine_tools_refusal(ClawtAgentConfig *config)
 {
@@ -413,7 +850,37 @@ clawt_agent_confine_tools_refusal(ClawtAgentConfig *config)
         }
     }
 
-    return NULL;
+    /*
+     * And what its CLI is started from has to be out of its reach
+     * (VENTURE #1030): the hooks in a login directory run on this host.
+     */
+    {
+        g_autoptr(GPtrArray) places = places_of(config);
+
+        return login_refusal(config, places);
+    }
+}
+
+gchar *
+clawt_agent_confine_tools_mount_refusal(ClawtAgentConfig *config,
+                                        ClawtMount       *mount,
+                                        gboolean          shared)
+{
+    g_autoptr(GPtrArray) places = NULL;
+    g_autoptr(GPtrArray) one = NULL;
+
+    g_return_val_if_fail(config != NULL, NULL);
+    g_return_val_if_fail(mount != NULL, NULL);
+
+    if (!clawt_agent_confine_tools_wanted(config))
+        return NULL;
+
+    places = g_ptr_array_new_with_free_func(place_free);
+    one = g_ptr_array_new();
+    g_ptr_array_add(one, mount);
+    add_mount_places(places, config, one, shared);
+
+    return login_refusal(config, places);
 }
 
 gboolean
@@ -679,70 +1146,27 @@ agent_writes_in(ClawtSandbox *sandbox, GPtrArray *mounts, const gchar *dir)
     return FALSE;
 }
 
-/*
- * Whether @path goes through a link that is somewhere the agent can
- * write, so that where it leads is the agent's choice and not that of
- * whoever named the path.  Followed one component at a time, since the
- * link can be in the middle, or behind another link.
- */
+/* The same, by what is or will be in the agent's box. */
+typedef struct {
+    ClawtSandbox *sandbox;
+    GPtrArray    *mounts;
+} BoxGrants;
+
+static gboolean
+box_writes_in(const gchar *dir, gpointer data)
+{
+    BoxGrants *box = data;
+
+    return agent_writes_in(box->sandbox, box->mounts, dir);
+}
+
 static gboolean
 agent_placed_link(ClawtSandbox *sandbox, GPtrArray *mounts,
                   const gchar *path)
 {
-    g_autoptr(GPtrArray) rest = g_ptr_array_new_with_free_func(g_free);
-    g_autofree gchar *here = g_strdup("/");
-    g_auto(GStrv) parts = NULL;
-    guint links = 0;
-    gint i;
+    BoxGrants box = { sandbox, mounts };
 
-    if (path == NULL || !g_path_is_absolute(path))
-        return FALSE;
-
-    /* The next component is the last of @rest. */
-    parts = g_strsplit(path, "/", -1);
-    for (i = (gint)g_strv_length(parts) - 1; i >= 0; i--)
-        g_ptr_array_add(rest, g_strdup(parts[i]));
-
-    while (rest->len > 0) {
-        g_autofree gchar *name = g_ptr_array_steal_index(rest,
-                                                         rest->len - 1);
-        g_autofree gchar *next = NULL;
-        g_autofree gchar *target = NULL;
-
-        if (*name == '\0' || g_strcmp0(name, ".") == 0)
-            continue;
-
-        next = (g_strcmp0(name, "..") == 0)
-            ? g_path_get_dirname(here)
-            : g_build_filename(here, name, NULL);
-        target = (g_strcmp0(name, "..") == 0)
-            ? NULL : g_file_read_link(next, NULL);
-
-        if (target == NULL) {
-            g_free(here);
-            here = g_steal_pointer(&next);
-            continue;
-        }
-
-        if (agent_writes_in(sandbox, mounts, here))
-            return TRUE;
-
-        /* The kernel's own limit; past it nothing opens the path. */
-        if (++links > 40)
-            return FALSE;
-
-        g_strfreev(parts);
-        parts = g_strsplit(target, "/", -1);
-        for (i = (gint)g_strv_length(parts) - 1; i >= 0; i--)
-            g_ptr_array_add(rest, g_strdup(parts[i]));
-
-        if (g_path_is_absolute(target)) {
-            g_free(here);
-            here = g_strdup("/");
-        }
-    }
-
-    return FALSE;
+    return goes_through_a_link(path, box_writes_in, &box);
 }
 
 /*

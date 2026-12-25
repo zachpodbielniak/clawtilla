@@ -3339,8 +3339,9 @@ provider is the same CLI.
 - Required :: yes
 - Since :: 0.2.0
 
-The directory the CLI keeps this login in. ~ is expanded. A directory
-that would expose the daemon's sockets is refused.
+The directory the CLI keeps this login in: a whole path, or one from
+~/. A directory that would expose the daemon's sockets is refused, and
+so is computer.confine_tools for an agent that can write in it.
 
 *** =accounts.description=
 
@@ -7761,6 +7762,10 @@ with the host, so confining to it confines nothing -- an ssh computer
 and a container or VM with computer.workspace off -- neither can see
 the agent's task checkouts -- are refused: the agent is disabled with
 the reason, never run with its tools.
+
+So is one that could write in a CLI's login directory -- the usual one
+or an account's -- because its workspace, a shared folder, a host path
+or the exchange holds it: the hooks in there run on the host.
 
 The CLI's flags and the agent's prompt change, so it takes effect at
 the agent's next reset. The agent's own, not the shared machine's,

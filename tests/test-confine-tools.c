@@ -30,6 +30,7 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <libreclaw.h>
 
 #include "clawt-test-util.h"
@@ -333,6 +334,216 @@ test_refusals_are_shadows(void)
         g_assert_true(clawt_agent_config_is_shadow(agent));
         g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(agent),
                                 "from defaults.confine_tools"));
+    }
+
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * Whatever the agent can write in must not hold a login directory: the
+ * hooks in there are the host CLI's (VENTURE #1030).  @D is the fixture's
+ * directory, @H the home directory.
+ */
+static gchar *
+filled_in(const gchar *text, const gchar *dir)
+{
+    g_auto(GStrv) by_dir = g_strsplit(text, "@D", -1);
+    g_autofree gchar *once = g_strjoinv(dir, by_dir);
+    g_auto(GStrv) by_home = g_strsplit(once, "@H", -1);
+
+    return g_strjoinv(g_get_home_dir(), by_home);
+}
+
+#define BOX "    computer:\n      type: container\n      confine_tools: true\n"
+#define HOST "    computer:\n      type: host\n      confine_tools: true\n" \
+             "      host:\n        confirm_host_control: true\n"
+
+static void
+test_a_login_in_reach_is_a_shadow(void)
+{
+    static const struct {
+        const gchar *agent;
+        const gchar *says;    /* NULL: it runs */
+        const gchar *cure;
+    } table[] = {
+        { "    workspace: \"@H\"\n" BOX, "/.claude, where claude-code keeps",
+          "give the agent a workspace" },
+        { "    model:\n      provider: claude-tmux\n"
+          "    workspace: \"@H\"\n" BOX, "/.claude, where claude-", NULL },
+        { "    model:\n      provider: grok-build\n"
+          "    workspace: \"@H\"\n" BOX, "/.grok, where grok-build", NULL },
+        { "    model:\n      provider: opencode\n"
+          "    workspace: \"/\"\n" BOX, "/opencode, where opencode", NULL },
+        /* A part of one, and one of an account no agent here uses. */
+        { "    workspace: \"@H/.claude/hooks\"\n" BOX, "/.claude, where",
+          NULL },
+        { "    workspace: \"@D/accounts\"\n" BOX,
+          "the login directory of account 'spare'", NULL },
+        /* Through a link, from either side. */
+        { "    workspace: \"@D/link\"\n" BOX, "account 'spare'", NULL },
+        { "    workspace: \"@D/holds-a-link\"\n" BOX, "account 'linked'",
+          NULL },
+        /* The other places it can write in. */
+        { BOX "      mounts:\n        - source: \"@D/accounts\"\n"
+          "          target: /x\n          mode: rw\n",
+          "a folder in computer.mounts", "with mode ro" },
+        { HOST "        root: \"@D/accounts\"\n",
+          "computer.host.root", "set computer.host.root" },
+        { HOST "        allow_paths: [\"@D/accounts\"]\n",
+          "computer.host.allow_paths", "take it out" },
+        /* A read-only path is only words without bubblewrap. */
+        { HOST "      mounts:\n        - source: \"@D/accounts\"\n"
+          "          target: /x\n          mode: ro\n",
+          "a folder in computer.mounts", NULL },
+        /* Its own environment moves the login, relative to where it runs. */
+        { BOX "    env:\n      CLAUDE_CONFIG_DIR: \"@D/agents/coder/own\"\n",
+          "/agents/coder/own, where claude-code", NULL },
+        { BOX "    env:\n      CLAUDE_CONFIG_DIR: own\n",
+          "/agents/coder/own, where claude-code", NULL },
+        { BOX "    env:\n      HOME: \"@D/agents/coder\"\n",
+          "/agents/coder/.claude, where", NULL },
+        /* What its CLI is started from. */
+        { BOX "      mounts:\n        - source: \"@D/state\"\n"
+          "          target: /x\n          mode: rw\n",
+          "/state/launch, where clawtilla keeps", NULL },
+
+        { BOX, NULL, NULL },
+        { HOST, NULL, NULL },
+        { BOX "      mounts:\n        - source: \"@D/accounts\"\n"
+          "          target: /x\n          mode: ro\n", NULL, NULL },
+        { BOX "      mounts:\n        - source: \"@D/accounts-not\"\n"
+          "          target: /x\n          mode: rw\n", NULL, NULL },
+        { BOX "    env:\n      CLAUDE_CONFIG_DIR: \"@D/elsewhere\"\n", NULL,
+          NULL },
+        /* And without the switch it is nobody's business. */
+        { "    workspace: \"@H\"\n    computer:\n      type: container\n",
+          NULL, NULL },
+    };
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-confine-XXXXXX", NULL);
+    g_autofree gchar *accounts = g_build_filename(dir, "accounts", NULL);
+    g_autofree gchar *spare = g_build_filename(accounts, "spare", NULL);
+    g_autofree gchar *beside = g_build_filename(dir, "accounts-not", NULL);
+    g_autofree gchar *link = g_build_filename(dir, "link", NULL);
+    g_autofree gchar *holds = g_build_filename(dir, "holds-a-link", NULL);
+    g_autofree gchar *inner = g_build_filename(holds, "login", NULL);
+    g_autofree gchar *far = g_build_filename(dir, "far", NULL);
+    guint i;
+
+    g_assert_cmpint(g_mkdir_with_parents(spare, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(holds, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(far, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir(beside, 0700), ==, 0);
+    g_assert_cmpint(symlink(accounts, link), ==, 0);
+    g_assert_cmpint(symlink(far, inner), ==, 0);
+
+    for (i = 0; i < G_N_ELEMENTS(table); i++) {
+        g_autofree gchar *agent_yaml = filled_in(table[i].agent, dir);
+        g_autofree gchar *top = filled_in(
+            "  exchange_dir: \"@D/exchange\"\n"
+            "accounts:\n"
+            "  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"@D/accounts/spare\"\n"
+            "  - id: linked\n    provider: claude-code\n"
+            "    config_dir: \"@D/holds-a-link/login\"\n", dir);
+        g_autoptr(ClawtConfig) config = fleet(dir, top, agent_yaml);
+        ClawtAgentConfig *agent = clawt_config_get_agent(config, "coder");
+        const gchar *reason = clawt_agent_config_get_shadow_reason(agent);
+
+        g_test_message("%s -> %s", agent_yaml, reason);
+        if (table[i].says == NULL) {
+            g_assert_false(clawt_agent_config_is_shadow(agent));
+            continue;
+        }
+        g_assert_true(clawt_agent_config_is_shadow(agent));
+        g_assert_nonnull(strstr(reason, table[i].says));
+        g_assert_nonnull(strstr(reason, "turn computer.confine_tools off"));
+        if (table[i].cure != NULL)
+            g_assert_nonnull(strstr(reason, table[i].cure));
+    }
+
+    /* The fleet's folders, and the exchange. */
+    {
+        g_autofree gchar *top = filled_in(
+            "  exchange_dir: \"@D/exchange\"\n"
+            "  mounts:\n    - source: \"@D/accounts\"\n"
+            "      target: /x\n      mode: rw\n"
+            "accounts:\n  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"@D/accounts/spare\"\n", dir);
+        g_autofree gchar *shared = filled_in(
+            "  exchange_dir: \"@D/accounts\"\n"
+            "accounts:\n  - id: spare\n    provider: claude-code\n"
+            "    config_dir: \"@D/accounts/spare\"\n", dir);
+        g_autoptr(ClawtConfig) one = fleet(dir, top, BOX);
+        g_autoptr(ClawtConfig) two = fleet(dir, shared, BOX);
+
+        g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(
+            clawt_config_get_agent(one, "coder")), "defaults.mounts"));
+        g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(
+            clawt_config_get_agent(two, "coder")), "defaults.exchange_dir"));
+    }
+
+    clawt_test_remove_tree(dir);
+}
+
+/*
+ * libreclaw refuses a turn on a login directory that is not absolute, or
+ * that is in a confined agent's workspace.  Neither gets as far.
+ */
+static void
+test_the_rendered_login_is_whole(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-confine-XXXXXX", NULL);
+    static const gchar *const agents[] = {
+        "    model:\n      account: mine\n" BOX,
+        "    model:\n      account: mine\n"
+        "    runtime:\n      confine: bwrap\n" BOX,
+    };
+    g_autofree gchar *expected = g_build_filename(g_get_home_dir(),
+                                                  "logins/mine", NULL);
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(agents); i++) {
+        g_autoptr(ClawtConfig) config = fleet(dir,
+            "accounts:\n  - id: mine\n    provider: claude-code\n"
+            "    config_dir: ~/logins/mine\n", agents[i]);
+        ClawtAgentConfig *agent = clawt_config_get_agent(config, "coder");
+        g_autofree gchar *path = g_build_filename(dir, "rendered.yaml", NULL);
+        g_autofree gchar *rendered = NULL;
+        g_autofree gchar *why = clawt_agent_confine_tools_refusal(agent);
+        g_autoptr(LcConfig) parsed = lc_config_new();
+        g_autoptr(GError) error = NULL;
+
+        g_assert_null(why);
+        if (clawt_agent_config_is_shadow(agent)) {
+            g_test_message("no bubblewrap here: %s",
+                           clawt_agent_config_get_shadow_reason(agent));
+            continue;
+        }
+        rendered = clawt_config_render_agent(config, agent, "/tmp/s.sock",
+                                             dir, &error);
+        g_assert_no_error(error);
+        g_assert_true(g_file_set_contents(path, rendered, -1, NULL));
+        g_assert_true(lc_config_load_from_path(parsed, path, &error));
+        g_assert_nonnull(strstr(rendered, expected));
+    }
+
+    /* A relative one is a shadow that says so, and cannot be added. */
+    {
+        g_autoptr(ClawtConfig) config = fleet(dir,
+            "accounts:\n  - id: mine\n    provider: claude-code\n"
+            "    config_dir: logins/mine\n",
+            "    model:\n      account: mine\n" BOX);
+        g_autoptr(GError) error = NULL;
+
+        g_assert_nonnull(strstr(clawt_agent_config_get_shadow_reason(
+            clawt_config_get_agent(config, "coder")), "not a whole path"));
+        g_assert_false(clawt_config_add_account(config, "more", "claude-code",
+                                                "more", NULL, &error));
+        g_assert_nonnull(strstr(error->message, "not a whole path"));
+        g_clear_error(&error);
+        g_assert_true(clawt_config_add_account(config, "more", "claude-code",
+                                               "~/more", NULL, &error));
+        g_assert_no_error(error);
     }
 
     clawt_test_remove_tree(dir);
@@ -1198,6 +1409,10 @@ main(gint argc, gchar *argv[])
     g_test_add_func("/confine-tools/refusals-are-shadows",
                     test_refusals_are_shadows);
     g_test_add_func("/confine-tools/the-ones-that-can", test_the_ones_that_can);
+    g_test_add_func("/confine-tools/a-login-in-reach-is-a-shadow",
+                    test_a_login_in_reach_is_a_shadow);
+    g_test_add_func("/confine-tools/the-rendered-login-is-whole",
+                    test_the_rendered_login_is_whole);
     g_test_add_func("/confine-tools/render", test_render);
     g_test_add_func("/confine-tools/settings-deny-without-the-hook",
                     test_settings_deny_without_the_hook);

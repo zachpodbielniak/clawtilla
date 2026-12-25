@@ -3417,6 +3417,22 @@ clawt_account_check(const ClawtAccountSpec *account,
         return FALSE;
     }
 
+    /*
+     * Relative, it would be looked for in the workspace, by whatever the
+     * agent put there; libreclaw refuses every turn on one (VENTURE #1030).
+     */
+    {
+        g_autofree gchar *dir = expand_home(account->config_dir);
+
+        if (dir != NULL && !g_path_is_absolute(dir)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                        "account '%s': config_dir '%s' is not a whole path; "
+                        "write it from / or with ~/", account->id,
+                        account->config_dir);
+            return FALSE;
+        }
+    }
+
     /* Asked of the client, so a CLI gaining the ability needs no edit here. */
     probe = lc_client_factory_new(account_cli, NULL, NULL, NULL, FALSE);
     if (probe == NULL || !ai_cli_client_supports_config_dir(probe)) {
