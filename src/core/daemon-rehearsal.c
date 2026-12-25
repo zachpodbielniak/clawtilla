@@ -2829,6 +2829,7 @@ resolve_source(ClawtDaemon  *self,
 		ClawtTask *task = (self->tasks != NULL)
 			? clawt_task_manager_get(self->tasks, task_id) : NULL;
 		const gchar *asked;
+		g_autofree gchar *work = NULL;
 
 		if (task == NULL) {
 			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
@@ -2836,6 +2837,17 @@ resolve_source(ClawtDaemon  *self,
 			return FALSE;
 		}
 
+		/*
+		 * Another fleet's prompt is a request in its words, and the copy
+		 * is told so as the agent was: it came as the rehearsal's own,
+		 * which is the operator's (VENTURE #1034).
+		 */
+		work = clawt_sender_kind_of(clawt_task_get_origin(task)) ==
+				CLAWT_SENDER_REMOTE
+			? clawt_fed_task_asked(task, clawt_task_get_prompt(task))
+			: g_strdup(clawt_task_get_prompt(task));
+		if (work == NULL)
+			work = g_strdup("");
 		asked = clawt_task_get_request_message(task);
 		r->source_kind = g_strdup("task");
 		r->source_ref = g_strdup(task_id);
@@ -2844,11 +2856,8 @@ resolve_source(ClawtDaemon  *self,
 		r->prompt = (asked != NULL && *asked != '\0')
 			? g_strdup_printf("%s\n\n[The request this work answered, as it "
 			                  "was made: %s]",
-			                  clawt_task_get_prompt(task) != NULL
-			                      ? clawt_task_get_prompt(task) : "",
-			                  asked)
-			: g_strdup(clawt_task_get_prompt(task) != NULL
-			               ? clawt_task_get_prompt(task) : "");
+			                  work, asked)
+			: g_strdup(work);
 		return TRUE;
 	}
 }

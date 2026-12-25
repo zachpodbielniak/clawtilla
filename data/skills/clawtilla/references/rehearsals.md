@@ -13,7 +13,7 @@ Full detail: `docs/rehearsals.org`.
 | a brief | `clawtilla rehearse --agent chief "Plan next week"` | `agent_id`, `brief` |
 | a routine, now | `clawtilla rehearse --routine daily-brief` | `routine_id` |
 | a trigger, with a sample payload | `clawtilla rehearse --trigger forge-push --payload push.json [--event push]` | `trigger_id`, `payload` |
-| a past task | `clawtilla rehearse --task task-01m8...` | `task_id` |
+| a past task (one from another fleet stays fenced as its words) | `clawtilla rehearse --task task-01m8...` | `task_id` |
 
 - Options: `--agents a,b` (which agents' copies delegation may reach),
   `--budget USD`, `--max-turns N`, `--json`.
