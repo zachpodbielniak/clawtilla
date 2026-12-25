@@ -637,6 +637,7 @@ struct _ClawtDaemon {
     GHashTable              *fed_invites;     /* message id -> invites a reply */
     GHashTable              *fed_sent;        /* message id -> its room */
     GHashTable              *fed_heard;       /* alias + id of one handled -> what became of it */
+    GHashTable              *fed_heard_counts; /* alias -> how many of those are its */
     GHashTable              *fed_room_depth;  /* fed: room -> last depth in */
     JsonObject              *fed_shares;      /* our room -> [aliases]: rooms we share (0.70.0) */
     GHashTable              *fed_room_seen;   /* fed: room -> unix seconds of its last word */
@@ -6475,6 +6476,17 @@ guint clawt_daemon_federation_test_push(ClawtDaemon   *self,
                                         const gchar   *kind,
                                         const gchar   *body,
                                         guint          copies);
+
+/*
+ * clawt_daemon_federation_test_enqueue: (skip)
+ *
+ * Test only.  Queues @body for @alias as what goes out does.
+ */
+void clawt_daemon_federation_test_enqueue(ClawtDaemon *self,
+                                          const gchar *alias,
+                                          const gchar *kind,
+                                          const gchar *id,
+                                          const gchar *body);
 
 /*
  * clawt_daemon_federation_set_file_delay_for_testing:

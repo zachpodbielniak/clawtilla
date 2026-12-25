@@ -29,6 +29,7 @@
 #include "clawtilla.h"
 #include "clawt-test-util.h"
 #include "core/clawt-daemon-private.h"
+#include <sqlite3.h>
 #include <string.h>
 
 typedef struct {
@@ -5989,6 +5990,335 @@ out:
     pair_down(&p);
 }
 
+/*
+ * VENTURE #1032.  A fleet that comes back takes what waited for it and
+ * says so in one word.  Each token in it wrote the whole outbox again: two
+ * thousand of them held the loop for half a minute.  They are one
+ * transaction, a row each, and an item queued writes its own.
+ *
+ * clawt-test: serial /fed-link/many-acks-are-one-write
+ */
+static void
+test_many_acks_are_one_write(void)
+{
+    static const guint many = 2000;
+    Pair p;
+    HandLink h;
+    HandWait w;
+    LinkAnswer answer = { 0 };
+    g_autofree gchar *alias = NULL;
+    g_autoptr(GString) ack = g_string_new("{\"ids\":[");
+    gint64 worst = 0;
+    gint64 started;
+    guint named = 0;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    hand_link_take(&p, &h, alias);
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    one_down(&p, TRUE);
+    one_down(&p, FALSE);
+    {
+        g_autofree gchar *db = g_build_filename(p.dir, "b", "federation", "federation.db", NULL);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+
+        g_assert_no_error(error);
+        clawt_fed_store_begin(store);
+        for (i = 0; i < many; i++) {
+            g_autoptr(JsonObject) row = json_object_new();
+            g_autofree gchar *id = g_strdup_printf("post-%u", i);
+            g_autofree gchar *body = g_strdup_printf(
+                "{\"room\":\"design\",\"id\":\"%s\",\"from\":\"b-chief\",\"body\":\"hi\"}", id);
+
+            json_object_set_string_member(row, "id", id);
+            json_object_set_string_member(row, "alias", "alpha");
+            json_object_set_string_member(row, "kind", "room.post");
+            json_object_set_string_member(row, "body", body);
+            json_object_set_int_member(row, "queued", g_get_real_time() / G_USEC_PER_SEC);
+            clawt_fed_store_outbox_put(store, row);
+        }
+        clawt_fed_store_commit(store);
+    }
+    one_up(&p, FALSE);
+    if (!hand_link_dial(&p, &h, "{\"acks_pushes\":true}"))
+        goto out;
+    w.h = &h;
+    w.what = "post-";
+    w.n = many;
+    if (!wait_until(&p, "every push", probe_hand, &w))
+        goto out;
+    /* All but the last: what is not named stays. */
+    for (i = 0; i < h.got->len; i++) {
+        const gchar *one = g_ptr_array_index(h.got, i);
+        g_autoptr(JsonNode) node = json_from_string(strchr(one, ' ') + 1, NULL);
+        const gchar *token = node != NULL && JSON_NODE_HOLDS_OBJECT(node)
+            ? json_object_get_string_member_with_default(json_node_get_object(node), "push", NULL)
+            : NULL;
+
+        if (token != NULL && strstr(one, "\"post-1999\"") == NULL)
+            g_string_append_printf(ack, "%s\"%s\"", named++ > 0 ? "," : "", token);
+    }
+    g_string_append(ack, "]}");
+    g_assert_cmpuint(named, ==, many - 1);
+
+    started = g_get_monotonic_time();
+    clawt_fed_link_request_async(h.link, "ack", ack->str, NULL, on_raw_answer, &answer);
+    while (!answer.done && g_get_monotonic_time() - started < WAIT_SECONDS * G_USEC_PER_SEC) {
+        gint64 one = g_get_monotonic_time();
+
+        g_main_context_iteration(p.context, FALSE);
+        worst = MAX(worst, g_get_monotonic_time() - one);
+    }
+    g_assert_true(answer.done);
+    g_assert_no_error(answer.error);
+    link_answer_clear(&answer);
+    g_test_message("%u acknowledgements: the loop was held %.3f s", named, worst / 1e6);
+    g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    g_assert_cmpuint(p.b->fed_outbox->len, ==, 1);
+    /* 30 s before; milliseconds now. */
+    g_assert_cmpint(worst, <, 2 * G_USEC_PER_SEC);
+out:
+    hand_link_clear(&h);
+    if (p.a == NULL)
+        one_up(&p, TRUE);
+    if (p.b == NULL)
+        one_up(&p, FALSE);
+    pair_down(&p);
+}
+
+/* What federation.db of @daemon is told to do, by another connection to it. */
+static void
+tell_store(
+    Pair        *p,
+    const gchar *who,
+    const gchar *sql
+){
+    g_autofree gchar *db = g_build_filename(p->dir, who, "federation", "federation.db", NULL);
+    sqlite3 *handle = NULL;
+
+    g_assert_cmpint(sqlite3_open(db, &handle), ==, SQLITE_OK);
+    sqlite3_busy_timeout(handle, 5000);
+    g_assert_cmpint(sqlite3_exec(handle, sql, NULL, NULL, NULL), ==, SQLITE_OK);
+    sqlite3_close_v2(handle);
+}
+
+/* Counts the store's refusals, and lets them pass. */
+static void
+count_refusals(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *text,
+    gpointer        user_data
+){
+    (void)domain;
+    (void)level;
+    if (strstr(text, "the disk said no") != NULL)
+        (*(guint *)user_data)++;
+}
+
+static gboolean
+heard_stored(
+    ClawtDaemon *daemon,
+    const gchar *key
+){
+    g_autoptr(JsonObject) all = clawt_fed_store_kv_all(daemon->fed_store, "heard");
+
+    return json_object_has_member(all, key);
+}
+
+/*
+ * VENTURE #1032.  A push is acknowledged once it is on record that it was
+ * taken: after a restart the record is all that tells a second copy from
+ * new words.  When the disk refuses it, nothing is acknowledged -- the
+ * other fleet keeps its copy -- and a second copy is still not said twice;
+ * the word goes out with the first copy that the disk takes.
+ */
+static void
+test_no_word_without_a_record(void)
+{
+    static const gchar *const mirror = "fedroom:bravo-lab:design";
+    Pair p;
+    RoomWait w = { NULL, mirror, TRUE };
+    OutboxWait empty;
+    guint refused = 0;
+    guint handler;
+    GLogLevelFlags fatal;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *body = NULL;
+    g_autofree gchar *key = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    must(p.ca, "federation.peer.set",
+         "{\"alias\":\"bravo-lab\",\"grant\":{\"join_rooms\":\"true\"}}");
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_pipe(&p, p.b, "alpha"))
+        goto out;
+    must(p.cb, "federation.peer.set", "{\"alias\":\"alpha\",\"grant\":{\"join_rooms\":\"true\"}}");
+    must(p.cb, "room.create", "{\"room\":\"design\",\"members\":\"b-chief\"}");
+    must(p.cb, "room.share", "{\"room\":\"design\",\"alias\":\"alpha\"}");
+    w.daemon = p.a;
+    empty.daemon = p.b;
+    empty.want = 0;
+    if (!wait_until(&p, "A to get the mirror", probe_room, &w)
+        || !wait_until(&p, "B to hear that A has it", probe_outbox, &empty))
+        goto out;
+    tell_store(&p, "a", "CREATE TRIGGER no_push BEFORE INSERT ON kv WHEN NEW.tab = 'heard' "
+                        "AND NEW.key LIKE '%push:%' BEGIN SELECT RAISE(ABORT, "
+                        "'the disk said no'); END;");
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING | G_LOG_LEVEL_CRITICAL,
+                                count_refusals, &refused);
+    send_as_operator_plain(p.cb, "design", "kept on record");
+    if (wait_for_line(&p, p.ca, mirror, "kept on record")) {
+        g_autoptr(JsonArray) kept = clawt_fed_store_outbox(p.b->fed_store);
+
+        run_for(&p, 300);
+        g_assert_cmpuint(json_array_get_length(kept), ==, 1);
+        body = g_strdup(json_object_get_string_member(json_array_get_object_element(kept, 0),
+                                                      "body"));
+        clawt_daemon_federation_test_push(p.b, "alpha", p.b->fed_key, p.b->fed_key_index,
+                                          "room.post", body, 1);
+        run_for(&p, 300);
+    }
+    g_log_remove_handler("Clawtilla", handler);
+    g_log_set_always_fatal(fatal);
+    if (body == NULL)
+        goto out;
+    g_assert_cmpuint(refused, >=, 2);
+    g_assert_cmpuint(lines_with(p.ca, mirror, "kept on record"), ==, 1);
+    g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+
+    tell_store(&p, "a", "DROP TRIGGER no_push;");
+    clawt_daemon_federation_test_push(p.b, "alpha", p.b->fed_key, p.b->fed_key_index,
+                                      "room.post", body, 1);
+    if (!wait_until(&p, "B to hear that A has it now", probe_outbox, &empty))
+        goto out;
+    {
+        g_autoptr(JsonNode) node = json_from_string(body, NULL);
+
+        key = g_strdup_printf("bravo-lab\npush:%s",
+                              json_object_get_string_member(json_node_get_object(node), "push"));
+    }
+    g_assert_true(heard_stored(p.a, key));
+    g_assert_cmpuint(lines_with(p.ca, mirror, "kept on record"), ==, 1);
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1032.  What was heard is remembered for each fleet: with one
+ * table for all, one that says a great deal had the others' forgotten, and
+ * what they said could be said here again.
+ */
+static void
+test_heard_is_kept_for_each_fleet(void)
+{
+    static const guint many = 8000;
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autoptr(JsonObject) left = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    must(p.ca, "federation.peer.set", "{\"alias\":\"bravo-lab\",\"grant\":{\"message\":\"allow\"}}");
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    one_down(&p, TRUE);
+    {
+        g_autofree gchar *db = g_build_filename(p.dir, "a", "federation", "federation.db", NULL);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(ClawtFedStore) store = clawt_fed_store_open(db, &error);
+
+        g_assert_no_error(error);
+        clawt_fed_store_begin(store);
+        for (i = 0; i <= many; i++) {
+            g_autoptr(JsonObject) row = json_object_new();
+            g_autofree gchar *key = i == 0 ? g_strdup("kiwi\nthe oldest of all")
+                                           : g_strdup_printf("bravo-lab\nd%u", i);
+
+            json_object_set_string_member(row, "state", "delivered");
+            json_object_set_int_member(row, "at", 1000 + i);
+            g_assert_true(clawt_fed_store_kv_set(store, "heard", key, row));
+        }
+        clawt_fed_store_commit(store);
+    }
+    one_up(&p, TRUE);
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_pipe(&p, p.b, "alpha"))
+        goto out;
+    clawt_daemon_federation_test_push(p.b, "alpha", p.b->fed_key, p.b->fed_key_index, "message",
+                                      "{\"id\":\"one-more\",\"push\":\"tok-more\","
+                                      "\"from\":\"b-chief\",\"to\":\"a-chief\","
+                                      "\"body\":\"one more\",\"depth\":0,\"invites\":false}", 1);
+    if (!wait_for_line(&p, p.ca, "fed:bravo-lab:a-chief:b-chief", "one more"))
+        goto out;
+    run_for(&p, 200);
+    left = clawt_fed_store_kv_all(p.a->fed_store, "heard");
+    g_assert_true(json_object_has_member(left, "kiwi\nthe oldest of all"));
+    g_assert_false(json_object_has_member(left, "bravo-lab\nd1"));
+    g_assert_true(json_object_has_member(left, "bravo-lab\nd8000"));
+    g_assert_true(json_object_has_member(left, "bravo-lab\npush:tok-more"));
+    g_assert_cmpuint(json_object_get_size(left), <, many - many / 5);
+    g_assert_cmpuint(json_object_get_size(left), ==, g_hash_table_size(p.a->fed_heard));
+out:
+    pair_down(&p);
+}
+
+/*
+ * VENTURE #1032.  A delivery's id is made of the other fleet's own id for
+ * the message, and two fleets may use the same.  The second one's was
+ * taken for the first's said again, and never left.
+ */
+static void
+test_two_fleets_may_use_one_id(void)
+{
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    g_autoptr(JsonArray) kept = NULL;
+    g_autoptr(ClawtFleetKey) lab = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    must(p.cb, "federation.peer.set", "{\"alias\":\"alpha\",\"grant\":{\"message\":\"allow\"}}");
+    if (!wait_for(&p, p.ca, "health", "live") || !wait_for_pipe(&p, p.b, "alpha"))
+        goto out;
+    lab = clawt_fleet_key_generate(&error);
+    g_assert_no_error(error);
+    {
+        g_autofree gchar *fleet = clawt_fleet_key_fleet_id(lab);
+        g_autofree gchar *key = clawt_fleet_key_public_text(lab);
+
+        g_assert_true(clawt_fed_registry_add(p.b->fed_registry,
+                                             clawt_fed_peer_new("kiwi", fleet, key), &error));
+    }
+    clawt_daemon_federation_test_enqueue(p.b, "kiwi", "delivery", "delivery-m1-held", "{}");
+    clawt_daemon_federation_test_enqueue(p.b, "kiwi", "delivery", "delivery-m1-held", "{}");
+    g_assert_cmpuint(stored_outbox(p.b), ==, 1);
+    must(p.cb, "federation.peer.set", "{\"alias\":\"alpha\",\"grant\":{\"message\":\"allow\"}}");
+    one_down(&p, TRUE);
+    run_for(&p, 100);
+    clawt_daemon_federation_test_enqueue(p.b, "alpha", "delivery", "delivery-m1-held", "{}");
+    clawt_daemon_federation_test_enqueue(p.b, "alpha", "delivery", "delivery-m1-held", "{}");
+    kept = clawt_fed_store_outbox(p.b->fed_store);
+    g_assert_cmpuint(json_array_get_length(kept), ==, 2);
+    g_assert_cmpstr(json_object_get_string_member(json_array_get_object_element(kept, 0), "alias"),
+                    !=,
+                    json_object_get_string_member(json_array_get_object_element(kept, 1), "alias"));
+    g_assert_cmpuint(p.b->fed_outbox->len, ==, 2);
+out:
+    if (p.a == NULL)
+        one_up(&p, TRUE);
+    pair_down(&p);
+}
+
 /* A post B relays in its room: said to be @from's, with this author block. */
 static gchar *
 relayed_post(
@@ -6275,6 +6605,10 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/a-push-waits-for-its-word", test_a_push_waits_for_its_word);
     g_test_add_func("/fed-link/an-older-fleet-is-pushed-to", test_an_older_fleet_is_pushed_to);
     g_test_add_func("/fed-link/a-push-is-taken-once", test_a_push_is_taken_once);
+    g_test_add_func("/fed-link/many-acks-are-one-write", test_many_acks_are_one_write);
+    g_test_add_func("/fed-link/no-word-without-a-record", test_no_word_without_a_record);
+    g_test_add_func("/fed-link/heard-is-kept-for-each-fleet", test_heard_is_kept_for_each_fleet);
+    g_test_add_func("/fed-link/two-fleets-may-use-one-id", test_two_fleets_may_use_one_id);
     g_test_add_func("/fed-link/a-claimed-owner-earns-nothing", test_a_claimed_owner_earns_nothing);
     g_test_add_func("/fed-link/an-unsaved-revoke-is-an-error", test_an_unsaved_revoke_is_an_error);
     g_test_add_func("/fed-link/a-reported-grant-does-not-stop-a-revoke",

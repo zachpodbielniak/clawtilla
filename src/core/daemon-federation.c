@@ -167,7 +167,8 @@ static gchar *hook_admin(const gchar *agent_id, const gchar *tool, JsonObject *a
 static void load_outbox(ClawtDaemon *self);
 static void load_holds(ClawtDaemon *self);
 static void save_holds(ClawtDaemon *self);
-static void save_outbox(ClawtDaemon *self);
+static FedOut *outbox_take(ClawtDaemon *self, guint index);
+static void outbox_batch(ClawtDaemon *self, gboolean begins);
 static JsonArray *shares_of(ClawtDaemon *self, const gchar *room);
 static void save_shares(ClawtDaemon *self);
 static void apply_delivery(ClawtDaemon *self, const gchar *alias, const gchar *id,
@@ -176,12 +177,13 @@ static void forward_from_room(ClawtDaemon *self, ClawtEvent *event);
 static void flush_outbox(ClawtDaemon *self, const gchar *alias);
 static void expire_outbox(ClawtDaemon *self);
 static void push_arrived(ClawtDaemon *self, const gchar *alias, const gchar *kind,
-                         const gchar *id, const gchar *token);
+                         const gchar *id);
 static void pushes_start_over(ClawtDaemon *self, const gchar *alias);
 static void learn_push_word(ClawtDaemon *self, PeerState *ps, JsonObject *hello);
 static void receive_acks(ClawtDaemon *self, ClawtFedPeer *peer, JsonObject *o);
 static const gchar *heard_before(ClawtDaemon *self, const gchar *alias, const gchar *id);
-static void note_heard(ClawtDaemon *self, const gchar *alias, const gchar *id,
+static gboolean heard_is_stored(ClawtDaemon *self, const gchar *alias, const gchar *id);
+static gboolean note_heard(ClawtDaemon *self, const gchar *alias, const gchar *id,
                        const gchar *state);
 static void load_heard(ClawtDaemon *self);
 static void end_link(ClawtDaemon *self, ClawtFedPeer *peer, const gchar *who);
@@ -3614,7 +3616,6 @@ settle_open_work(
     GHashTableIter iter;
     gpointer key;
     gpointer value;
-    gboolean changed = FALSE;
     guint i;
 
     /* Listed before any is ended: ending one can end others. */
@@ -3641,6 +3642,7 @@ settle_open_work(
         save_holds(self);
 
     i = 0;
+    outbox_batch(self, TRUE);
     while (i < self->fed_outbox->len) {
         FedOut *out = g_ptr_array_index(self->fed_outbox, i);
 
@@ -3648,16 +3650,14 @@ settle_open_work(
             i++;
             continue;
         }
-        g_ptr_array_steal_index(self->fed_outbox, i);
+        outbox_take(self, i);
         if (g_strcmp0(out->kind, "message") == 0)
             apply_delivery(self, out->alias, out->id, "refused", why);
         else if (g_strcmp0(out->kind, "room.post") == 0)
             room_refused(self, out, "refused", why);
         fed_out_free(out);
-        changed = TRUE;
     }
-    if (changed)
-        save_outbox(self);
+    outbox_batch(self, FALSE);
 }
 
 /*
@@ -4616,7 +4616,8 @@ act_on_push(
     /* A second copy: our acknowledgement of the first was lost, or late. */
     if (heard != NULL && g_strcmp0(peer->status, "active") == 0
         && heard_before(self, alias, heard) != NULL) {
-        ack_push(self, alias, token);
+        if (heard_is_stored(self, alias, heard))
+            ack_push(self, alias, token);
         return;
     }
     audit(self, "in", alias, kind, "ok", "push");
@@ -4638,10 +4639,8 @@ act_on_push(
         else
             receive_message(self, peer, ps, o, NULL);
         /* On disk before it is said: the fleet drops its copy on our word. */
-        if (heard != NULL) {
-            note_heard(self, alias, heard, "taken");
+        if (heard != NULL && note_heard(self, alias, heard, "taken"))
             ack_push(self, alias, token);
-        }
         return;
     }
     /*
@@ -5613,6 +5612,7 @@ clawt_daemon_federation_teardown(
     g_clear_pointer(&self->fed_invites, g_hash_table_unref);
     g_clear_pointer(&self->fed_sent, g_hash_table_unref);
     g_clear_pointer(&self->fed_heard, g_hash_table_unref);
+    g_clear_pointer(&self->fed_heard_counts, g_hash_table_unref);
     g_clear_pointer(&self->fed_aliases, g_hash_table_unref);
     g_clear_pointer(&self->fed_untold, g_hash_table_unref);
     g_clear_pointer(&self->fed_room_depth, g_hash_table_unref);
@@ -5642,13 +5642,18 @@ clawt_daemon_federation_teardown(
 
 #define FED_HOLD_PREFIX "fed-hold-"
 #define FED_MESSAGE_MAX (64 * 1024)
-/* How many handled messages, posts and pushes are remembered, for a second copy. */
+/*
+ * How many handled messages, posts and pushes of one fleet are remembered,
+ * for a second copy.  Of each: with one count for all, a fleet that said a
+ * great deal had the others' forgotten.
+ */
 #define FED_HEARD_MAX (8000)
 
 /* What became of one, and when. */
 typedef struct {
     gchar  *state;
     gint64  at;      /* unix us */
+    gboolean stored; /* on disk: only then may it be acknowledged */
 } Heard;
 
 static void
@@ -5697,38 +5702,57 @@ give_token(
     out->body = object_text(o);
 }
 
-/* The outbox, written through: a restart sends what it had not sent. */
+/*
+ * federation.db's msg_outbox is kept equal to what is in memory, a row at
+ * a time: a restart sends what had not been sent.  Every change used to
+ * write the whole outbox again, and a fleet that acknowledged two thousand
+ * items in one word held the loop for half a minute (VENTURE #1032).
+ */
 static void
-save_outbox(
-    ClawtDaemon *self
+outbox_store(
+    ClawtDaemon *self,
+    FedOut      *out
 ){
-    g_autoptr(JsonArray) stored = NULL;
-    g_autoptr(GHashTable) live = g_hash_table_new(g_str_hash, g_str_equal);
-    guint i;
+    g_autoptr(JsonObject) o = NULL;
 
-    /* federation.db's msg_outbox, kept equal to what is in memory (0.73.0). */
     if (self->fed_store == NULL)
         return;
-    for (i = 0; self->fed_outbox != NULL && i < self->fed_outbox->len; i++) {
-        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
-        g_autoptr(JsonObject) o = json_object_new();
+    o = json_object_new();
+    json_object_set_string_member(o, "id", out->id);
+    json_object_set_string_member(o, "alias", out->alias);
+    json_object_set_string_member(o, "kind", out->kind);
+    json_object_set_string_member(o, "body", out->body);
+    if (out->room != NULL)
+        json_object_set_string_member(o, "room", out->room);
+    json_object_set_int_member(o, "queued", out->queued);
+    clawt_fed_store_outbox_put(self->fed_store, o);
+}
 
-        json_object_set_string_member(o, "id", out->id);
-        json_object_set_string_member(o, "alias", out->alias);
-        json_object_set_string_member(o, "kind", out->kind);
-        json_object_set_string_member(o, "body", out->body);
-        if (out->room != NULL)
-            json_object_set_string_member(o, "room", out->room);
-        json_object_set_int_member(o, "queued", out->queued);
-        clawt_fed_store_outbox_put(self->fed_store, o);
-        g_hash_table_add(live, out->id);
-    }
-    stored = clawt_fed_store_outbox(self->fed_store);
-    for (i = 0; i < json_array_get_length(stored); i++) {
-        const gchar *id = obj_str(json_array_get_object_element(stored, i), "id");
-        if (id != NULL && !g_hash_table_contains(live, id))
-            clawt_fed_store_outbox_remove(self->fed_store, id);
-    }
+/* Takes item @index out of the outbox and off the disk; the caller frees it. */
+static FedOut *
+outbox_take(
+    ClawtDaemon *self,
+    guint        index
+){
+    FedOut *out = g_ptr_array_steal_index(self->fed_outbox, index);
+
+    if (self->fed_store != NULL)
+        clawt_fed_store_outbox_remove(self->fed_store, out->id);
+    return out;
+}
+
+/* What a walk over the outbox takes out of it is one transaction. */
+static void
+outbox_batch(
+    ClawtDaemon *self,
+    gboolean     begins
+){
+    if (self->fed_store == NULL)
+        return;
+    if (begins)
+        clawt_fed_store_begin(self->fed_store);
+    else
+        clawt_fed_store_commit(self->fed_store);
 }
 
 /*
@@ -5946,18 +5970,16 @@ outbox_find(
 }
 
 /*
- * @alias has what was pushed to it: the item @token names, or -- from what
- * it says became of it, which is all a fleet older than 0.106.0 says --
- * the @kind called @id.  One on the wire of our own link is settled by its
- * answer.
+ * @alias has the @kind called @id that was pushed to it: it said what
+ * became of it, which is all a fleet older than 0.106.0 says.  One on the
+ * wire of our own link is settled by its answer.
  */
 static void
 push_arrived(
     ClawtDaemon *self,
     const gchar *alias,
     const gchar *kind,
-    const gchar *id,
-    const gchar *token
+    const gchar *id
 ){
     guint i;
 
@@ -5966,11 +5988,9 @@ push_arrived(
 
         if (g_strcmp0(out->alias, alias) != 0 || out->in_flight || !out->tried)
             continue;
-        if (token != NULL ? g_strcmp0(out->token, token) != 0
-                          : g_strcmp0(out->kind, kind) != 0 || g_strcmp0(out->id, id) != 0)
+        if (g_strcmp0(out->kind, kind) != 0 || g_strcmp0(out->id, id) != 0)
             continue;
-        fed_out_free(g_ptr_array_steal_index(self->fed_outbox, i));
-        save_outbox(self);
+        fed_out_free(outbox_take(self, i));
         return;
     }
 }
@@ -6007,12 +6027,12 @@ learn_push_word(
     PeerState   *ps,
     JsonObject  *hello
 ){
-    gboolean changed = FALSE;
     guint i = 0;
 
     if (ps == NULL)
         return;
     ps->push_word = says_true(hello, "acks_pushes") ? PUSH_WORD_ACKS : PUSH_WORD_NONE;
+    outbox_batch(self, TRUE);
     /* Pushed before we knew it says nothing: gone, as far as can be told. */
     while (i < self->fed_outbox->len) {
         FedOut *out = g_ptr_array_index(self->fed_outbox, i);
@@ -6022,11 +6042,9 @@ learn_push_word(
             i++;
             continue;
         }
-        fed_out_free(g_ptr_array_steal_index(self->fed_outbox, i));
-        changed = TRUE;
+        fed_out_free(outbox_take(self, i));
     }
-    if (changed)
-        save_outbox(self);
+    outbox_batch(self, FALSE);
 }
 
 /* The pushes @peer says it has taken. */
@@ -6038,14 +6056,53 @@ receive_acks(
 ){
     JsonNode *node = o != NULL ? json_object_get_member(o, "ids") : NULL;
     JsonArray *ids = node != NULL && JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : NULL;
+    g_autoptr(GHashTable) taken = g_hash_table_new(g_str_hash, g_str_equal);
     guint i;
 
     for (i = 0; ids != NULL && i < json_array_get_length(ids); i++) {
         JsonNode *one = json_array_get_element(ids, i);
 
         if (JSON_NODE_HOLDS_VALUE(one) && json_node_get_value_type(one) == G_TYPE_STRING)
-            push_arrived(self, peer->alias, NULL, NULL, json_node_get_string(one));
+            g_hash_table_add(taken, (gpointer)json_node_get_string(one));
     }
+    /* One walk, however many it names. */
+    i = 0;
+    outbox_batch(self, TRUE);
+    while (g_hash_table_size(taken) > 0 && i < self->fed_outbox->len) {
+        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
+
+        if (g_strcmp0(out->alias, peer->alias) != 0 || out->in_flight || !out->tried
+            || out->token == NULL || !g_hash_table_contains(taken, out->token)) {
+            i++;
+            continue;
+        }
+        fed_out_free(outbox_take(self, i));
+    }
+    outbox_batch(self, FALSE);
+}
+
+/* @alias's waiting @kind called @id, under that id or the one enqueue() made of it. */
+static FedOut *
+outbox_find_for(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *kind,
+    const gchar *id
+){
+    gsize length = strlen(id);
+    guint i;
+
+    for (i = 0; i < self->fed_outbox->len; i++) {
+        FedOut *out = g_ptr_array_index(self->fed_outbox, i);
+
+        if (g_strcmp0(out->alias, alias) != 0 || g_strcmp0(out->kind, kind) != 0
+            || !g_str_has_prefix(out->id, id))
+            continue;
+        if (out->id[length] == '\0'
+            || (out->id[length] == '-' && g_strcmp0(out->id + length + 1, out->token) == 0))
+            return out;
+    }
+    return NULL;
 }
 
 static void
@@ -6057,10 +6114,14 @@ enqueue(
     const gchar *body,
     const gchar *room
 ){
-    FedOut *waiting = outbox_find(self, id, NULL);
+    FedOut *waiting = outbox_find_for(self, alias, kind, id);
     FedOut *out;
 
-    /* The same news of the same message, not acknowledged yet: said again. */
+    /*
+     * The same news of the same message, not acknowledged yet: said again.
+     * Of @alias's own: the id holds one the other fleet chose, and two of
+     * them may choose the same.
+     */
     if (waiting != NULL && g_strcmp0(kind, "delivery") == 0) {
         waiting->pushed_at = 0;
         flush_outbox(self, alias);
@@ -6074,10 +6135,11 @@ enqueue(
     out->queued = now_s();
     give_token(out);
     /*
-     * federation.db has one row to an id.  A task can be running twice, and
-     * the first time it was may be waiting for its acknowledgement still.
+     * federation.db has one row to an id, whoever it is for.  A task can be
+     * running twice, and the first time it was may be waiting for its
+     * acknowledgement still.
      */
-    out->id = waiting != NULL && out->token != NULL && g_strcmp0(kind, "message") != 0
+    out->id = outbox_find(self, id, NULL) != NULL && out->token != NULL && g_strcmp0(kind, "message") != 0
               && g_strcmp0(kind, "task") != 0
         ? g_strdup_printf("%s-%s", id, out->token) : g_strdup(id);
     g_ptr_array_add(self->fed_outbox, out);
@@ -6091,7 +6153,7 @@ enqueue(
     /* the message's first tick: waiting to go (0.73.0) */
     if (room != NULL && g_strcmp0(kind, "message") == 0 && self->fed_store != NULL)
         clawt_fed_store_delivery_set(self->fed_store, id, room, "queued", NULL);
-    save_outbox(self);
+    outbox_store(self, out);
     flush_outbox(self, alias);
 }
 
@@ -6192,8 +6254,7 @@ on_out_answer(
 
         if (proxy != NULL && clawt_task_state_is_finished(clawt_task_get_state(proxy))) {
             outbox_find(self, call->id, &index);
-            fed_out_free(g_ptr_array_steal_index(self->fed_outbox, index));
-            save_outbox(self);
+            fed_out_free(outbox_take(self, index));
             out = NULL;
         }
     }
@@ -6202,8 +6263,7 @@ on_out_answer(
 
         /* Taken out first: what is said about it may send the rest again, and this with it. */
         outbox_find(self, call->id, &index);
-        g_ptr_array_steal_index(self->fed_outbox, index);
-        save_outbox(self);
+        outbox_take(self, index);
         if (body != NULL) {
             g_autoptr(JsonObject) o = parse_object(body);
             if (g_strcmp0(out->kind, "message") == 0)
@@ -6244,11 +6304,11 @@ expire_outbox(
         "it could not be reached before federation.outbox_hours ran out";
     gint64 limit = (gint64)clawt_config_get_int(self->config, "federation.outbox_hours") * 3600;
     gint64 now = now_s();
-    gboolean changed = FALSE;
     guint i = 0;
 
     if (limit <= 0)
         return;
+    outbox_batch(self, TRUE);
     while (i < self->fed_outbox->len) {
         FedOut *out = g_ptr_array_index(self->fed_outbox, i);
 
@@ -6257,7 +6317,7 @@ expire_outbox(
             continue;
         }
         /* Taken out first: what is said about it may queue something. */
-        g_ptr_array_steal_index(self->fed_outbox, i);
+        outbox_take(self, i);
         if (g_strcmp0(out->kind, "message") == 0)
             apply_delivery(self, out->alias, out->id, "expired", why);
         else if (g_strcmp0(out->kind, "task") == 0)
@@ -6265,10 +6325,8 @@ expire_outbox(
         else if (g_str_has_prefix(out->kind, "room."))
             room_refused(self, out, "expired", why);
         fed_out_free(out);
-        changed = TRUE;
     }
-    if (changed)
-        save_outbox(self);
+    outbox_batch(self, FALSE);
 }
 
 /*
@@ -6306,7 +6364,6 @@ flush_outbox(
 ){
     ClawtFedPeer *peer = fed_on(self) ? clawt_fed_registry_get(self->fed_registry, alias) : NULL;
     PeerState *ps = peer != NULL ? state_of(self, alias) : NULL;
-    gboolean changed = FALSE;
     guint i = 0;
 
     /* Before anything else, and also to a link still waiting for approval. */
@@ -6321,6 +6378,7 @@ flush_outbox(
     if (peer == NULL || g_strcmp0(peer->status, "active") != 0
         || (ps != NULL && (ps->telling || ps->told_at != 0)))
         return;
+    outbox_batch(self, TRUE);
     while (i < self->fed_outbox->len) {
         FedOut *out = g_ptr_array_index(self->fed_outbox, i);
 
@@ -6355,8 +6413,7 @@ flush_outbox(
                 i++;
                 continue;
             }
-            fed_out_free(g_ptr_array_steal_index(self->fed_outbox, i));
-            changed = TRUE;
+            fed_out_free(outbox_take(self, i));
             continue;
         }
         if (ps != NULL && ps->link != NULL) {
@@ -6373,8 +6430,7 @@ flush_outbox(
         }
         i++;
     }
-    if (changed)
-        save_outbox(self);
+    outbox_batch(self, FALSE);
 }
 
 /* Tells @peer what became of its message @id: an answer, or a request. */
@@ -6409,7 +6465,7 @@ receive_delivery(
 
     if (state == NULL || !g_strv_contains(known, state) || obj_str(o, "id") == NULL)
         return;
-    push_arrived(self, peer->alias, "message", obj_str(o, "id"), NULL);
+    push_arrived(self, peer->alias, "message", obj_str(o, "id"));
     apply_delivery(self, peer->alias, obj_str(o, "id"), state, obj_str(o, "detail"));
 }
 
@@ -6515,31 +6571,62 @@ heard_before(
 static gint
 heard_older(
     gconstpointer a,
-    gconstpointer b,
-    gpointer      user_data
+    gconstpointer b
 ){
-    Heard *one = g_hash_table_lookup(user_data, *(const gchar *const *)a);
-    Heard *two = g_hash_table_lookup(user_data, *(const gchar *const *)b);
+    gint64 one = *(const gint64 *)a;
+    gint64 two = *(const gint64 *)b;
 
-    return one->at < two->at ? -1 : one->at > two->at ? 1 : 0;
+    return one < two ? -1 : one > two ? 1 : 0;
 }
 
-/* The oldest quarter goes, from memory and disk. */
+/* How many of @key's fleet's are remembered; @by is added to it. */
+static guint
+count_heard(
+    ClawtDaemon *self,
+    const gchar *alias,
+    gint         by
+){
+    guint n = GPOINTER_TO_UINT(g_hash_table_lookup(self->fed_heard_counts, alias));
+
+    if (by != 0) {
+        n = (guint)((gint)n + by);
+        g_hash_table_replace(self->fed_heard_counts, g_strdup(alias), GUINT_TO_POINTER(n));
+    }
+    return n;
+}
+
+/* The oldest quarter of @alias's goes, from memory and disk. */
 static void
 trim_heard(
-    ClawtDaemon *self
+    ClawtDaemon *self,
+    const gchar *alias
 ){
-    g_autoptr(GPtrArray) keys = g_hash_table_get_keys_as_ptr_array(self->fed_heard);
-    guint i;
+    g_autofree gchar *prefix = sent_key(alias, "");
+    g_autoptr(GArray) times = g_array_new(FALSE, FALSE, sizeof(gint64));
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    gint64 upto;
+    gint gone = 0;
 
-    g_ptr_array_sort_with_data(keys, heard_older, self->fed_heard);
-    for (i = 0; i < FED_HEARD_MAX / 4 && i < keys->len; i++) {
-        const gchar *key = g_ptr_array_index(keys, i);
-
-        if (self->fed_store != NULL)
-            clawt_fed_store_kv_set(self->fed_store, "heard", key, NULL);
-        g_hash_table_remove(self->fed_heard, key);
+    g_hash_table_iter_init(&iter, self->fed_heard);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        if (g_str_has_prefix(key, prefix))
+            g_array_append_val(times, ((Heard *)value)->at);
+    if (times->len == 0)
+        return;
+    g_array_sort(times, heard_older);
+    upto = g_array_index(times, gint64, times->len / 4);
+    g_hash_table_iter_init(&iter, self->fed_heard);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        if (!g_str_has_prefix(key, prefix) || ((Heard *)value)->at > upto)
+            continue;
+        g_hash_table_iter_remove(&iter);
+        gone++;
     }
+    count_heard(self, alias, -gone);
+    if (self->fed_store != NULL)
+        clawt_fed_store_kv_trim(self->fed_store, "heard", alias, upto);
 }
 
 static void
@@ -6552,6 +6639,7 @@ load_heard(
 
     self->fed_heard = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                             (GDestroyNotify)heard_free);
+    self->fed_heard_counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     if (self->fed_store == NULL)
         return;
     all = clawt_fed_store_kv_all(self->fed_store, "heard");
@@ -6562,23 +6650,39 @@ load_heard(
 
         heard->state = g_strdup(obj_str(o, "state") != NULL ? obj_str(o, "state") : "delivered");
         heard->at = json_object_get_int_member_with_default(o, "at", 0);
+        heard->stored = TRUE;
+        {
+            const gchar *key = l->data;
+            const gchar *end = strchr(key, '\n');
+            g_autofree gchar *alias = end != NULL ? g_strndup(key, (gsize)(end - key))
+                                                  : g_strdup(key);
+
+            count_heard(self, alias, 1);
+        }
         g_hash_table_replace(self->fed_heard, g_strdup(l->data), heard);
     }
     g_list_free(members);
 }
 
-static void
+/*
+ * Remembers what became of @alias's @id.  FALSE when it is not on disk:
+ * the caller then does not say it has it, or a restart would take the
+ * second copy for a new one.
+ */
+static gboolean
 note_heard(
     ClawtDaemon *self,
     const gchar *alias,
     const gchar *id,
     const gchar *state
 ){
-    Heard *heard = g_new0(Heard, 1);
+    Heard *heard;
+    gboolean stored = FALSE;
     g_autofree gchar *key = sent_key(alias, id);
 
-    if (g_hash_table_size(self->fed_heard) >= FED_HEARD_MAX)
-        trim_heard(self);
+    if (count_heard(self, alias, 0) >= FED_HEARD_MAX)
+        trim_heard(self, alias);
+    heard = g_new0(Heard, 1);
     heard->state = g_strdup(state);
     heard->at = g_get_real_time();
     if (self->fed_store != NULL) {
@@ -6586,9 +6690,30 @@ note_heard(
 
         json_object_set_string_member(o, "state", state);
         json_object_set_int_member(o, "at", heard->at);
-        clawt_fed_store_kv_set(self->fed_store, "heard", key, o);
+        stored = clawt_fed_store_kv_set(self->fed_store, "heard", key, o);
     }
+    heard->stored = stored;
+    if (!g_hash_table_contains(self->fed_heard, key))
+        count_heard(self, alias, 1);
     g_hash_table_replace(self->fed_heard, g_steal_pointer(&key), heard);
+    return stored;
+}
+
+/* Whether what heard_before() says of @id is on disk; one that is not is written now. */
+static gboolean
+heard_is_stored(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *id
+){
+    g_autofree gchar *key = sent_key(alias, id);
+    Heard *heard = g_hash_table_lookup(self->fed_heard, key);
+    g_autofree gchar *state = NULL;
+
+    if (heard == NULL || heard->stored)
+        return heard != NULL;
+    state = g_strdup(heard->state);
+    return note_heard(self, alias, id, state);
 }
 
 /* Whether @alias's message @id is waiting for our operator. */
@@ -7926,7 +8051,7 @@ receive_task_state(
 
     if (proxy == NULL || state == NULL)
         return;
-    push_arrived(self, peer->alias, "task", proxy_id, NULL);
+    push_arrived(self, peer->alias, "task", proxy_id);
     if (g_strcmp0(state, "accepted") == 0 || g_strcmp0(state, "held") == 0
         || g_strcmp0(state, "refused") == 0 || g_strcmp0(state, "declined") == 0) {
         apply_task_answer(self, peer->alias, proxy_id, o, NULL);
@@ -8148,8 +8273,7 @@ on_fed_task_changed(
         if (unsent != NULL && !unsent->in_flight && g_strcmp0(unsent->alias, alias) == 0) {
             gboolean tried = unsent->tried;
 
-            fed_out_free(g_ptr_array_steal_index(self->fed_outbox, index));
-            save_outbox(self);
+            fed_out_free(outbox_take(self, index));
             if (!tried)
                 return;
         }
@@ -12004,4 +12128,19 @@ clawt_daemon_federation_rename_agent(
         if (changed)
             save_registry(self);
     }
+}
+
+/* Test only.  See clawt-daemon-private.h. */
+void
+clawt_daemon_federation_test_enqueue(
+    ClawtDaemon *self,
+    const gchar *alias,
+    const gchar *kind,
+    const gchar *id,
+    const gchar *body
+){
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (fed_on(self))
+        enqueue(self, alias, kind, id, body, NULL);
 }

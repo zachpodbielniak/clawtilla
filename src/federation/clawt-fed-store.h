@@ -220,11 +220,50 @@ void clawt_fed_store_deliveries_prune(ClawtFedStore *self,
  * @table: which kind of thing (`holds`, `costs`, `shares`)
  * @key: its key
  * @value: (nullable): the value, or %NULL to remove it
+ *
+ * Returns: whether it is written; %FALSE is also a warning
  */
-void clawt_fed_store_kv_set(ClawtFedStore *self,
-                            const gchar   *table,
-                            const gchar   *key,
-                            JsonObject    *value);
+gboolean clawt_fed_store_kv_set(ClawtFedStore *self,
+                                const gchar   *table,
+                                const gchar   *key,
+                                JsonObject    *value);
+
+/**
+ * clawt_fed_store_kv_trim:
+ * @self: a #ClawtFedStore
+ * @table: which kind of thing (`heard`)
+ * @alias: the fleet whose rows are meant; their keys are `ALIAS\nREST`
+ * @upto: the newest `at` (Unix microseconds) that goes
+ *
+ * Forgets @alias's oldest rows, in one statement.
+ *
+ * Since: 0.106.0
+ */
+void clawt_fed_store_kv_trim(ClawtFedStore *self,
+                             const gchar   *table,
+                             const gchar   *alias,
+                             gint64         upto);
+
+/**
+ * clawt_fed_store_begin:
+ * @self: a #ClawtFedStore
+ *
+ * Makes what is written until clawt_fed_store_commit() one transaction.
+ * They nest: only the outermost pair touches the file.
+ *
+ * Since: 0.106.0
+ */
+void clawt_fed_store_begin(ClawtFedStore *self);
+
+/**
+ * clawt_fed_store_commit:
+ * @self: a #ClawtFedStore
+ *
+ * Ends what clawt_fed_store_begin() began.
+ *
+ * Since: 0.106.0
+ */
+void clawt_fed_store_commit(ClawtFedStore *self);
 
 /**
  * clawt_fed_store_kv_all:

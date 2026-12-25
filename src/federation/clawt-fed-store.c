@@ -18,6 +18,7 @@ struct _ClawtFedStore {
     GObject  parent_instance;
     sqlite3 *db;
     gchar   *path;
+    guint    batch;     /* how many clawt_fed_store_begin() are open */
 };
 
 G_DEFINE_FINAL_TYPE(ClawtFedStore, clawt_fed_store, G_TYPE_OBJECT)
@@ -116,16 +117,45 @@ prepare(
     return stmt;
 }
 
-static void
+static gboolean
 finish(
     ClawtFedStore *self,
     sqlite3_stmt  *stmt
 ){
+    gboolean done;
+
     if (stmt == NULL)
-        return;
-    if (sqlite3_step(stmt) != SQLITE_DONE)
+        return FALSE;
+    done = sqlite3_step(stmt) == SQLITE_DONE;
+    if (!done)
         g_warning("%s: %s", self->path, sqlite3_errmsg(self->db));
     sqlite3_finalize(stmt);
+    return done;
+}
+
+void
+clawt_fed_store_begin(
+    ClawtFedStore *self
+){
+    g_return_if_fail(CLAWT_IS_FED_STORE(self));
+
+    if (self->batch++ == 0 && sqlite3_exec(self->db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
+        g_warning("%s: %s", self->path, sqlite3_errmsg(self->db));
+}
+
+void
+clawt_fed_store_commit(
+    ClawtFedStore *self
+){
+    g_return_if_fail(CLAWT_IS_FED_STORE(self));
+    g_return_if_fail(self->batch > 0);
+
+    if (--self->batch > 0 || sqlite3_get_autocommit(self->db))
+        return;
+    if (sqlite3_exec(self->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+        g_warning("%s: %s", self->path, sqlite3_errmsg(self->db));
+        sqlite3_exec(self->db, "ROLLBACK;", NULL, NULL, NULL);
+    }
 }
 
 static const gchar *
@@ -546,7 +576,7 @@ clawt_fed_store_deliveries_prune(
     finish(self, stmt);
 }
 
-void
+gboolean
 clawt_fed_store_kv_set(
     ClawtFedStore *self,
     const gchar   *table,
@@ -555,27 +585,54 @@ clawt_fed_store_kv_set(
 ){
     sqlite3_stmt *stmt;
 
-    g_return_if_fail(CLAWT_IS_FED_STORE(self));
+    g_return_val_if_fail(CLAWT_IS_FED_STORE(self), FALSE);
     if (value == NULL) {
         stmt = prepare(self, "DELETE FROM kv WHERE tab = ? AND key = ?");
         if (stmt == NULL)
-            return;
+            return FALSE;
         sqlite3_bind_text(stmt, 1, table, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, key, -1, SQLITE_TRANSIENT);
-        finish(self, stmt);
-        return;
+        return finish(self, stmt);
     }
     stmt = prepare(self, "INSERT OR REPLACE INTO kv(tab, key, value) VALUES (?, ?, ?)");
     if (stmt == NULL)
-        return;
+        return FALSE;
     {
         g_autofree gchar *text = text_of(value);
 
         sqlite3_bind_text(stmt, 1, table, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, key, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 3, text, -1, SQLITE_TRANSIENT);
-        finish(self, stmt);
+        return finish(self, stmt);
     }
+}
+
+void
+clawt_fed_store_kv_trim(
+    ClawtFedStore *self,
+    const gchar   *table,
+    const gchar   *alias,
+    gint64         upto
+){
+    g_autofree gchar *from = NULL;
+    g_autofree gchar *to = NULL;
+    sqlite3_stmt *stmt;
+
+    g_return_if_fail(CLAWT_IS_FED_STORE(self));
+    g_return_if_fail(alias != NULL);
+
+    /* A range, for the primary key: "\n" and the character after it. */
+    from = g_strconcat(alias, "\n", NULL);
+    to = g_strconcat(alias, "\x0b", NULL);
+    stmt = prepare(self, "DELETE FROM kv WHERE tab = ? AND key >= ? AND key < ? "
+                         "AND json_extract(value, '$.at') <= ?");
+    if (stmt == NULL)
+        return;
+    sqlite3_bind_text(stmt, 1, table, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, from, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, to, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 4, upto);
+    finish(self, stmt);
 }
 
 JsonObject *
