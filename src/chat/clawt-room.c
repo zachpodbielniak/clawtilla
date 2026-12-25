@@ -1286,6 +1286,14 @@ clawt_room_get_message_count(ClawtRoom *self)
 }
 
 GPtrArray *
+clawt_room_peek_messages(ClawtRoom *self)
+{
+    g_return_val_if_fail(CLAWT_IS_ROOM(self), NULL);
+
+    return self->messages;
+}
+
+GPtrArray *
 clawt_room_get_history(ClawtRoom *self, guint limit)
 {
     return clawt_room_get_history_before(self, NULL, limit, NULL);

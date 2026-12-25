@@ -21,6 +21,7 @@
 #include <glib.h>
 #include <json-glib/json-glib.h>
 
+#include "agent/clawt-agent-manager.h"
 #include "task/clawt-task.h"
 
 G_BEGIN_DECLS
@@ -335,8 +336,20 @@ gchar *clawt_fed_task_excerpt(ClawtTask   *task,
 gchar *clawt_fed_task_title(ClawtTask *task);
 
 /**
+ * CLAWT_FED_AGAIN_MARK:
+ *
+ * What the record of work handed over once more ends with, before the
+ * number of the attempt: how a conversation such a delivery opened is told
+ * from one somebody began.
+ *
+ * Since: 0.106.0
+ */
+#define CLAWT_FED_AGAIN_MARK "(handed over once more, attempt "
+
+/**
  * clawt_fed_assignment_message:
  * @rooms: the room manager
+ * @agents: the agent manager
  * @task: a task another fleet handed us (its origin is `fleet:ALIAS:AGENT`)
  * @assignee: the agent of ours that does it
  * @tier: (nullable): the link's tier, when the caller knows it
@@ -350,7 +363,13 @@ gchar *clawt_fed_task_title(ClawtTask *task);
  * it.  Each used to compose its own, and the later ones handed the same
  * words over as the operator's, unfenced (VENTURE #1034).
  *
- * The room records the work alone: the other fleet may read that room.
+ * That conversation is the one the work came in.  An assignee it was handed
+ * on to is given it by the agent of ours that had it before, or by the
+ * operator when that one is gone, in their own room, as the handoff was:
+ * the fence and the line above it are the same, and no conversation between
+ * that assignee and the other fleet comes of it.
+ *
+ * The room of the other fleet records the work alone: that fleet may read it.
  * The message is one hop deep; a caller that knows better sets it.
  *
  * Returns: (transfer full) (nullable): the message to route, or %NULL
@@ -358,6 +377,7 @@ gchar *clawt_fed_task_title(ClawtTask *task);
  * Since: 0.106.0
  */
 ClawtMessage *clawt_fed_assignment_message(ClawtRoomManager  *rooms,
+                                           ClawtAgentManager *agents,
                                            ClawtTask         *task,
                                            const gchar       *assignee,
                                            const gchar       *tier,

@@ -10054,8 +10054,8 @@ rehand_task(ClawtDaemon *self, ClawtTask *task, GError **error)
     g_autoptr(ClawtMessage) message = NULL;
 
     if (clawt_sender_kind_of(sender) == CLAWT_SENDER_REMOTE) {
-        message = clawt_fed_assignment_message(self->rooms, task, assignee,
-                                               NULL, again, error);
+        message = clawt_fed_assignment_message(self->rooms, self->agents, task,
+                                               assignee, NULL, again, error);
         if (message == NULL)
             return FALSE;
         clawt_message_set_redelivery(message, TRUE);

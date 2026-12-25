@@ -32,6 +32,7 @@
 
 #include "clawtilla.h"
 #include "clawt-daemon-private.h"
+#include "chat/clawt-room-private.h"
 #include "federation/clawt-fed-log.h"
 
 #include <errno.h>
@@ -6779,6 +6780,44 @@ plain_token(
 }
 
 /*
+ * Whether the conversation @room_id was begun by somebody: by our side, or
+ * by the other fleet when it could reach us.  Work handed over once more
+ * used to open one for whoever had been handed it here, which is neither,
+ * and what that fleet has said in it since does not make it one: only a
+ * word of our own side's, that no task and no message of theirs brought
+ * about, does.
+ */
+static gboolean
+conversation_is_ongoing(
+    ClawtDaemon *self,
+    const gchar *room_id
+){
+    ClawtRoom *room = clawt_room_manager_get(self->rooms, room_id);
+    GPtrArray *messages;
+    guint i;
+
+    if (room == NULL)
+        return FALSE;
+    messages = clawt_room_peek_messages(room);
+    for (i = 0; i < messages->len; i++) {
+        ClawtMessage *message = g_ptr_array_index(messages, i);
+        const gchar *body = clawt_message_get_body(message);
+        gboolean remote = clawt_sender_kind_of(clawt_message_get_sender_id(message))
+            == CLAWT_SENDER_REMOTE;
+
+        if (i == 0 && !(remote && clawt_message_get_task_id(message) != NULL && body != NULL
+                        && strstr(body, CLAWT_FED_AGAIN_MARK) != NULL))
+            return TRUE;
+        if (clawt_message_get_task_id(message) != NULL
+            || clawt_sender_kind_of(clawt_message_get_sender_id(message)) == CLAWT_SENDER_SYSTEM)
+            continue;
+        return !remote;
+    }
+    /* Opened, and nothing said in it yet: the operator opened it. */
+    return messages->len == 0;
+}
+
+/*
  * A message from another fleet, checked against what *our* grant to it
  * says, in this order: well-formed, an agent it may reach, within its
  * hops and its hourly allowance, then the grant's `message` mode --
@@ -6844,8 +6883,7 @@ receive_message(
      */
     {
         g_autofree gchar *existing = to != NULL ? clawt_fed_room_id(peer->alias, to, from) : NULL;
-        gboolean ongoing = existing != NULL
-            && clawt_room_manager_get(self->rooms, existing) != NULL;
+        gboolean ongoing = existing != NULL && conversation_is_ongoing(self, existing);
 
         gboolean to_operator = g_strcmp0(to, "user") == 0 && ongoing;
 
@@ -7676,7 +7714,7 @@ start_remote_task(
     clawt_task_set_room(task, clawt_room_get_id(room));
     clawt_task_manager_save(self->tasks, task, NULL);
 
-    message = clawt_fed_assignment_message(self->rooms, task, to,
+    message = clawt_fed_assignment_message(self->rooms, self->agents, task, to,
                                            clawt_fed_tier_nick(peer->tier), NULL, error);
     if (message == NULL) {
         clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),

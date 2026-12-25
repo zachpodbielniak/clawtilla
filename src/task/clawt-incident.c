@@ -2155,8 +2155,9 @@ queue_attempt(
 	sender = retry_sender(self, task);
 
 	if (clawt_sender_kind_of(sender) == CLAWT_SENDER_REMOTE) {
-		message = clawt_fed_assignment_message(self->rooms, task, assignee,
-		                                       NULL, attempt_line, &local);
+		message = clawt_fed_assignment_message(self->rooms, self->agents,
+		                                       task, assignee, NULL,
+		                                       attempt_line, &local);
 		goto send;
 	}
 

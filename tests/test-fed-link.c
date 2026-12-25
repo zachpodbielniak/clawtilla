@@ -6090,6 +6090,57 @@ cut_turn(
 }
 
 /*
+ * A's chief writes to B's worker, whom B's grant does not let it reach;
+ * whether it was told no, for the @n'th time.
+ */
+static gboolean
+worker_is_out_of_reach(
+    Pair  *p,
+    guint  n
+){
+    static const gchar *const room = "fed:bravo-lab:a-chief:b-worker";
+    g_autofree gchar *said = g_strdup_printf("KNOCK-%u", n);
+    g_autoptr(GError) error = NULL;
+    gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+    g_assert_true(clawt_daemon_federation_send_ref(p->a, "a-chief", "b-worker@bravo-lab", said,
+                                                   TRUE, NULL, &error));
+    g_assert_no_error(error);
+    while (lines_with(p->ca, room, "there is no agent here you may reach") < n
+           && !mailbox_has(p->b, "b-worker", said) && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(p->context, FALSE);
+    /* Of what the worker has said in B, worker_has_it_here(), none came with the answer. */
+    g_assert_cmpuint(lines_with(p->ca, room, "WORKER-CLOSES"), ==, 0);
+    return lines_with(p->ca, room, "there is no agent here you may reach") == n
+        && !mailbox_has(p->b, "b-worker", said);
+}
+
+/* What B gave its worker went into a room of B's own, and what is said there stays. */
+static void
+worker_has_it_here(
+    Pair  *p,
+    guint  nth
+){
+    ClawtMailbox *mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(p->b->agents,
+                                                                            "b-worker"));
+    g_autoptr(GPtrArray) items = clawt_mailbox_list(mailbox, NULL);
+    g_autoptr(ClawtMessage) message = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *said = NULL;
+    const gchar *room;
+
+    g_assert_cmpuint(handed_as_theirs(p, "b-worker", "b-chief", "PROMPT-X"), ==, 1);
+    g_assert_null(clawt_room_manager_get(p->b->rooms, "fed:alpha:b-worker:a-chief"));
+    room = clawt_mailbox_item_get_room(g_ptr_array_index(items, items->len - 1));
+    g_assert_false(clawt_fed_room_parse(room, NULL, NULL, NULL));
+    /* Once each: the same words twice are refused as a repeat. */
+    said = g_strdup_printf("WORKER-CLOSES %u", nth);
+    message = clawt_message_new(room, "b-worker", said);
+    clawt_mailbox_router_send(p->b->router, message, &error);
+    g_assert_no_error(error);
+}
+
+/*
  * VENTURE #1034.  Work another fleet handed us came fenced, as its own, the
  * first time only: each later door composed the delivery again, and an
  * origin that is no agent of ours became the operator, whose words are not
@@ -6221,8 +6272,69 @@ test_given_work_stays_theirs(void)
     clawt_daemon_turn_settle(p.b, "b-chief");
     w.agent = "b-worker";
     w.from = "b-chief";
-    if (wait_until(&p, "the handoff", probe_handed, &w))
-        g_assert_cmpuint(handed_as_theirs(&p, "b-worker", "b-chief", prompt), ==, 1);
+    if (!wait_until(&p, "the handoff", probe_handed, &w))
+        goto out;
+    worker_has_it_here(&p, 1);
+    g_assert_true(worker_is_out_of_reach(&p, 1));
+
+    /*
+     * Each of the doors again.  They opened a conversation between the
+     * worker and the other fleet, and one that exists is not judged by the
+     * grant: the worker was in reach from then on.
+     */
+    empty_mailbox(p.b, "b-worker");
+    clawt_task_manager_fail(p.b->tasks, tid, "boom");
+    must(p.cb, "task.retry", req);
+    g_assert_true(mailbox_has(p.b, "b-worker", "Start from the work itself"));
+    worker_has_it_here(&p, 2);
+    g_assert_true(worker_is_out_of_reach(&p, 2));
+
+    empty_mailbox(p.b, "b-worker");
+    clawt_task_manager_start(p.b->tasks, tid);
+    /* A task has one such retry, and this one's is spent above. */
+    task = clawt_task_manager_get(p.b->tasks, tid);
+    clawt_task_set_retried_after_restart(task, FALSE);
+    clawt_task_manager_save(p.b->tasks, task, NULL);
+    one_down(&p, FALSE);
+    one_up(&p, FALSE);
+    if (!wait_until(&p, "the restart to hand it to the worker", probe_handed, &w))
+        goto out;
+    g_assert_true(mailbox_has(p.b, "b-worker", "clawtilla is trying it once more by itself"));
+    worker_has_it_here(&p, 3);
+
+    g_assert_true(clawt_daemon_start_agent(p.b, "b-worker", &error));
+    g_assert_no_error(error);
+    empty_mailbox(p.b, "b-worker");
+    clawt_task_manager_start(p.b->tasks, tid);
+    g_assert_true(clawt_daemon_stop_agent(p.b, "b-worker", FALSE));
+    if (!wait_until(&p, "the stop to hand it to the worker", probe_handed, &w))
+        goto out;
+    g_assert_true(mailbox_has(p.b, "b-worker", "You were stopped while"));
+    worker_has_it_here(&p, 4);
+    if (!wait_for(&p, p.ca, "health", "live"))
+        goto out;
+    g_assert_true(worker_is_out_of_reach(&p, 3));
+
+    /* A conversation such a delivery had opened already is none either. */
+    {
+        ClawtRoom *opened = clawt_room_manager_get_fed(p.b->rooms, "alpha", "b-worker", "a-chief");
+        g_autoptr(ClawtMessage) again = clawt_message_new(
+            clawt_room_get_id(opened), remote, "PROMPT-X\n\n(handed over once more, attempt 2)");
+        g_autoptr(ClawtMessage) answer = clawt_message_new(clawt_room_get_id(opened), "b-worker",
+                                                           "done");
+        g_autoptr(ClawtMessage) ours = clawt_message_new(clawt_room_get_id(opened), "b-worker",
+                                                         "a word of our own");
+
+        clawt_message_set_task_id(again, tid);
+        clawt_message_set_task_id(answer, tid);
+        g_assert_true(clawt_room_append(opened, again, NULL));
+        g_assert_true(clawt_room_append(opened, answer, NULL));
+        g_assert_true(worker_is_out_of_reach(&p, 4));
+
+        /* Our side's own word begins one. */
+        g_assert_true(clawt_room_append(opened, ours, NULL));
+        g_assert_false(worker_is_out_of_reach(&p, 5));
+    }
 out:
     pair_down(&p);
 }
