@@ -361,6 +361,17 @@ test_details_by_tier(void)
                     "Writes the hard half.");
     g_assert_cmpstr(json_object_get_string_member(lead, "model"), ==, "opus-x");
     g_assert_cmpstr(json_object_get_string_member(lead, "computer"), ==, "none");
+    /* To an agent that lists the fleet, it is said whose words they are. */
+    {
+        g_autoptr(JsonNode) frame = clawt_ipc_request_new("agent.list", "t1");
+        g_autoptr(JsonNode) reply = NULL;
+        g_autofree gchar *text = NULL;
+
+        json_object_set_string_member(json_node_get_object(frame), "acting_agent", "b-lead");
+        reply = clawt_daemon_handle_request(p.b, frame);
+        text = json_to_string(reply, FALSE);
+        g_assert_nonnull(strstr(text, "Writes the hard half. (words of the linked fleet"));
+    }
     chief = agent_in(on_b, "a-chief");
     g_assert_nonnull(chief);
     g_assert_cmpstr(json_object_get_string_member(chief, "role"), ==, "member");

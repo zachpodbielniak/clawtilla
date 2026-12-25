@@ -2896,6 +2896,7 @@ fed_peer_item(ClawtWebApp *app, JsonObject *peer)
     g_autoptr(HtmxElement) details = HTMX_ELEMENT(htmx_details_new());
     g_autoptr(JsonNode) shown = NULL;
     JsonArray *grant;
+    JsonArray *problems;
     guint i;
 
     htmx_element_add_class(HTMX_ELEMENT(row), "list-item");
@@ -2997,6 +2998,12 @@ fed_peer_item(ClawtWebApp *app, JsonObject *peer)
             clawt_web_add(table, g_steal_pointer(&line));
         }
         htmx_node_add_child(HTMX_NODE(details), HTMX_NODE(table));
+
+        /* A rule that did not apply, and what would make it. */
+        problems = clawt_web_member_array(clawt_web_root(shown), "problems");
+        for (i = 0; problems != NULL && i < json_array_get_length(problems); i++)
+            clawt_web_add(details, clawt_web_notice(
+                json_array_get_string_element(problems, i), "info"));
 
         htmx_element_add_class(HTMX_ELEMENT(grant_form), "fed-grant-editor");
         clawt_web_add(grant_form, clawt_web_field("Change the grant", "change", NULL,

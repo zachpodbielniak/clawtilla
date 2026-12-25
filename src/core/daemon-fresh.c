@@ -37,6 +37,9 @@
 #include "core/clawt-daemon-private.h"
 #include "agent/clawt-session-clear.h"
 
+/* How long a stopping daemon waits for the disk to take session work. */
+#define STOP_SESSIONS_WAIT_SECONDS (10)
+
 typedef enum {
 	SESSION_JOB_LOAD,    /* read the kept start time back */
 	SESSION_JOB_KEEP,    /* keep a first turn's time, the older one winning */
@@ -414,6 +417,37 @@ on_session_started(ClawtMailboxRouter *router,
 	job->started_at = started_at;
 	job->generation = generation;
 	session_job_push(self, job);
+}
+
+/*
+ * A stop used to return with this work still on its worker, and the
+ * process exits next: a session begun just before a restart lost its
+ * start, so it was young again, and one being dropped was not, so the
+ * agent went on with the conversation it had been taken out of.
+ */
+void
+clawt_daemon_fresh_quiesce(ClawtDaemon *self)
+{
+	GMainContext *context;
+	gint64 deadline;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	context = self->main_context != NULL
+	          ? self->main_context : g_main_context_default();
+	deadline = g_get_monotonic_time() +
+	           STOP_SESSIONS_WAIT_SECONDS * G_USEC_PER_SEC;
+
+	while (self->session_jobs > 0 && g_get_monotonic_time() < deadline) {
+		if (!g_main_context_iteration(context, FALSE))
+			g_usleep(1000);
+	}
+
+	if (self->session_jobs > 0)
+		g_warning("stopping with session work unfinished after %d s: an "
+		          "agent may resume a session that was being dropped, or "
+		          "count its session's age from the next start",
+		          STOP_SESSIONS_WAIT_SECONDS);
 }
 
 void

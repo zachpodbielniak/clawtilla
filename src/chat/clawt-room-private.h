@@ -13,6 +13,8 @@
 
 #include <glib.h>
 
+#include "chat/clawt-room.h"
+
 G_BEGIN_DECLS
 
 /* Has the store writer try them once more: a flush after it waits for
@@ -27,6 +29,9 @@ void clawt_room_unwritten_forget(const gchar *path);
  * when there is room, so nobody may move or remove it before that.  Behind
  * what the store writer has queued: on it, or after a flush. */
 gboolean clawt_room_unwritten_settle(const gchar *path);
+
+/* (transfer none): what was said in @self, oldest first, not copied. */
+GPtrArray *clawt_room_peek_messages(ClawtRoom *self);
 
 /* Whether any line of any transcript waits for room. */
 gboolean clawt_room_unwritten_any(void);

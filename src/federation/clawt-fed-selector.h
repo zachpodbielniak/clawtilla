@@ -62,12 +62,51 @@ gboolean clawt_fed_selector_check(const gchar  *selector,
  * @peer: the peer: `alias`, `label`, `tier`, `owner`, `tags` (array of
  *   strings) and `health`, each optional
  *
- * A malformed selector matches nothing.
+ * A malformed selector matches nothing.  The names are compared as they
+ * are shown, whoever wrote them, so this is for a listing's filter; what
+ * decides a permission asks clawt_fed_selector_judge().
  *
  * Returns: %TRUE if @peer matches
  */
 gboolean clawt_fed_selector_matches(const gchar *selector,
                                     JsonObject  *peer);
+
+/**
+ * ClawtFedMatch:
+ * @CLAWT_FED_MATCH_NONE: it does not match
+ * @CLAWT_FED_MATCH_CLAIMED: whether it matches rests on a name or an
+ *   owner that only the other fleet has given
+ * @CLAWT_FED_MATCH_CERTAIN: it matches by what this fleet's operator set
+ *
+ * How far a selector's match can be relied on.
+ *
+ * Since: 0.106.0
+ */
+typedef enum {
+    CLAWT_FED_MATCH_NONE = 0,
+    CLAWT_FED_MATCH_CLAIMED,
+    CLAWT_FED_MATCH_CERTAIN
+} ClawtFedMatch;
+
+/**
+ * clawt_fed_selector_judge:
+ * @selector: a peer selector
+ * @peer: the peer, as clawt_fed_selector_matches() takes it, with
+ *   `alias_confirmed`, `label_confirmed` and `owner_confirmed` (booleans;
+ *   absent is not confirmed)
+ *
+ * What a permission may rest on.  `owner:` and `name:` are unknown until
+ * the operator has said who the fleet is, in a negated term as in a plain
+ * one: a fleet can no more talk its way out of `!owner:x` than into
+ * `owner:x`.
+ *
+ * Returns: a #ClawtFedMatch; %CLAWT_FED_MATCH_NONE for a malformed
+ *   selector
+ *
+ * Since: 0.106.0
+ */
+ClawtFedMatch clawt_fed_selector_judge(const gchar *selector,
+                                       JsonObject  *peer);
 
 /**
  * clawt_fed_agent_selector_check:

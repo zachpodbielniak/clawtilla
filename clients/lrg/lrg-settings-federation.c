@@ -359,6 +359,8 @@ on_shown(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_d
     JsonObject *o = clawt_ipc_reply_object(reply);
     JsonArray *grant = o != NULL && json_object_has_member(o, "grant")
         ? json_object_get_array_member(o, "grant") : NULL;
+    JsonArray *problems = o != NULL && json_object_has_member(o, "problems")
+        ? json_object_get_array_member(o, "problems") : NULL;
     g_autoptr(GString) text = g_string_new(NULL);
     g_autofree gchar *title = clawt_fed_peer_title(o);
     g_autofree gchar *body = NULL;
@@ -373,6 +375,9 @@ on_shown(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_d
                                clawt_ipc_payload_boolean(f, "overridden", FALSE)
                                    ? "set for this fleet" : clawt_ipc_payload_string(f, "source"));
     }
+    /* A rule that did not apply, and what would make it. */
+    for (i = 0; problems != NULL && i < json_array_get_length(problems); i++)
+        g_string_append_printf(text, "\n! %s\n", json_array_get_string_element(problems, i));
     body = g_strdup_printf("Safety words %s. Reached at %s. Change a field with "
                            "clawtilla federation set %s FIELD=VALUE.",
                            clawt_ipc_payload_string(o, "safety_words"),

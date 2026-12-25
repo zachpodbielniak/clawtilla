@@ -12779,6 +12779,11 @@ task_prompt_summary(ClawtTask *task)
     if (prompt == NULL)
         return g_strdup("(no prompt recorded)");
 
+    /* Another fleet's: said to be, and nothing in it that marks a voice. */
+    line = clawt_fed_task_excerpt(task, prompt, TRUE, TASK_LIST_PROMPT_CHARS);
+    if (line != NULL)
+        return g_steal_pointer(&line);
+
     newline = strchr(prompt, '\n');
     line = (newline != NULL) ? g_strndup(prompt, (gsize)(newline - prompt))
                              : g_strdup(prompt);
@@ -13282,9 +13287,12 @@ task_refusal_for(ClawtMcpTools *self, const gchar *task_id,
 #define TASK_STATUS_RESULT_BYTES 600
 
 static void
-append_result_excerpt(GString *out, const gchar *result)
+append_result_excerpt(GString *out, ClawtTask *task)
 {
+    const gchar *result = clawt_task_get_result(task);
     const gchar *end = result;
+    g_autofree gchar *shown = NULL;
+    g_autofree gchar *words = NULL;
     const gchar *stop;
     guint lines = 0;
     gboolean cut;
@@ -13326,8 +13334,10 @@ append_result_excerpt(GString *out, const gchar *result)
     while (end > result && (end[-1] == '\n' || end[-1] == '\r'))
         end--;
 
-    g_string_append(out, "\nResult:\n");
-    g_string_append_len(out, result, end - result);
+    /* Cut first and quoted after, or the cut could take the fence's end. */
+    shown = g_strndup(result, (gsize)(end - result));
+    words = clawt_fed_task_words(task, shown);
+    g_string_append_printf(out, "\nResult:\n%s", words);
 
     if (cut)
         g_string_append(out, "\n[...] clawtilla_task_result has the whole "
@@ -13349,7 +13359,7 @@ append_reason(
 	GString   *out,
 	ClawtTask *task
 ){
-	const gchar *reason = clawt_task_get_reason(task);
+	g_autofree gchar *reason = clawt_fed_task_reason(task);
 	const gchar *who = NULL;
 
 	if (reason == NULL)
@@ -13399,6 +13409,7 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
                  JsonObject *arguments, gboolean *is_error)
 {
     const gchar *task_id = argument_string(arguments, "task_id");
+    g_autofree gchar *note = NULL;
     g_autoptr(GString) out = NULL;
     ClawtTask *task;
 
@@ -13507,19 +13518,18 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
      * with its PR open said "completed" and then "Next: failing host
      * tests", and the result -- the answer -- was not shown at all.
      */
+    note = clawt_fed_task_words(task, clawt_task_get_progress_note(task));
     if (clawt_task_is_finished(task)) {
         if (clawt_task_get_result(task) != NULL)
-            append_result_excerpt(out, clawt_task_get_result(task));
+            append_result_excerpt(out, task);
 
-        if (clawt_task_get_progress_note(task) != NULL)
+        if (note != NULL)
             g_string_append_printf(out, "\nLast progress note from %s, "
                                         "from before it finished: %s",
-                                   clawt_task_get_assignee(task),
-                                   clawt_task_get_progress_note(task));
-    } else if (clawt_task_get_progress_note(task) != NULL) {
+                                   clawt_task_get_assignee(task), note);
+    } else if (note != NULL) {
         g_string_append_printf(out, "\nLatest from %s: %s",
-                               clawt_task_get_assignee(task),
-                               clawt_task_get_progress_note(task));
+                               clawt_task_get_assignee(task), note);
     }
 
     /* Out of the file, perhaps for a moment: nobody else has its work. */
@@ -13530,13 +13540,15 @@ tool_task_status(ClawtMcpTools *self, const gchar *agent_id,
             g_string_append_printf(out, "\nNot moving: %s.", missing);
     }
 
-    if (clawt_task_get_waiting_on(task) != NULL)
+    if (clawt_task_get_waiting_on(task) != NULL) {
+        g_autofree gchar *question = clawt_fed_task_words(
+            task, clawt_task_get_question(task));
+
         g_string_append_printf(out, "\nWaiting on %s%s%s",
                                clawt_task_get_waiting_on(task),
-                               clawt_task_get_question(task) != NULL
-                                   ? ": " : "",
-                               clawt_task_get_question(task) != NULL
-                                   ? clawt_task_get_question(task) : "");
+                               question != NULL ? ": " : "",
+                               question != NULL ? question : "");
+    }
 
     /*
      * And whether anybody actually said it was done.  "They reported a
@@ -13645,9 +13657,9 @@ tool_task_result(ClawtMcpTools *self, const gchar *agent_id,
 	 * preamble, but a line in it that reads as the daemon is believed
 	 * here just the same, so it gets the escaping a delivery does.
 	 */
-	note = clawt_preamble_escape(clawt_task_get_progress_note(task));
-	result = clawt_preamble_escape(clawt_task_get_result(task));
-	reason = clawt_preamble_escape(clawt_task_get_reason(task));
+	note = clawt_fed_task_words(task, clawt_task_get_progress_note(task));
+	result = clawt_fed_task_words(task, clawt_task_get_result(task));
+	reason = clawt_fed_task_reason(task);
 
     /*
      * In review the result exists and is the very thing being judged:

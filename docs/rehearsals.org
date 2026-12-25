@@ -37,7 +37,7 @@ Name exactly one source. The work is given to the starting agent's copy as a tas
 1. *A brief* for an agent: the text, as a delegation would hand it over.
 2. *A routine*, run now: its =instructions=, given to a copy of its =agent=. A read-only routine is rehearsed without the read-only rule, and the report says so.
 3. *A trigger* with a sample payload: the prompt the trigger would build (=clawt_trigger_build_prompt()=), with the payload fenced as untrusted exactly as for real, given to a copy of the trigger's first recipient. =--event= names the event (default =push=).
-4. *A past task*: its prompt and the words that asked for it (=request_message=, VENTURE #149), given to a copy of its assignee. Both come from ~tasks.db~. Mailbox items are pruned after a day, and a replay never depends on one.
+4. *A past task*: its prompt and the words that asked for it (=request_message=, VENTURE #149), given to a copy of its assignee. Both come from ~tasks.db~. A task another fleet gave this one keeps the line that names the fleet and the fence round its words (VENTURE #1034). Mailbox items are pruned after a day, and a replay never depends on one.
 
 * What a copy is
 

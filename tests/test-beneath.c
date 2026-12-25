@@ -731,6 +731,88 @@ test_a_workspace_shared_with_a_walled_one(Fixture *f, gconstpointer data)
 	}
 }
 
+/*
+ * The fleet's walled agents are remembered between questions, so every
+ * way the configuration changes has to be seen by the next one: asked
+ * before and after each here, on one configuration (VENTURE #1032).
+ */
+static void
+test_an_edit_is_seen_at_once(Fixture *f, gconstpointer data)
+{
+	g_autoptr(ClawtConfig) config =
+		load(f, "  - id: other\n    computer:\n      type: container\n");
+	ClawtAgentConfig *other = clawt_config_get_agent(config, "other");
+	g_autofree gchar *agents = g_path_get_dirname(f->root);
+	g_autofree gchar *outside = g_build_filename(f->dir, "outside", NULL);
+	g_autoptr(ClawtMount) mount = clawt_mount_new(agents, "/work");
+	g_autoptr(GError) error = NULL;
+
+	(void)data;
+
+#define FOLLOWS(yes) \
+	g_assert_cmpint(clawt_agent_config_follows_links( \
+		clawt_config_get_agent(config, "scribe")), ==, (yes))
+
+	clawt_mount_set_mode(mount, CLAWT_MOUNT_MODE_RW);
+	FOLLOWS(TRUE);
+
+	/* a mount of the agent's own, and gone again */
+	g_assert_true(clawt_agent_config_add_mount(other, mount));
+	FOLLOWS(FALSE);
+	g_assert_true(clawt_agent_config_remove_mount(other, "/work"));
+	FOLLOWS(TRUE);
+
+	/* one the whole fleet is given */
+	g_assert_true(clawt_config_add_default_mount(config, mount));
+	FOLLOWS(FALSE);
+	g_assert_true(clawt_config_remove_default_mount(config, "/work"));
+	FOLLOWS(TRUE);
+
+	/* its workspace, by a scalar; undone by a rollback */
+	clawt_agent_config_begin_change(other);
+	g_assert_true(clawt_agent_config_set_string(other, "workspace", agents));
+	FOLLOWS(FALSE);
+	clawt_agent_config_rollback_change(other);
+	FOLLOWS(TRUE);
+
+	/* a list, once the computer is one that reads it */
+	g_assert_true(clawt_agent_config_set_string(other, "computer.type",
+	                                            "host"));
+	{
+		const gchar *allow[] = { agents, NULL };
+
+		g_assert_true(clawt_agent_config_set_string_list(
+			other, "computer.host.allow_paths", allow));
+	}
+	FOLLOWS(TRUE);
+	g_assert_true(clawt_agent_config_set_string(
+		other, "computer.host.confine", "bwrap"));
+	FOLLOWS(FALSE);
+
+	/* the agent itself gone, and one like it back */
+	g_assert_true(clawt_config_remove_agent(config, "other"));
+	FOLLOWS(TRUE);
+	other = clawt_config_add_agent(config, "third", &error);
+	g_assert_no_error(error);
+	g_assert_true(clawt_agent_config_set_string(other, "workspace", agents));
+	FOLLOWS(TRUE);
+	g_assert_true(clawt_agent_config_set_string(other, "runtime.confine",
+	                                            "bwrap"));
+	FOLLOWS(FALSE);
+
+	/*
+	 * And what is not the configuration's: only names are remembered, so
+	 * a directory that becomes a link to this workspace counts at once.
+	 */
+	g_assert_true(clawt_agent_config_set_string(other, "workspace", outside));
+	if (g_file_test(outside, G_FILE_TEST_EXISTS))
+		clawt_test_remove_tree(outside);
+	FOLLOWS(TRUE);
+	g_assert_cmpint(symlink(agents, outside), ==, 0);
+	FOLLOWS(FALSE);
+#undef FOLLOWS
+}
+
 /* Who has a wall: every way an agent can write there and be held in. */
 static void
 test_who_is_confined(Fixture *f, gconstpointer data)
@@ -1051,6 +1133,7 @@ main(gint argc, gchar **argv)
 	ADD("/beneath/who-is-confined", test_who_is_confined);
 	ADD("/beneath/a-workspace-shared-with-a-walled-one",
 	    test_a_workspace_shared_with_a_walled_one);
+	ADD("/beneath/an-edit-is-seen-at-once", test_an_edit_is_seen_at_once);
 	ADD("/beneath/read-named", test_read_named);
 	ADD("/beneath/avatar", test_avatar);
 	ADD("/beneath/media-image", test_media_image);

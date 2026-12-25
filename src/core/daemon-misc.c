@@ -1129,7 +1129,8 @@ clawt_daemon_event_reads_teardown(ClawtDaemon *self)
  * holds so far.  The first always goes in.
  */
 static gboolean
-decision_fits(JsonArray *out, gsize *size, ClawtDecision *decision, gint64 now)
+decision_fits(ClawtDaemon *self, JsonArray *out, gsize *size,
+              ClawtDecision *decision, gint64 now)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
     g_autoptr(JsonNode) node = NULL;
@@ -1137,6 +1138,7 @@ decision_fits(JsonArray *out, gsize *size, ClawtDecision *decision, gint64 now)
 
     clawt_daemon_add_decision_object(builder, decision, now);
     node = json_builder_get_root(builder);
+    clawt_daemon_fence_decision(self, json_node_get_object(node));
     one = clawt_ipc_json_size(node) + 1;
 
     if (json_array_get_length(out) > 0 && *size + one > CLAWT_IPC_LIST_BYTES)
@@ -1204,7 +1206,7 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
             self->decisions, only);
 
         if (one != NULL)
-            decision_fits(out, &size, one, now);
+            decision_fits(self, out, &size, one, now);
     } else if (room != NULL) {
         /*
          * Every state, oldest first, because a chat draws a settled
@@ -1216,8 +1218,8 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
         /* From the newest, so what does not fit is the oldest. */
         for (i = asked != NULL ? asked->len : 0; i > 0; i--)
-            if (!decision_fits(out, &size, g_ptr_array_index(asked, i - 1),
-                               now))
+            if (!decision_fits(self, out, &size,
+                               g_ptr_array_index(asked, i - 1), now))
                 break;
         backwards = TRUE;
     } else {
@@ -1227,7 +1229,8 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         g_autoptr(GPtrArray) settled = NULL;
 
         for (i = 0; open != NULL && i < open->len; i++)
-            if (!decision_fits(out, &size, g_ptr_array_index(open, i), now))
+            if (!decision_fits(self, out, &size, g_ptr_array_index(open, i),
+                               now))
                 break;
 
         /* One more than asked for says whether there is a next page. */
@@ -1238,7 +1241,7 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
         for (i = 0; settled != NULL && i < settled->len; i++) {
             ClawtDecision *one = g_ptr_array_index(settled, i);
 
-            if (i < limit && decision_fits(out, &size, one, now))
+            if (i < limit && decision_fits(self, out, &size, one, now))
                 continue;
 
             if (i > 0) {

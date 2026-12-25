@@ -382,8 +382,9 @@ send_agent_comment(
 	g_autofree gchar *body = NULL;
 
 	if (room == NULL || clawt_room_has_member(room, name)) {
+		title = clawt_fed_task_title(task);
 		body = g_strdup_printf("%s commented on task %s (%s):\n\n%s", name,
-		                       task_id, clawt_task_get_title(task), text);
+		                       task_id, title, text);
 
 		return clawt_mailbox_router_send_to(
 			self->router, name,
@@ -391,7 +392,7 @@ send_agent_comment(
 			task_id, clawt_agent_get_hop_depth(author) + 1, error) >= 0;
 	}
 
-	title = clawt_preamble_escape(clawt_task_get_title(task));
+	title = clawt_fed_task_title(task);
 	quoted = clawt_preamble_escape(text);
 	body = g_strdup_printf("[clawtilla] %s commented on task %s (%s):\n\n%s",
 	                       name, task_id, title, quoted);
@@ -502,9 +503,10 @@ clawt_daemon_task_comment(
 	    clawt_task_get_assignee(task) != NULL &&
 	    (agent == NULL ||
 	     g_strcmp0(author, clawt_task_get_assignee(task)) != 0)) {
+		g_autofree gchar *title = clawt_fed_task_title(task);
 		g_autofree gchar *body = (said != NULL) ? g_strdup(said)
 			: g_strdup_printf("The operator commented on task %s (%s):\n\n%s",
-			                  task_id, clawt_task_get_title(task), text);
+			                  task_id, title, text);
 		const gchar *target = clawt_task_get_thread_room(task) != NULL
 			? clawt_task_get_thread_room(task)
 			: clawt_task_get_assignee(task);
@@ -626,11 +628,10 @@ on_task_waiting(ClawtTaskManager *tasks, const gchar *task_id,
     ClawtTask *task = clawt_task_manager_get(tasks, task_id);
     const gchar *party;
     const gchar *assignee;
-    const gchar *what;
+    g_autofree gchar *what = NULL;
     g_autoptr(ClawtMessage) message = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *body = NULL;
-    g_autofree gchar *clip = NULL;
     ClawtRoom *room;
 
     if (task == NULL)
@@ -670,11 +671,12 @@ on_task_waiting(ClawtTaskManager *tasks, const gchar *task_id,
         return g_strdup_printf("there is no direct room between %s and %s",
                                assignee, party);
 
-    what = clawt_task_get_title(task);
-    if (what == NULL) {
-        clip = clawt_utf8_truncate(clawt_task_get_prompt(task), 120, FALSE);
-        what = clip;
-    }
+    what = clawt_fed_task_title(task);
+    if (what == NULL)
+        what = clawt_fed_task_excerpt(task, clawt_task_get_prompt(task), TRUE,
+                                   120);
+    if (what == NULL)
+        what = clawt_utf8_truncate(clawt_task_get_prompt(task), 120, FALSE);
 
     body = g_strdup_printf(
         "%s cannot go on with task %s (\"%s\") until you answer:\n\n%s\n\n"
@@ -1720,7 +1722,7 @@ add_task_fields(JsonBuilder *builder, ClawtTask *task, GPtrArray *fields)
     JsonObject *object;
     guint i;
 
-    clawt_daemon_add_task_object(whole, task);
+    clawt_daemon_add_task_object_raw(whole, task);
     node = json_builder_get_root(whole);
     object = json_node_get_object(node);
 
@@ -1751,7 +1753,7 @@ task_list_node(ClawtTask *task, GPtrArray *fields)
     if (fields != NULL)
         add_task_fields(builder, task, fields);
     else
-        clawt_daemon_add_task_object(builder, task);
+        clawt_daemon_add_task_object_raw(builder, task);
 
     return json_builder_get_root(builder);
 }
@@ -1802,14 +1804,16 @@ task_list_fitting(ClawtTaskPage *page, GPtrArray *fields, guint *cut)
     *cut = 0;
 
     for (i = 0; i < page->tasks->len; i++) {
-        g_autoptr(JsonNode) node = task_list_node(
-            g_ptr_array_index(page->tasks, i), fields);
-        gsize one = clawt_ipc_json_size(node) + 1;
+        ClawtTask *task = g_ptr_array_index(page->tasks, i);
+        g_autoptr(JsonNode) node = task_list_node(task, fields);
+        gsize one;
 
-        if (one > CLAWT_IPC_LIST_BYTES) {
+        if (clawt_ipc_json_size(node) + 1 > CLAWT_IPC_LIST_BYTES)
             shorten_task_texts(node);
-            one = clawt_ipc_json_size(node) + 1;
-        }
+
+        /* After the cut, which would take a fence's end with it. */
+        clawt_daemon_fence_task(json_node_get_object(node), task);
+        one = clawt_ipc_json_size(node) + 1;
 
         if (i > 0 && size + one > CLAWT_IPC_LIST_BYTES) {
             *cut = page->tasks->len - i;
@@ -2540,8 +2544,8 @@ clawt_daemon_handle_task(
          * opening a task wants to read; absent without a store.
          */
         {
-            JsonNode *notes = clawt_task_manager_notes(self->tasks, task_id,
-                                                       NULL);
+            JsonNode *notes = clawt_daemon_fence_notes(
+                clawt_task_manager_notes(self->tasks, task_id, NULL), task);
 
             if (notes != NULL) {
                 json_builder_set_member_name(builder, "notes");
@@ -2570,8 +2574,8 @@ clawt_daemon_handle_task(
          * error -- the task itself is still worth answering with.
          */
         if (clawt_ipc_payload_boolean(payload, "journal", FALSE)) {
-            JsonNode *journal = clawt_task_manager_journal(
-                self->tasks, task_id, NULL);
+            JsonNode *journal = clawt_daemon_fence_journal(
+                clawt_task_manager_journal(self->tasks, task_id, NULL), task);
 
             if (journal != NULL) {
                 json_builder_set_member_name(builder, "journal");
@@ -3224,7 +3228,15 @@ clawt_daemon_handle_task(
             if (!all && clawt_incident_is_resolved(incident))
                 continue;
 
-            add_incident_object(self, builder, incident);
+            {
+                g_autoptr(JsonBuilder) own = json_builder_new();
+                JsonNode *node;
+
+                add_incident_object(self, own, incident);
+                node = json_builder_get_root(own);
+                clawt_daemon_fence_incident(self, json_node_get_object(node));
+                json_builder_add_value(builder, node);
+            }
         }
 
         json_builder_end_array(builder);
@@ -6209,10 +6221,8 @@ tell_blocker_ended(
 	const gchar *how = clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
 	                                      clawt_task_get_state(blocker));
 	g_autofree gchar *body = NULL;
-	g_autofree gchar *title = clawt_preamble_escape(
-		clawt_task_get_title(dependent));
-	g_autofree gchar *blocker_title = clawt_preamble_escape(
-		clawt_task_get_title(blocker));
+	g_autofree gchar *title = clawt_fed_task_title(dependent);
+	g_autofree gchar *blocker_title = clawt_fed_task_title(blocker);
 
 	body = g_strdup_printf(
 		"[clawtilla] Task %s (%s) is waiting for task %s (%s), which %s. "
@@ -6555,8 +6565,8 @@ clawt_daemon_tasks_review_requested(
 	clawt_daemon_tree_settled(self, task);
 	spend_assignee_invite(self, task);
 
-	result = clawt_preamble_escape(clawt_task_get_result(task));
-	title = clawt_preamble_escape(clawt_task_get_title(task));
+	result = clawt_fed_task_words(task, clawt_task_get_result(task));
+	title = clawt_fed_task_title(task);
 
 	/*
 	 * An inferred result (VENTURE #491) is not the assignee saying the
@@ -6818,13 +6828,13 @@ clawt_daemon_tasks_review(
 
 	case CLAWT_TASK_REVIEW_CHANGES: {
 		g_autofree gchar *said = clawt_preamble_escape(notes);
+		g_autofree gchar *title = clawt_fed_task_title(task);
 		g_autofree gchar *body = g_strdup_printf(
 			"[clawtilla] %s asked for changes to task %s (%s), round %u:"
 			"\n\n%s\n\nMake them, then finish the task again "
 			"(clawtilla_task_complete) -- it goes back for review.",
 			g_strcmp0(who, "user") == 0 ? "The operator" : who, task_id,
-			clawt_task_get_title(task), clawt_task_get_review_round(task),
-			said);
+			title, clawt_task_get_review_round(task), said);
 
 		notice_about_task(self, task, clawt_task_get_assignee(task),
 		                  g_strcmp0(who, "user") == 0

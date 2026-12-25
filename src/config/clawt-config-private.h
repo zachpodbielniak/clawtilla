@@ -30,6 +30,12 @@ gboolean clawt_config_list_add(YamlNode *root, const gchar *section, YamlNode *i
                                GError **error);
 
 /*
+ * A count that moves with every change to any configuration.  Something
+ * worked out from a configuration is still true while it stands still.
+ */
+guint clawt_config_edits(void);
+
+/*
  * Whether @routine is one the daemon could run as it says, judged as a
  * whole: `when` with `conditional`, durations, dates, limits, the tree.
  * The error names the routine and the key.

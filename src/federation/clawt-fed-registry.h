@@ -83,6 +83,13 @@ typedef enum {
  *   self-signed direct link
  * @version: (nullable): the clawtilla version it last reported
  * @access_id: (nullable): a Cloudflare Access token id to send it
+ * @alias_confirmed: whether the operator chose @alias, rather than it
+ *   being made from the name the fleet gives itself
+ * @label_confirmed: whether the operator set @label; while not, it is
+ *   what the fleet says about itself
+ * @owner_confirmed: whether the operator set @owner; likewise
+ * @endpoint_confirmed: whether the operator set @endpoint: a hello then
+ *   never replaces it
  *
  * One linked fleet.  The Access token's secret is never in here; it is in
  * the secrets directory under the alias.
@@ -108,6 +115,10 @@ typedef struct {
     gchar            *cert_pin;
     gchar            *version;
     gchar            *access_id;
+    gboolean          alias_confirmed;
+    gboolean          label_confirmed;
+    gboolean          owner_confirmed;
+    gboolean          endpoint_confirmed;
 } ClawtFedPeer;
 
 GType clawt_fed_peer_get_type(void) G_GNUC_CONST;
@@ -172,10 +183,12 @@ guint clawt_fed_peer_rotate(ClawtFedPeer *peer,
  * @peer: a #ClawtFedPeer
  * @health: its link's state
  *
- * What clawt_fed_selector_matches() and a client read.
+ * What clawt_fed_selector_matches(), clawt_fed_selector_judge() and a
+ * client read.
  *
  * Returns: (transfer full): `{alias, label, fleet_id, tier, owner, tags,
- *   health, hidden, muted, status, endpoint}`
+ *   health, hidden, muted, status, endpoint, alias_confirmed,
+ *   label_confirmed, owner_confirmed}`
  */
 JsonObject *clawt_fed_peer_selector_json(const ClawtFedPeer *peer,
                                          ClawtFedHealth      health);

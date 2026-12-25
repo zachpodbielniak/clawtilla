@@ -94,27 +94,17 @@ fixture_start_daemon(Fixture *fixture)
 }
 
 /*
- * Lets every session job finish and its answer run -- one still writing
- * sessions/started-at must not find the directory gone under it -- then
- * stops and drops the daemon.
+ * Stops and drops the daemon.  The stop itself waits for session work:
+ * what is on the disk when it returns is what the next daemon reads.
  */
 static void
 fixture_stop_daemon(Fixture *fixture)
 {
-	gint64 deadline;
-
 	if (fixture->daemon == NULL)
 		return;
 
-	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
-	while (fixture->daemon->session_jobs > 0 &&
-	       g_get_monotonic_time() < deadline) {
-		g_main_context_iteration(fixture->context, FALSE);
-		g_usleep(2000);
-	}
-	g_assert_cmpuint(fixture->daemon->session_jobs, ==, 0);
-
 	clawt_daemon_stop(fixture->daemon);
+	g_assert_cmpuint(fixture->daemon->session_jobs, ==, 0);
 	clawt_test_daemon_stopped();
 	while (g_main_context_iteration(fixture->context, FALSE))
 		;
@@ -471,6 +461,52 @@ test_the_clear_does_not_hold_the_loop(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── A stop right after ──────────────────────────────────────────── */
+
+/*
+ * VENTURE #1032.  The daemon stops with a slow clear on the session worker
+ * and a session's start queued behind it.  Its process exits when the stop
+ * returns, so both are on the disk by then: a clear lost there had the
+ * agent go on with the conversation it was being taken out of, and a lost
+ * start made its session young again.
+ */
+static void
+test_a_stop_keeps_session_work(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *lead = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 first;
+
+	fixture_setup(&fixture, LEAD_FLEET("60") "  - id: other\n");
+	fixture_start_daemon(&fixture);
+	lead = clawt_config_agent_state_dir(fixture.daemon->config, "lead");
+	other = clawt_config_agent_state_dir(fixture.daemon->config, "other");
+	g_assert_cmpint(clawt_session_started_keep(other, 1000, &error), ==, 1000);
+	g_assert_no_error(error);
+	yaml = g_build_filename(other, "sessions", "sessions.yaml", NULL);
+	g_assert_true(g_file_set_contents(yaml, "sessions: []\n", -1, NULL));
+	path = clawt_session_started_path(other);
+
+	fixture.daemon->fresh_clear_delay_ms = 400;
+	give_lead_a_link(&fixture);
+	clawt_daemon_fresh_session(fixture.daemon, "other");
+	say_to_lead_and_wait(&fixture, "just before the restart");
+	first = clawt_mailbox_router_get_session_started(
+		clawt_daemon_get_router(fixture.daemon), "lead");
+	g_assert_cmpint(first, >, 0);
+
+	clawt_daemon_stop(fixture.daemon);
+	g_assert_cmpint(clawt_session_started_read(lead), ==, first);
+	g_assert_false(g_file_test(yaml, G_FILE_TEST_EXISTS));
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+
+	fixture_teardown(&fixture);
+}
+
 /* ── On the disk ─────────────────────────────────────────────────── */
 
 /*
@@ -536,6 +572,8 @@ main(int argc, char **argv)
 	                test_the_start_survives_a_restart);
 	g_test_add_func("/session-age/daemon/clear-does-not-hold-the-loop",
 	                test_the_clear_does_not_hold_the_loop);
+	g_test_add_func("/session-age/daemon/a-stop-keeps-session-work",
+	                test_a_stop_keeps_session_work);
 
 	return g_test_run();
 }

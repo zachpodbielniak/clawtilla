@@ -390,6 +390,23 @@ gboolean clawt_fed_grant_set(ClawtFedGrant *grant,
 JsonObject *clawt_fed_grant_to_json(const ClawtFedGrant *grant);
 
 /**
+ * clawt_fed_grant_json_known:
+ * @reported: (nullable): what another fleet says it allows us
+ *
+ * What is kept of a grant that another fleet reports: the fields there
+ * are, each a value that field can have.  Everything else it sent is left
+ * out.  The report is written into the peer list, and stored as it came
+ * it could be something the file cannot hold, after which no revoke
+ * reached the disk.
+ *
+ * Returns: (transfer full) (nullable): `{field: value}`, all strings;
+ *   %NULL for %NULL
+ *
+ * Since: 0.106.0
+ */
+JsonObject *clawt_fed_grant_json_known(JsonObject *reported);
+
+/**
  * clawt_fed_rule_check:
  * @rule: one `federation.rules` entry
  * @error: (out) (optional): what is wrong with it
@@ -420,6 +437,11 @@ gboolean clawt_fed_rule_check(const gchar  *rule,
  * Pure.  A rule or override that fails to apply is skipped and reported,
  * never half-applied.
  *
+ * A rule whose selector matches only by a name or an owner that the other
+ * fleet gives itself (%CLAWT_FED_MATCH_CLAIMED) may take away and not
+ * give: what would widen the grant is left as it was, and @out_problems
+ * says so and how to confirm who it is.
+ *
  * Returns: (transfer full): the grant
  */
 ClawtFedGrant *clawt_fed_grant_resolve(ClawtFedTier   tier,
@@ -441,7 +463,8 @@ ClawtFedGrant *clawt_fed_grant_resolve(ClawtFedTier   tier,
  * @peer: (nullable): the peer, for @agent_reach
  *
  * Whether the peer may address @agent_id.  The agent's own list can only
- * take reach away.
+ * take reach away, and only a certain match is one
+ * (clawt_fed_selector_judge()).
  *
  * Returns: %TRUE if it may
  */

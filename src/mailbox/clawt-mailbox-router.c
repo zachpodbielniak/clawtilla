@@ -4994,6 +4994,70 @@ item_is_assignment(ClawtMailboxItem *item, ClawtTask *task)
 }
 
 /*
+ * A task that ended with its brief still in the queue -- cancelled for the
+ * time it took, failed while its assignee was stopped -- and was tried
+ * again was in there twice, and the agent did the work twice (VENTURE
+ * #1034).  The brief of an earlier retry has a line behind the contract, so
+ * it is looked for anywhere in it: another agent's words cannot hold it,
+ * since the marker it starts with is taken out of them.
+ */
+guint
+clawt_mailbox_router_supersede_assignment(
+	ClawtMailboxRouter *self,
+	const gchar        *agent_id,
+	ClawtTask          *task
+){
+	static const ClawtMailboxState states[] = {
+		CLAWT_MAILBOX_PENDING,
+		CLAWT_MAILBOX_LEASED
+	};
+	ClawtAgent *agent;
+	ClawtMailbox *mailbox;
+	g_autofree gchar *contract = NULL;
+	guint taken = 0;
+	guint s;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX_ROUTER(self), 0);
+	g_return_val_if_fail(task != NULL, 0);
+
+	agent = agent_id != NULL ? clawt_agent_manager_get(self->agents, agent_id)
+	                         : NULL;
+	mailbox = agent != NULL ? clawt_agent_get_mailbox(agent) : NULL;
+	if (mailbox == NULL)
+		return 0;
+	contract = clawt_task_assignment_guidance(clawt_task_get_id(task));
+
+	for (s = 0; s < G_N_ELEMENTS(states); s++) {
+		ClawtMailboxFilter filter = { states[s], 0, TRUE };
+		g_autoptr(GPtrArray) items = clawt_mailbox_list(mailbox, &filter);
+		guint i;
+
+		for (i = 0; items != NULL && i < items->len; i++) {
+			ClawtMailboxItem *item = g_ptr_array_index(items, i);
+			const gchar *body = clawt_mailbox_item_get_body(item);
+			g_autoptr(GError) error = NULL;
+
+			if (g_strcmp0(clawt_mailbox_item_get_task_id(item),
+			              clawt_task_get_id(task)) != 0 ||
+			    body == NULL || strstr(body, contract) == NULL)
+				continue;
+
+			if (clawt_mailbox_drop(mailbox, clawt_mailbox_item_get_id(item),
+			                       "the task was given again before this "
+			                       "was delivered", &error))
+				taken++;
+			else
+				g_warning("mailbox %s: message %s stayed queued beside "
+				          "the next attempt at its task: %s", agent_id,
+				          clawt_mailbox_item_get_id(item),
+				          error != NULL ? error->message : "drop failed");
+		}
+	}
+
+	return taken;
+}
+
+/*
  * The operator's message about a task that has ended, queued again
  * without the task: the same words, a line saying the task is over, and
  * no task id, so the turn it starts is not a turn of finished work.

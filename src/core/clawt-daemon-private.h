@@ -122,8 +122,7 @@ struct _ClawtDaemon {
     /*
      * Session work not over yet: a fresh session's idle not yet run, and
      * jobs handed to session_io whose answer has not run on the loop.
-     * Touched on the loop only.  Tests wait for 0 before they remove the
-     * state directory a job may still be writing into.
+     * Touched on the loop only.  clawt_daemon_stop() waits for 0.
      */
     guint session_jobs;
 
@@ -649,7 +648,9 @@ struct _ClawtDaemon {
     GHashTable              *fed_holds;       /* decision id -> JsonObject */
     GHashTable              *fed_invites;     /* message id -> invites a reply */
     GHashTable              *fed_sent;        /* message id -> its room */
+    gchar                   *fed_unsent;      /* the last message that could not be queued */
     GHashTable              *fed_heard;       /* alias + id of one handled -> what became of it */
+    GHashTable              *fed_heard_counts; /* alias -> how many of those are its */
     GHashTable              *fed_room_depth;  /* fed: room -> last depth in */
     JsonObject              *fed_shares;      /* our room -> [aliases]: rooms we share (0.70.0) */
     GHashTable              *fed_room_seen;   /* fed: room -> unix seconds of its last word */
@@ -1439,8 +1440,34 @@ void
 clawt_daemon_add_string_member(JsonBuilder *builder, const gchar *name,
                                const gchar *value);
 
+/* For an agent that asks, another fleet's words in it are fenced. */
 void
 clawt_daemon_add_task_object(JsonBuilder *builder, ClawtTask *task);
+
+/* As it is written, whoever asks: for a caller that cuts it to size first. */
+void
+clawt_daemon_add_task_object_raw(JsonBuilder *builder, ClawtTask *task);
+
+/* daemon-fed-words.c: each does nothing unless an agent made the request. */
+
+/* Whether the request being answered is an agent's: its socket's, or its CLI's. */
+gboolean clawt_daemon_agent_is_asking(void);
+
+/* A task object, whole or some of its members. */
+void clawt_daemon_fence_task(JsonObject *object, ClawtTask *task);
+
+/* The notes or the journal of @task, changed in place and returned. */
+JsonNode *clawt_daemon_fence_notes(JsonNode *notes, ClawtTask *task);
+JsonNode *clawt_daemon_fence_journal(JsonNode *journal, ClawtTask *task);
+
+void clawt_daemon_fence_incident(ClawtDaemon *self, JsonObject *object);
+void clawt_daemon_fence_decision(ClawtDaemon *self, JsonObject *object);
+
+/* (transfer full): @text, on one line under @alias's name for an agent. */
+gchar *clawt_daemon_fed_line(const gchar *alias, const gchar *text, guint max);
+
+/* (transfer full) (nullable): the fleet whose words the question @id holds. */
+gchar *clawt_daemon_federation_hold_alias(ClawtDaemon *self, const gchar *id);
 
 /*
  * Every member clawt_daemon_add_task_object() can write, NULL-terminated:
@@ -5832,6 +5859,13 @@ void clawt_daemon_task_scope_setup(ClawtDaemon *self);
  */
 void clawt_daemon_fresh_setup(ClawtDaemon *self);
 
+/*
+ * Waits until the session work asked for so far is on disk and has been
+ * answered: a stopping daemon's, whose process may be gone the moment
+ * after.  Turns the daemon's context, for a bounded time.
+ */
+void clawt_daemon_fresh_quiesce(ClawtDaemon *self);
+
 /* Drops @agent_id's session, from an idle, as the router asks for it. */
 void clawt_daemon_fresh_session(ClawtDaemon *self, const gchar *agent_id);
 void clawt_daemon_task_scope_teardown(ClawtDaemon *self);
@@ -6678,6 +6712,17 @@ guint clawt_daemon_federation_test_push(ClawtDaemon   *self,
                                         const gchar   *kind,
                                         const gchar   *body,
                                         guint          copies);
+
+/*
+ * clawt_daemon_federation_test_enqueue: (skip)
+ *
+ * Test only.  Queues @body for @alias as what goes out does.
+ */
+void clawt_daemon_federation_test_enqueue(ClawtDaemon *self,
+                                          const gchar *alias,
+                                          const gchar *kind,
+                                          const gchar *id,
+                                          const gchar *body);
 
 /*
  * clawt_daemon_federation_set_file_delay_for_testing:

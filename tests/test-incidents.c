@@ -965,6 +965,70 @@ test_the_retry_limit_is_the_tasks_own(
 	fixture_teardown(&fixture);
 }
 
+/* How many items that wait for @agent_id hold @needle. */
+static guint
+waiting_with(
+	Fixture     *fixture,
+	const gchar *agent_id,
+	const gchar *needle
+){
+	g_autoptr(GPtrArray) items = mailbox_of(fixture, agent_id);
+	guint found = 0;
+	guint i;
+
+	for (i = 0; i < items->len; i++)
+		if (strstr(clawt_mailbox_item_get_body(g_ptr_array_index(items, i)),
+		           needle) != NULL)
+			found++;
+
+	return found;
+}
+
+/*
+ * VENTURE #1034.  A task retried while its first delivery still waited for
+ * a stopped assignee was in the mailbox twice, and done twice.  Only the
+ * brief is taken back: another message about the task stays.
+ */
+static void
+test_a_retry_replaces_what_still_waits(
+	void
+){
+	Fixture fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtMailboxItem) other = NULL;
+	guint i;
+
+	fixture_setup(&fixture, NULL);
+
+	task = make_task(&fixture, "user", "reader");
+	other = clawt_mailbox_item_new("boss", "reader", "a word about it");
+	clawt_mailbox_item_set_task_id(other, clawt_task_get_id(task));
+	g_free(clawt_mailbox_post(clawt_agent_get_mailbox(clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture.daemon), "reader")), other, &error));
+	g_assert_no_error(error);
+
+	for (i = 0; i < 3; i++) {
+		g_autofree gchar *now = NULL;
+		g_autofree gchar *attempt = g_strdup_printf("This is attempt %u at",
+		                                            i + 2);
+
+		clawt_task_manager_fail(tasks(&fixture), clawt_task_get_id(task),
+		                        "broke");
+		now = clawt_incident_desk_retry(desk(&fixture),
+		                                clawt_task_get_id(task), NULL,
+		                                "user", NULL, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(waiting_with(&fixture, "reader", "summarise it"),
+		                 ==, 1);
+		g_assert_cmpuint(waiting_with(&fixture, "reader", attempt), ==, 1);
+		g_assert_cmpuint(waiting_with(&fixture, "reader",
+		                              "a word about it"), ==, 1);
+	}
+
+	fixture_teardown(&fixture);
+}
+
 /*
  * Only a failed or stalled task can be retried; a retry re-queues the
  * original work for the assignee, records who asked, and the incident
@@ -1114,6 +1178,8 @@ main(
 	                test_the_retry_limit_is_the_tasks_own);
 	g_test_add_func("/incidents/retry-checks-state",
 	                test_retry_checks_the_task_state);
+	g_test_add_func("/incidents/retry-replaces-what-waits",
+	                test_a_retry_replaces_what_still_waits);
 	g_test_add_func("/incidents/recipients-enumerate",
 	                test_recipient_settings_enumerate);
 

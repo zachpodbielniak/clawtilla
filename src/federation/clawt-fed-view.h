@@ -21,6 +21,9 @@
 #include <glib.h>
 #include <json-glib/json-glib.h>
 
+#include "agent/clawt-agent-manager.h"
+#include "task/clawt-task.h"
+
 G_BEGIN_DECLS
 
 /**
@@ -214,6 +217,25 @@ gboolean clawt_fed_room_parse(const gchar  *room_id,
                               gchar       **out_remote);
 
 /**
+ * clawt_fed_plain_name:
+ * @name: (nullable): what another fleet calls itself, its owner or an agent
+ * @max: the most characters kept
+ *
+ * @name as something that can only be read as a name: letters, digits,
+ * single spaces and `- _ . , ' & ( ) + # /`, everything else gone.  It is
+ * written beside clawtilla's own words -- a list, a note, TOOLS.org -- and
+ * a bracket, a quote, a colon or a new line there could make it read as
+ * more of them.
+ *
+ * Returns: (transfer full) (nullable): the name, or %NULL when nothing
+ *   of it is left
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_plain_name(const gchar *name,
+                            guint        max);
+
+/**
  * clawt_fed_fence:
  * @who: who wrote @text, for the label (`atlas@lab`)
  * @text: another fleet's words
@@ -226,6 +248,141 @@ gboolean clawt_fed_room_parse(const gchar  *room_id,
  */
 gchar *clawt_fed_fence(const gchar *who,
                        const gchar *text);
+
+/**
+ * clawt_fed_task_words:
+ * @task: a #ClawtTask
+ * @text: (nullable): its result, its reason or its progress note
+ *
+ * What the assignee of @task wrote, ready to be put inside a notice or a
+ * tool's answer for an agent here.  For work one of ours does that is
+ * @text with any forged `[clawtilla]` marker escaped.  For work another
+ * fleet carries (a proxy, whose words came over the link) it is @text in
+ * clawt_fed_fence() under a line saying whose it may be: the same words
+ * said in a conversation are fenced, and a result was not.
+ *
+ * Returns: (transfer full) (nullable): the text to show, or %NULL for
+ *   no @text
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_task_words(ClawtTask   *task,
+                            const gchar *text);
+
+/**
+ * clawt_fed_task_asked:
+ * @task: a #ClawtTask
+ * @text: (nullable): its prompt, or another text its delegator wrote
+ *
+ * clawt_fed_task_words() for the other side of a task: what whoever asked
+ * for @task wrote.  For work another fleet handed us that is @text in
+ * clawt_fed_fence() under a line saying whose it is; for any other it is
+ * @text with a forged `[clawtilla]` marker escaped.
+ *
+ * Returns: (transfer full) (nullable): the text to show, or %NULL for
+ *   no @text
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_task_asked(ClawtTask   *task,
+                            const gchar *text);
+
+/**
+ * clawt_fed_task_reason:
+ * @task: a #ClawtTask
+ *
+ * @task's reason, as clawt_fed_task_asked() or clawt_fed_task_words()
+ * shows it: its delegator writes it with the work, and whoever ended the
+ * task writes over it.
+ *
+ * Returns: (transfer full) (nullable): the reason, or %NULL for none
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_task_reason(ClawtTask *task);
+
+/**
+ * clawt_fed_task_excerpt:
+ * @task: a #ClawtTask
+ * @text: (nullable): what is to be shown of it
+ * @asked: whether its delegator wrote @text, rather than its assignee
+ * @max: the most characters of it
+ *
+ * @text for one line of a listing, where a fence has no room: the letters,
+ * digits and plain punctuation of it, and which linked fleet wrote it.
+ *
+ * Returns: (transfer full) (nullable): the line, or %NULL when nobody in
+ *   another fleet wrote @text, or there is none
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_task_excerpt(ClawtTask   *task,
+                              const gchar *text,
+                              gboolean     asked,
+                              guint        max);
+
+/**
+ * clawt_fed_task_title:
+ * @task: a #ClawtTask
+ *
+ * @task's title for a notice or a tool's answer: clawt_fed_task_excerpt() for
+ * work another fleet handed us, whose title is its prompt's first line,
+ * and the title with a forged marker escaped for any other.
+ *
+ * Returns: (transfer full) (nullable): the title, or %NULL for none
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_task_title(ClawtTask *task);
+
+/**
+ * CLAWT_FED_AGAIN_MARK:
+ *
+ * What the record of work handed over once more ends with, before the
+ * number of the attempt: how a conversation such a delivery opened is told
+ * from one somebody began.
+ *
+ * Since: 0.106.0
+ */
+#define CLAWT_FED_AGAIN_MARK "(handed over once more, attempt "
+
+/**
+ * clawt_fed_assignment_message:
+ * @rooms: the room manager
+ * @agents: the agent manager
+ * @task: a task another fleet handed us (its origin is `fleet:ALIAS:AGENT`)
+ * @assignee: the agent of ours that does it
+ * @tier: (nullable): the link's tier, when the caller knows it
+ * @again: (nullable): why it is handed over once more, for the assignee
+ * @error: return location for a #GError
+ *
+ * The one place that composes the delivery of work from another fleet:
+ * from that fleet's agent, in the conversation with it, the work inside a
+ * fence under a line saying whose it is, then the contract and @again.
+ * The first delivery and every later one (a retry, a restart, a stop) use
+ * it.  Each used to compose its own, and the later ones handed the same
+ * words over as the operator's, unfenced (VENTURE #1034).
+ *
+ * That conversation is the one the work came in.  An assignee it was handed
+ * on to is given it by the agent of ours that had it before, or by the
+ * operator when that one is gone, in their own room, as the handoff was:
+ * the fence and the line above it are the same, and no conversation between
+ * that assignee and the other fleet comes of it.
+ *
+ * The room of the other fleet records the work alone: that fleet may read it.
+ * The message is one hop deep; a caller that knows better sets it.
+ *
+ * Returns: (transfer full) (nullable): the message to route, or %NULL
+ *
+ * Since: 0.106.0
+ */
+ClawtMessage *clawt_fed_assignment_message(ClawtRoomManager  *rooms,
+                                           ClawtAgentManager *agents,
+                                           ClawtTask         *task,
+                                           const gchar       *assignee,
+                                           const gchar       *tier,
+                                           const gchar       *again,
+                                           GError           **error);
 
 /**
  * clawt_fed_room_title:
@@ -330,6 +487,29 @@ gchar *clawt_fed_post_text(const gchar *room,
                            const gchar *id,
                            const gchar *from,
                            const gchar *body);
+
+/**
+ * clawt_fed_post_host_text:
+ * @host: the fleet id of the fleet whose room it is
+ * @room: the shared room's id at its host
+ * @id: the post's id where it was written
+ * @from: who wrote it, as their own fleet names them
+ * @body: what they wrote
+ *
+ * clawt_fed_post_text() with whose room it was written in, which the
+ * author signs as well: two hosts may each share a room called `design`,
+ * and a word said in the one is not a word said in the other.  A second
+ * signature, because a fleet older than 0.106.0 checks the first.
+ *
+ * Returns: (transfer full): the canonical text
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_post_host_text(const gchar *host,
+                                const gchar *room,
+                                const gchar *id,
+                                const gchar *from,
+                                const gchar *body);
 
 /**
  * clawt_fed_delivery_label:

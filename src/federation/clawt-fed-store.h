@@ -134,9 +134,11 @@ JsonArray *clawt_fed_store_nonces(ClawtFedStore *self,
  * clawt_fed_store_outbox_put:
  * @self: a #ClawtFedStore
  * @out: `{id, alias, kind, body, room?, queued}`
+ *
+ * Returns: whether it was written; the log says why when it was not
  */
-void clawt_fed_store_outbox_put(ClawtFedStore *self,
-                                JsonObject    *out);
+gboolean clawt_fed_store_outbox_put(ClawtFedStore *self,
+                                    JsonObject    *out);
 
 /**
  * clawt_fed_store_outbox_remove:
@@ -192,6 +194,19 @@ JsonObject *clawt_fed_store_delivery_get(ClawtFedStore *self,
                                          const gchar   *message);
 
 /**
+ * clawt_fed_store_delivery_room:
+ * @self: a #ClawtFedStore
+ * @message: (nullable): a message's id
+ *
+ * Returns: (transfer full) (nullable): the conversation it was said in,
+ *   or %NULL when there is no word on it
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_fed_store_delivery_room(ClawtFedStore *self,
+                                     const gchar   *message);
+
+/**
  * clawt_fed_store_deliveries_prune:
  * @self: a #ClawtFedStore
  * @before: forget what was last heard before this Unix time
@@ -207,11 +222,50 @@ void clawt_fed_store_deliveries_prune(ClawtFedStore *self,
  * @table: which kind of thing (`holds`, `costs`, `shares`)
  * @key: its key
  * @value: (nullable): the value, or %NULL to remove it
+ *
+ * Returns: whether it is written; %FALSE is also a warning
  */
-void clawt_fed_store_kv_set(ClawtFedStore *self,
-                            const gchar   *table,
-                            const gchar   *key,
-                            JsonObject    *value);
+gboolean clawt_fed_store_kv_set(ClawtFedStore *self,
+                                const gchar   *table,
+                                const gchar   *key,
+                                JsonObject    *value);
+
+/**
+ * clawt_fed_store_kv_trim:
+ * @self: a #ClawtFedStore
+ * @table: which kind of thing (`heard`)
+ * @alias: the fleet whose rows are meant; their keys are `ALIAS\nREST`
+ * @upto: the newest `at` (Unix microseconds) that goes
+ *
+ * Forgets @alias's oldest rows, in one statement.
+ *
+ * Since: 0.106.0
+ */
+void clawt_fed_store_kv_trim(ClawtFedStore *self,
+                             const gchar   *table,
+                             const gchar   *alias,
+                             gint64         upto);
+
+/**
+ * clawt_fed_store_begin:
+ * @self: a #ClawtFedStore
+ *
+ * Makes what is written until clawt_fed_store_commit() one transaction.
+ * They nest: only the outermost pair touches the file.
+ *
+ * Since: 0.106.0
+ */
+void clawt_fed_store_begin(ClawtFedStore *self);
+
+/**
+ * clawt_fed_store_commit:
+ * @self: a #ClawtFedStore
+ *
+ * Ends what clawt_fed_store_begin() began.
+ *
+ * Since: 0.106.0
+ */
+void clawt_fed_store_commit(ClawtFedStore *self);
 
 /**
  * clawt_fed_store_kv_all:

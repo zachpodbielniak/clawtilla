@@ -866,6 +866,24 @@ gboolean clawt_mailbox_router_note(ClawtMailboxRouter  *self,
                                    const gchar         *body,
                                    GError             **error);
 
+/**
+ * clawt_mailbox_router_supersede_assignment:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: the assignee
+ * @task: the task it is about to be given again
+ *
+ * Takes back the deliveries of @task that @agent_id has not been handed
+ * yet: its brief, and nothing else that waits about it.  For whoever gives
+ * the work again, before it does.
+ *
+ * Returns: how many were taken back
+ *
+ * Since: 0.106.0
+ */
+guint clawt_mailbox_router_supersede_assignment(ClawtMailboxRouter *self,
+                                                const gchar        *agent_id,
+                                                ClawtTask          *task);
+
 gint clawt_mailbox_router_send_to_full(ClawtMailboxRouter  *self,
                                        const gchar         *from,
                                        const gchar         *target,
