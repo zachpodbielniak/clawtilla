@@ -3535,9 +3535,11 @@ more directories.  And one agent's directory, like ~shared/~, may hold
 files, or directories of about one size) is removed, the newest first, until
 half of the limit is left.  An agent's own directory is counted by itself, so
 no other agent's is touched.  In ~shared/~ everybody writes as the same user,
-so clawtilla cannot know whose a file is: what filled it goes first, but files
-of another agent that look the same and are newer go with it.  Keep nothing in
-~shared/~ that has no other copy.  The log says how much of either there was.  Both apply only while
+so clawtilla cannot know whose a file is.  Mostly what filled it goes first,
+but files of another agent that look the same and are newer go with it, and so
+can another agent's one large directory when what filled it is spread over
+directories of many sizes.  Keep nothing in ~shared/~ that has no other copy.
+The log says how much of either there was.  Both apply only while
 the size limit is on; with ~exchange_max_bytes: 0~ nothing is removed.
 
 ** Desktop control
