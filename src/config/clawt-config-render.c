@@ -393,6 +393,73 @@ plan_login_file(ClawtConfig             *config,
                            what, NULL, username);
 }
 
+/* The files the channel blocks name, whichever of them an agent has. */
+static const gchar *const channel_files[] = {
+    "matrix_credentials.json", "imap_credentials.json",
+    "smtp_credentials.json"
+};
+
+/*
+ * Plans the removal of the credential files @agent has no use for now.
+ *
+ * A file in there was only ever written: an integration removed, or
+ * scoped to somebody else, left its token and its password where the
+ * agent reads them (VENTURE #1034).  The channels' three are clawtilla's
+ * by name; any other goes if an earlier render put it there.
+ */
+static void
+plan_prune_credentials(ClawtConfig          *config,
+                       ClawtAgentConfig     *agent,
+                       GHashTable           *credentials,
+                       ClawtEgressBrokerPlan *broker,
+                       const gchar          *dir,
+                       ClawtFilePlan        *plan)
+{
+    g_autoptr(GPtrArray) keep = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) bindings =
+        clawt_integration_resolve_for_agent(config, agent);
+    ClawtIntegrationBinding *matrix =
+        clawt_integration_find_binding(bindings, "matrix");
+    ClawtIntegrationBinding *email =
+        clawt_integration_find_binding(bindings, "email");
+    g_autoptr(ClawtSecretRef) token = (matrix != NULL)
+        ? clawt_integration_binding_get_secret(matrix, "access_token") : NULL;
+    g_autoptr(ClawtSecretRef) password = (email != NULL)
+        ? clawt_integration_binding_get_secret(email, "password") : NULL;
+    GHashTableIter iter;
+    gpointer key;
+    guint i;
+
+    g_hash_table_iter_init(&iter, credentials);
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        g_autofree gchar *upper = g_ascii_strup(key, -1);
+
+        if (!clawt_egress_broker_plan_is_brokered(broker, upper))
+            g_ptr_array_add(keep, g_strdup(key));
+    }
+
+    /* As plan_secret_file() and plan_login_file() decide it. */
+    for (i = 0; i < G_N_ELEMENTS(channel_files); i++) {
+        gboolean wanted = (i == 0)
+            ? token != NULL
+            : password != NULL &&
+              clawt_integration_binding_get_string(email, "username") != NULL;
+
+        if (wanted) {
+            g_ptr_array_add(keep, g_strdup(channel_files[i]));
+        } else if (!g_hash_table_contains(credentials, channel_files[i])) {
+            g_autofree gchar *path = g_build_filename(dir, channel_files[i],
+                                                      NULL);
+
+            clawt_file_plan_remove(plan, path);
+        }
+    }
+
+    g_ptr_array_sort_values(keep, (GCompareFunc)g_strcmp0);
+    g_ptr_array_add(keep, NULL);
+    clawt_file_plan_prune(plan, dir, (const gchar * const *)keep->pdata);
+}
+
 /* ── Channel blocks ──────────────────────────────────────────────── */
 
 static void
@@ -2267,6 +2334,14 @@ clawt_config_plan_agent_files(ClawtConfig       *config,
                   agent, "runtime.network")
             : CLAWT_RUNTIME_NETWORK_OPEN,
             NULL);
+
+        /*
+         * What an earlier render wrote for a key, an account or a scope
+         * that is gone since goes first, so a credential that cannot be
+         * fetched below does not leave the old ones behind as well.
+         */
+        plan_prune_credentials(config, agent, credentials, broker,
+                               credentials_dir, plan);
 
         g_hash_table_iter_init(&iter, credentials);
 

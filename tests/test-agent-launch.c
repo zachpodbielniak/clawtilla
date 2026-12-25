@@ -7,8 +7,9 @@
  * This file is part of clawtilla.
  *
  * The files an agent's CLI is started from are out of the reach of its
- * computer, and a relay in its box reads that agent's connectors and not
- * the fleet (VENTURE #1030).
+ * computer, a relay in its box reads that agent's connectors and not the
+ * fleet, and a credential goes when what it was for does (VENTURE #1030,
+ * #1034).
  */
 
 #include <clawtilla.h>
@@ -425,6 +426,69 @@ test_a_relay_reads_its_agents_own(Fixture *f, gconstpointer data)
 	}
 }
 
+/* ── A credential whose use has gone ─────────────────────────────── */
+
+static void
+test_a_credential_goes_with_its_use(Fixture *f, gconstpointer data)
+{
+	static const gchar *const files[] = {
+		"matrix_credentials.json", "imap_credentials.json",
+		"smtp_credentials.json", "old_key"
+	};
+	static const gchar with[] =
+		"    credentials:\n"
+		"      old_key: {file: \"%s/secret\"}\n"
+		"      kept_key: {file: \"%s/secret\"}\n"
+		"    integrations:\n"
+		"      matrix:\n"
+		"        enabled: true\n"
+		"        homeserver: https://matrix.example.org\n"
+		"        user_id: \"@coder:example.org\"\n"
+		"        access_token: {file: \"%s/secret\"}\n"
+		"      email:\n"
+		"        enabled: true\n"
+		"        imap_host: mail.example.org\n"
+		"        smtp_host: mail.example.org\n"
+		"        username: coder\n"
+		"        from: coder@example.org\n"
+		"        password: {file: \"%s/secret\"}\n";
+	static const gchar without[] =
+		"    credentials:\n"
+		"      kept_key: {file: \"%s/secret\"}\n";
+	g_autofree gchar *dir = g_build_filename(f->state, "credentials", NULL);
+	g_autofree gchar *more = g_strdup_printf(with, f->dir, f->dir, f->dir,
+	                                         f->dir);
+	g_autofree gchar *less = g_strdup_printf(without, f->dir);
+	g_autoptr(ClawtConfig) before = NULL;
+	g_autoptr(ClawtConfig) after = NULL;
+	guint i;
+
+	(void)data;
+
+	put(f->dir, "secret", "FAKE");
+	before = fleet(f, "", more);
+	render(f, before, NULL);
+	for (i = 0; i < G_N_ELEMENTS(files); i++)
+		if (!there(dir, files[i]))
+			g_error("%s was not written", files[i]);
+
+	/* Somebody's own, which clawtilla did not write and does not take. */
+	put(dir, "by-hand", "FAKE");
+
+	/* Again as it is: all of them stay. */
+	render(f, before, NULL);
+	for (i = 0; i < G_N_ELEMENTS(files); i++)
+		g_assert_true(there(dir, files[i]));
+
+	after = fleet(f, "", less);
+	render(f, after, NULL);
+	for (i = 0; i < G_N_ELEMENTS(files); i++)
+		if (there(dir, files[i]))
+			g_error("%s is still there", files[i]);
+	g_assert_true(there(dir, "kept_key"));
+	g_assert_true(there(dir, "by-hand"));
+}
+
 gint
 main(gint argc, gchar **argv)
 {
@@ -438,6 +502,7 @@ main(gint argc, gchar **argv)
 	ADD("an-older-libreclaw-is-refused", test_an_older_libreclaw_is_refused);
 	ADD("the-runtime-asks", test_the_runtime_asks);
 	ADD("a-relay-reads-its-agents-own", test_a_relay_reads_its_agents_own);
+	ADD("a-credential-goes-with-its-use", test_a_credential_goes_with_its_use);
 #undef ADD
 
 	return g_test_run();

@@ -392,6 +392,19 @@ void clawt_file_plan_mcp(ClawtFilePlan *self,
 void clawt_file_plan_mcp_own(ClawtFilePlan *self, const gchar *path);
 
 /**
+ * clawt_file_plan_prune: (skip)
+ * @self: a #ClawtFilePlan
+ * @dir: a directory the plan keeps files in
+ * @keep: (array zero-terminated=1): the names it still wants there
+ *
+ * Removes from @dir each file a plan before this one kept there and this
+ * one does not.  Files clawtilla did not list are left alone.
+ */
+void clawt_file_plan_prune(ClawtFilePlan       *self,
+                           const gchar         *dir,
+                           const gchar * const *keep);
+
+/**
  * clawt_file_plan_mcp_env: (skip)
  * @self: a plan
  * @server: the `clawtilla-NAME` key of an entry given to the last mcp op

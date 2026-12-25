@@ -1440,7 +1440,7 @@ A gated agent can still send whatever it holds to any public host -- that is wha
 - a path whose rest climbs above the pin -- ~..~, or ~%2e%2e~ once decoded -- is refused, since a pinned upstream with a prefix (a LiteLLM at ~https://host/team-a~) would otherwise be climbed out of with the real key attached;
 - the request is built by ~clawt_http_message_new(..., CLAWT_HTTP_CARRIES_CREDENTIALS)~, so the real key never follows a redirect; a 3xx from the pinned upstream becomes a 502 naming where it pointed;
 - the token is revoked when the process exits, and a new start mints a new one, which retires the old;
-- a brokered key's credential file is not written to =<state_dir>/agents/<id>/credentials/= (the box binds that directory read-write), and an existing one is removed.
+- a brokered key's credential file is not written to =<state_dir>/agents/<id>/credentials/= (the box binds that directory read-write), and an existing one is removed.  Since 0.106.0 any credential file goes with what it was for: an integration removed or no longer in the agent's scope takes ~matrix_credentials.json~, ~imap_credentials.json~ and ~smtp_credentials.json~ with it at the next render, and so does a key taken out of ~credentials:~.  The names clawtilla wrote are in =credentials/.clawtilla=, and a file that is not on that list is left alone; a key removed before the upgrade is not on it, so delete that one by hand.
 
 | Key | CLI | Upstream (pinned) | Sent as |
 |-----+-----+-------------------+---------|

@@ -29,7 +29,8 @@ typedef enum {
     OP_MCP,
     OP_MEASURE,
     OP_PROBE,
-    OP_LOGIN
+    OP_LOGIN,
+    OP_PRUNE
 } OpKind;
 
 /* One integration's `env`, resolved by the worker. */
@@ -661,6 +662,19 @@ clawt_file_plan_mcp_own(ClawtFilePlan *self, const gchar *path)
 
     g_free(op->own_path);
     op->own_path = g_strdup(path);
+}
+
+void
+clawt_file_plan_prune(ClawtFilePlan *self, const gchar *dir,
+                      const gchar * const *keep)
+{
+    Op *op;
+
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(dir != NULL && keep != NULL);
+
+    op = add_op(self, OP_PRUNE, "prune", dir);
+    op->names = g_strdupv((gchar **)keep);
 }
 
 void
@@ -1469,6 +1483,51 @@ write_own_mcp(Op *op, Place *own, ClawtFilePlanOutcome *outcome,
     return plan_write_file(outcome, own, op->own_path, text, 0600, error);
 }
 
+/* What a directory's files were made by: names, one to a line. */
+#define PRUNE_LIST ".clawtilla"
+
+/*
+ * Removes from the directory what an earlier plan put there and this one
+ * no longer does.  Only names on the list the last one left: a file
+ * somebody else keeps there is not clawtilla's to delete.
+ */
+static gboolean
+apply_prune(Op *op, Place *place, ClawtFilePlanOutcome *outcome,
+            GError **error)
+{
+    g_autofree gchar *list = g_build_filename(op->path, PRUNE_LIST, NULL);
+    g_autofree gchar *before = NULL;
+    g_autofree gchar *joined = g_strjoinv("\n", op->names);
+    g_autofree gchar *now = g_strconcat(joined, "\n", NULL);
+    g_auto(GStrv) names = NULL;
+    guint i;
+
+    if (plan_read(place, list, &before, NULL) &&
+        g_strcmp0(before, now) == 0)
+        return TRUE;
+
+    names = g_strsplit(before != NULL ? before : "", "\n", -1);
+    for (i = 0; names[i] != NULL; i++) {
+        g_autofree gchar *path = NULL;
+
+        /* The list is where the agent can write: a name, never a path. */
+        if (*names[i] == '\0' || strchr(names[i], '/') != NULL ||
+            g_strcmp0(names[i], "..") == 0 || g_strcmp0(names[i], ".") == 0 ||
+            g_strv_contains((const gchar * const *)op->names, names[i]))
+            continue;
+
+        path = g_build_filename(op->path, names[i], NULL);
+        if (!clawt_beneath_exists(place->root, path, FALSE))
+            continue;
+
+        note_write(outcome, path);
+        if (!clawt_beneath_remove(place->root, path, place->follow, error))
+            return FALSE;
+    }
+
+    return plan_write_file(outcome, place, list, now, 0600, error);
+}
+
 static gboolean
 apply_mcp(Op *op, Place *place, Place *own, ClawtFilePlanOutcome *outcome,
           GError **error)
@@ -1695,6 +1754,8 @@ apply_op_at(Op *op, Place *place, Place *source,
         return apply_secret(op, place, outcome, error);
     case OP_MCP:
         return apply_mcp(op, place, source, outcome, error);
+    case OP_PRUNE:
+        return apply_prune(op, place, outcome, error);
     case OP_MEASURE:
         apply_measure(op, place, outcome);
         return TRUE;
