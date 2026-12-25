@@ -3154,6 +3154,9 @@ test_the_app_host_bridge_checks_the_source(void)
 
     g_assert_nonnull(strstr(html, "f[i].contentWindow===src"));
     g_assert_nonnull(strstr(html, "ui/notifications/tool-result"));
+
+    /* and only while the frame shows the view it was given */
+    g_assert_nonnull(strstr(html, "f[i].clawtLeft===src?null:f[i]"));
     g_assert_nonnull(strstr(html, "not supported by clawtilla"));
 
     /*

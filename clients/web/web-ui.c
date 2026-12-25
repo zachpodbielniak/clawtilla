@@ -3830,13 +3830,24 @@ open_document(HtmxBuilder *builder, const gchar *title,
      * request -- opening links, writing into the conversation -- is
      * refused.  On `window`, which exists in the head; `document.body`
      * does not.
+     *
+     * A frame counts only while it shows the view it was given.  A second
+     * load in the same window is the view having gone somewhere else, and
+     * whatever is there now was never approved to use this connector.  The
+     * page's `frame-src` stops the going; this is for a browser that does
+     * not.  A card htmx moves gets a new window, and starts again.
      */
     htmx_builder_begin(builder, "script");
     htmx_builder_raw_html(builder,
         "(function(){"
         "function find(src){var f=document.querySelectorAll('iframe.app-view');"
-        "for(var i=0;i<f.length;i++){if(f[i].contentWindow===src){return f[i];}}"
+        "for(var i=0;i<f.length;i++){if(f[i].contentWindow===src){"
+        "return f[i].clawtLeft===src?null:f[i];}}"
         "return null;}"
+        "document.addEventListener('load',function(e){var f=e.target;"
+        "if(!f.matches||!f.matches('iframe.app-view')){return;}"
+        "var w=f.contentWindow;if(f.clawtShown===w){f.clawtLeft=w;}"
+        "f.clawtShown=w;},true);"
         "function data(f,k){var h=f.closest('.app-frame');"
         "try{return JSON.parse(h.getAttribute(k)||'null');}catch(x){return null;}}"
         "function post(f,m){f.contentWindow.postMessage(m,'*');}"

@@ -734,7 +734,7 @@ test_no_page_can_be_framed(void)
 		                                  "Content-Security-Policy");
 
 		g_assert_cmpstr(frame, ==, "DENY");
-		g_assert_cmpstr(policy, ==, "frame-ancestors 'none'");
+		g_assert_cmpstr(policy, ==, "frame-ancestors 'none'; frame-src 'none'");
 	}
 	fixture_teardown(&fixture);
 }

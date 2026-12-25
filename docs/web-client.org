@@ -99,7 +99,7 @@ clawtilla-web --allow-host fleet.example.org
 
 The port is not compared, since a proxy or a tunnel changes it. The flag repeats. A proxy that rewrites ~Host~ to the address it forwards to needs nothing here, though browsers' posts are then judged by ~Sec-Fetch-Site~ alone.
 
-No other site's page may show one of these pages in a frame: every answer carries ~X-Frame-Options: DENY~ and ~frame-ancestors 'none'~. The gate is ~clients/web/web-guard.c~, installed before every route.
+No other site's page may show one of these pages in a frame: every answer carries ~X-Frame-Options: DENY~ and ~frame-ancestors 'none'~. None of these pages frames an address either, and ~frame-src 'none'~ says so: the one frame there is, an MCP app's view, is written into the page, and cannot take itself anywhere else. The gate is ~clients/web/web-guard.c~, installed before every route.
 
 *** Which writes it takes
 :PROPERTIES:
