@@ -1047,11 +1047,13 @@ test_fixture_dies_whole(void)
     g_autoptr(GSubprocess) process = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *children = NULL;
+    g_autofree gchar *setpriv = NULL;
     g_autofree gchar *path = NULL;
     gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
     glong job = 0;
 
-    if (g_find_program_in_path("setpriv") == NULL) {
+    setpriv = g_find_program_in_path("setpriv");
+    if (setpriv == NULL) {
         g_test_skip("no setpriv");
         return;
     }
