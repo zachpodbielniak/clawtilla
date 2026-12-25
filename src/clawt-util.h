@@ -429,6 +429,10 @@ gboolean clawt_path_is_within(const gchar *path, const gchar *root);
  * directory, turns a tidy-up into a catastrophe, and there is no undo
  * to reach for afterwards.
  *
+ * Links are removed and never followed, also one put in place of a
+ * directory while the removal runs: what is under @root can be an
+ * agent's to write.
+ *
  * A @path that does not exist is success: the caller asked for it gone.
  *
  * Returns: %TRUE when nothing is left at @path

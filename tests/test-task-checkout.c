@@ -1158,6 +1158,21 @@ test_tmp_age_out(void)
 		                                              NULL, NULL));
 	}
 
+	/* a link where the directory was: what it names is not swept */
+	{
+		g_autofree gchar *aside = g_build_filename(root, "aside", NULL);
+		g_autofree gchar *file = g_build_filename(aside, "old", NULL);
+		g_autofree gchar *link = g_build_filename(root, "link", NULL);
+
+		g_assert_cmpint(g_mkdir_with_parents(aside, 0700), ==, 0);
+		g_assert_true(g_file_set_contents(file, "x", 1, NULL));
+		g_assert_cmpint(symlink(aside, link), ==, 0);
+		g_assert_false(clawt_disk_age_out(link, now + 60, &freed, &removed,
+		                                  &skipped));
+		g_assert_cmpuint(removed, ==, 0);
+		g_assert_true(g_file_test(file, G_FILE_TEST_EXISTS));
+	}
+
 	clawt_test_remove_tree(root);
 }
 

@@ -6631,6 +6631,29 @@ test_removing_a_tree_refuses_to_leave_its_root(void)
     g_assert_true(clawt_remove_tree(inside, root, &error));
     g_assert_no_error(error);
 
+    /*
+     * A root that is a link is somebody's to move: it is given resolved.
+     * What is below one goes, and a link in there is not followed.
+     */
+    {
+        g_autofree gchar *spelled = g_build_filename(outside, "root", NULL);
+        g_autofree gchar *deep = g_build_filename(spelled, "a", "b", NULL);
+        g_autofree gchar *real = g_build_filename(root, "a", "b", NULL);
+        g_autofree gchar *link = g_build_filename(real, "out", NULL);
+
+        g_assert_cmpint(symlink(root, spelled), ==, 0);
+        g_assert_cmpint(g_mkdir_with_parents(real, 0700), ==, 0);
+        g_assert_cmpint(symlink(outside, link), ==, 0);
+        g_assert_false(clawt_remove_tree(deep, spelled, &error));
+        g_clear_error(&error);
+        g_assert_true(g_file_test(real, G_FILE_TEST_EXISTS));
+
+        g_assert_true(clawt_remove_tree(deep, root, &error));
+        g_assert_no_error(error);
+        g_assert_false(g_file_test(real, G_FILE_TEST_EXISTS));
+        g_assert_true(g_file_test(outside, G_FILE_TEST_IS_DIR));
+    }
+
     clawt_test_remove_tree(root);
     clawt_test_remove_tree(outside);
 }

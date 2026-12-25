@@ -79,15 +79,16 @@ gint64 clawt_disk_newest_mtime(const gchar *path, gint64 stop_after);
  * Ages out @dir's top-level entries, the way the ticket's stopgap did by
  * hand: an entry goes only when nothing inside it has been touched since
  * @cutoff, so a build somebody is in the middle of is never taken.
- * Removal goes through clawt_remove_tree() with @dir as the root, so
- * nothing outside @dir is reached, a symlink is unlinked rather than
- * followed, and @dir itself stays.  An entry that cannot be read or
+ * Everything is done from a descriptor of @dir, so nothing outside it is
+ * reached whatever is renamed or linked there meanwhile: a symlink is
+ * unlinked rather than followed, a @dir that is one is not entered at
+ * all, and @dir itself stays.  An entry that cannot be read or
  * removed -- a name that is not valid UTF-8 included -- is skipped and
  * logged, never a reason to stop.
  *
  * Blocking.
  *
- * Returns: %FALSE only when @dir itself cannot be opened
+ * Returns: %FALSE only when @dir itself is a link or cannot be opened
  *
  * Since: 0.89.0
  */

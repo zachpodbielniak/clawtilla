@@ -18,9 +18,11 @@
 
 #include "clawtilla.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glib/gstdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -836,4 +838,78 @@ clawt_beneath_rename(const gchar *root, const gchar *from, const gchar *to,
 	close(old_dir);
 
 	return ok;
+}
+
+/* ── Removing a tree ─────────────────────────────────────────────── */
+
+/* @name in @shown, escaped: a name can hold any bytes but two. */
+static gchar *
+shown_below(const gchar *shown, const gchar *name)
+{
+	g_autofree gchar *escaped = g_strescape(name, NULL);
+
+	return g_strconcat(shown, "/", escaped, NULL);
+}
+
+gboolean
+clawt_beneath_remove_at(gint dir, const gchar *name, const gchar *shown,
+                        GError **error)
+{
+	struct dirent *entry;
+	gboolean ok = TRUE;
+	DIR *listing;
+	gint child;
+	gint saved;
+
+	g_return_val_if_fail(name != NULL, FALSE);
+	g_return_val_if_fail(shown != NULL, FALSE);
+
+	/*
+	 * Unlinked before it is asked what it is: whatever is not a directory
+	 * is gone in one step, and only a directory has a next one.
+	 */
+	if (unlinkat(dir, name, 0) == 0 || errno == ENOENT)
+		return TRUE;
+	saved = errno;
+
+	do {
+		child = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+		                          O_CLOEXEC);
+	} while (child < 0 && errno == EINTR);
+
+	if (child < 0) {
+		/* Not a directory: the unlink said why it is still there. */
+		set_errno(error, errno == ENOTDIR || errno == ELOOP ? saved : errno,
+		          "remove", shown);
+		return FALSE;
+	}
+
+	listing = fdopendir(child);
+	if (listing == NULL) {
+		set_errno(error, errno, "read", shown);
+		close(child);
+		return FALSE;
+	}
+
+	while (ok && (entry = readdir(listing)) != NULL) {
+		g_autofree gchar *below = NULL;
+
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0)
+			continue;
+
+		below = shown_below(shown, entry->d_name);
+		ok = clawt_beneath_remove_at(child, entry->d_name, below, error);
+	}
+	closedir(listing);
+
+	if (!ok)
+		return FALSE;
+
+	if (unlinkat(dir, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+		set_errno(error, errno, "remove", shown);
+		return FALSE;
+	}
+
+	return TRUE;
 }
