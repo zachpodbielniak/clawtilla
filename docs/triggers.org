@@ -1038,9 +1038,12 @@ the same reference within the minute.
 When it cannot be resolved, every delivery is refused with a 401: a
 signature nobody can check is never taken for a good one, and a secret
 that was withdrawn stops working (since 0.106.0).  Withdraw one by
-removing its file or variable: it is refused within a minute, and from
-the next delivery on after a ~clawtilla config reload~, which forgets
-every trigger's secret.
+removing its file: it is refused within a minute, and from the next
+delivery on after a ~clawtilla config reload~, which forgets every
+trigger's secret.  An =env:= secret is read from the daemon's own
+environment, which does not change while it runs, so a reload is not
+enough: take the reference out of the trigger, or restart the daemon
+without the variable.
 
 One case is bridged.  A =command:= that times out or exits with an error
 may be a password manager that is locked, so the secret that last worked

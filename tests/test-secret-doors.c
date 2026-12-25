@@ -36,7 +36,16 @@
 
 #define SECRET "s3cret-value"
 
-typedef struct {
+/* A sign-in nobody ever approves. */
+#define DEVICE_CODE \
+	"{\"device_code\":\"dc\",\"user_code\":\"AB-CD\"," \
+	"\"verification_uri\":\"https://provider.example/device\"," \
+	"\"expires_in\":900,\"interval\":1}"
+#define PENDING "{\"error\":\"authorization_pending\"}"
+
+typedef struct _Fixture Fixture;
+
+struct _Fixture {
 	gchar          *dir;
 	gchar          *release;
 	GMainContext   *context;
@@ -50,7 +59,10 @@ typedef struct {
 	gchar          *text;      /* the answer, or the refusal */
 	GLogLevelFlags  fatal;
 	guint           handler;
-} Fixture;
+	gboolean        device;      /* the mock knows the device grant */
+	guint           polls;       /* and was asked this often about one */
+	void          (*at_device)(Fixture *fixture);
+};
 
 typedef struct {
 	const gchar *name;
@@ -94,6 +106,25 @@ mock_handler(
 	g_string_append_printf(fixture->seen, " %.*s\n",
 	                       (gint)g_bytes_get_size(body),
 	                       (const gchar *)g_bytes_get_data(body, NULL));
+
+	if (fixture->device && g_str_equal(path, "/device")) {
+		if (fixture->at_device != NULL)
+			fixture->at_device(fixture);
+		soup_server_message_set_status(message, 200, NULL);
+		soup_server_message_set_response(message, "application/json",
+		                                 SOUP_MEMORY_STATIC, DEVICE_CODE,
+		                                 strlen(DEVICE_CODE));
+		return;
+	}
+	if (fixture->device && g_str_equal(path, "/token")) {
+		fixture->polls++;
+		soup_server_message_set_status(message, 400, NULL);
+		soup_server_message_set_response(message, "application/json",
+		                                 SOUP_MEMORY_STATIC, PENDING,
+		                                 strlen(PENDING));
+		return;
+	}
+
 	soup_server_message_set_status(message, 400, NULL);
 	soup_server_message_set_response(message, "application/json",
 	                                 SOUP_MEMORY_STATIC,
@@ -822,6 +853,209 @@ test_a_reload_lets_go(
 	teardown(&fixture);
 }
 
+/* What changes the secret @key of an integration to another command. */
+#define ANOTHER(key) \
+	"\"secret_key\":\"" key "\",\"secret_backend\":\"command\"," \
+	"\"secret_locator\":\"echo another\""
+
+/* config.yaml with every @from written as @to, and a reload asked for. */
+static void
+edit_and_reload(
+	Fixture     *fixture,
+	const gchar *from,
+	const gchar *to
+){
+	g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+	                                          NULL);
+	g_autofree gchar *yaml = NULL;
+	g_autoptr(GString) edited = NULL;
+
+	g_assert_true(g_file_get_contents(path, &yaml, NULL, NULL));
+	edited = g_string_new(yaml);
+	g_assert_cmpuint(g_string_replace(edited, from, to, 0), >=, 1);
+	g_assert_true(g_file_set_contents(path, edited->str, -1, NULL));
+	g_assert_true(clawt_daemon_reload(fixture->daemon, NULL));
+}
+
+/* A setting changed in a client: saved, then taken up. */
+static void
+change(
+	Fixture     *fixture,
+	const gchar *payload
+){
+	g_clear_pointer(&fixture->text, g_free);
+	fixture->done = FALSE;
+	request(fixture, "integration.update", payload);
+	turn_until(fixture, &fixture->done);
+	g_test_message("%s", fixture->text);
+	g_assert_true(g_str_has_prefix(fixture->text, "{"));
+}
+
+/*
+ * A client whose token a command answered outlives the settings saved
+ * beside it, or each save would run the command again; but not the save
+ * that takes the command out of its integration, though another one goes
+ * on naming it.
+ */
+static void
+test_a_dropped_reference_drops_its_client(
+	void
+){
+	Fixture fixture;
+	GHashTable *media;
+	GHashTable *search;
+
+	setup(&fixture, TRUE);
+	g_assert_true(g_file_set_contents(fixture.release, "", -1, NULL));
+	open_media(&fixture);
+	turn_until(&fixture, &fixture.done);
+	g_clear_pointer(&fixture.text, g_free);
+	fixture.done = FALSE;
+	open_web_search(&fixture);
+	turn_until(&fixture, &fixture.done);
+	media = fixture.daemon->media_clients;
+	search = fixture.daemon->search_clients;
+
+	change(&fixture, "{\"name\":\"forge\",\"scopes\":\"all\"}");
+	g_assert_cmpuint(g_hash_table_size(media), ==, 1);
+	g_assert_cmpuint(g_hash_table_size(search), ==, 1);
+
+	change(&fixture, "{\"name\":\"me\","
+	                 "" ANOTHER("token") "}");
+	g_assert_cmpuint(g_hash_table_size(media), ==, 0);
+	g_assert_cmpuint(g_hash_table_size(search), ==, 1);
+
+	change(&fixture, "{\"name\":\"find\","
+	                 "" ANOTHER("token") "}");
+	g_assert_cmpuint(g_hash_table_size(search), ==, 0);
+	teardown(&fixture);
+}
+
+/* Turns the loop for @ms. */
+static void
+turn_for(
+	Fixture *fixture,
+	guint    ms
+){
+	gboolean over = FALSE;
+	GSource *source = every(fixture, ms, set_flag, &over);
+
+	turn_until(fixture, &over);
+	g_source_unref(source);
+}
+
+static void
+remove_the_connector(
+	Fixture *fixture
+){
+	edit_and_reload(fixture, "name: forge", "name: other");
+}
+
+/*
+ * A device sign-in under way polls no more once a reload has taken its
+ * connector or its client secret away, and says so to whoever waits for
+ * it, or asks later; one whose password manager is locked, or that a
+ * reload leaves alone, goes on.
+ */
+static void
+test_a_removal_ends_a_device_sign_in(
+	void
+){
+	enum { UNTOUCHED, LOCKED, EMPTY, REMOVED, SAVED, AT_ONCE };
+	guint what;
+
+	for (what = UNTOUCHED; what <= AT_ONCE; what++) {
+		Fixture fixture;
+		g_autofree gchar *script = NULL;
+		g_autofree gchar *await = NULL;
+		g_autoptr(JsonNode) begun = NULL;
+		g_autoptr(JsonNode) saved = NULL;
+		gboolean waited = what != EMPTY;
+		guint polls;
+
+		g_test_message("%u", what);
+		setup(&fixture, TRUE);
+		fixture.device = TRUE;
+		fixture.at_device = what == AT_ONCE ? remove_the_connector : NULL;
+		g_assert_true(g_file_set_contents(fixture.release, "", -1, NULL));
+		script = g_build_filename(fixture.dir, "secret", NULL);
+
+		open_begin(&fixture);
+		turn_until(&fixture, &fixture.done);
+
+		/* no code is shown for a sign-in that is over */
+		if (what == AT_ONCE) {
+			g_assert_nonnull(strstr(fixture.text, "removed"));
+			turn_for(&fixture, 1500);
+			g_assert_cmpuint(fixture.polls, ==, 0);
+			g_assert_cmpuint(g_hash_table_size(
+				fixture.daemon->connector_flows), ==, 0);
+			teardown(&fixture);
+			continue;
+		}
+
+		begun = json_from_string(fixture.text, NULL);
+		g_assert_nonnull(begun);
+		await = g_strdup_printf("{\"flow\":\"%s\"}",
+			json_object_get_string_member(json_node_get_object(begun),
+			                              "flow"));
+		g_clear_pointer(&fixture.text, g_free);
+		fixture.done = FALSE;
+		if (waited)
+			request(&fixture, "connector.await", await);
+		while (fixture.polls == 0)
+			g_main_context_iteration(fixture.context, TRUE);
+
+		switch (what) {
+		case UNTOUCHED:
+			g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+			break;
+		case LOCKED:
+		case EMPTY:
+			g_assert_true(g_file_set_contents(script,
+				what == LOCKED ? "#!/bin/sh\nexit 1\n" : "#!/bin/sh\n", -1,
+				NULL));
+			g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+			g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+			break;
+		case REMOVED:
+			remove_the_connector(&fixture);
+			break;
+		default:
+			saved = in_process(&fixture, "integration.update",
+			                   "{\"name\":\"forge\","
+			                   "" ANOTHER("client_secret") "}");
+			g_assert_false(clawt_ipc_frame_is_error(saved));
+			break;
+		}
+
+		if (what == UNTOUCHED || what == LOCKED) {
+			polls = fixture.polls;
+			while (fixture.polls < polls + 2)
+				g_main_context_iteration(fixture.context, TRUE);
+			g_assert_false(fixture.done);
+			teardown(&fixture);
+			continue;
+		}
+
+		if (!waited) {
+			/* the program that finds it gone has run */
+			turn_for(&fixture, 1000);
+			request(&fixture, "connector.await", await);
+		}
+		turn_until(&fixture, &fixture.done);
+		g_test_message("%s", fixture.text);
+		g_assert_nonnull(strstr(fixture.text,
+			what == EMPTY ? "taken away"
+			: what == REMOVED ? "removed" : "changed"));
+
+		polls = fixture.polls;
+		turn_for(&fixture, 2500);
+		g_assert_cmpuint(fixture.polls, ==, polls);
+		teardown(&fixture);
+	}
+}
+
 int
 main(
 	int   argc,
@@ -846,6 +1080,10 @@ main(
 	g_test_add_func("/secret-doors/in-process-looks-again",
 	                test_in_process_looks_again);
 	g_test_add_func("/secret-doors/reload-lets-go", test_a_reload_lets_go);
+	g_test_add_func("/secret-doors/dropped-reference-drops-its-client",
+	                test_a_dropped_reference_drops_its_client);
+	g_test_add_func("/secret-doors/removal-ends-a-device-sign-in",
+	                test_a_removal_ends_a_device_sign_in);
 
 	return g_test_run();
 }

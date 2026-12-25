@@ -1227,6 +1227,10 @@ clawt_daemon_handle_connector(
         if (connector->auth == CLAWT_CONNECTOR_AUTH_DEVICE) {
             BeginWait *begin = g_new0(BeginWait, 1);
 
+            flow->poll_cancel = g_cancellable_new();
+            flow->secret_ref = secret_ref != NULL
+                ? clawt_secret_ref_describe(secret_ref) : NULL;
+
             begin->flow = flow;
             begin->pending = clawt_ipc_server_defer(self->ipc_server, request);
 

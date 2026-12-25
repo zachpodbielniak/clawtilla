@@ -389,6 +389,7 @@ typedef struct {
     gboolean  done;
     gboolean  ok;
     gchar    *message;
+    gchar   *note;
 } SendResult;
 
 static void
@@ -481,8 +482,8 @@ test_apprise_sends_through_a_file_and_stdin(void)
     g_autofree gchar *config_text = NULL;
     g_autofree gchar *mode_text = NULL;
     g_auto(GStrv) args = NULL;
-    SendResult sent = { FALSE, FALSE, NULL };
-    SendResult refused = { FALSE, FALSE, NULL };
+    SendResult sent = { FALSE, FALSE, NULL, NULL };
+    SendResult refused = { FALSE, FALSE, NULL, NULL };
 
     send_through_fake(prefix, "0", &sent);
     g_assert_true(sent.ok);
@@ -535,7 +536,7 @@ test_apprise_without_a_url_is_refused(void)
     g_autoptr(ClawtConfig) config = NULL;
     g_autoptr(ClawtIntegrationBinding) binding = NULL;
     g_autoptr(ClawtNotification) notification = NULL;
-    SendResult sent = { FALSE, FALSE, NULL };
+    SendResult sent = { FALSE, FALSE, NULL, NULL };
 
     config = clawt_config_load_from_string(
         "integrations:\n"
@@ -566,8 +567,8 @@ on_tested(GObject *source, GAsyncResult *result, gpointer user_data)
     SendResult *sent = user_data;
     g_autoptr(GError) error = NULL;
 
-    sent->ok = clawt_notifier_test_finish(CLAWT_NOTIFIER(source), result,
-                                          &error);
+    sent->ok = clawt_notifier_test_finish_full(CLAWT_NOTIFIER(source), result,
+                                               &sent->note, &error);
     sent->message = (error != NULL) ? g_strdup(error->message) : NULL;
     sent->done = TRUE;
 }
@@ -591,7 +592,7 @@ test_the_notifier_resolves_apprise_url(void)
     g_autoptr(GError) error = NULL;
     g_autoptr(ClawtConfig) config = NULL;
     g_autoptr(ClawtNotifier) notifier = NULL;
-    SendResult sent = { FALSE, FALSE, NULL };
+    SendResult sent = { FALSE, FALSE, NULL, NULL };
     gboolean expired = FALSE;
     guint watchdog;
 
@@ -642,6 +643,7 @@ typedef struct {
     guint          warnings;
     guint          handler;
     GLogLevelFlags fatal;
+    gchar         *note;      /* what the last test pressed was told */
 } CredentialFixture;
 
 static void
@@ -720,6 +722,7 @@ credential_teardown(CredentialFixture *fixture)
     g_unsetenv("CLAWT_FAKE_APPRISE_OUT");
     g_unsetenv("CLAWT_FAKE_APPRISE_EXIT");
     clawt_test_remove_tree(fixture->dir);
+    g_free(fixture->note);
     g_free(fixture->dir);
     g_free(fixture->value);
     g_free(fixture->release);
@@ -731,12 +734,13 @@ credential_teardown(CredentialFixture *fixture)
 static gchar *
 press_test(CredentialFixture *fixture, gboolean *ok)
 {
-    SendResult sent = { FALSE, FALSE, NULL };
+    SendResult sent = { FALSE, FALSE, NULL, NULL };
     gboolean expired = FALSE;
     gchar *received = NULL;
     guint watchdog;
 
     g_unlink(fixture->received);
+    g_clear_pointer(&fixture->note, g_free);
     clawt_notifier_test_async(fixture->notifier, "phone", NULL, on_tested,
                               &sent);
 
@@ -747,6 +751,7 @@ press_test(CredentialFixture *fixture, gboolean *ok)
     g_source_remove(watchdog);
 
     *ok = sent.ok;
+    fixture->note = sent.note;
 
     if (!sent.ok) {
         g_assert_false(g_file_test(fixture->received, G_FILE_TEST_EXISTS));
@@ -801,6 +806,7 @@ test_a_failed_resolve_keeps_the_credential(void)
     g_autofree gchar *first = NULL;
     g_autofree gchar *kept = NULL;
     g_autofree gchar *rotated = NULL;
+    SendResult refused = { FALSE, FALSE, NULL, NULL };
     gboolean ok = FALSE;
 
     credential_setup(&fixture);
@@ -811,6 +817,7 @@ test_a_failed_resolve_keeps_the_credential(void)
     first = press_test(&fixture, &ok);
     g_assert_true(ok);
     g_assert_cmpstr(first, ==, APPRISE_URL);
+    g_assert_null(fixture.note);
 
     g_assert_cmpint(g_unlink(fixture.value), ==, 0);
     clawt_notifier_reload(fixture.notifier, fixture.config);
@@ -819,12 +826,31 @@ test_a_failed_resolve_keeps_the_credential(void)
     g_assert_cmpstr(kept, ==, APPRISE_URL);
     g_assert_cmpuint(fixture.warnings, >=, 1);
 
+    /* It arrived, and says which credential that proves to work. */
+    g_assert_nonnull(fixture.note);
+    g_assert_nonnull(strstr(fixture.note, "the one it had before was used"));
+    g_assert_nonnull(strstr(fixture.note, "command:"));
+    g_assert_null(strstr(fixture.note, "SECRET-BOT-TOKEN"));
+
+    /* And so does one the other end turned down. */
+    g_setenv("CLAWT_FAKE_APPRISE_EXIT", "1", TRUE);
+    clawt_notifier_test_async(fixture.notifier, "phone", NULL, on_tested,
+                              &refused);
+    while (!refused.done)
+        g_main_context_iteration(NULL, TRUE);
+    g_setenv("CLAWT_FAKE_APPRISE_EXIT", "0", TRUE);
+    g_assert_false(refused.ok);
+    g_assert_nonnull(strstr(refused.message, fixture.note));
+    g_free(refused.message);
+    g_free(refused.note);
+
     g_assert_true(g_file_set_contents(fixture.value, APPRISE_URL "/2", -1,
                                       NULL));
     clawt_notifier_reload(fixture.notifier, fixture.config);
     rotated = press_test(&fixture, &ok);
     g_assert_true(ok);
     g_assert_cmpstr(rotated, ==, APPRISE_URL "/2");
+    g_assert_null(fixture.note);
 
     credential_teardown(&fixture);
 }
@@ -858,6 +884,23 @@ test_no_credential_is_said_and_recovers(void)
     credential_teardown(&fixture);
 }
 
+/* The sentence every client shows, from an old daemon's empty reply too. */
+static void
+test_what_a_client_says(void)
+{
+    g_autoptr(JsonNode) old = json_from_string("{}", NULL);
+    g_autoptr(JsonNode) kept = json_from_string("{\"note\":\"Kept.\"}", NULL);
+    g_autoptr(JsonNode) odd = json_from_string("{\"note\":true}", NULL);
+    g_autofree gchar *plain = clawt_notify_test_text(old);
+    g_autofree gchar *noted = clawt_notify_test_text(kept);
+    g_autofree gchar *typed = clawt_notify_test_text(odd);
+    g_autofree gchar *wanted = g_strconcat(plain, " Kept.", NULL);
+
+    g_assert_true(g_str_has_prefix(plain, "Sent. "));
+    g_assert_cmpstr(noted, ==, wanted);
+    g_assert_cmpstr(typed, ==, plain);
+}
+
 static gboolean
 count_notify_tick(gpointer data)
 {
@@ -884,7 +927,7 @@ test_a_slow_backend_does_not_hold_the_loop(void)
     g_autoptr(ClawtConfig) config = NULL;
     g_autoptr(ClawtIntegrationBinding) binding = NULL;
     g_autoptr(ClawtNotification) notification = NULL;
-    SendResult sent = { FALSE, FALSE, NULL };
+    SendResult sent = { FALSE, FALSE, NULL, NULL };
     gint64 started;
     guint ticks = 0;
     guint timer;
@@ -973,6 +1016,7 @@ main(int argc, char *argv[])
                     test_a_failed_resolve_keeps_the_credential);
     g_test_add_func("/notify/credential/none-is-said-and-recovers",
                     test_no_credential_is_said_and_recovers);
+    g_test_add_func("/notify/what-a-client-says", test_what_a_client_says);
     g_test_add_func("/notify/command-empty-body",
                     test_an_empty_body_appends_nothing);
 

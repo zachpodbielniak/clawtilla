@@ -1420,6 +1420,115 @@ test_a_first_failure_is_tried_again(
 	clawt_test_remove_tree(dir);
 }
 
+/* Lines in @path: how often the program there has run. */
+static guint
+runs(
+	const gchar *path
+){
+	g_autofree gchar *text = NULL;
+	guint count = 0;
+	const gchar *p;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	for (p = text; *p != '\0'; p++)
+		count += *p == '\n';
+	return count;
+}
+
+/* @minutes pass; whatever is due then is done. */
+static void
+minutes_pass(
+	Fixture *fixture,
+	guint    minutes
+){
+	GSource *retry;
+
+	clawt_daemon_inbox_test_age(fixture->daemon,
+	                            (gint64)minutes * 60 * G_USEC_PER_SEC);
+	retry = g_object_get_data(G_OBJECT(fixture->daemon), "clawt-inbox-retry");
+	if (retry != NULL &&
+	    g_source_get_ready_time(retry) <= g_get_monotonic_time()) {
+		while (g_object_get_data(G_OBJECT(fixture->daemon),
+		                         "clawt-inbox-retry") == retry)
+			g_main_context_iteration(fixture->context, TRUE);
+	}
+	wait_for_resolutions(fixture);
+}
+
+/*
+ * A running account's command that fails after a reload is run again after
+ * 1, 2, 5 and then every 15 minutes, not every minute: it may be a prompt.
+ * A save meanwhile does not run it, a reload does and starts over, and so
+ * does a read that worked.
+ */
+static void
+test_a_failing_command_is_run_less_often(
+	void
+){
+	static const guint steps[] = { 1, 2, 5, 15, 15 };
+	Fixture fixture = { 0 };
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-inbox-key-XXXXXX", NULL);
+	g_autofree gchar *key = g_build_filename(dir, "key", NULL);
+	g_autofree gchar *ran = g_build_filename(dir, "ran", NULL);
+	g_autofree gchar *script = g_build_filename(dir, "program", NULL);
+	g_autofree gchar *text = g_strdup_printf(
+		"#!/bin/sh\necho >> '%s'\nexec cat '%s'\n", ran, key);
+	g_autofree gchar *token = g_strdup_printf(
+		"    token: {command: \"%s\"}\n", script);
+	GLogLevelFlags fatal;
+	guint before;
+	guint i;
+
+	g_assert_true(g_file_set_contents(script, text, -1, NULL));
+	g_assert_cmpint(g_chmod(script, 0755), ==, 0);
+	g_assert_true(g_file_set_contents(key, KEY, -1, NULL));
+	token_yaml = token;
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	setup(&fixture, "");
+	token_yaml = "    token: {env: CLAWT_TEST_AGENTMAIL_KEY}\n";
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(runs(ran), ==, 1);
+
+	g_assert_cmpint(g_unlink(key), ==, 0);
+	g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(runs(ran), ==, 2);
+
+	for (i = 0; i < G_N_ELEMENTS(steps); i++) {
+		before = runs(ran);
+		if (steps[i] > 1) {
+			minutes_pass(&fixture, steps[i] - 1);
+			clawt_daemon_inbox_sync(fixture.daemon, FALSE);
+			wait_for_resolutions(&fixture);
+			g_assert_cmpuint(runs(ran), ==, before);
+		}
+		minutes_pass(&fixture, 1);
+		g_assert_cmpuint(runs(ran), ==, before + 1);
+		g_assert_cmpuint(g_hash_table_size(fixture.daemon->inbox_prints), ==,
+		                 1);
+	}
+
+	/* at once, and from the first step again */
+	before = runs(ran);
+	g_assert_true(clawt_daemon_reload(fixture.daemon, NULL));
+	wait_for_resolutions(&fixture);
+	g_assert_cmpuint(runs(ran), ==, before + 1);
+	minutes_pass(&fixture, 1);
+	g_assert_cmpuint(runs(ran), ==, before + 2);
+
+	/* it answers when it is next asked, and is asked no more */
+	g_assert_true(g_file_set_contents(key, KEY, -1, NULL));
+	minutes_pass(&fixture, 2);
+	g_assert_cmpuint(runs(ran), ==, before + 3);
+	minutes_pass(&fixture, 60);
+	g_assert_cmpuint(runs(ran), ==, before + 3);
+
+	g_log_set_always_fatal(fatal);
+	teardown(&fixture);
+	clawt_test_remove_tree(dir);
+}
+
 #define MAIL_ROUTINES \
 	"    wake: delayed\n    wake_delay_minutes: 60\n" \
 	"routines:\n" \
@@ -1553,6 +1662,8 @@ main(
 	                test_a_cursor_does_not_outlive_its_mailbox);
 	g_test_add_func("/inbox-agentmail/first-failure-is-tried-again",
 	                test_a_first_failure_is_tried_again);
+	g_test_add_func("/inbox-agentmail/failing-command-is-run-less-often",
+	                test_a_failing_command_is_run_less_often);
 	g_test_add_func("/inbox-agentmail/mail-is-claimed-by-the-wake",
 	                test_mail_is_claimed_by_the_wake);
 	g_test_add_func("/inbox-agentmail/gate", test_gate);

@@ -782,9 +782,11 @@ static void
 on_test_sent(ClawtLrgApp *app, JsonNode *reply, const GError *error,
              gpointer user_data)
 {
-    if (reply != NULL)
-        clawt_lrg_toast(app, "Sent. If nothing arrived, it is not reaching "
-                             "you.");
+    if (reply != NULL) {
+        g_autofree gchar *text = clawt_notify_test_text(reply);
+
+        clawt_lrg_toast(app, text);
+    }
 }
 
 static void

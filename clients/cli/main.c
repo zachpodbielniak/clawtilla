@@ -15147,8 +15147,12 @@ cmd_integration(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        g_print("Sent. If nothing arrived, the notifier is not reaching "
-                "you.\n");
+        {
+            g_autofree gchar *text = clawt_notify_test_text(reply);
+
+            g_print("%s\n", text);
+        }
+
         return EXIT_SUCCESS;
     }
 

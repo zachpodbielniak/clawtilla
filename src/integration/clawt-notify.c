@@ -1162,9 +1162,17 @@ clawt_notify_send_finish(GAsyncResult *result, GError **error)
 
 /* ── The notifier ────────────────────────────────────────────────── */
 
+/* Somebody pressed Test. */
+typedef struct {
+    ClawtNotifier *notifier;    /* unowned; the task holds it as its source */
+    gchar         *name;
+    gchar         *note;        /* what they should know of a send, or NULL */
+} TestSend;
+
 /* A send held until its credential answers. */
 typedef struct {
     ClawtNotifier           *notifier;
+    TestSend                *test;          /* unowned: its task's; or NULL */
     ClawtIntegrationBinding *binding;
     ClawtSecretRef          *ref;
     ClawtNotification       *notification;
@@ -1321,6 +1329,19 @@ on_credential_answered(ClawtSecretCache *cache, gpointer user_data)
     g_autoptr(GError) error = NULL;
     gchar *token = clawt_secret_cache_read(cache, held->ref, used_by, &error);
 
+    /*
+     * A test that arrives with last week's token says the token works, to
+     * somebody who may be pressing it to see that the new one does.
+     */
+    if (held->test != NULL && token != NULL &&
+        !clawt_secret_cache_is_current(cache, held->ref)) {
+        g_autofree gchar *described = clawt_secret_ref_describe(held->ref);
+
+        held->test->note = g_strdup_printf(
+            "Its credential could not be read again from %s, so the one it "
+            "had before was used; the daemon's log says why.", described);
+    }
+
     credential_send(token, error, held->ref, held->binding,
                     held->notification, held->cancellable, held->callback,
                     held->user_data);
@@ -1337,14 +1358,14 @@ on_credential_answered(ClawtSecretCache *cache, gpointer user_data)
 /*
  * The one way out for a notification, a test or a real one.
  *
- * @thorough is a person pressing Test: they are asking whether it works
- * now, so a credential that failed is asked for at once and waited for.
+ * @test is a person pressing Test: they are asking whether it works now,
+ * so a credential that failed is asked for at once and waited for.
  * A notification goes out with the token that last worked and waits only
  * when there is none.
  */
 static void
 send_through(ClawtNotifier *self, ClawtIntegrationBinding *binding,
-             ClawtNotification *notification, gboolean thorough,
+             ClawtNotification *notification, TestSend *test,
              GCancellable *cancellable, GAsyncReadyCallback callback,
              gpointer user_data)
 {
@@ -1358,7 +1379,7 @@ send_through(ClawtNotifier *self, ClawtIntegrationBinding *binding,
         return;
     }
 
-    if (!thorough) {
+    if (test == NULL) {
         g_autoptr(GError) error = NULL;
         gchar *token = clawt_secret_cache_read(self->credentials, ref,
                                                used_by, &error);
@@ -1374,13 +1395,14 @@ send_through(ClawtNotifier *self, ClawtIntegrationBinding *binding,
     }
 
     /* Not the refusal of a moment ago, which is_ready() would settle for. */
-    if (thorough &&
+    if (test != NULL &&
         !clawt_secret_cache_is_current(self->credentials, ref) &&
         !clawt_secret_cache_is_asking(self->credentials, ref))
         clawt_secret_cache_refresh(self->credentials, ref, used_by);
 
     held = g_new0(HeldSend, 1);
     held->notifier = g_object_ref(self);
+    held->test = test;
     held->binding = clawt_integration_binding_ref(binding);
     held->ref = clawt_secret_ref_copy(ref);
     held->notification = clawt_notification_copy(notification);
@@ -1585,7 +1607,7 @@ deliver(ClawtNotifier *self, ClawtIntegrationBinding *binding,
     g_free(shaped->title);
     shaped->title = headline(binding, notification);
 
-    send_through(self, binding, shaped, FALSE, NULL, on_notification_sent,
+    send_through(self, binding, shaped, NULL, NULL, on_notification_sent,
                  g_strdup(name));
 }
 
@@ -1692,11 +1714,6 @@ clawt_notifier_notify(ClawtNotifier *self, ClawtNotification *notification)
 
 /* ── Testing one ─────────────────────────────────────────────────── */
 
-typedef struct {
-    ClawtNotifier *notifier;    /* unowned; the task holds it as its source */
-    gchar         *name;
-} TestSend;
-
 static void
 test_send_free(TestSend *self)
 {
@@ -1704,6 +1721,7 @@ test_send_free(TestSend *self)
         return;
 
     g_free(self->name);
+    g_free(self->note);
     g_free(self);
 }
 
@@ -1711,11 +1729,21 @@ static void
 on_test_sent(GObject *source, GAsyncResult *result, gpointer user_data)
 {
     g_autoptr(GTask) task = user_data;
+    const TestSend *test = g_task_get_task_data(task);
     g_autoptr(GError) error = NULL;
 
     (void)source;
 
     if (!clawt_notify_send_finish(result, &error)) {
+        /* An old token is the likeliest reason a server said no. */
+        if (test->note != NULL) {
+            g_autofree gchar *why = g_strdup_printf("%s. %s", error->message,
+                                                    test->note);
+
+            g_free(error->message);
+            error->message = g_steal_pointer(&why);
+        }
+
         g_task_return_error(task, g_steal_pointer(&error));
         return;
     }
@@ -1801,7 +1829,7 @@ clawt_notifier_test_async(ClawtNotifier       *self,
     test->name = g_strdup(name);
     g_task_set_task_data(task, test, (GDestroyNotify)test_send_free);
 
-    send_through(self, binding, notification, TRUE, cancellable,
+    send_through(self, binding, notification, test, cancellable,
                  on_test_sent, task);
 }
 
@@ -1809,8 +1837,33 @@ gboolean
 clawt_notifier_test_finish(ClawtNotifier *self, GAsyncResult *result,
                            GError **error)
 {
+    return clawt_notifier_test_finish_full(self, result, NULL, error);
+}
+
+gboolean
+clawt_notifier_test_finish_full(ClawtNotifier *self, GAsyncResult *result,
+                                gchar **out_note, GError **error)
+{
+    const TestSend *test;
+
     g_return_val_if_fail(CLAWT_IS_NOTIFIER(self), FALSE);
     g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 
+    /* None when it was refused before there was anything to send. */
+    test = g_task_get_task_data(G_TASK(result));
+
+    if (out_note != NULL)
+        *out_note = test != NULL ? g_strdup(test->note) : NULL;
+
     return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+gchar *
+clawt_notify_test_text(JsonNode *reply)
+{
+    const gchar *note = clawt_ipc_payload_string(
+        clawt_ipc_reply_object(reply), "note");
+
+    return g_strconcat("Sent. If nothing arrived, the notifier is not "
+                       "reaching you.", note != NULL ? " " : NULL, note, NULL);
 }

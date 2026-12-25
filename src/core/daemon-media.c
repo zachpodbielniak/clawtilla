@@ -258,9 +258,12 @@ client_key(
 	const gchar    *url,
 	ClawtSecretRef *ref
 ){
+	g_autofree gchar *described = ref != NULL
+		? clawt_secret_ref_describe(ref) : NULL;
+
 	return g_strdup_printf("%s\x1f%s\x1f%s\x1f%s", agent_id, service,
 	                       url != NULL ? url : "",
-	                       ref != NULL ? clawt_secret_ref_get_locator(ref) : "");
+	                       described != NULL ? described : "");
 }
 
 /* Whether media_client() has one already, and so reads no key. */
@@ -2212,12 +2215,26 @@ static gboolean
 client_is_stale(
 	gpointer key,
 	gpointer client,
-	gpointer commands
+	gpointer user_data
 ){
-	(void)key;
+	ClawtDaemon *self = user_data;
+	g_auto(GStrv) parts = g_strsplit(key, "\x1f", 3);
+	ClawtIntegrationBinding *binding;
+	g_autoptr(ClawtSecretRef) ref = NULL;
+	g_autofree gchar *now = NULL;
 
-	return GPOINTER_TO_INT(commands) ||
-	       g_object_get_data(G_OBJECT(client), KEY_FROM_COMMAND) == NULL;
+	if (g_object_get_data(G_OBJECT(client), KEY_FROM_COMMAND) == NULL)
+		return TRUE;
+
+	binding = media_binding(self, parts[0], parts[1]);
+	if (binding == NULL)
+		return TRUE;
+
+	ref = clawt_integration_binding_get_secret(binding, "token");
+	now = client_key(parts[0], parts[1],
+	                 clawt_integration_binding_get_string(binding, "url"), ref);
+	clawt_integration_binding_unref(binding);
+	return g_strcmp0(now, key) != 0;
 }
 
 void
@@ -2227,9 +2244,13 @@ clawt_daemon_media_forget(
 ){
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-	if (self->media_clients != NULL)
-		g_hash_table_foreach_remove(self->media_clients, client_is_stale,
-		                            GINT_TO_POINTER(commands));
+	if (self->media_clients == NULL)
+		return;
+
+	if (commands)
+		g_hash_table_remove_all(self->media_clients);
+	else
+		g_hash_table_foreach_remove(self->media_clients, client_is_stale, self);
 }
 
 void

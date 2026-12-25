@@ -340,6 +340,41 @@ gboolean clawt_notifier_test_finish(ClawtNotifier  *self,
                                     GAsyncResult   *result,
                                     GError        **error);
 
+/**
+ * clawt_notifier_test_finish_full:
+ * @self: a #ClawtNotifier
+ * @result: the #GAsyncResult
+ * @out_note: (out) (optional) (nullable) (transfer full): what whoever
+ *   pressed Test should be told about it, as a sentence: that the
+ *   credential could not be read again and an older one was used
+ * @error: (out) (optional): return location for a #GError, which says the
+ *   same when that send failed
+ *
+ * clawt_notifier_test_finish(), with what a send that was accepted does
+ * not say by itself.
+ *
+ * Returns: %TRUE if it was accepted
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_notifier_test_finish_full(ClawtNotifier  *self,
+                                         GAsyncResult   *result,
+                                         gchar         **out_note,
+                                         GError        **error);
+
+/**
+ * clawt_notify_test_text:
+ * @reply: (nullable): the daemon's answer to `integration.notify_test`
+ *
+ * What a client says when a test was accepted, so that all of them say
+ * the same: that it was sent, and the daemon's `note` when there is one.
+ *
+ * Returns: (transfer full): a sentence or two
+ *
+ * Since: 0.106.0
+ */
+gchar *clawt_notify_test_text(JsonNode *reply);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtNotification, clawt_notification_free)
 
 G_END_DECLS

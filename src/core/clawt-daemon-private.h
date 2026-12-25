@@ -1254,6 +1254,8 @@ typedef struct {
     gint64           settled_at;
     GCancellable    *redirect_cancel;  /* its loopback wait, while it has one */
     gchar           *server;       /* clawt_connector_server_id() at the start */
+    GCancellable    *poll_cancel;  /* a device sign-in's polling, else NULL */
+    gchar           *secret_ref;   /* where its client_secret is, or NULL */
 } ConnectorFlow;
 
 /*
@@ -2595,6 +2597,14 @@ void
 clawt_daemon_sweep_connector_flows(ClawtDaemon *self);
 
 /*
+ * After a reload: ends each device sign-in under way whose connector or
+ * client secret the configuration no longer has, and, when the reload was
+ * @asked for, one whose client secret can be read no more.
+ */
+void
+clawt_daemon_connector_flows_recheck(ClawtDaemon *self, gboolean asked);
+
+/*
  * Moves every connector credential still in the flat layout
  * (`secrets.dir/connector-<name>.json`) into its own directory, and
  * points the configuration at it.  Run once, at start, before any agent.
@@ -3906,6 +3916,9 @@ void clawt_daemon_inbox_teardown(ClawtDaemon *self);
  * whose credential has been taken away is stopped.
  */
 void clawt_daemon_inbox_sync(ClawtDaemon *self, gboolean asked);
+
+/* Test only: every wait before a credential is read again is @usec older. */
+void clawt_daemon_inbox_test_age(ClawtDaemon *self, gint64 usec);
 gchar *clawt_daemon_mailserver_jmap_url(ClawtDaemon  *self,
                                         GError      **error);
 JsonNode *
@@ -6340,7 +6353,8 @@ void clawt_daemon_search_teardown(ClawtDaemon *self);
 
 /*
  * Drops the clients kept, whose tokens a reload may have changed; one
- * whose token a `command:` answered only with @commands.
+ * whose token a `command:` answered only with @commands, or when its
+ * agent's integration no longer names that command.
  */
 void clawt_daemon_search_forget(ClawtDaemon *self, gboolean commands);
 

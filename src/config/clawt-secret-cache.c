@@ -220,7 +220,8 @@ entry_note(Entry *entry, gchar *value, gboolean unanswered,
         g_warning("%s: could not resolve %s: %s; %s", entry->used_by,
                   described, error->message,
                   entry->value != NULL
-                      ? "still using the one it had"
+                      ? "still using the one it had, for up to a day; take "
+                        "the reference out to stop that at once"
                       : "nothing is done with it until it can be");
     }
 

@@ -3144,6 +3144,10 @@ Takes ~integration~ and sends one notification through it, ignoring its
 event list and its quiet hours.  A notifier is correct precisely when
 nothing happens, so this is the only honest way to check one.
 
+The reply is an empty object, or has ~note~ (since 0.106.0), a sentence to
+show: the credential could not be read again, and the one it had before was
+used.  A send that then failed says it in the error's message.
+
 *** Some replies arrive later
 
 ~integration.health~, ~integration.matrix_login~,

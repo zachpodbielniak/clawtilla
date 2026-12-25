@@ -63,11 +63,12 @@ client_key(ClawtIntegrationBinding *binding, const gchar *agent_id,
            ClawtSecretRef *ref)
 {
     const gchar *url = clawt_integration_binding_get_string(binding, "url");
+    g_autofree gchar *described = ref != NULL
+        ? clawt_secret_ref_describe(ref) : NULL;
 
     return g_strdup_printf("%s\x1f%s\x1f%s", agent_id,
                            url != NULL ? url : "",
-                           ref != NULL ? clawt_secret_ref_get_locator(ref)
-                                       : "");
+                           described != NULL ? described : "");
 }
 
 AiLibresearchSearch *
@@ -234,18 +235,31 @@ search_available(const gchar *agent_id, gpointer user_data)
  * Every client is made again at its next search after a reload; one in
  * use holds its own reference.
  *
- * Except, without @commands, one whose token a command answered: every
- * setting saved would otherwise run it at the next search, and a password
- * manager that prompts would prompt for each.  A reload somebody asked
- * for runs it again.
+ * Except, on a save, one whose token a command answered: every setting
+ * saved would otherwise run it at the next search, and a password manager
+ * that prompts would prompt for each.  A reload somebody asked for runs it
+ * again, and a save that takes the reference out drops the client, which
+ * nothing could find again and which kept its token.
  */
 static gboolean
-client_is_stale(gpointer key, gpointer client, gpointer commands)
+client_is_stale(gpointer key, gpointer client, gpointer user_data)
 {
-    (void)key;
+    ClawtDaemon *self = user_data;
+    g_auto(GStrv) parts = g_strsplit(key, "\x1f", 2);
+    g_autoptr(ClawtIntegrationBinding) binding = NULL;
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *now = NULL;
 
-    return GPOINTER_TO_INT(commands) ||
-           g_object_get_data(G_OBJECT(client), TOKEN_FROM_COMMAND) == NULL;
+    if (g_object_get_data(G_OBJECT(client), TOKEN_FROM_COMMAND) == NULL)
+        return TRUE;
+
+    binding = libresearch_binding(self, parts[0]);
+    if (binding == NULL)
+        return TRUE;
+
+    ref = clawt_integration_binding_get_secret(binding, "token");
+    now = client_key(binding, parts[0], ref);
+    return g_strcmp0(now, key) != 0;
 }
 
 void
@@ -253,9 +267,14 @@ clawt_daemon_search_forget(ClawtDaemon *self, gboolean commands)
 {
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-    if (self->search_clients != NULL)
+    if (self->search_clients == NULL)
+        return;
+
+    if (commands)
+        g_hash_table_remove_all(self->search_clients);
+    else
         g_hash_table_foreach_remove(self->search_clients, client_is_stale,
-                                    GINT_TO_POINTER(commands));
+                                    self);
 }
 
 void

@@ -630,17 +630,25 @@ credentials:
   need it, and tried again at the next use after that; ~clawtilla config
   reload~ has every one run again
 - a credential clawtilla /sends/ goes on being used when it cannot be
-  read, for a day after the first failure, and the log warns, naming the
-  reference.  A reload somebody asks for ends that when the secret is
-  gone -- the file is missing or empty, the variable unset, the command
-  answered with nothing -- so removing one and running ~clawtilla config
-  reload~ stops its use, an inbox that is running on it included.  A
-  command that times out or exits with an error may be a locked password
-  manager and is not taken for that; =pass= also exits with an error for
-  an entry that was deleted, so there take the reference out of the
-  configuration too, or wait the day.  With no value, the request is
-  refused saying why, and nothing is sent without the secret it was told
-  to use
+  read, for a day after the first read that fails, and the log warns,
+  naming the reference.  A reload somebody asks for ends that when the
+  secret is gone -- the file is missing or empty, the command answered
+  with nothing -- so removing one and running ~clawtilla config reload~
+  stops its use, an inbox that is running on it and a device sign-in
+  still under way included
+- a command that times out or exits with an error may be a locked
+  password manager and is not taken for a secret that is gone.  =pass=
+  also exits with an error for an entry that was deleted, so a deleted
+  =pass= entry goes on being used for up to a day from the reload (for
+  something that reads its secret only when it needs it, from the first
+  use after that); take the reference out of the configuration to stop
+  it at once
+- an =env:= secret is read from the daemon's own environment, which is
+  fixed when it starts: unsetting the variable elsewhere and reloading
+  changes nothing.  Take the reference out, or restart the daemon without
+  the variable
+- with no value, a request is refused saying why, and nothing is sent
+  without the secret it was told to use
 - a secret clawtilla /checks others by/, a trigger's, is not kept like
   that: see [[file:triggers.org][triggers]]
 - values stay in the daemon's memory for as long as the configuration

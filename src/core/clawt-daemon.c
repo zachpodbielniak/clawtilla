@@ -11789,6 +11789,12 @@ connector_flow_free(ConnectorFlow *flow)
     g_free(flow->resource);
     g_free(flow->message);
     g_free(flow->server);
+    g_free(flow->secret_ref);
+    if (flow->poll_cancel != NULL) {
+        /* nobody is left to ask the provider for */
+        g_cancellable_cancel(flow->poll_cancel);
+        g_object_unref(flow->poll_cancel);
+    }
     if (flow->redirect_cancel != NULL) {
         /* the port goes with the flow; the wait reports to nobody */
         g_cancellable_cancel(flow->redirect_cancel);
@@ -12419,7 +12425,8 @@ on_connector_polled(GObject *source, GAsyncResult *result, gpointer user_data)
     token = clawt_oauth_device_poll_finish(result, &error);
     connector_redirect_ref_free(ref);
 
-    if (flow == NULL)
+    /* gone, or ended by a reload and waiting to be told so */
+    if (flow == NULL || flow->settled)
         return;
 
     if (token == NULL) {
@@ -12522,6 +12529,17 @@ clawt_daemon_on_connector_begun(GObject *source, GAsyncResult *result,
         return;
     }
 
+    /* A reload took it away while the provider was making the code. */
+    if (flow->settled) {
+        clawt_ipc_pending_respond(
+            begin->pending,
+            clawt_ipc_error_new(clawt_ipc_pending_get_request(begin->pending),
+                                CLAWT_ERROR_AUTH, flow->message));
+        g_hash_table_remove(flow->daemon->connector_flows, flow->id);
+        g_free(begin);
+        return;
+    }
+
     json_builder_begin_object(builder);
     clawt_daemon_add_string_member(builder, "flow", flow->id);
     clawt_daemon_add_string_member(builder, "method", "device");
@@ -12544,10 +12562,133 @@ clawt_daemon_on_connector_begun(GObject *source, GAsyncResult *result,
     g_free(begin);
 
     clawt_oauth_device_poll_async(flow->token_url, flow->client_id,
-                                  flow->client_secret, code, NULL,
-                                  on_connector_polled,
+                                  flow->client_secret, code,
+                                  flow->poll_cancel, on_connector_polled,
                                   clawt_daemon_connector_redirect_ref_new(
                                       flow->daemon, flow->id));
+}
+
+/*
+ * Ends a device sign-in.  Kept for whoever asks after it, as one that
+ * ended by itself is; no poll follows.
+ */
+static void
+connector_flow_end(ConnectorFlow *flow, const gchar *why)
+{
+    g_cancellable_cancel(flow->poll_cancel);
+    connector_flow_settle(flow, FALSE, why);
+}
+
+/*
+ * Why the configuration no longer wants @flow, or %NULL while it does.
+ * @out_ref is its client secret, when it has one.
+ */
+static const gchar *
+connector_flow_unwanted(ConnectorFlow *flow, ClawtSecretRef **out_ref)
+{
+    const ClawtConnectorInfo *connector = NULL;
+    g_autoptr(ClawtIntegrationBinding) binding =
+        clawt_daemon_connector_binding(flow->daemon, flow->name, &connector,
+                                       NULL);
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *described = NULL;
+
+    if (binding == NULL)
+        return "this connector was removed while the sign-in was under way";
+
+    ref = clawt_daemon_connector_secret_ref(binding);
+    described = ref != NULL ? clawt_secret_ref_describe(ref) : NULL;
+
+    if (g_strcmp0(clawt_integration_binding_get_string(binding, "client_id"),
+                  flow->client_id) != 0 ||
+        g_strcmp0(described, flow->secret_ref) != 0)
+        return "this connector's client_id or client_secret was changed "
+               "while the sign-in was under way; start it again";
+
+    *out_ref = g_steal_pointer(&ref);
+    return NULL;
+}
+
+/* The client secret of a sign-in under way has been read again. */
+static void
+on_flow_secret(ClawtDaemon *self, gboolean stopped, gpointer data)
+{
+    g_autofree gchar *id = data;
+    ConnectorFlow *flow = !stopped && self->connector_flows != NULL
+        ? g_hash_table_lookup(self->connector_flows, id) : NULL;
+    g_autoptr(ClawtSecretRef) ref = NULL;
+    g_autofree gchar *used_by = NULL;
+    g_autofree gchar *secret = NULL;
+    const gchar *why;
+
+    if (flow == NULL || flow->settled)
+        return;
+
+    why = connector_flow_unwanted(flow, &ref);
+
+    if (why == NULL && ref != NULL) {
+        used_by = g_strdup_printf("connector '%s'", flow->name);
+        secret = clawt_daemon_secret_read(self, ref, used_by, NULL);
+
+        if (secret != NULL)
+            memset(secret, 0, strlen(secret));
+        else
+            why = "this connector's client_secret was taken away while the "
+                  "sign-in was under way";
+    }
+
+    if (why != NULL)
+        connector_flow_end(flow, why);
+}
+
+/*
+ * A device sign-in polls for as long as its code lives, with the client
+ * secret it was started with: taking that away, or the connector, did not
+ * stop it for a quarter of an hour.
+ */
+void
+clawt_daemon_connector_flows_recheck(ClawtDaemon *self, gboolean asked)
+{
+    g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+    GHashTableIter iter;
+    gpointer value;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+    if (self->connector_flows == NULL)
+        return;
+
+    /* By id: ending one that somebody waits for takes it out. */
+    g_hash_table_iter_init(&iter, self->connector_flows);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        ConnectorFlow *flow = value;
+
+        if (flow->poll_cancel != NULL && !flow->settled)
+            g_ptr_array_add(ids, g_strdup(flow->id));
+    }
+
+    for (i = 0; i < ids->len; i++) {
+        ConnectorFlow *flow = g_hash_table_lookup(self->connector_flows,
+                                                  g_ptr_array_index(ids, i));
+        g_autoptr(ClawtSecretRef) ref = NULL;
+        const gchar *why;
+
+        if (flow == NULL)
+            continue;
+
+        why = connector_flow_unwanted(flow, &ref);
+
+        if (why != NULL) {
+            connector_flow_end(flow, why);
+        } else if (asked && ref != NULL) {
+            g_autofree gchar *used_by = g_strdup_printf("connector '%s'",
+                                                        flow->name);
+
+            clawt_daemon_secret_ask(self, ref, used_by, on_flow_secret,
+                                    g_strdup(flow->id));
+        }
+    }
 }
 
 /*
@@ -15558,6 +15699,7 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
         clawt_daemon_secret_expire(self);
     clawt_daemon_secret_forget(self);
     clawt_daemon_trigger_secrets_forget(self, asked);
+    clawt_daemon_connector_flows_recheck(self, asked);
     /* office.enabled may have changed */
     clawt_daemon_office_reconfigure(self);
     clawt_agent_manager_load(self->agents, NULL);
@@ -18129,9 +18271,12 @@ clawt_daemon_on_notify_tested(GObject *source, GAsyncResult *result,
                               gpointer user_data)
 {
     ClawtIpcPending *pending = user_data;
+    g_autofree gchar *note = NULL;
+    g_autoptr(JsonBuilder) builder = NULL;
     g_autoptr(GError) error = NULL;
 
-    if (!clawt_notifier_test_finish(CLAWT_NOTIFIER(source), result, &error)) {
+    if (!clawt_notifier_test_finish_full(CLAWT_NOTIFIER(source), result,
+                                         &note, &error)) {
         clawt_ipc_pending_respond(
             pending,
             clawt_ipc_error_new(clawt_ipc_pending_get_request(pending),
@@ -18139,9 +18284,18 @@ clawt_daemon_on_notify_tested(GObject *source, GAsyncResult *result,
         return;
     }
 
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+
+    if (note != NULL)
+        clawt_daemon_add_string_member(builder, "note", note);
+
+    json_builder_end_object(builder);
+
     clawt_ipc_pending_respond(
         pending,
-        clawt_ipc_response_new(clawt_ipc_pending_get_request(pending), NULL));
+        clawt_ipc_response_new(clawt_ipc_pending_get_request(pending),
+                               json_builder_get_root(builder)));
 }
 
 void

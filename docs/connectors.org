@@ -168,6 +168,8 @@ advance, which is why it is second choice.  Register
 =http://127.0.0.1:8765/callback=, or whatever ~connectors.redirect_port~
 says.
 
+A sign-in under way ends when a reload takes its connector out, changes its ~client_id~ or ~client_secret~, or, when you asked for the reload, finds the client secret gone (since 0.106.0): clawtilla stops polling, and whoever is waiting for it is told why.  A client secret whose command fails may be a locked password manager, and the sign-in goes on.
+
 Google is here although it has a device flow, because that flow does not grant the Drive and Gmail scopes the entry asks for: register an OAuth client of type /Desktop app/ and set its secret as ~client_secret~.  A ~client_secret~ given as a =command:= runs beside the daemon's loop, and the sign-in or the renewal waits for its answer.  One that is named and cannot be resolved is a refusal saying so, before the provider is asked anything (since 0.106.0): it used to be left out, and the provider's =invalid_client= said nothing about a locked password manager.  A Google connector signed in earlier keeps renewing as before.  Slack and Notion take a key instead (~clawtilla connector key~): Slack redirects a bot's sign-in to https only, and Notion's token endpoint wants the client authenticated in a way a catalogue entry cannot say.  An overlay file (see [[*The catalogue][The catalogue]]) puts any of the three back the other way.
 
 The listener binds 127.0.0.1 only.  A redirect carries an authorization
