@@ -216,6 +216,7 @@ clawt_fed_peer_copy(
     copy->alias_confirmed = peer->alias_confirmed;
     copy->label_confirmed = peer->label_confirmed;
     copy->owner_confirmed = peer->owner_confirmed;
+    copy->endpoint_confirmed = peer->endpoint_confirmed;
     return copy;
 }
 
@@ -319,6 +320,7 @@ clawt_fed_peer_selector_json(
     json_object_set_boolean_member(o, "alias_confirmed", peer->alias_confirmed);
     json_object_set_boolean_member(o, "label_confirmed", peer->label_confirmed);
     json_object_set_boolean_member(o, "owner_confirmed", peer->owner_confirmed);
+    json_object_set_boolean_member(o, "endpoint_confirmed", peer->endpoint_confirmed);
     return o;
 }
 
@@ -411,6 +413,7 @@ peer_to_json(
     json_object_set_boolean_member(o, "alias_confirmed", peer->alias_confirmed);
     json_object_set_boolean_member(o, "label_confirmed", peer->label_confirmed);
     json_object_set_boolean_member(o, "owner_confirmed", peer->owner_confirmed);
+    json_object_set_boolean_member(o, "endpoint_confirmed", peer->endpoint_confirmed);
     return o;
 }
 
@@ -463,7 +466,15 @@ peer_from_json(
 
     peer->label = g_strdup(read_str(o, "label"));
     peer->seal_key = g_strdup(read_str(o, "seal_key"));
-    peer->endpoint = g_strdup(read_str(o, "endpoint"));
+    /*
+     * One a hello left here before what a hello may say was judged: the
+     * peer is kept, reached by the connection it opens, and its next hello
+     * or the operator gives another.
+     */
+    if (read_str(o, "endpoint") != NULL && clawt_fed_endpoint_check(read_str(o, "endpoint"), NULL))
+        peer->endpoint = g_strdup(read_str(o, "endpoint"));
+    else if (read_str(o, "endpoint") != NULL)
+        g_message("federation: %s's stored endpoint is not one, and is dropped", peer->alias);
     if (!clawt_fed_tier_from_nick(read_str(o, "tier"), &peer->tier))
         peer->tier = CLAWT_FED_TIER_UNTRUSTED;
     peer->owner = g_strdup(read_str(o, "owner"));
@@ -498,6 +509,7 @@ peer_from_json(
     peer->alias_confirmed = read_bool(o, "alias_confirmed");
     peer->label_confirmed = read_bool(o, "label_confirmed");
     peer->owner_confirmed = read_bool(o, "owner_confirmed");
+    peer->endpoint_confirmed = peer->endpoint != NULL && read_bool(o, "endpoint_confirmed");
     /* What an earlier release took down as the fleet spelled it (VENTURE #1034). */
     if (!peer->label_confirmed) {
         g_autofree gchar *said = g_steal_pointer(&peer->label);

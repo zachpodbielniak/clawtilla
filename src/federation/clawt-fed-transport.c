@@ -279,3 +279,92 @@ clawt_fed_should_seal(
     }
     return TRUE;
 }
+
+/*
+ * Whether @host is a name or an address out on a network, as far as it can
+ * be told without asking.  A resolver reads "127.1" and "0x7f000001" as
+ * addresses, so what ends in a number and is not one in full is not a name.
+ */
+static gboolean
+host_is_elsewhere(
+    const gchar *host
+){
+    g_autoptr(GInetAddress) address = NULL;
+    g_autofree gchar *name = NULL;
+    const gchar *last;
+    gsize length;
+
+    if (host == NULL || *host == '\0')
+        return FALSE;
+    address = g_inet_address_new_from_string(host);
+    if (address != NULL) {
+        if (is_tailnet_v6(address))
+            return TRUE;
+        switch (clawt_net_address_classify(address)) {
+        case CLAWT_NET_ADDRESS_CGNAT:
+        case CLAWT_NET_ADDRESS_PRIVATE:
+        case CLAWT_NET_ADDRESS_UNIQUE_LOCAL:
+        case CLAWT_NET_ADDRESS_PUBLIC:
+        case CLAWT_NET_ADDRESS_ON_LINK:
+            return TRUE;
+        case CLAWT_NET_ADDRESS_LOOPBACK:
+        case CLAWT_NET_ADDRESS_LINK_LOCAL:
+        case CLAWT_NET_ADDRESS_METADATA:
+        case CLAWT_NET_ADDRESS_MULTICAST:
+        case CLAWT_NET_ADDRESS_UNSPECIFIED:
+        case CLAWT_NET_ADDRESS_RESERVED:
+        case CLAWT_NET_ADDRESS_THIS_MACHINE:
+            return FALSE;
+        }
+        return FALSE;
+    }
+    name = g_ascii_strdown(host, -1);
+    length = strlen(name);
+    while (length > 0 && name[length - 1] == '.')
+        name[--length] = '\0';
+    /* a scoped fe80::1%eth0, or nothing left */
+    if (length == 0 || strpbrk(name, ":%") != NULL)
+        return FALSE;
+    if (g_strcmp0(name, "localhost") == 0 || g_str_has_suffix(name, ".localhost")
+        || g_str_has_prefix(name, "localhost."))
+        return FALSE;
+    last = strrchr(name, '.');
+    last = last != NULL ? last + 1 : name;
+    return !g_str_has_prefix(last, "0x") && last[strspn(last, "0123456789")] != '\0';
+}
+
+gboolean
+clawt_fed_endpoint_move_check(
+    const gchar  *from,
+    const gchar  *to,
+    gboolean     *out_same_host,
+    GError      **error
+){
+    g_autofree gchar *old_host = NULL;
+    g_autofree gchar *host = NULL;
+    g_autofree gchar *socket = NULL;
+    gboolean old_tls = FALSE;
+    gboolean tls = FALSE;
+
+    if (out_same_host != NULL)
+        *out_same_host = FALSE;
+    if (!clawt_fed_endpoint_check(to, error))
+        return FALSE;
+    if (!clawt_fed_endpoint_parse(to, NULL, &host, NULL, &socket, &tls) || socket != NULL
+        || !host_is_elsewhere(host)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "only the operator may set an endpoint on this machine or link");
+        return FALSE;
+    }
+    if (from == NULL)
+        return TRUE;
+    clawt_fed_endpoint_parse(from, NULL, &old_host, NULL, NULL, &old_tls);
+    if (old_tls && !tls) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "only the operator may move a link from TLS to plain text");
+        return FALSE;
+    }
+    if (out_same_host != NULL)
+        *out_same_host = old_host != NULL && g_ascii_strcasecmp(old_host, host) == 0;
+    return TRUE;
+}

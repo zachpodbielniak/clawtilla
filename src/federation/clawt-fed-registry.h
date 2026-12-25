@@ -88,6 +88,8 @@ typedef enum {
  * @label_confirmed: whether the operator set @label; while not, it is
  *   what the fleet says about itself
  * @owner_confirmed: whether the operator set @owner; likewise
+ * @endpoint_confirmed: whether the operator set @endpoint: a hello then
+ *   never replaces it
  *
  * One linked fleet.  The Access token's secret is never in here; it is in
  * the secrets directory under the alias.
@@ -116,6 +118,7 @@ typedef struct {
     gboolean          alias_confirmed;
     gboolean          label_confirmed;
     gboolean          owner_confirmed;
+    gboolean          endpoint_confirmed;
 } ClawtFedPeer;
 
 GType clawt_fed_peer_get_type(void) G_GNUC_CONST;

@@ -107,14 +107,74 @@ test_endpoints(void)
     };
     const gchar *bad[] = {
         "", "ftp://x", "unix:relative", "https://user@host", "clawtilla://:80",
-        "clawtilla://host:99999", "https://host/?q=1", NULL
+        "clawtilla://host:99999", "https://host/?q=1", "https://host/\001", "https://host/\n",
+        "https://host/\xff", "https://host/\xe2\x80\xae", NULL
     };
+    g_autoptr(GString) lengthy = g_string_new("https://host/");
     guint i;
 
     for (i = 0; good[i] != NULL; i++)
         g_assert_true(clawt_fed_endpoint_check(good[i], NULL));
     for (i = 0; bad[i] != NULL; i++)
         g_assert_false(clawt_fed_endpoint_check(bad[i], NULL));
+    while (lengthy->len < CLAWT_FED_ENDPOINT_MAX)
+        g_string_append_c(lengthy, 'a');
+    g_assert_true(clawt_fed_endpoint_check(lengthy->str, NULL));
+    g_string_append_c(lengthy, 'a');
+    g_assert_false(clawt_fed_endpoint_check(lengthy->str, NULL));
+}
+
+/*
+ * VENTURE #1034.  Where a linked fleet may itself have us dial: not this
+ * machine, not a link-local address, however either is spelled, and not
+ * from TLS to plain text.
+ */
+static void
+test_endpoint_moves(void)
+{
+    static const struct {
+        const gchar *from;
+        const gchar *to;
+        gboolean     may;
+        gboolean     same;
+    } cases[] = {
+        { NULL, "https://a.example.com", TRUE, FALSE },
+        { "https://a.example.com", "https://a.example.com:8443/base", TRUE, TRUE },
+        { "https://a.example.com", "https://A.Example.com", TRUE, TRUE },
+        { "https://a.example.com", "https://b.example.com", TRUE, FALSE },
+        { "http://100.64.1.2:7711", "https://a.example.com", TRUE, FALSE },
+        { "http://100.64.1.2:7711", "clawtilla://100.64.1.2:8792", TRUE, TRUE },
+        { "https://a.example.com", "http://a.example.com", FALSE, FALSE },
+        { "https://a.example.com", "clawtilla://100.64.1.2:8792", FALSE, FALSE },
+        { NULL, "unix:/run/user/1000/bus", FALSE, FALSE },
+        { NULL, "http://localhost:80", FALSE, FALSE },
+        { NULL, "http://LOCALHOST.:80", FALSE, FALSE },
+        { NULL, "http://x.localhost", FALSE, FALSE },
+        { NULL, "http://127.0.0.1", FALSE, FALSE },
+        { NULL, "http://127.1", FALSE, FALSE },
+        { NULL, "http://2130706433", FALSE, FALSE },
+        { NULL, "http://0x7f.1", FALSE, FALSE },
+        { NULL, "http://0.0.0.0", FALSE, FALSE },
+        { NULL, "https://[::1]", FALSE, FALSE },
+        { NULL, "https://[::ffff:127.0.0.1]", FALSE, FALSE },
+        { NULL, "https://169.254.169.254", FALSE, FALSE },
+        { NULL, "https://[fe80::1]", FALSE, FALSE },
+        { NULL, "http://192.168.1.2:7711", TRUE, FALSE },
+        { NULL, "https://a.example.com/\n", FALSE, FALSE },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autoptr(GError) error = NULL;
+        gboolean same = TRUE;
+
+        g_test_message("%s", cases[i].to);
+        g_assert_true(clawt_fed_endpoint_move_check(cases[i].from, cases[i].to, &same, &error)
+                      == cases[i].may);
+        g_assert_true((error == NULL) == cases[i].may);
+        if (cases[i].may)
+            g_assert_true(same == cases[i].same);
+    }
 }
 
 /* Plain text: this machine and a tailnet yes, LAN only by choice, internet never. */
@@ -1178,6 +1238,49 @@ test_a_given_task_has_their_prompt(void)
     g_assert_cmpstr(here, !=, there);
 }
 
+/* VENTURE #1034.  A stored endpoint nothing could dial is not kept. */
+static void
+test_a_bad_stored_endpoint_goes(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-fed-model-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "peers.yaml", NULL);
+    g_autofree gchar *invites = g_build_filename(dir, "invites.yaml", NULL);
+    g_autoptr(ClawtFedRegistry) registry = clawt_fed_registry_new(path, invites);
+    g_autoptr(ClawtFedRegistry) again = clawt_fed_registry_new(path, invites);
+    g_autoptr(GString) lengthy = g_string_new("https://host/");
+    g_autoptr(GError) error = NULL;
+    const gchar *aliases[] = { "long", "odd", "good", "socket" };
+    const gchar *endpoints[] = { NULL, "https://host/\001x", "https://good.example.com",
+                                 "unix:/run/b.sock" };
+    guint i;
+
+    while (lengthy->len < 100000)
+        g_string_append_c(lengthy, 'a');
+    endpoints[0] = lengthy->str;
+    for (i = 0; i < G_N_ELEMENTS(aliases); i++) {
+        g_autoptr(ClawtFleetKey) key = clawt_fleet_key_generate(&error);
+        g_autofree gchar *fleet = clawt_fleet_key_fleet_id(key);
+        g_autofree gchar *public = clawt_fleet_key_public_text(key);
+        ClawtFedPeer *peer = clawt_fed_peer_new(aliases[i], fleet, public);
+
+        peer->endpoint = g_strdup(endpoints[i]);
+        peer->endpoint_confirmed = i == 2;
+        g_assert_true(clawt_fed_registry_add(registry, peer, &error));
+        g_assert_no_error(error);
+    }
+    g_assert_true(clawt_fed_registry_save(registry, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_fed_registry_load(again, &error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(clawt_fed_registry_get(again, "long")->endpoint, ==, NULL);
+    g_assert_cmpstr(clawt_fed_registry_get(again, "odd")->endpoint, ==, NULL);
+    g_assert_cmpstr(clawt_fed_registry_get(again, "good")->endpoint, ==, endpoints[2]);
+    g_assert_true(clawt_fed_registry_get(again, "good")->endpoint_confirmed);
+    g_assert_cmpstr(clawt_fed_registry_get(again, "socket")->endpoint, ==, endpoints[3]);
+    g_assert_false(clawt_fed_registry_get(again, "socket")->endpoint_confirmed);
+    clawt_test_remove_tree(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1186,6 +1289,8 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-model/invite-round-trip", test_invite_round_trip);
     g_test_add_func("/fed-model/invite-damage", test_invite_damage);
     g_test_add_func("/fed-model/endpoints", test_endpoints);
+    g_test_add_func("/fed-model/endpoint-moves", test_endpoint_moves);
+    g_test_add_func("/fed-model/a-bad-stored-endpoint-goes", test_a_bad_stored_endpoint_goes);
     g_test_add_func("/fed-model/transport-rules", test_transport_rules);
     g_test_add_func("/fed-model/tier-matrix", test_tier_matrix);
     g_test_add_func("/fed-model/presets-keep-promises", test_presets_keep_promises);

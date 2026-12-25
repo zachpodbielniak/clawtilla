@@ -153,4 +153,25 @@ gboolean clawt_fed_transport_check(const gchar   *endpoint,
 gboolean clawt_fed_should_seal(ClawtFedSeal mode,
                                ClawtFedPath path);
 
+/**
+ * clawt_fed_endpoint_move_check:
+ * @from: (nullable): the endpoint we have for a fleet
+ * @to: the one it says it has now
+ * @out_same_host: (out) (optional): whether it is on the same host
+ * @error: return location for a #GError
+ *
+ * Whether a linked fleet may itself have us dial @to from now on.  Not a
+ * socket, this machine or a link-local address -- it would have us knock
+ * at doors only we can reach -- and not from TLS to plain text.  The
+ * operator may set any of those.
+ *
+ * Returns: %TRUE when it may
+ *
+ * Since: 0.106.0
+ */
+gboolean clawt_fed_endpoint_move_check(const gchar  *from,
+                                       const gchar  *to,
+                                       gboolean     *out_same_host,
+                                       GError      **error);
+
 G_END_DECLS

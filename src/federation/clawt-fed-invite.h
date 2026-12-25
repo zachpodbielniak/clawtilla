@@ -145,12 +145,23 @@ ClawtFedInvite *clawt_fed_invite_parse(const gchar  *text,
                                        GError      **error);
 
 /**
+ * CLAWT_FED_ENDPOINT_MAX:
+ *
+ * The longest endpoint there may be, in bytes.
+ *
+ * Since: 0.106.0
+ */
+#define CLAWT_FED_ENDPOINT_MAX (512)
+
+/**
  * clawt_fed_endpoint_check:
  * @endpoint: an endpoint
  * @error: (out) (optional): return location for a #GError
  *
  * Whether @endpoint is one of `https://HOST[:PORT][/PATH]`,
  * `http://HOST:PORT`, `clawtilla://HOST[:PORT]` or `unix:/ABSOLUTE`.
+ * One longer than %CLAWT_FED_ENDPOINT_MAX bytes, or with a character in it
+ * that does not print, is not.
  * Says nothing about whether plain text is allowed to it; that is
  * clawt_fed_transport_check().
  *

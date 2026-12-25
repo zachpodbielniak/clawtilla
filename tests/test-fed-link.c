@@ -6556,7 +6556,90 @@ out:
     pair_down(&p);
 }
 
-/* A post B relays in its room: said to be @from's, with this author block. */
+/*
+ * VENTURE #1034.  A hello says where its fleet is reached, and whatever it
+ * said was dialled from then on: over what the operator had set, a socket
+ * or a port of this machine's, a name of any length -- with the Access
+ * secret meant for the host before it.
+ */
+static void
+test_a_hello_moves_only_so_far(void)
+{
+    static const struct {
+        const gchar *said;
+        const gchar *kept;
+    } hellos[] = {
+        /* from https://one.example.com, which nobody set by hand */
+        { "unix:/run/user/1000/bus", "https://one.example.com" },
+        { "http://127.0.0.1:9/admin", "https://one.example.com" },
+        { "https://localhost/x", "https://one.example.com" },
+        { "https://169.254.169.254/latest", "https://one.example.com" },
+        { "http://one.example.com", "https://one.example.com" },
+        { "clawtilla://100.64.1.1:80", "https://one.example.com" },
+        { "https://two.example.com/\\u0001", "https://one.example.com" },
+        { "https://one.example.com:8443", "https://one.example.com:8443" },
+        { "https://two.example.com", "https://two.example.com" },
+    };
+    Pair p;
+    g_autofree gchar *alias = NULL;
+    guint i;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for(&p, p.cb, "health", "live"))
+        goto out;
+    {
+        ClawtFedPeer *peer = clawt_fed_registry_get(p.b->fed_registry, "alpha");
+
+        peer->endpoint = g_strdup("https://one.example.com");
+        peer->access_id = g_strdup("ident");
+        g_hash_table_replace(p.b->fed_access, g_strdup("alpha"), g_strdup("not-a-real-secret"));
+    }
+    for (i = 0; i < G_N_ELEMENTS(hellos); i++) {
+        g_autofree gchar *hello = g_strdup_printf("{\"endpoint\":\"%s\"}", hellos[i].said);
+        gboolean moved = g_strcmp0(hellos[i].kept, "https://two.example.com") == 0;
+        LinkAnswer answer = { 0 };
+        ClawtFedPeer *peer;
+
+        g_test_message("%s", hellos[i].said);
+        if (!raw_request(&p, &transports[1], alias, p.a->fed_key, p.a->fed_key_index, "hello",
+                         hello, &answer))
+            goto out;
+        g_assert_no_error(answer.error);
+        link_answer_clear(&answer);
+        peer = clawt_fed_registry_get(p.b->fed_registry, "alpha");
+        g_assert_cmpstr(peer->endpoint, ==, hellos[i].kept);
+        /* The secret is for the host it was given for. */
+        g_assert_cmpstr(peer->access_id, ==, moved ? NULL : "ident");
+        g_assert_true(g_hash_table_contains(p.b->fed_access, "alpha") == !moved);
+    }
+    /* What the operator sets stays, also across a restart, until taken back. */
+    must(p.cb, "federation.peer.set",
+         "{\"alias\":\"alpha\",\"endpoint\":\"https://good.example.com\"}");
+    one_down(&p, FALSE);
+    one_up(&p, FALSE);
+    for (i = 0; i < 2; i++) {
+        LinkAnswer answer = { 0 };
+
+        if (!raw_request(&p, &transports[1], alias, p.a->fed_key, p.a->fed_key_index, "hello",
+                         "{\"endpoint\":\"https://three.example.com\"}", &answer))
+            goto out;
+        g_assert_no_error(answer.error);
+        link_answer_clear(&answer);
+        g_assert_cmpstr(clawt_fed_registry_get(p.b->fed_registry, "alpha")->endpoint, ==,
+                        i == 0 ? "https://good.example.com" : "https://three.example.com");
+        must(p.cb, "federation.peer.set", "{\"alias\":\"alpha\",\"endpoint\":\"\"}");
+    }
+out:
+    pair_down(&p);
+}
+
+/*
+ * A post B relays in its room: said to be @from's, with this author block.
+ * @host is whose room the author signed it for, or NULL for an author
+ * older than that; "?" claims B's with a signature for another.
+ */
 static gchar *
 relayed_post(
     const gchar   *id,
@@ -6565,8 +6648,18 @@ relayed_post(
     ClawtFleetKey *key,
     const gchar   *author_room,
     const gchar   *author_id,
-    const gchar   *author_from
+    const gchar   *author_from,
+    const gchar   *host,
+    const gchar   *b_fleet
 ){
+    gboolean false_claim = g_strcmp0(host, "?") == 0;
+    g_autofree gchar *host_text = clawt_fed_post_host_text(false_claim ? "another" : host,
+                                                           author_room, author_id, author_from,
+                                                           text);
+    g_autofree gchar *host_sig = clawt_fleet_key_sign_text(key, host_text);
+    g_autofree gchar *hosted = host == NULL ? g_strdup("")
+        : g_strdup_printf(",\"host\":\"%s\",\"host_sig\":\"%s\"",
+                          false_claim ? b_fleet : host, host_sig);
     g_autofree gchar *signed_text = clawt_fed_post_text(author_room, author_id, author_from, text);
     g_autofree gchar *sig = clawt_fleet_key_sign_text(key, signed_text);
     g_autofree gchar *fleet = clawt_fleet_key_fleet_id(key);
@@ -6574,8 +6667,8 @@ relayed_post(
     return g_strdup_printf(
         "{\"room\":\"design\",\"id\":\"%s\",\"from\":\"%s\",\"body\":\"%s\",\"depth\":0,"
         "\"mentions\":[\"a-chief\"],\"author\":{\"fleet\":\"%s\",\"key_index\":0,"
-        "\"room\":\"%s\",\"id\":\"%s\",\"from\":\"%s\",\"sig\":\"%s\"}}",
-        id, from, text, fleet, author_room, author_id, author_from, sig);
+        "\"room\":\"%s\",\"id\":\"%s\",\"from\":\"%s\",\"sig\":\"%s\"%s}}",
+        id, from, text, fleet, author_room, author_id, author_from, sig, hosted);
 }
 
 /*
@@ -6631,28 +6724,45 @@ test_a_relayed_word_is_its_authors(void)
             const gchar   *room;
             const gchar   *author_id;
             const gchar   *author_from;
+            const gchar   *host;
         } posts[] = {
+            /* an author older than 0.106.0, whose word brings nobody new in */
+            { "q0", "atlas@charlie", "good: older", lab, "design", "a0", "atlas", NULL },
             /* refused, each for one thing the block does not say */
-            { "p1", "atlas@kiwi", "bad: the host's own key", p.b->fed_key, "design", "p1", "atlas" },
-            { "p2", "atlas@Kiwi-Works", "bad: by its label", stranger, "design", "p2", "atlas" },
-            { "p3", "atlas@kiwi-works", "bad: by its label again", stranger, "design", "p3", "atlas" },
-            { "p4", "atlas@alpha", "bad: named as us", p.b->fed_key, "design", "p4", "atlas" },
-            { "p5", "boss@charlie", "bad: another speaker", lab, "design", "a5", "atlas" },
-            { "p6", "atlas@charlie", "bad: another room", lab, "other", "a6", "atlas" },
-            { "p7", "b-chief", "bad: another id", p.b->fed_key, "design", "old", "b-chief" },
-            { "p8", "b-chief", "bad: somebody else's", lab, "design", "p8", "b-chief" },
-            { "p0", "b-chief", "good: the first", p.b->fed_key, "design", "p0", "b-chief" },
+            { "p1", "atlas@kiwi", "bad: the host's own key", p.b->fed_key, "design", "p1", "atlas", NULL },
+            { "p2", "atlas@kiwi", "bad: a host's stranger, signed by it", p.b->fed_key, "design",
+              "p2", "atlas", NULL },
+            { "p4", "atlas@alpha", "bad: named as us", p.b->fed_key, "design", "p4", "atlas", NULL },
+            { "p5", "boss@charlie", "bad: another speaker", lab, "design", "a5", "atlas", NULL },
+            { "p6", "atlas@charlie", "bad: another room", lab, "other", "a6", "atlas", NULL },
+            { "p7", "b-chief", "bad: another id", p.b->fed_key, "design", "old", "b-chief", NULL },
+            { "p8", "b-chief", "bad: somebody else's", lab, "design", "p8", "b-chief", NULL },
+            { "h1", "atlas@charlie", "bad: for another host's room", lab, "design", "a9", "atlas",
+              p.a->fed_fleet_id },
+            { "h2", "atlas@charlie", "bad: for a room it did not sign", lab, "design", "a9",
+              "atlas", "?" },
+            { "h3", "b-chief", "bad: our own, for another host", p.b->fed_key, "design", "h3",
+              "b-chief", p.a->fed_fleet_id },
+            { "p0", "b-chief", "good: the first", p.b->fed_key, "design", "p0", "b-chief", NULL },
             /* taken */
-            { "p9", "atlas@charlie", "good: signed", lab, "design", "a9", "atlas" },
-            { "p10", "atlas@charlie", "good: signed", lab, "design", "a9", "atlas" },
-            { "p11", "zoe@delta", "good: vouched", stranger, "design", "a11", "zoe" },
-            { "p12", "b-chief", "good: the last", p.b->fed_key, "design", "p12", "b-chief" },
+            { "p9", "atlas@charlie", "good: signed", lab, "design", "a9", "atlas",
+              p.b->fed_fleet_id },
+            { "p10", "atlas@charlie", "good: signed", lab, "design", "a9", "atlas",
+              p.b->fed_fleet_id },
+            { "q1", "atlas@charlie", "good: older again", lab, "design", "a1", "atlas", NULL },
+            /* strangers, honestly called what we call another fleet */
+            { "n1", "atlas@kiwi-works", "good: a namesake", stranger, "design", "n1", "atlas", NULL },
+            { "n2", "atlas@kiwi", "good: a namesake too", stranger, "design", "n2", "atlas",
+              p.b->fed_fleet_id },
+            { "p11", "zoe@delta", "good: vouched", stranger, "design", "a11", "zoe", NULL },
+            { "p12", "b-chief", "good: the last", p.b->fed_key, "design", "p12", "b-chief", NULL },
         };
 
         for (i = 0; i < G_N_ELEMENTS(posts); i++) {
             g_autofree gchar *body = relayed_post(posts[i].id, posts[i].from, posts[i].text,
                                                   posts[i].key, posts[i].room,
-                                                  posts[i].author_id, posts[i].author_from);
+                                                  posts[i].author_id, posts[i].author_from,
+                                                  posts[i].host, p.b->fed_fleet_id);
 
             g_assert_cmpuint(clawt_daemon_federation_test_push(p.b, "alpha", p.b->fed_key,
                                                                p.b->fed_key_index, "room.post",
@@ -6662,6 +6772,9 @@ test_a_relayed_word_is_its_authors(void)
             if (!wait_for_line(&p, p.ca, mirror, posts[i].text))
                 goto out;
             g_assert_cmpuint(lines_with(p.ca, mirror, "bad:"), ==, 0);
+            g_assert_cmpuint(lines_with(p.ca, mirror, "fleet:bravo-lab:atlas@kiwi: good: older"),
+                             ==, 1);
+            g_assert_false(mailbox_has(p.a, "a-chief", "good: older"));
         }
     }
     if (!wait_for_line(&p, p.ca, mirror, "good: the last"))
@@ -6671,8 +6784,43 @@ test_a_relayed_word_is_its_authors(void)
     g_assert_cmpuint(lines_with(p.ca, mirror, "fleet:bravo-lab:atlas@kiwi: good: signed"), ==, 1);
     g_assert_cmpuint(lines_with(p.ca, mirror, "good: signed"), ==, 1);
     g_assert_cmpuint(lines_with(p.ca, mirror, "fleet:bravo-lab:zoe@delta: good: vouched"), ==, 1);
+    /* one who has been in the room hears an older author, and who relayed it */
+    g_assert_true(mailbox_has(p.a, "a-chief", "good: older again"));
+    g_assert_true(mailbox_has(p.a, "a-chief", "It was relayed by \"bravo-lab\", and its author's"));
+    /* a word is one host's: moved to another's room, it is not the real one */
+    {
+        g_autofree gchar *fleet = clawt_fleet_key_fleet_id(lab);
+        g_autofree gchar *once = g_strdup_printf("%s\nsigned:%s/design/a9", fleet,
+                                                 p.b->fed_fleet_id);
+
+        g_assert_true(heard_stored(p.a, once));
+    }
+    /* a namesake is on the record as nobody we know, and wakes nobody */
+    {
+        g_autofree gchar *lines = room_lines(p.ca, mirror);
+
+        g_test_message("%s", lines);
+    }
+    g_assert_cmpuint(lines_with(p.ca, mirror, "atlas@unlinked-"), ==, 2);
+    g_assert_cmpuint(lines_with(p.ca, mirror, "good: a namesake"), ==, 2);
+    g_assert_false(mailbox_has(p.a, "a-chief", "a namesake"));
     /* an unknown fleet's word is the host's, and the agent is told so */
     g_assert_true(mailbox_has(p.a, "a-chief", "Who wrote it is that fleet's word"));
+    /* and what we say in it names its host, in the copy B relays too */
+    send_as_operator_plain(p.ca, mirror, "from alpha");
+    if (wait_for_line(&p, p.cb, "design", "from alpha")) {
+        GHashTableIter iter;
+        gpointer author;
+        guint n = 0;
+
+        g_hash_table_iter_init(&iter, p.b->fed_post_authors);
+        while (g_hash_table_iter_next(&iter, NULL, &author)) {
+            n++;
+            g_assert_cmpstr(json_object_get_string_member(author, "host"), ==, p.b->fed_fleet_id);
+            g_assert_nonnull(json_object_get_string_member(author, "host_sig"));
+        }
+        g_assert_cmpuint(n, ==, 1);
+    }
 out:
     pair_down(&p);
 }
@@ -6847,6 +6995,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/no-word-without-a-record", test_no_word_without_a_record);
     g_test_add_func("/fed-link/heard-is-kept-for-each-fleet", test_heard_is_kept_for_each_fleet);
     g_test_add_func("/fed-link/two-fleets-may-use-one-id", test_two_fleets_may_use_one_id);
+    g_test_add_func("/fed-link/a-hello-moves-only-so-far", test_a_hello_moves_only_so_far);
     g_test_add_func("/fed-link/a-claimed-owner-earns-nothing", test_a_claimed_owner_earns_nothing);
     g_test_add_func("/fed-link/an-unsaved-revoke-is-an-error", test_an_unsaved_revoke_is_an_error);
     g_test_add_func("/fed-link/a-reported-grant-does-not-stop-a-revoke",

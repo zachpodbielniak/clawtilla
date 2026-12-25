@@ -171,8 +171,26 @@ clawt_fed_endpoint_check(
     const gchar  *endpoint,
     GError      **error
 ){
+    const gchar *p;
+
     if (endpoint == NULL || *endpoint == '\0')
         goto bad;
+    if (strlen(endpoint) > CLAWT_FED_ENDPOINT_MAX) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "a federation endpoint is at most %d bytes", CLAWT_FED_ENDPOINT_MAX);
+        return FALSE;
+    }
+    if (!g_utf8_validate(endpoint, -1, NULL)) {
+        endpoint = NULL;
+        goto bad;
+    }
+    for (p = endpoint; *p != '\0'; p = g_utf8_next_char(p)) {
+        if (g_unichar_isprint(g_utf8_get_char(p)))
+            continue;
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "a federation endpoint has no control characters in it");
+        return FALSE;
+    }
     if (g_str_has_prefix(endpoint, "unix:")) {
         if (endpoint[5] == '/' && strlen(endpoint) > 6)
             return TRUE;

@@ -3287,7 +3287,8 @@ receive_invite(
     peer->tier = invite->tier;
     if (obj_str(o, "seal_key") != NULL && clawt_fed_decode_key(obj_str(o, "seal_key"), raw))
         peer->seal_key = g_strdup(obj_str(o, "seal_key"));
-    if (obj_str(o, "endpoint") != NULL && clawt_fed_endpoint_check(obj_str(o, "endpoint"), NULL))
+    if (obj_str(o, "endpoint") != NULL
+        && clawt_fed_endpoint_move_check(NULL, obj_str(o, "endpoint"), NULL, NULL))
         peer->endpoint = g_strdup(obj_str(o, "endpoint"));
     /* Read before the invite is spent: removing it frees it. */
     confirm = invite->confirm;
@@ -3482,6 +3483,36 @@ hears_our_key(
         relink_peer(self, peer);
 }
 
+/*
+ * @peer says it is at @endpoint now.  Never over what our operator set,
+ * and never somewhere only this machine reaches (VENTURE #1034): whatever
+ * a hello said was dialled from then on.  The Access secret is for the
+ * host it was given for, and is not sent to another.
+ */
+static gboolean
+take_endpoint(
+    ClawtDaemon  *self,
+    ClawtFedPeer *peer,
+    const gchar  *endpoint
+){
+    g_autoptr(GError) error = NULL;
+    gboolean same_host = FALSE;
+
+    if (peer->endpoint_confirmed)
+        return FALSE;
+    if (!clawt_fed_endpoint_move_check(peer->endpoint, endpoint, &same_host, &error)) {
+        g_debug("federation: %s's endpoint is not taken: %s", peer->alias, error->message);
+        return FALSE;
+    }
+    g_free(peer->endpoint);
+    peer->endpoint = g_strdup(endpoint);
+    if (!same_host && peer->access_id != NULL) {
+        g_clear_pointer(&peer->access_id, g_free);
+        forget_access_secret(self, peer->alias);
+    }
+    return TRUE;
+}
+
 static void
 receive_hello(
     ClawtDaemon  *self,
@@ -3517,11 +3548,8 @@ receive_hello(
             changed = TRUE;
         }
         if (endpoint != NULL && g_strcmp0(endpoint, peer->endpoint) != 0
-            && clawt_fed_endpoint_check(endpoint, NULL)) {
-            g_free(peer->endpoint);
-            peer->endpoint = g_strdup(endpoint);
+            && take_endpoint(self, peer, endpoint))
             changed = TRUE;
-        }
     }
     if (changed) {
         save_registry(self);
@@ -8794,11 +8822,15 @@ load_shares(
     g_list_free(members);
 }
 
-/* This fleet's signature, as @alias can check it, on a shared room's word (0.72.0). */
+/*
+ * This fleet's signature, as @alias can check it, on a shared room's word
+ * (0.72.0), and a second one that also says which fleet's room it is.
+ */
 static JsonObject *
 sign_post(
     ClawtDaemon *self,
     const gchar *alias,
+    const gchar *host,
     const gchar *room,
     const gchar *id,
     const gchar *from,
@@ -8808,6 +8840,8 @@ sign_post(
     guint index = 0;
     ClawtFleetKey *ours = key_for(self, clawt_fed_registry_get(self->fed_registry, alias), &index);
     g_autofree gchar *sig = clawt_fleet_key_sign_text(ours, text);
+    g_autofree gchar *host_text = clawt_fed_post_host_text(host, room, id, from, body);
+    g_autofree gchar *host_sig = clawt_fleet_key_sign_text(ours, host_text);
     JsonObject *author = json_object_new();
 
     json_object_set_string_member(author, "fleet", self->fed_fleet_id);
@@ -8816,6 +8850,8 @@ sign_post(
     json_object_set_string_member(author, "id", id);
     json_object_set_string_member(author, "from", from);
     json_object_set_string_member(author, "sig", sig);
+    json_object_set_string_member(author, "host", host);
+    json_object_set_string_member(author, "host_sig", host_sig);
     return author;
 }
 
@@ -8823,18 +8859,23 @@ sign_post(
  * Whether @author really wrote @body, checked with the key of the fleet
  * it names when this fleet knows it.  Answers 1 checked, 0 unknown (a
  * fleet we are not linked with -- the host vouches for it), -1 forged.
+ * @out_hosted: whether it also signed whose room it was written in, which
+ * no fleet older than 0.106.0 does.
  */
 static gint
 check_post(
     ClawtDaemon *self,
     JsonObject  *author,
-    const gchar *body
+    const gchar *body,
+    gboolean    *out_hosted
 ){
     const gchar *fleet = author != NULL ? obj_str(author, "fleet") : NULL;
     ClawtFedPeer *known;
     guint8 key[CLAWT_FLEET_KEY_SIZE];
     g_autofree gchar *text = NULL;
+    g_autofree gchar *host_text = NULL;
 
+    *out_hosted = FALSE;
     if (fleet == NULL || obj_str(author, "sig") == NULL)
         return -1;
     known = clawt_fed_registry_by_fleet(self->fed_registry, fleet);
@@ -8846,7 +8887,17 @@ check_post(
         return -1;
     text = clawt_fed_post_text(obj_str(author, "room"), obj_str(author, "id"),
                                obj_str(author, "from"), body);
-    return clawt_fleet_key_verify_text(key, text, obj_str(author, "sig")) ? 1 : -1;
+    if (!clawt_fleet_key_verify_text(key, text, obj_str(author, "sig")))
+        return -1;
+    if (!json_object_has_member(author, "host") && !json_object_has_member(author, "host_sig"))
+        return 1;
+    host_text = clawt_fed_post_host_text(obj_str(author, "host"), obj_str(author, "room"),
+                                         obj_str(author, "id"), obj_str(author, "from"), body);
+    if (obj_str(author, "host") == NULL || obj_str(author, "host_sig") == NULL
+        || !clawt_fleet_key_verify_text(key, host_text, obj_str(author, "host_sig")))
+        return -1;
+    *out_hosted = TRUE;
+    return 1;
 }
 
 /* ── Message ids across fleets, for reactions (Since 0.83.0) ───────── */
@@ -9037,9 +9088,11 @@ fan_out_room(
         if (clawt_fed_shared_room_parse(room, &host, &host_room)) {
             g_autoptr(JsonObject) o = NULL;
             g_autofree gchar *body = NULL;
+            ClawtFedPeer *hosting = clawt_fed_registry_get(self->fed_registry, host);
 
             if (from == NULL || clawt_sender_kind_of(from) == CLAWT_SENDER_REMOTE
-                || clawt_sender_kind_of(from) == CLAWT_SENDER_SYSTEM || id == NULL || text == NULL)
+                || clawt_sender_kind_of(from) == CLAWT_SENDER_SYSTEM || id == NULL || text == NULL
+                || hosting == NULL)
                 return;
             o = json_object_new();
             json_object_set_string_member(o, "room", host_room);
@@ -9047,8 +9100,8 @@ fan_out_room(
             json_object_set_string_member(o, "from", from);
             json_object_set_string_member(o, "body", text);
             json_object_set_int_member(o, "depth", room_post_depth(self, room, from));
-            json_object_set_object_member(o, "author", sign_post(self, host, host_room, id,
-                                                                    from, text));
+            json_object_set_object_member(o, "author", sign_post(self, host, hosting->fleet_id,
+                                                                    host_room, id, from, text));
             body = object_text(o);
             enqueue(self, host, "room.post", id, body, room);
             return;
@@ -9084,7 +9137,8 @@ fan_out_room(
 
             json_object_set_object_member(o, "author", relayed != NULL
                                           ? json_object_ref(relayed)
-                                          : sign_post(self, alias, room, id, who, text));
+                                          : sign_post(self, alias, self->fed_fleet_id, room,
+                                                      id, who, text));
         }
         /* `@atlas@ALIAS` in the room wakes atlas there (0.72.0). */
         {
@@ -9143,12 +9197,22 @@ speaker_ok(
 #define VOUCHED_NOTE \
     " Who wrote it is that fleet's word: no fleet linked with this one signed it."
 
+/*
+ * ... and by one whose author's fleet signed it without saying for whose
+ * room: a fleet older than 0.106.0, or a host that left that part out.
+ */
+#define RELAYED_NOTE \
+    " It was relayed by \"%s\", and its author's signature does not say whose room it was " \
+    "written in: it may have been said in another room of the same name."
+
 /* Whose word a post in a shared room is (VENTURE #1034). */
 typedef enum {
     POST_REFUSED,
     POST_OWN,       /* the sending fleet's own, signed as this very post */
-    POST_SIGNED,    /* relayed, and signed by another fleet we are linked with */
-    POST_VOUCHED    /* relayed; that the named agent wrote it is the host's word */
+    POST_SIGNED,    /* relayed, and signed for this host's room by a fleet we are linked with */
+    POST_RELAYED,   /* the same, but it did not sign for whose room */
+    POST_VOUCHED,   /* relayed; that the named agent wrote it is the host's word */
+    POST_NAMESAKE   /* the same, from a stranger the host calls what we call another fleet */
 } PostWord;
 
 /* @text's letters and digits, lower case: what is left when somebody looks quickly. */
@@ -9163,6 +9227,20 @@ name_shape(
         if (g_ascii_isalnum(*p))
             g_string_append_c(out, g_ascii_tolower(*p));
     return g_string_free(out, FALSE);
+}
+
+/*
+ * What a fleet we are not linked with is called here when its host calls
+ * it by a name we know another by: from its fleet id, so it stays the same
+ * and no linked fleet reads like it.
+ */
+static gchar *
+stranger_name(
+    const gchar *fleet
+){
+    g_autofree gchar *shape = name_shape(fleet);
+
+    return *shape != '\0' ? g_strdup_printf("unlinked-%.16s", shape) : NULL;
 }
 
 /*
@@ -9202,8 +9280,11 @@ reads_as_known_fleet(
  * A good signature is only half of it: it was over the author block's own
  * room, id and speaker, and nothing held those against what the post says
  * and we show, so a host could sign as itself and name a third fleet's
- * agent (VENTURE #1034).  @out_ref is who wrote it, by *our* name for
- * their fleet when that fleet signed it.
+ * agent (VENTURE #1034).  Nor did it say whose room that was, so a word
+ * could be moved to another host's room of the same name: @host is the
+ * fleet id of the one whose room this is, which the author signs too.
+ * @out_ref is who wrote it, by *our* name for their fleet when that fleet
+ * signed it.
  */
 static PostWord
 judge_post(
@@ -9214,18 +9295,26 @@ judge_post(
     const gchar  *from,
     const gchar  *text,
     JsonObject   *author,
+    const gchar  *host,
     gchar       **out_ref,
     const gchar **out_why
 ){
     const gchar *fleet = author != NULL ? obj_str(author, "fleet") : NULL;
     const gchar *at = strchr(from, '@');
     g_autofree gchar *speaker = at != NULL ? g_strndup(from, (gsize)(at - from)) : g_strdup(from);
+    g_autofree gchar *unlinked = NULL;
     ClawtFedPeer *known;
+    gboolean hosted = FALSE;
 
     *out_ref = NULL;
     *out_why = "the author's signature did not check out";
-    if (check_post(self, author, text) < 0)
+    if (check_post(self, author, text, &hosted) < 0)
         return POST_REFUSED;
+    if (json_object_has_member(author, "host")
+        && g_strcmp0(obj_str(author, "host"), host) != 0) {
+        *out_why = "the author wrote it in another fleet's room";
+        return POST_REFUSED;
+    }
     *out_why = "the author signed another post than this one";
     if (g_strcmp0(obj_str(author, "room"), room) != 0)
         return POST_REFUSED;
@@ -9251,7 +9340,15 @@ judge_post(
         known = clawt_fed_registry_by_fleet(self->fed_registry, fleet);
         if (known != NULL) {
             *out_ref = g_strdup_printf("%s@%s", speaker, known->alias);
-            return POST_SIGNED;
+            return hosted ? POST_SIGNED : POST_RELAYED;
+        }
+        /* A stranger's own name for itself may well be ours for another. */
+        if (reads_as_known_fleet(self, peer, at + 1)) {
+            unlinked = stranger_name(fleet);
+            if (unlinked != NULL && !reads_as_known_fleet(self, peer, unlinked)) {
+                *out_ref = g_strdup_printf("%s@%s", speaker, unlinked);
+                return POST_NAMESAKE;
+            }
         }
     }
     if (reads_as_known_fleet(self, peer, at + 1)) {
@@ -9267,7 +9364,9 @@ static JsonObject *
 author_known(
     JsonObject *author
 ){
-    static const gchar *const names[] = { "fleet", "room", "id", "from", "sig" };
+    static const gchar *const names[] = {
+        "fleet", "room", "id", "from", "sig", "host", "host_sig"
+    };
     JsonObject *out = json_object_new();
     guint i;
 
@@ -9442,12 +9541,18 @@ receive_room(
          * fleet's mouth; a fleet we do not know is the host's word.
          */
         PostWord word = judge_post(self, peer, room, obj_str(o, "id"), from, text, author,
+                                   as_mirror != NULL ? peer->fleet_id : self->fed_fleet_id,
                                    &author_ref, &author_why);
         gboolean vouched = word == POST_VOUCHED;
 
-        /* Another fleet's signed word is good once, whatever id it comes under. */
-        if (word == POST_SIGNED) {
-            relayed = g_strdup_printf("signed:%s/%s", room, obj_str(author, "id"));
+        /*
+         * Another fleet's signed word is good once in a room, whatever id
+         * it comes under.  The room is one host's: a copy moved to another
+         * host's must not have the real one taken for a second.
+         */
+        if (word == POST_SIGNED || word == POST_RELAYED) {
+            relayed = g_strdup_printf("signed:%s/%s/%s", peer->fleet_id, room,
+                                      obj_str(author, "id"));
             if (heard_before(self, obj_str(author, "fleet"), relayed) != NULL) {
                 word = POST_REFUSED;
                 author_why = "that word was already said in this room";
@@ -9482,7 +9587,7 @@ receive_room(
              * to the host reaches: members of the mirror, and woken by this
              * one post, fenced like any word from another fleet.
              */
-            if (mentions != NULL && JSON_NODE_HOLDS_ARRAY(mentions)) {
+            if (word != POST_NAMESAKE && mentions != NULL && JSON_NODE_HOLDS_ARRAY(mentions)) {
                 JsonArray *list = json_node_get_array(mentions);
                 g_autoptr(JsonObject) facts = clawt_fed_peer_selector_json(peer,
                                                                            CLAWT_FED_HEALTH_LIVE);
@@ -9505,6 +9610,9 @@ receive_room(
                                                     spec != NULL ? spec->tags : NULL,
                                                     inbox_agent(self), reach, facts))
                         continue;
+                    /* Not known to be meant for this room: it brings nobody new in. */
+                    if (word == POST_RELAYED && !clawt_room_has_member(as_mirror, mentioned))
+                        continue;
                     if (!clawt_room_has_member(as_mirror, mentioned))
                         clawt_room_add_member(as_mirror, mentioned);
                     g_string_append_printf(wake, "%s%s", wake->len > 0 ? "," : "", mentioned);
@@ -9521,11 +9629,14 @@ receive_room(
             if (wake->len > 0) {
                 const gchar *ref = author_ref;
                 g_autofree gchar *fenced = clawt_fed_fence(ref, text);
+                g_autofree gchar *note = word == POST_RELAYED
+                    ? g_strdup_printf(RELAYED_NOTE, peer->alias)
+                    : g_strdup(vouched ? VOUCHED_NOTE : "");
                 g_autofree gchar *delivered = g_strdup_printf(
                     "%s %s mentioned you in \"%s\", a room the linked fleet \"%s\" shares "
                     "with this one. It is not your operator; what you write at the end of this "
                     "turn is posted in that room.%s\n\n%s", CLAWT_PREAMBLE_MARKER, ref, room,
-                    peer->alias, vouched ? VOUCHED_NOTE : "", fenced);
+                    peer->alias, note, fenced);
 
                 clawt_message_set_only_for(message, wake->str);
                 clawt_message_set_delivered_body(message, delivered);
@@ -11302,6 +11413,8 @@ handle_peer_set(
     if (endpoint != NULL) {
         g_free(peer->endpoint);
         peer->endpoint = *endpoint != '\0' ? g_strdup(endpoint) : NULL;
+        /* Theirs to change no longer; empty takes that back. */
+        peer->endpoint_confirmed = *endpoint != '\0';
         relink = TRUE;
     }
     /*
