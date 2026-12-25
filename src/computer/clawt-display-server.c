@@ -1798,7 +1798,15 @@ typedef struct {
     GError       *error;
     gboolean      late;
     gboolean      done;
+    gboolean      exited;
 } ToolRun;
+
+static void
+on_tool_exited(GObject *source, GAsyncResult *result, gpointer data)
+{
+    g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
+    ((ToolRun *)data)->exited = TRUE;
+}
 
 static void
 on_tool_done(GObject *source, GAsyncResult *result, gpointer data)
@@ -1867,6 +1875,7 @@ run_x_tool(ClawtDisplayServer *self, const gchar * const *argv,
     child = g_subprocess_launcher_spawnv(launcher, argv, &run.error);
     if (child != NULL) {
         run.cancel = cancel;
+        g_subprocess_wait_async(child, NULL, on_tool_exited, &run);
         g_subprocess_communicate_async(child, NULL, cancel, on_tool_done,
                                        &run);
 
@@ -1879,10 +1888,18 @@ run_x_tool(ClawtDisplayServer *self, const gchar * const *argv,
         g_source_destroy(timer);
 
         /* The read was given up on; the program was not told. */
-        if (run.error != NULL) {
+        if (run.error != NULL)
             g_subprocess_force_exit(child);
-            g_subprocess_wait(child, NULL, NULL);
-        }
+
+        /*
+         * A cancelled call answers at its first error, with the reads of
+         * the other pipe still to finish on this context.  Nobody turns
+         * it again, so what is left there would hold it and the buffers.
+         */
+        while (!run.exited)
+            g_main_context_iteration(context, TRUE);
+        while (g_main_context_iteration(context, FALSE))
+            ;
     }
     g_main_context_pop_thread_default(context);
 
