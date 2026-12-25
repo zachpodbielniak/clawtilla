@@ -649,21 +649,6 @@ on_answer(HtmxRequest *request, GHashTable *params, gpointer user_data)
     return clawt_web_redirect(request, "/decisions");
 }
 
-HtmxElement *
-clawt_web_decision_reveal(const gchar *id)
-{
-    g_autoptr(HtmxForm) form = clawt_web_form("/decisions/reveal");
-    g_autoptr(HtmxButton) show = clawt_web_button(CLAWT_DECISION_REVEAL_LABEL,
-                                                  "default");
-
-    htmx_element_add_class(HTMX_ELEMENT(form), "decision-reveal");
-    htmx_element_set_attribute(HTMX_ELEMENT(show), "type", "submit");
-    clawt_web_add(form, clawt_web_hidden("decision", id));
-    htmx_node_add_child(HTMX_NODE(form), HTMX_NODE(show));
-
-    return HTMX_ELEMENT(g_steal_pointer(&form));
-}
-
 /*
  * What a waiting approval masks, on a page of its own.  A POST, so the
  * answer is in no history and no referrer; sent no-store, and marked so
