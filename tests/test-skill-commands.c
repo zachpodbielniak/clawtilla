@@ -20,6 +20,8 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -552,6 +554,94 @@ test_a_shell_substitution_is_never_run(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * The same listing for an agent whose computer writes its workspace: its
+ * own files and the skills linked for it, and nothing its links lead to
+ * besides.  A FIFO there is passed over, not waited for (VENTURE #1034).
+ */
+static void
+test_a_confined_agents_workspace(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *workspace = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *secret = NULL;
+    g_autofree gchar *checkout = NULL;
+    g_autofree gchar *checkout_file = NULL;
+    g_autofree gchar *entry = NULL;
+    g_autofree gchar *ship = NULL;
+    g_autoptr(GPtrArray) commands = NULL;
+    g_autoptr(GError) error = NULL;
+    const gchar *const links[] = { "leak.md", "folder", "shell.md" };
+    const gchar *targets[3];
+    guint i;
+
+    alarm(60);
+    fixture_setup_for(&fixture, "claude-code\n"
+                                "    computer:\n"
+                                "      type: container\n"
+                                "      confine_tools: true");
+    g_assert_false(clawt_agent_config_follows_links(builder(&fixture)));
+
+    /* A library entry that is a link itself, as one in a checkout is. */
+    checkout = g_build_filename(fixture.dir, "checkout", NULL);
+    checkout_file = g_build_filename(checkout, "SKILL.md", NULL);
+    entry = g_build_filename(fixture.skills_dir, "release", NULL);
+    g_assert_cmpint(g_mkdir(checkout, 0700), ==, 0);
+    g_assert_cmpint(symlink(checkout, entry), ==, 0);
+    g_assert_true(g_file_set_contents(
+        checkout_file, "---\nname: release\ndescription: Cut a release\n"
+        "---\n\nDo it.\n", -1, NULL));
+    give_skill(&fixture, "release", NULL);
+    write_command(&fixture, "ship.md", "Ship $ARGUMENTS.");
+
+    workspace = clawt_agent_config_get_workspace(builder(&fixture));
+    dir = g_build_filename(workspace, ".claude/commands", NULL);
+    secret = g_build_filename(fixture.dir, "private", NULL);
+    g_assert_cmpint(g_mkdir(secret, 0700), ==, 0);
+    {
+        g_autofree gchar *file = g_build_filename(secret, "key.md", NULL);
+        g_autofree gchar *up = g_strconcat(fixture.skills_dir,
+                                           "/../private/key.md", NULL);
+        g_autofree gchar *fifo = g_build_filename(dir, "wait.md", NULL);
+
+        g_assert_true(g_file_set_contents(file, "the operator's own\n", -1,
+                                          NULL));
+        targets[0] = file;
+        targets[1] = secret;
+        targets[2] = up;
+        for (i = 0; i < G_N_ELEMENTS(links); i++) {
+            g_autofree gchar *link = g_build_filename(dir, links[i], NULL);
+
+            g_assert_cmpint(symlink(targets[i], link), ==, 0);
+        }
+        g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+    }
+
+    commands = clawt_skill_commands_list(builder(&fixture));
+    g_assert_nonnull(command_named(commands, "ship"));
+    g_assert_nonnull(command_named(commands, "release"));
+    g_assert_cmpstr(command_named(commands, "release")->description, ==,
+                    "Cut a release");
+    g_assert_null(command_named(commands, "leak"));
+    g_assert_null(command_named(commands, "shell"));
+    g_assert_null(command_named(commands, "wait"));
+    for (i = 0; i < commands->len; i++) {
+        ClawtSkillCommand *command = g_ptr_array_index(commands, i);
+
+        g_assert_true(command->description == NULL ||
+                      strstr(command->description, "operator") == NULL);
+    }
+
+    ship = clawt_skill_commands_expand(builder(&fixture), "ship", "it",
+                                       &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(strstr(ship, "Ship it."));
+
+    fixture_teardown(&fixture);
+    alarm(0);
+}
+
 static void
 test_a_command_line_is_recognised(void)
 {
@@ -593,6 +683,8 @@ main(int argc, char *argv[])
                     test_a_name_that_is_not_a_command_is_skipped);
     g_test_add_func("/skill-commands/no-shell",
                     test_a_shell_substitution_is_never_run);
+    g_test_add_func("/skill-commands/a-confined-agents-workspace",
+                    test_a_confined_agents_workspace);
     g_test_add_func("/skill-commands/is-command-line",
                     test_a_command_line_is_recognised);
 

@@ -746,6 +746,27 @@ handle_chat_out(ClawtLink *self, JsonObject *payload)
     g_clear_pointer(&self->reply_failure, g_free);
 }
 
+/*
+ * An id a CLI gives a session: printable, no spaces, and not an option.
+ * It is written on that CLI's command line again when the turn is
+ * resumed, and the agent is who says what it is.
+ */
+static gboolean
+is_cli_session(const gchar *id)
+{
+    gsize i;
+
+    if (id == NULL || *id == '\0' || *id == '-' ||
+        strlen(id) > CLAWT_LINK_CLI_SESSION_MAX)
+        return FALSE;
+
+    for (i = 0; id[i] != '\0'; i++)
+        if (!g_ascii_isgraph(id[i]))
+            return FALSE;
+
+    return TRUE;
+}
+
 static void
 handle_typing(ClawtLink *self, JsonObject *payload)
 {
@@ -795,9 +816,7 @@ handle_typing(ClawtLink *self, JsonObject *payload)
             json_node_get_value_type(node) == G_TYPE_STRING) {
             const gchar *cli_session = json_node_get_string(node);
 
-            if (cli_session != NULL && *cli_session != '\0' &&
-                strlen(cli_session) <= CLAWT_LINK_CLI_SESSION_MAX &&
-                g_utf8_validate(cli_session, -1, NULL))
+            if (is_cli_session(cli_session))
                 g_signal_emit(self, signals[SIGNAL_TURN_SESSION], 0,
                               room_id, cli_session);
         }

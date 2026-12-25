@@ -11,7 +11,19 @@
 #include "skill/clawt-skill-commands.h"
 #include "skill/clawt-skill-provision.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* What one agent's commands and skills may come to when they are copied. */
+#define STAGE_LEVELS     (4)
+#define STAGE_FILES_MAX  (2000)
+#define STAGE_FILE_BYTES (1024 * 1024)
+#define STAGE_BYTES_MAX  (16 * 1024 * 1024)
 
 #include <ai-glib.h>
 
@@ -40,6 +52,219 @@ clawt_skill_command_free(ClawtSkillCommand *self)
  * code on the daemon's host, which is a permission nobody granted by
  * assigning a skill.  Expansion here produces text and nothing else.
  */
+/* ── What a sandboxed agent's workspace holds ────────────────────── */
+
+typedef struct {
+    GStrv  roots;     /* the skill library's directories, which it links to */
+    guint  files;
+    gsize  bytes;
+} Stage;
+
+/*
+ * Where the links clawtilla puts in a workspace lead: clawtilla.yaml's
+ * skill directories and the bundled ones.
+ */
+static GStrv
+skill_roots(ClawtConfig *config)
+{
+    g_autoptr(GStrvBuilder) roots = g_strv_builder_new();
+    g_autofree gchar *own = clawt_config_get_path_value(config, "skills.dir");
+    g_autofree gchar *state = clawt_config_get_path_value(config,
+                                                          "daemon.state_dir");
+    g_auto(GStrv) extra = clawt_config_get_string_list(config,
+                                                       "skills.extra_dirs");
+    guint i;
+
+    if (own != NULL && *own != '\0')
+        g_strv_builder_add(roots, own);
+    if (state != NULL && *state != '\0') {
+        g_autofree gchar *bundled = g_build_filename(state, "bundled-skills",
+                                                     NULL);
+
+        g_strv_builder_add(roots, bundled);
+    }
+    for (i = 0; extra != NULL && extra[i] != NULL; i++) {
+        g_autofree gchar *path = clawt_expand_path(g_strstrip(extra[i]));
+
+        if (path != NULL && *path != '\0')
+            g_strv_builder_add(roots, path);
+    }
+
+    return g_strv_builder_end(roots);
+}
+
+/*
+ * What the link @name in @dir says, when it names something in the skill
+ * library.  By its text, as the provisioning tells its own links: what a
+ * library entry is itself, often a link into a checkout, is the
+ * operator's affair.
+ */
+static gchar *
+library_target(const Stage *stage, gint dir, const gchar *name)
+{
+    gchar target[PATH_MAX];
+    gssize length = readlinkat(dir, name, target, sizeof target - 1);
+    g_autofree gchar *plain = NULL;
+    guint i;
+
+    if (length <= 0)
+        return NULL;
+    target[length] = '\0';
+    if (*target != '/')
+        return NULL;
+
+    plain = g_canonicalize_filename(target, NULL);
+    for (i = 0; stage->roots[i] != NULL; i++) {
+        g_autofree gchar *root = g_canonicalize_filename(stage->roots[i],
+                                                         NULL);
+
+        if (g_str_has_prefix(plain, root) && plain[strlen(root)] == '/')
+            return g_steal_pointer(&plain);
+    }
+
+    return NULL;
+}
+
+/* The regular file @fd, which is taken over, as @to. */
+static void
+stage_file(Stage *stage, gint fd, const gchar *to)
+{
+    g_autofree gchar *text = NULL;
+    struct stat info;
+    gsize length = 0;
+
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_size <= STAGE_FILE_BYTES && stage->files < STAGE_FILES_MAX &&
+        stage->bytes + (gsize)info.st_size <= STAGE_BYTES_MAX) {
+        text = g_malloc((gsize)info.st_size + 1);
+        while (length < (gsize)info.st_size) {
+            gssize got = read(fd, text + length,
+                              (gsize)info.st_size - length);
+
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got <= 0)
+                break;
+            length += (gsize)got;
+        }
+        stage->files++;
+        stage->bytes += length;
+        g_file_set_contents(to, text, (gssize)length, NULL);
+    } else {
+        g_debug("skill commands: left out %s", to);
+    }
+    close(fd);
+}
+
+/*
+ * The Markdown under @fd, which is taken over, as @to.  @trusted once it
+ * is in the skill library, where links are the operator's and followed.
+ */
+static void
+stage_dir(Stage *stage, gint fd, const gchar *to, gboolean trusted,
+          guint depth)
+{
+    DIR *listing = fdopendir(fd);
+    struct dirent *entry;
+    guint seen = 0;
+
+    if (listing == NULL) {
+        close(fd);
+        return;
+    }
+
+    g_mkdir_with_parents(to, 0700);
+    while (depth < STAGE_LEVELS && seen < STAGE_FILES_MAX &&
+           (entry = readdir(listing)) != NULL) {
+        const gchar *name = entry->d_name;
+        g_autofree gchar *target = NULL;
+        g_autofree gchar *path = NULL;
+        struct stat info;
+        gint below;
+
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        seen++;
+
+        /* Not blocking: what is a file now can be a FIFO when it is opened. */
+        below = openat(fd, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC |
+                                 (trusted ? 0 : O_NOFOLLOW));
+        if (below < 0 && errno == ELOOP && !trusted &&
+            (target = library_target(stage, fd, name)) != NULL)
+            below = open(target, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (below < 0)
+            continue;
+
+        path = g_build_filename(to, name, NULL);
+        if (fstat(below, &info) == 0 && S_ISDIR(info.st_mode))
+            stage_dir(stage, below, path, trusted || target != NULL,
+                      depth + 1);
+        else if (g_str_has_suffix(name, ".md"))
+            stage_file(stage, below, path);
+        else
+            close(below);
+    }
+    closedir(listing);
+}
+
+/*
+ * The registry of an agent whose sandbox can write its workspace.
+ *
+ * ai-glib opens what it finds by name, on the daemon's loop: a link there
+ * would show the agent a file of the operator's as a command of its own,
+ * and a FIFO would stop the daemon.  So what is a file and small enough is
+ * copied to a directory of ours, and that is what is scanned.
+ */
+static AiResourceRegistry *
+registry_from_copy(ClawtAgentConfig *agent, const gchar *workspace)
+{
+    static const AiResourceKind kinds[] = {
+        AI_RESOURCE_COMMAND, AI_RESOURCE_SKILL, AI_RESOURCE_AGENT
+    };
+    AiResourceRegistry *registry;
+    g_autofree gchar *copy = g_dir_make_tmp("clawt-commands-XXXXXX", NULL);
+    g_autoptr(GError) error = NULL;
+    Stage stage = { NULL, 0, 0 };
+    guint i;
+
+    if (copy == NULL)
+        return NULL;
+
+    /* Empty as yet: this is for the names of the directories it reads. */
+    registry = ai_resource_registry_new();
+    ai_resource_registry_set_working_directory(registry, copy);
+
+    stage.roots = skill_roots(clawt_agent_config_get_config(agent));
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        g_auto(GStrv) paths =
+            ai_resource_registry_get_search_paths(registry, kinds[i]);
+        guint n;
+
+        for (n = 0; paths[n] != NULL; n++) {
+            const gchar *below;
+            gint fd;
+
+            if (!g_str_has_prefix(paths[n], copy) ||
+                paths[n][strlen(copy)] != '/' ||
+                g_file_test(paths[n], G_FILE_TEST_EXISTS))
+                continue;
+            below = paths[n] + strlen(copy) + 1;
+
+            fd = clawt_beneath_open_dir(workspace, below, FALSE, NULL);
+            if (fd >= 0)
+                stage_dir(&stage, fd, paths[n], FALSE, 0);
+        }
+    }
+    g_strfreev(stage.roots);
+
+    ai_resource_registry_scan(registry);
+
+    if (!clawt_remove_tree(copy, g_get_tmp_dir(), &error))
+        g_message("skill commands: %s", error->message);
+
+    return registry;
+}
+
 /* Every command, skill and agent the agent's workspace holds. */
 static AiResourceRegistry *
 registry_for(ClawtAgentConfig *agent)
@@ -49,6 +274,9 @@ registry_for(ClawtAgentConfig *agent)
 
     if (workspace == NULL)
         return NULL;
+
+    if (!clawt_agent_config_follows_links(agent))
+        return registry_from_copy(agent, workspace);
 
     registry = ai_resource_registry_new();
     ai_resource_registry_set_working_directory(registry, workspace);
