@@ -149,10 +149,12 @@ clawt_gtk_build_pack_page(ClawtWindow *self)
         "Export writes the agents, teams, routines, triggers, projects, "
         "persona files and skills -- never a secret or this machine's "
         "paths. Import shows what it would do first; what exists is "
-        "skipped unless you say replace or rename; agents, routines and "
+        "skipped unless you say replace or rename, and a project agents "
+        "you have would read waits for project:ID=add; agents, routines and "
         "triggers arrive held, skills disabled, and nothing that turns on "
         "a dangerous setting or runs a command comes in unless you allow "
-        "it.");
+        "it. Settings that name a place on the other machine are left out, "
+        "and an item that would read a secret of this one is refused.");
 
     pack->directory = clawt_gtk_add_entry(group,
         "Directory (absolute path on the daemon's machine)", "");

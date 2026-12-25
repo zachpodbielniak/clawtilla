@@ -1072,6 +1072,7 @@ struct _ClawtDaemon {
      * pay nothing for it.
      */
     ClawtSkillLibrary *skills;
+    gboolean           packs_recovered;  /* clawt_fleet_pack_recover() ran */
 
     /*
      * Skills agents have proposed, under <state_dir>/skill-proposals.
@@ -3480,6 +3481,17 @@ JsonNode *clawt_daemon_handle_ephemeral(ClawtDaemon *self,
 /* queued on the store writer (VENTURE #416); a failure is logged there */
 gboolean clawt_daemon_ephemeral_save(ClawtDaemon *self, GError **error);
 void     clawt_daemon_ephemeral_load(ClawtDaemon *self);
+
+/*
+ * Whether @agent_id is a helper that may do what its parent may not, by
+ * the checks a spawn makes; asked at every start.
+ */
+gboolean clawt_daemon_ephemeral_refusal(ClawtDaemon  *self,
+                                        const gchar  *agent_id,
+                                        GError      **error);
+
+/* Stops each running helper that is refused, and tells its parent. */
+void     clawt_daemon_ephemeral_judge(ClawtDaemon *self);
 /* a reload's: the ephemeral agents @previous held, into self->config */
 void     clawt_daemon_ephemeral_carry(ClawtDaemon *self,
                                       ClawtConfig *previous);

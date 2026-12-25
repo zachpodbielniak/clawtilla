@@ -154,6 +154,11 @@ clawt_daemon_ephemeral_carry(ClawtDaemon *self, ClawtConfig *previous)
 
 /* ── Who is whose ───────────────────────────────────────────────── */
 
+static gchar *fail_open_tasks(ClawtDaemon *self, const gchar *agent_id,
+                              const gchar *reason);
+static void tell_parent(ClawtDaemon *self, const gchar *parent,
+                        const gchar *body);
+
 static GPtrArray *
 children_of(ClawtDaemon *self, const gchar *parent_id)
 {
@@ -218,6 +223,42 @@ ensure_team(ClawtDaemon *self, GError **error)
     return g_strdup(id);
 }
 
+/* Whether @agent's own commands run here with no network at all. */
+static gboolean
+is_offline(ClawtAgentConfig *agent)
+{
+    return clawt_agent_config_get_enum(agent, "computer.host.confine") ==
+               CLAWT_CONFINE_BWRAP &&
+           !clawt_agent_config_get_boolean(agent,
+                                           "computer.host.allow_network");
+}
+
+/*
+ * Whether a container gives a helper of @parent's, which is on the host, no
+ * more network than @parent has.  Every container is on podman's own, so a
+ * parent whose commands and CLI have only the gate, or nothing, would give
+ * its helper a road out that it does not have itself (#1034).
+ */
+static gboolean
+container_keeps_the_network(ClawtAgentConfig *parent, GError **error)
+{
+    gboolean gated = clawt_agent_config_get_enum(parent, "runtime.network") !=
+                     CLAWT_RUNTIME_NETWORK_OPEN;
+
+    if (!gated && !is_offline(parent))
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                "a helper cannot have a container here: a container "
+                "is on podman's network, and %s, so it could reach "
+                "what you cannot. Leave 'computer' out for the same "
+                "computer as yours, or ask for 'none'.",
+                gated ? "your runtime.network is not open"
+                      : "your commands have no network "
+                        "(computer.host.allow_network)");
+    return FALSE;
+}
+
 /*
  * The computer a helper may have, never stronger than its parent's: the
  * same as the parent's own when that is none or the host, chat-only for
@@ -249,31 +290,9 @@ pick_computer(ClawtAgentConfig *parent,
         *out_type = NULL;
         return TRUE;
     }
-    /*
-     * Every container is on podman's own network.  A parent whose own
-     * commands and CLI have only the gate, or nothing, would give its
-     * helper a road out that it does not have itself (#1034).
-     */
-    if (g_strcmp0(asked, "container") == 0 && parent_on_host) {
-        gboolean gated = clawt_agent_config_get_enum(
-            parent, "runtime.network") != CLAWT_RUNTIME_NETWORK_OPEN;
-        gboolean offline = clawt_agent_config_get_enum(
-                parent, "computer.host.confine") == CLAWT_CONFINE_BWRAP &&
-            !clawt_agent_config_get_boolean(parent,
-                                            "computer.host.allow_network");
-
-        if (gated || offline) {
-            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
-                        "a helper cannot have a container here: a container "
-                        "is on podman's network, and %s, so it could reach "
-                        "what you cannot. Leave 'computer' out for the same "
-                        "computer as yours, or ask for 'none'.",
-                        gated ? "your runtime.network is not open"
-                              : "your commands have no network "
-                                "(computer.host.allow_network)");
-            return FALSE;
-        }
-    }
+    if (g_strcmp0(asked, "container") == 0 && parent_on_host &&
+        !container_keeps_the_network(parent, error))
+        return FALSE;
     if (g_strcmp0(asked, "container") == 0 && (parent_on_host || parent_in_box)) {
         *out_type = "container";
         return TRUE;
@@ -318,6 +337,103 @@ provider_keeps_the_rules(ClawtAgentConfig *parent, const gchar *asked,
                 "Leave 'provider' out, or name one of those two.",
                 asked, rule);
     return FALSE;
+}
+
+/*
+ * Whether @agent_id is a helper that may do what its parent may not.
+ *
+ * What a spawn refuses, asked of a helper there is: one that an older
+ * release made, or one whose parent has had its rules or its network
+ * tightened since (#1030, #1034).  Asked at every start and after every
+ * change of the configuration.
+ */
+gboolean
+clawt_daemon_ephemeral_refusal(ClawtDaemon *self, const gchar *agent_id,
+                               GError **error)
+{
+    ClawtAgentConfig *helper = clawt_config_get_agent(self->config, agent_id);
+    ClawtAgentConfig *parent;
+    const gchar *type;
+    const gchar *own;
+    gboolean parent_here;
+    gboolean gate_lost;
+    gboolean online;
+
+    if (helper == NULL || !clawt_agent_config_is_ephemeral(helper))
+        return FALSE;
+    parent = clawt_config_get_agent(self->config,
+        clawt_agent_config_get_ephemeral_string(helper, "parent"));
+    if (parent == NULL)
+        return FALSE;
+
+    if (!provider_keeps_the_rules(
+            parent, clawt_agent_config_get_string(helper, "model.provider"),
+            error))
+        return TRUE;
+
+    type = clawt_agent_config_get_string(helper, "computer.type");
+    own = clawt_agent_config_get_string(parent, "computer.type");
+    parent_here = g_strcmp0(own, "host") == 0 || g_strcmp0(own, "display") == 0;
+    if (g_strcmp0(type, "container") == 0 && parent_here &&
+        !container_keeps_the_network(parent, error))
+        return TRUE;
+
+    /* The copy it was made with is older than the parent's settings. */
+    gate_lost = clawt_agent_config_get_enum(parent, "runtime.network") !=
+                    CLAWT_RUNTIME_NETWORK_OPEN &&
+                clawt_agent_config_get_enum(helper, "runtime.network") ==
+                    CLAWT_RUNTIME_NETWORK_OPEN;
+    online = parent_here && is_offline(parent) &&
+             g_strcmp0(type, "host") == 0 && !is_offline(helper);
+    if (!gate_lost && !online)
+        return FALSE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                "a helper of yours has more of the network than you: your "
+                "%s was changed after it was made",
+                gate_lost ? "runtime.network" : "computer.host.allow_network");
+    return TRUE;
+}
+
+void
+clawt_daemon_ephemeral_judge(ClawtDaemon *self)
+{
+    g_autoptr(GPtrArray) helpers = NULL;
+    guint i;
+
+    if (self->config == NULL || self->agents == NULL)
+        return;
+
+    helpers = children_of(self, NULL);
+    for (i = 0; i < helpers->len; i++) {
+        ClawtAgentConfig *helper = g_ptr_array_index(helpers, i);
+        g_autofree gchar *id = g_strdup(clawt_agent_config_get_id(helper));
+        g_autofree gchar *body = NULL;
+        g_autofree gchar *failed = NULL;
+        g_autoptr(GError) refusal = NULL;
+        ClawtAgent *agent = clawt_agent_manager_get(self->agents, id);
+
+        /* One that is not up is refused by its next start. */
+        if (agent == NULL ||
+            (clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_RUNNING &&
+             clawt_agent_get_state(agent) != CLAWT_AGENT_STATE_STARTING) ||
+            !clawt_daemon_ephemeral_refusal(self, id, &refusal))
+            continue;
+
+        g_warning("ephemeral agent %s is stopped: %s", id, refusal->message);
+        failed = fail_open_tasks(self, id, refusal->message);
+        body = g_strdup_printf(
+            "Your ephemeral agent %s was stopped: %s. %s%s%sReap it with "
+            "clawtilla_ephemeral_reap, and spawn another if you need one.",
+            id, refusal->message,
+            failed != NULL ? "Its open tasks were failed: " : "",
+            failed != NULL ? failed : "", failed != NULL ? ". " : "");
+        tell_parent(self,
+                    clawt_agent_config_get_ephemeral_string(helper, "parent"),
+                    body);
+        clawt_daemon_stop_agent_for_good_then(self, id, refusal->message, NULL,
+                                              NULL, NULL);
+    }
 }
 
 static gboolean
@@ -544,6 +660,10 @@ on_ephemeral_started(ClawtDaemon  *self,
         g_hash_table_replace(ensure_retries(self), retry->agent_id, retry);
     }
     retry->attempts++;
+
+    /* No later try will find it otherwise: what it is has been refused. */
+    if (clawt_daemon_ephemeral_refusal(self, agent_id, NULL))
+        retry->attempts = EPHEMERAL_START_ATTEMPTS;
 
     if (retry->attempts >= EPHEMERAL_START_ATTEMPTS) {
         g_autofree gchar *reason = g_strdup_printf(

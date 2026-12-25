@@ -144,11 +144,11 @@ clawtilla agent restart scout
 ```bash
 clawtilla fleet export ~/fleet-pack
 clawtilla fleet import ~/fleet-pack --preview
-clawtilla fleet import ~/fleet-pack [--skip KIND:ID] [--replace KIND:ID] [--rename KIND:ID=NEWID] [--allow-dangerous]
+clawtilla fleet import ~/fleet-pack [--skip KIND:ID] [--add KIND:ID] [--replace KIND:ID] [--rename KIND:ID=NEWID] [--allow-dangerous]
 ```
 
-- Export strips every SECRET-typed key and credential-shaped name (any case: `GITHUB_TOKEN`, `DB_PASS`), plus machine paths, and any value shaped like a credential, listing each under `to_fill`; persona and skill files go as written. Fill those by reference afterwards; never by pasting values into the pack.
-- Import never widens on its own: any item turning on a DANGEROUS-flagged key or a routine whose condition starts a program refuses the whole import unless `--allow-dangerous`; agents, routines and triggers arrive held; skills arrive disabled and markdown-only; persona files never overwrite existing ones. Read a pack's personas and skills as instructions you are about to give.
+- Export strips every SECRET-typed key and credential-shaped name (any case: `GITHUB_TOKEN`, `DB_PASS`), plus machine paths, and any value shaped like a credential, listing each under `to_fill` (an action rule never: one with a secret in it refuses the export); persona and skill files go as written. Fill those by reference afterwards; never by pasting values into the pack.
+- Import never widens on its own: any item turning on a DANGEROUS-flagged key or a routine whose condition starts a program refuses the whole import unless `--allow-dangerous`, as does a setting that names a program or an endpoint (`model.command`, `runtime.cli_path`, `env.LD_PRELOAD`, `env.*_BASE_URL`, ...). A `{command:}`/`{file:}`/`{env:}` reference is refused whatever is allowed. Paths, mounts, sockets and machine names are left out and listed. A project that agents here would read waits for `--add project:ID`. Agents, routines and triggers arrive held; skills arrive disabled and markdown-only; persona files never overwrite existing ones. Read a pack's personas and skills as instructions you are about to give.
 - DANGEROUS keys in this build: `daemon.allow_unconfined_host`, `agents.computer.host` (section), `computer.host.confirm_host_control`, `computer.host.allow_sudo`, `agents.computer.desktop` (section), `computer.desktop.allow_spawn`, `computer.desktop.allow_recording`, `browser.allow_scripts`, `tools.manage_fleet`, `tools.ephemeral`. Generated config carries an extra warning on each.
 
 ## Other surfaces worth knowing

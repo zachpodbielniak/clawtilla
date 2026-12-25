@@ -87,11 +87,12 @@ rule_matches(const gchar *match, const gchar *tool, ClawtActionClass action)
     return tool != NULL && g_pattern_match_simple(match, tool);
 }
 
-ClawtPolicyMode
-clawt_policy_mode_for(ClawtAgentConfig  *agent,
-                      const gchar       *tool,
-                      ClawtActionClass   action,
-                      gchar            **out_rule)
+/* The answer of @agent's own rules. */
+static ClawtPolicyMode
+own_mode_for(ClawtAgentConfig  *agent,
+             const gchar       *tool,
+             ClawtActionClass   action,
+             gchar            **out_rule)
 {
     g_auto(GStrv) rules = NULL;
     guint i;
@@ -138,15 +139,67 @@ clawt_policy_mode_for(ClawtAgentConfig  *agent,
     return CLAWT_POLICY_ALLOW;
 }
 
+/*
+ * The agent @agent is a helper of, or %NULL.  Its rules hold for the helper
+ * as they are now: the helper's are a copy from when it was made, and a
+ * `deny` added since stopped only the parent (#1030).
+ */
+static ClawtAgentConfig *
+parent_of(ClawtAgentConfig *agent)
+{
+    ClawtConfig *config = clawt_agent_config_get_config(agent);
+    const gchar *parent = clawt_agent_config_get_ephemeral_string(agent,
+                                                                  "parent");
+
+    return (config != NULL && parent != NULL)
+        ? clawt_config_get_agent(config, parent) : NULL;
+}
+
+ClawtPolicyMode
+clawt_policy_mode_for(ClawtAgentConfig  *agent,
+                      const gchar       *tool,
+                      ClawtActionClass   action,
+                      gchar            **out_rule)
+{
+    g_autofree gchar *parents_rule = NULL;
+    ClawtAgentConfig *parent;
+    ClawtPolicyMode mode;
+    ClawtPolicyMode parents;
+
+    mode = own_mode_for(agent, tool, action, out_rule);
+    parent = (agent != NULL) ? parent_of(agent) : NULL;
+    if (parent == NULL)
+        return mode;
+
+    parents = own_mode_for(parent, tool, action, &parents_rule);
+    if (parents == mode || clawt_fed_policy_stricter(mode, parents) == mode)
+        return mode;
+
+    if (out_rule != NULL) {
+        g_free(*out_rule);
+        *out_rule = g_steal_pointer(&parents_rule);
+    }
+    return parents;
+}
+
 gboolean
 clawt_policy_agent_has_rules(ClawtAgentConfig *agent)
 {
+    ClawtAgentConfig *parent;
     g_auto(GStrv) rules = NULL;
 
     if (agent == NULL)
         return FALSE;
 
     rules = clawt_agent_config_get_string_list(agent, "policy.rules");
+    if (rules != NULL && rules[0] != NULL)
+        return TRUE;
+
+    parent = parent_of(agent);
+    if (parent == NULL)
+        return FALSE;
+    g_clear_pointer(&rules, g_strfreev);
+    rules = clawt_agent_config_get_string_list(parent, "policy.rules");
     return rules != NULL && rules[0] != NULL;
 }
 

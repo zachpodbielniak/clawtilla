@@ -6,6 +6,72 @@
 /* How many left-out links are named; a node_modules has hundreds. */
 #define LINKS_NAMED (20)
 
+/* And how many paths of one kind that a backup leaves out. */
+#define PATHS_NAMED (8)
+
+/*
+ * What @paths were, a line for each kind with how to have it again, and
+ * the paths themselves; with @everything, also what needs nothing done.
+ */
+static void
+print_left_out(const gchar *const *paths, gboolean everything)
+{
+	g_autoptr(GHashTable) said = g_hash_table_new(g_str_hash, g_str_equal);
+	guint i;
+
+	for (i = 0; paths[i] != NULL; i++) {
+		const gchar *again = clawt_backup_to_have_again(paths[i]);
+		const gchar *kind = again != NULL ? again : "made again by clawtilla";
+		g_autoptr(GString) named = NULL;
+		guint count = 0;
+		guint k;
+
+		if (!g_hash_table_add(said, (gpointer)kind) ||
+			(again == NULL && !everything))
+			continue;
+		named = g_string_new(NULL);
+		for (k = i; paths[k] != NULL; k++) {
+			const gchar *one = clawt_backup_to_have_again(paths[k]);
+			g_autofree gchar *shown = NULL;
+
+			if (g_strcmp0(one, again) != 0)
+				continue;
+			if (++count > PATHS_NAMED)
+				continue;
+			shown = g_strescape(paths[k], NULL);
+			g_string_append_printf(named, "%s%s", count > 1 ? ", " : "", shown);
+		}
+		if (count > PATHS_NAMED)
+			g_string_append_printf(named, " and %u more", count - PATHS_NAMED);
+		g_printerr("  %s (%s)\n", kind, named->str);
+	}
+}
+
+/* What a restored fleet still lacks; %NULL for an archive that has no list. */
+static void
+print_to_do(gchar **left_out)
+{
+	g_auto(GStrv) all = NULL;
+	guint i;
+
+	if (left_out != NULL) {
+		for (i = 0; left_out[i] != NULL; i++)
+			if (clawt_backup_to_have_again(left_out[i]) != NULL)
+				break;
+		if (left_out[i] == NULL)
+			return;
+		g_printerr("backup: to do before the restored fleet is whole:\n");
+		print_left_out((const gchar *const *)left_out, FALSE);
+		return;
+	}
+
+	all = clawt_backup_all_to_have_again();
+	g_printerr("backup: this archive does not say what it left out. If the "
+		"fleet had them, to do:\n");
+	for (i = 0; all[i] != NULL; i++)
+		g_printerr("  %s\n", all[i]);
+}
+
 /* Offline verbs never connect to the daemon or initialize its state. */
 gint
 clawt_cli_backup(gint argc, gchar **argv)
@@ -27,7 +93,8 @@ clawt_cli_backup(gint argc, gchar **argv)
 			"  token, tcp-token, sessions, daemon.lock, .git, .env, .ssh, .mcp.json;\n"
 			"  and by path: agents/<id>/config.yaml (generated), mailserver/,\n"
 			"  broker/, browsers/, displays/, logins/, agents/<id>/login/,\n"
-			"  grok/*.routine-key, grok/*.mcp-key.  What was there is named; the\n"
+			"  grok/*.routine-key, grok/*.mcp-key.  What was there is named, and a\n"
+			"  restore says what to sign in to again; the\n"
 			"  broker needs a backup of its own (docs/connectors.org).\n"
 			"256 MiB archive / 64 MiB file limits; symlinks are never\n"
 			"  followed: under agents/ (assigned skills, an agent imported with --link,\n"
@@ -41,19 +108,17 @@ clawt_cli_backup(gint argc, gchar **argv)
 	}
 	if (argc == 5 && g_str_equal(argv[2], "create")) {
 		g_auto(GStrv) links = NULL;
-		g_auto(GStrv) credentials = NULL;
+		g_auto(GStrv) left_out = NULL;
 		guint inside = 0;
 		guint i;
 
-		ok = clawt_backup_create_report(argv[3], argv[4], &links, &credentials, &error);
-		if (credentials != NULL && credentials[0] != NULL) {
-			g_autofree gchar *named = g_strjoinv(", ", credentials);
-
-			g_printerr("backup: not in the archive, because they hold "
-				"credentials: %s\n", named);
+		ok = clawt_backup_create_report(argv[3], argv[4], &links, &left_out, &error);
+		if (left_out != NULL && left_out[0] != NULL) {
+			g_printerr("backup: not in the archive:\n");
+			print_left_out((const gchar *const *)left_out, TRUE);
 		}
-		if (credentials != NULL &&
-			g_strv_contains((const gchar *const *)credentials, "broker"))
+		if (left_out != NULL &&
+			g_strv_contains((const gchar *const *)left_out, "broker"))
 			g_printerr("backup: the integration broker's keys and database need "
 				"a backup of their own: podman unshare tar -C %s -czf "
 				"broker.tgz broker (docs/connectors.org)\n", argv[3]);
@@ -83,10 +148,15 @@ clawt_cli_backup(gint argc, gchar **argv)
 		}
 	} else if ((argc == 4 && (g_str_equal(argv[2], "verify") || g_str_equal(argv[2], "preview"))) ||
 		(argc == 5 && g_str_equal(argv[2], "restore"))) {
-		manifest = clawt_backup_restore(argv[3], argc == 5 ? argv[4] : NULL, &error);
+		g_auto(GStrv) left_out = NULL;
+
+		manifest = clawt_backup_restore_report(argv[3], argc == 5 ? argv[4] : NULL,
+			&left_out, &error);
 		ok = manifest != NULL;
 		if (ok)
 			g_print("%s", manifest);
+		if (ok && argc == 5)
+			print_to_do(left_out);
 	} else {
 		g_printerr("Usage: clawtilla backup --help\n");
 		return 2;

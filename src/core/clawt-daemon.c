@@ -754,16 +754,9 @@ static const gchar GIT_BLOCK_HEAD[] =
     "# belongs in history. Edit outside these markers; clawtilla rewrites\n"
     "# what is between them on every start.\n"
     "\n"
-    "credentials/\n"
-    "secrets/\n"
-    "*/token\n"
-    "tcp-token\n"
-    "devices.yaml\n"
-    "agents/*/token\n"
-    "agents/*/credentials/\n"
-    "# Logins, keys and cookies in places whose names do not say so.\n";
+    "# Credentials, logins, keys and cookies, and copies of them.\n";
 
-/* Between the two: clawt_backup_credential_paths(), one to a line. */
+/* Between the two: clawt_backup_git_patterns(), one to a line. */
 static const gchar GIT_BLOCK_TAIL[] =
     "\n"
     "*.db\n"
@@ -781,9 +774,6 @@ static const gchar GIT_BLOCK_TAIL[] =
     "events/\n"
     "task-sources.tsv\n"
     "exchange/\n"
-    "\n"
-    "# Regenerated on every start from clawtilla.yaml.\n"
-    "agents/*/config.yaml\n"
     GIT_BLOCK_END "\n";
 
 /*
@@ -791,18 +781,20 @@ static const gchar GIT_BLOCK_TAIL[] =
  *
  * The middle is the table a backup leaves out by, because a second list
  * lacked every confined agent's live login, the broker's keys and the
- * browsers' cookies: `git add` staged them all (#1031).  Anchored, so a
- * workspace may have a `browsers/` of its own.
+ * browsers' cookies: `git add` staged them all (#1031).  A path is
+ * anchored, so a workspace may have a `browsers/` of its own.
  */
 static gchar *
 git_block(void)
 {
-    g_auto(GStrv) paths = clawt_backup_credential_paths();
+    g_auto(GStrv) paths = clawt_backup_git_patterns();
     GString *block = g_string_new(GIT_BLOCK_HEAD);
     guint i;
 
     for (i = 0; paths[i] != NULL; i++)
-        g_string_append_printf(block, "/%s\n", paths[i]);
+        g_string_append_printf(block, "%s%s\n",
+                               g_str_has_prefix(paths[i], "**/") ? "" : "/",
+                               paths[i]);
 
     g_string_append(block, GIT_BLOCK_TAIL);
     return g_string_free(block, FALSE);
@@ -890,12 +882,7 @@ inside_a_repository(const gchar *dir)
 gchar *
 clawt_daemon_state_git_tracked(const gchar *state_dir)
 {
-    /* Credentials the block names in rows of its own. */
-    static const gchar *const own[] = {
-        "credentials", "secrets", "token", "tcp-token", "devices.yaml",
-        "agents/*/token", "agents/*/credentials", "agents/*/config.yaml"
-    };
-    g_auto(GStrv) paths = clawt_backup_credential_paths();
+    g_auto(GStrv) paths = clawt_backup_git_patterns();
     g_autoptr(GPtrArray) argv = g_ptr_array_new_with_free_func(g_free);
     g_autoptr(GSubprocess) git = NULL;
     g_autoptr(GString) named = NULL;
@@ -919,10 +906,6 @@ clawt_daemon_state_git_tracked(const gchar *state_dir)
     for (i = 0; paths[i] != NULL; i++) {
         g_ptr_array_add(argv, g_strconcat(":(glob)", paths[i], NULL));
         g_ptr_array_add(argv, g_strconcat(":(glob)", paths[i], "/**", NULL));
-    }
-    for (i = 0; i < G_N_ELEMENTS(own); i++) {
-        g_ptr_array_add(argv, g_strconcat(":(glob)", own[i], NULL));
-        g_ptr_array_add(argv, g_strconcat(":(glob)", own[i], "/**", NULL));
     }
     g_ptr_array_add(argv, NULL);
 
@@ -1134,6 +1117,35 @@ acquire_state_lock(const gchar *state_dir, gint *out_fd, GError **error)
     return TRUE;
 }
 
+/*
+ * The file @path is, when it is a link: the end of the chain, there yet or
+ * not.  Renaming a new file over the link would leave the operator's own,
+ * in their dotfiles say, as it was, and the state directory's with a copy
+ * nobody edits.
+ */
+static gchar *
+end_of_link(const gchar *path)
+{
+    gchar *at = g_strdup(path);
+    guint hops;
+
+    for (hops = 0; hops < 40; hops++) {
+        g_autofree gchar *target = g_file_read_link(at, NULL);
+        g_autofree gchar *parent = NULL;
+        gchar *next;
+
+        if (target == NULL)
+            return at;
+        parent = g_path_get_dirname(at);
+        next = g_path_is_absolute(target)
+            ? g_strdup(target) : g_build_filename(parent, target, NULL);
+        g_free(at);
+        at = next;
+    }
+
+    return at;
+}
+
 gboolean
 clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
                                gboolean *created, gchar **ignore_path,
@@ -1161,10 +1173,18 @@ clawt_daemon_prepare_state_git(const gchar *state_dir, gboolean init_repo,
      * Only written when it differs, so an editor with the file open
      * does not see it change on every daemon start.
      */
-    if (g_strcmp0(existing, merged) != 0 &&
-        !clawt_write_file_atomic(path, merged, -1, 0600, existing != NULL,
-                                 error))
-        return FALSE;
+    if (g_strcmp0(existing, merged) != 0) {
+        g_autofree gchar *file = end_of_link(path);
+        gboolean linked = g_strcmp0(file, path) != 0;
+        GStatBuf st;
+
+        /* Somebody else's file keeps its mode, and gets no .bak beside it. */
+        if (!clawt_write_file_atomic(file, merged, -1,
+                                     linked && g_stat(file, &st) == 0
+                                         ? (gint)(st.st_mode & 07777) : 0600,
+                                     existing != NULL && !linked, error))
+            return FALSE;
+    }
 
     if (ignore_path != NULL)
         *ignore_path = g_steal_pointer(&path);
@@ -7206,6 +7226,11 @@ clawt_daemon_reload_skills(ClawtDaemon *self)
      * fleet's own skills still load, and an agent's web tools still work
      * without the skill that explains them.
      */
+    /* Once, before the first scan: an import may be under way on a reload. */
+    if (!self->packs_recovered) {
+        self->packs_recovered = TRUE;
+        clawt_fleet_pack_recover(directory, clawt_config_get_path(self->config));
+    }
     self->skills = clawt_skill_library_new(directory);
 
     /* skills.extra_dirs: read, never written; their settings live with ours */
@@ -8024,6 +8049,10 @@ start_agent_prepare(ClawtDaemon    *self,
 
     /* Nor one on its way out, or whose files a rename is moving. */
     if (clawt_daemon_id_refusal(self, agent_id, error))
+        return FALSE;
+
+    /* Nor a helper that could do what its parent may not. */
+    if (clawt_daemon_ephemeral_refusal(self, agent_id, error))
         return FALSE;
 
     /* Nor on a machine being rebuilt or taken down. */
@@ -15694,6 +15723,9 @@ reload_with(ClawtDaemon *self, gboolean from_saved, GError **error)
      * cost the whole fleet's work.
      */
     clawt_daemon_render_fleet_queue(self);
+
+    /* A parent's rules or network may be tighter than its helpers' now. */
+    clawt_daemon_ephemeral_judge(self);
 
     /* egress.allow is read per connection, so it applies at once. */
     clawt_daemon_egress_refresh_allowlist(self);

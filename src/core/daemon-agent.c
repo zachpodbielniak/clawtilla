@@ -4081,6 +4081,7 @@ clawt_daemon_handle_agent(
                 if (agent != NULL)
                     clawt_agent_revalidate(agent);
             }
+            clawt_daemon_ephemeral_judge(self);
 
             json_builder_set_member_name(builder, "shadow");
             json_builder_add_boolean_value(builder, !usable);

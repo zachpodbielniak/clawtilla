@@ -43,30 +43,64 @@ gboolean clawt_backup_create_full(const gchar *state_dir, const gchar *archive,
  * @archive: archive filename to create
  * @out_links: (out) (optional) (array zero-terminated=1) (transfer full):
  *   as clawt_backup_create_full() returns them
- * @out_credentials: (out) (optional) (array zero-terminated=1) (transfer full):
- *   what was left out for holding credentials, as paths under @state_dir;
- *   a directory stands for everything in it
+ * @out_left_out: (out) (optional) (array zero-terminated=1) (transfer full):
+ *   everything else left out on purpose, as paths under @state_dir; a
+ *   directory stands for everything in it
  * @error: (out) (optional): return location for an error
  *
- * clawt_backup_create_full(), also saying which of
- * clawt_backup_credential_paths() the state directory had.
+ * clawt_backup_create_full(), also saying what it left out: credentials,
+ * sessions, and what is made again.  The archive holds the same list, for
+ * clawt_backup_restore_report().
  *
  * Returns: %TRUE on success
  */
 gboolean clawt_backup_create_report(const gchar *state_dir, const gchar *archive,
-	gchar ***out_links, gchar ***out_credentials, GError **error);
+	gchar ***out_links, gchar ***out_left_out, GError **error);
 
 /**
- * clawt_backup_credential_paths:
+ * clawt_backup_git_patterns:
  *
- * Where, under a state directory, a credential is kept in a place whose
- * name does not say so.  A backup leaves these out and the state
- * directory's .gitignore lists them.  In a component `*` is any run of
- * characters.
+ * Where, under a state directory, a credential is kept, or a copy of one:
+ * what its .gitignore lists.  A path from the top, or after `**` and a
+ * slash a name at any depth.  In a component `*` is any run of characters.
  *
- * Returns: (transfer full) (array zero-terminated=1): the paths
+ * Returns: (transfer full) (array zero-terminated=1): the patterns
  */
-gchar **clawt_backup_credential_paths(void);
+gchar **clawt_backup_git_patterns(void);
+
+/**
+ * clawt_backup_to_have_again:
+ * @path: a path clawt_backup_create_report() said was left out
+ *
+ * Returns: (nullable): what it was and how to have it again after a
+ *   restore, or %NULL when there is nothing to do
+ */
+const gchar *clawt_backup_to_have_again(const gchar *path);
+
+/**
+ * clawt_backup_all_to_have_again:
+ *
+ * Returns: (transfer full) (array zero-terminated=1): every answer
+ *   clawt_backup_to_have_again() has, for an archive that does not say what
+ *   it left out
+ */
+gchar **clawt_backup_all_to_have_again(void);
+
+/**
+ * clawt_backup_restore_report:
+ * @archive: archive filename
+ * @destination: (nullable): new directory, or %NULL for verification only
+ * @out_left_out: (out) (optional) (nullable) (array zero-terminated=1) (transfer full):
+ *   what the backup left out, as clawt_backup_create_report() returned it;
+ *   %NULL when the archive was made before 0.106.0 and does not say
+ * @error: (out) (optional): return location for an error
+ *
+ * clawt_backup_restore(), also saying what the archive does not have.
+ *
+ * Returns: (transfer full) (nullable): newline separated paths, or %NULL
+ */
+gchar *clawt_backup_restore_report(const gchar *archive, const gchar *destination,
+	gchar ***out_left_out, GError **error);
 
 /**
  * clawt_backup_restore:

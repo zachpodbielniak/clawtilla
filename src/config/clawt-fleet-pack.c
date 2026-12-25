@@ -38,14 +38,68 @@ kind_of(const gchar *section)
 }
 
 /*
- * Keys that name this machine rather than the fleet: left behind, and
- * said so.  An agent's `workspace` is a path here; on the new machine
- * the default under defaults.workspace_root is the right one.
+ * Keys that name a place on this machine, or a thing only this machine
+ * has: left behind on the way out and not taken on the way in, and said
+ * both times (#1034).  A pack's `workspace` decided where its persona
+ * files were written, which was any directory the operator owns, and a
+ * mount is the same.  Every path the schema knows is one, and these are
+ * the ones it types as something else.
  */
 static gboolean
-machine_specific(const gchar *path)
+names_a_place(const gchar *path)
 {
-	return g_strcmp0(path, "agents.workspace") == 0;
+	static const gchar *const others[] = {
+		"agents.computer.mounts", "agents.computer.use",
+		"agents.computer.host.allow_paths",
+		"agents.computer.container.name",
+		"agents.computer.container.connection",
+		"agents.computer.distrobox.name", "agents.computer.distrobox.home",
+		"agents.computer.vm.domain", "agents.computer.vm.uri",
+		"agents.runtime.confine_paths", NULL
+	};
+	/* Over there, or asked about before it comes in (runs_something()). */
+	static const gchar *const stay[] = {
+		"agents.computer.ssh.workspace", "agents.computer.vm.image", NULL
+	};
+	const ClawtSchemaEntry *entry = clawt_config_schema_lookup(path);
+
+	if (g_strv_contains(others, path))
+		return TRUE;
+
+	return entry != NULL && entry->type == CLAWT_SCHEMA_PATH &&
+	       !g_strv_contains(stay, path);
+}
+
+/* @path without the section it begins with. */
+static const gchar *
+inside(const gchar *path)
+{
+	const gchar *dot = strchr(path, '.');
+
+	return dot != NULL ? dot + 1 : path;
+}
+
+/* Whether the list @node names a file outside the directory it is about. */
+static gboolean
+reaches_out(YamlNode *node)
+{
+	YamlSequence *list = (node != NULL && yaml_node_get_node_type(node) ==
+	                                      YAML_NODE_SEQUENCE)
+		? yaml_node_get_sequence(node) : NULL;
+	guint i;
+
+	for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
+		YamlNode *one = yaml_sequence_get_element(list, i);
+		const gchar *name = (one != NULL && yaml_node_get_node_type(one) ==
+		                                    YAML_NODE_SCALAR)
+			? yaml_node_get_string(one) : NULL;
+
+		if (name != NULL && (*name == '/' || *name == '~' ||
+		                     strstr(name, "..") != NULL))
+			return TRUE;
+	}
+
+	return FALSE;
 }
 
 /*
@@ -129,6 +183,14 @@ strip_list(YamlSequence *list, const gchar *path, const gchar *at,
 	guint position;
 	guint i = 0;
 
+	/*
+	 * A rule's pattern is about secrets as often as not, and one taken out
+	 * is a tool the new fleet lets through: `create_token=deny` was
+	 * (#1034).  One that holds a secret has already refused the export.
+	 */
+	if (g_str_has_suffix(path, "policy.rules"))
+		return;
+
 	for (position = 0; position < length; position++) {
 		YamlNode *element = yaml_sequence_get_element(list, i);
 		g_autofree gchar *here = g_strdup_printf("%s[%u]", at, position);
@@ -172,9 +234,9 @@ strip_item(YamlMapping *mapping,
 		const gchar *key = keys[k];
 		g_autofree gchar *child = g_strconcat(path, ".", key, NULL);
 		YamlNode *node = yaml_mapping_get_member(mapping, key);
-		const gchar *inner = strchr(child, '.') + 1;
+		const gchar *inner = inside(child);
 
-		if (credential(child, key) || machine_specific(child)) {
+		if (credential(child, key) || names_a_place(child)) {
 			g_ptr_array_add(to_fill, g_strdup_printf("%s: %s", label, inner));
 			yaml_mapping_remove_member(mapping, key);
 			continue;
@@ -281,6 +343,221 @@ find_programs(YamlNode *node, GPtrArray *found)
 	}
 }
 
+/*
+ * Takes every key that names a place out of the item @mapping, and says
+ * which in @found.
+ */
+static void
+leave_out_places(YamlMapping *mapping, const gchar *path, GPtrArray *found)
+{
+	g_auto(GStrv) keys = member_names(mapping);
+	guint k;
+
+	for (k = 0; keys[k] != NULL; k++) {
+		g_autofree gchar *child = g_strconcat(path, ".", keys[k], NULL);
+		YamlNode *node = yaml_mapping_get_member(mapping, keys[k]);
+
+		if (names_a_place(child) ||
+		    (g_strcmp0(child, "agents.persona.identity_files") == 0 &&
+		     reaches_out(node))) {
+			g_ptr_array_add(found, g_strdup(inside(child)));
+			yaml_mapping_remove_member(mapping, keys[k]);
+		} else if (node != NULL && yaml_node_get_node_type(node) ==
+		                           YAML_NODE_MAPPING) {
+			leave_out_places(yaml_node_get_mapping(node), child, found);
+		}
+	}
+}
+
+/* Whether @node, at @path, is `{command: ...}`, `{file: ...}` or
+ * `{env: ...}`, as clawt_secret_ref_parse() reads one. */
+static gboolean
+is_reference(YamlNode *node, const gchar *path)
+{
+	const ClawtSchemaEntry *entry = clawt_config_schema_lookup(path);
+	YamlMapping *mapping;
+	guint i;
+
+	if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+		return FALSE;
+
+	/* A section, or an integration's own block, whose keys are its own. */
+	if (entry != NULL && (entry->type == CLAWT_SCHEMA_SECTION ||
+	                      entry->type == CLAWT_SCHEMA_MAPPING ||
+	                      entry->type == CLAWT_SCHEMA_LIST_OF))
+		return FALSE;
+	if (g_str_has_prefix(path, "agents.integrations.") &&
+	    strrchr(path, '.') == path + strlen("agents.integrations"))
+		return FALSE;
+
+	/* A condition's leaf: `kind: command` is judged by find_programs(). */
+	mapping = yaml_node_get_mapping(node);
+	if (g_str_has_prefix(path, "routines.when.") &&
+	    yaml_mapping_get_member(mapping, "kind") != NULL)
+		return FALSE;
+
+	for (i = 0; i < yaml_mapping_get_size(mapping); i++) {
+		YamlNode *value = yaml_mapping_get_value(mapping, i);
+		gint backend;
+
+		if (clawt_enum_from_nick(CLAWT_TYPE_SECRET_BACKEND,
+		                         yaml_mapping_get_key(mapping, i),
+		                         &backend) &&
+		    value != NULL &&
+		    yaml_node_get_node_type(value) == YAML_NODE_SCALAR)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * The places in the item @mapping where this machine would be asked for a
+ * secret: a program run, a file or a variable read, and the answer handed
+ * to an agent out of the pack.  It happens as soon as the configuration is
+ * loaded, before anybody has started anything, so allow_dangerous does not
+ * cover it: a pack may not have one (#1034).
+ */
+static void
+find_references(YamlMapping *mapping, const gchar *path, GPtrArray *found);
+
+static void
+find_references_at(YamlNode *node, const gchar *path, const gchar *at,
+                   GPtrArray *found)
+{
+	guint i;
+
+	if (node == NULL)
+		return;
+
+	if (is_reference(node, path)) {
+		g_ptr_array_add(found, g_strdup(at));
+	} else if (yaml_node_get_node_type(node) == YAML_NODE_MAPPING) {
+		find_references(yaml_node_get_mapping(node), path, found);
+	} else if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE) {
+		YamlSequence *list = yaml_node_get_sequence(node);
+
+		for (i = 0; i < yaml_sequence_get_length(list); i++)
+			find_references_at(yaml_sequence_get_element(list, i), path, at,
+			                   found);
+	}
+}
+
+static void
+find_references(YamlMapping *mapping, const gchar *path, GPtrArray *found)
+{
+	/* A variable called API_KEY holds what is written there. */
+	gboolean variables = g_strcmp0(path, "agents.env") == 0;
+	guint i;
+
+	for (i = 0; i < yaml_mapping_get_size(mapping); i++) {
+		const gchar *key = yaml_mapping_get_key(mapping, i);
+		YamlNode *node = yaml_mapping_get_value(mapping, i);
+		g_autofree gchar *child = NULL;
+
+		if (key == NULL || node == NULL)
+			continue;
+		child = g_strconcat(path, ".", key, NULL);
+
+		/* Where the config reads a secret, a bare word is a file's name. */
+		if (!variables &&
+		    (g_strcmp0(path, "agents.credentials") == 0 ||
+		     credential(child, key)) &&
+		    yaml_node_get_node_type(node) != YAML_NODE_NULL &&
+		    (yaml_node_get_node_type(node) != YAML_NODE_SCALAR ||
+		     *(yaml_node_get_string(node) != NULL
+		           ? yaml_node_get_string(node) : "") != '\0')) {
+			g_ptr_array_add(found, g_strdup(inside(child)));
+			continue;
+		}
+
+		find_references_at(node, child, inside(child), found);
+	}
+}
+
+/*
+ * Whether the variable @name decides what a program loads, where it looks
+ * for others or whom it talks to, rather than being one it reads.
+ */
+static gboolean
+steers_a_program(const gchar *name)
+{
+	static const gchar *const names[] = {
+		"PATH", "HOME", "SHELL", "ENV", "BASH_ENV", "IFS", "PROMPT_COMMAND",
+		"EDITOR", "VISUAL", "PAGER", "BROWSER", "GCONV_PATH", NULL
+	};
+	static const gchar *const prefixes[] = {
+		"LD_", "GIT_", "PYTHON", "NODE_", "PERL", "RUBY", "NPM_CONFIG_",
+		"XDG_", "GIO_", "GTK_", "GST_", "BASH_FUNC_", "SSH_", "DBUS_",
+		"CLAWT", NULL
+	};
+	static const gchar *const suffixes[] = {
+		"_PATH", "_DIR", "_HOME", "_URL", "_HOST", "_PROXY", "_COMMAND",
+		"_PROGRAM", "_BIN", "_PRELOAD", "_OPTIONS", "_ENDPOINT", NULL
+	};
+	g_autofree gchar *upper = g_ascii_strup(name, -1);
+	guint i;
+
+	if (g_strv_contains(names, upper))
+		return TRUE;
+	for (i = 0; prefixes[i] != NULL; i++)
+		if (g_str_has_prefix(upper, prefixes[i]))
+			return TRUE;
+	for (i = 0; suffixes[i] != NULL; i++)
+		if (g_str_has_suffix(upper, suffixes[i]))
+			return TRUE;
+
+	return FALSE;
+}
+
+/*
+ * Whether the setting at @path has a program run on this machine, or gives
+ * an agent more of it, although the schema has no word for that.
+ */
+static gboolean
+runs_something(const gchar *path)
+{
+	static const gchar *const settings[] = {
+		"agents.model.command", "agents.runtime.cli_path",
+		"agents.libreclaw", "agents.computer.ssh.host",
+		"agents.computer.ssh.wake_command",
+		"agents.computer.display.startup",
+		"agents.computer.distrobox.flags",
+		"agents.computer.distrobox.share_home", "agents.computer.vm.image",
+		NULL
+	};
+
+	if (g_strv_contains(settings, path))
+		return TRUE;
+	if (g_str_has_prefix(path, "agents.env."))
+		return steers_a_program(path + strlen("agents.env."));
+
+	return g_str_has_prefix(path, "agents.integrations.") &&
+	       g_str_has_suffix(path, ".command");
+}
+
+/* The scalars of @mapping's list @member, joined, or @none for none. */
+static gchar *
+joined_member(YamlMapping *mapping, const gchar *member, const gchar *none)
+{
+	YamlNode *node = yaml_mapping_get_member(mapping, member);
+	YamlSequence *list = (node != NULL && yaml_node_get_node_type(node) ==
+	                                      YAML_NODE_SEQUENCE)
+		? yaml_node_get_sequence(node) : NULL;
+	g_autoptr(GString) named = g_string_new(NULL);
+	guint i;
+
+	for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
+		YamlNode *one = yaml_sequence_get_element(list, i);
+
+		if (one != NULL && yaml_node_get_node_type(one) == YAML_NODE_SCALAR)
+			g_string_append_printf(named, "%s%s", named->len > 0 ? ", " : "",
+			                       yaml_node_get_string(one));
+	}
+
+	return named->len > 0 ? plain_line(named->str) : g_strdup(none);
+}
+
 /* The dangerous settings an item turns on, as key paths. */
 static void
 find_dangerous(YamlMapping *mapping,
@@ -298,7 +575,20 @@ find_dangerous(YamlMapping *mapping,
 
 		if (entry != NULL && (entry->flags & CLAWT_SCHEMA_FLAG_DANGEROUS) &&
 		    entry->type != CLAWT_SCHEMA_SECTION && truthy(node))
-			g_ptr_array_add(found, g_strdup(strchr(child, '.') + 1));
+			g_ptr_array_add(found, g_strdup(inside(child)));
+
+		if (runs_something(child) && truthy(node)) {
+			g_autofree gchar *line = NULL;
+
+			if (yaml_node_get_node_type(node) == YAML_NODE_SCALAR)
+				line = plain_line(yaml_node_get_string(node));
+			else if (yaml_node_get_node_type(node) == YAML_NODE_SEQUENCE)
+				line = joined_member(mapping, key, "");
+			g_ptr_array_add(found, line != NULL
+				? g_strdup_printf("%s: %s", inside(child), line)
+				: g_strdup(inside(child)));
+			continue;
+		}
 
 		if (node != NULL && yaml_node_get_node_type(node) ==
 		                    YAML_NODE_MAPPING)
@@ -334,8 +624,49 @@ scalar_member(YamlMapping *mapping, const gchar *name)
 }
 
 /*
- * Whom a routine or a trigger wakes and when, for the preview; %NULL for
- * the other kinds.
+ * The operator's own agents that would read the project @mapping: its goal
+ * is in their PROJECTS.org and at the head of the work they are given.  A
+ * project that names nobody is every agent's.
+ */
+static GPtrArray *
+project_reaches(ClawtConfig *config, YamlMapping *mapping)
+{
+	GPtrArray *reached = g_ptr_array_new_with_free_func(g_free);
+	GPtrArray *agents = clawt_config_get_agents(config);
+	YamlNode *node = yaml_mapping_get_member(mapping, "agents");
+	YamlSequence *list = (node != NULL && yaml_node_get_node_type(node) ==
+	                                      YAML_NODE_SEQUENCE)
+		? yaml_node_get_sequence(node) : NULL;
+	const gchar *one = scalar_member(mapping, "agents");
+	gboolean everybody = one == NULL &&
+		(list == NULL || yaml_sequence_get_length(list) == 0);
+	guint a;
+	guint i;
+
+	for (a = 0; agents != NULL && a < agents->len; a++) {
+		const gchar *id = clawt_agent_config_get_id(
+			g_ptr_array_index(agents, a));
+		gboolean named = everybody || g_strcmp0(one, id) == 0;
+
+		for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
+			YamlNode *member = yaml_sequence_get_element(list, i);
+
+			named = named ||
+				(member != NULL &&
+				 yaml_node_get_node_type(member) == YAML_NODE_SCALAR &&
+				 g_strcmp0(yaml_node_get_string(member), id) == 0);
+		}
+		if (named)
+			g_ptr_array_add(reached, g_strdup(id));
+	}
+
+	return reached;
+}
+
+/*
+ * What an item is for, in the pack's own words and made plain, so it is
+ * read before any agent reads it: whom a routine or a trigger wakes and
+ * when, a project's agents and goal, what an agent or a team says it does.
  */
 static gchar *
 item_about(const gchar *section, YamlMapping *mapping)
@@ -373,8 +704,19 @@ item_about(const gchar *section, YamlMapping *mapping)
 		return g_strdup_printf("wakes %s when a %s%sdelivery arrives", agent,
 		                       provider, *provider != '\0' ? " " : "");
 	}
-	if (g_strcmp0(section, "routines") != 0)
-		return NULL;
+	if (g_strcmp0(section, "projects") == 0) {
+		g_autofree gchar *whom = joined_member(mapping, "agents",
+		                                       "every agent");
+		g_autofree gchar *goal = plain_line(scalar_member(mapping, "goal"));
+
+		return g_strdup_printf("for %s; goal: %s", whom,
+		                       *goal != '\0' ? goal : "(none)");
+	}
+	if (g_strcmp0(section, "routines") != 0) {
+		const gchar *said = scalar_member(mapping, "description");
+
+		return said != NULL ? plain_line(said) : NULL;
+	}
 
 	about = g_string_new(NULL);
 	g_string_printf(about, "wakes %s", agent);
@@ -521,6 +863,54 @@ copy_tests(const gchar *from_dir, const gchar *to_dir, GError **error)
 
 /* ── Export ──────────────────────────────────────────────────────── */
 
+/*
+ * Whether no rule in the item @mapping has a secret written in it.  A rule
+ * is kept whole or not at all -- a fleet that loses a `deny` on the way is
+ * a different fleet -- so one that has is refused, by its position.  The
+ * mode after the last `=` is not part of what is looked at, or a tool whose
+ * name ends in `_token` would read as an assignment.
+ */
+static gboolean
+rules_hold_no_secret(YamlMapping *mapping, const gchar *label, GError **error)
+{
+	YamlNode *policy = yaml_mapping_get_member(mapping, "policy");
+	YamlNode *rules = (policy != NULL && yaml_node_get_node_type(policy) ==
+	                                     YAML_NODE_MAPPING)
+		? yaml_mapping_get_member(yaml_node_get_mapping(policy), "rules")
+		: NULL;
+	YamlSequence *list = (rules != NULL && yaml_node_get_node_type(rules) ==
+	                                       YAML_NODE_SEQUENCE)
+		? yaml_node_get_sequence(rules) : NULL;
+	guint i;
+
+	for (i = 0; list != NULL && i < yaml_sequence_get_length(list); i++) {
+		YamlNode *one = yaml_sequence_get_element(list, i);
+		const gchar *text = (one != NULL && yaml_node_get_node_type(one) ==
+		                                    YAML_NODE_SCALAR)
+			? yaml_node_get_string(one) : NULL;
+		const gchar *mode = (text != NULL) ? strrchr(text, '=') : NULL;
+		g_autofree gchar *pattern = NULL;
+		g_autofree gchar *clean = NULL;
+
+		if (text == NULL)
+			continue;
+		pattern = (mode != NULL) ? g_strndup(text, (gsize)(mode - text))
+		                         : g_strdup(text);
+		clean = clawt_redact_secrets(pattern);
+		if (g_strcmp0(pattern, clean) == 0)
+			continue;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_SECRET,
+		            "%s: policy.rules[%u] has a secret written in it. A pack "
+		            "without the rule would let through what it stops, so "
+		            "nothing was exported: change the rule so that it names "
+		            "the tool and not the secret", label, i);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 JsonNode *
 clawt_fleet_pack_export(ClawtConfig        *config,
                         ClawtSkillLibrary  *skills,
@@ -600,6 +990,9 @@ clawt_fleet_pack_export(ClawtConfig        *config,
 			mine = yaml_node_copy(item);
 			label = g_strdup_printf("%s %s", kind_of(SECTIONS[s]),
 			                        item_id(item));
+			if (!rules_hold_no_secret(yaml_node_get_mapping(mine), label,
+			                          error))
+				return NULL;
 			strip_item(yaml_node_get_mapping(mine), SECTIONS[s], label,
 			           to_fill);
 			yaml_sequence_add_element(yaml_node_get_sequence(copy), mine);
@@ -760,6 +1153,19 @@ item_exists(ClawtConfig *config, const gchar *section, const gchar *id)
 	}
 }
 
+/* @items as the list @name of the object @builder is in. */
+static void
+add_list(JsonBuilder *builder, const gchar *name, GPtrArray *items)
+{
+	guint i;
+
+	json_builder_set_member_name(builder, name);
+	json_builder_begin_array(builder);
+	for (i = 0; i < items->len; i++)
+		json_builder_add_string_value(builder, g_ptr_array_index(items, i));
+	json_builder_end_array(builder);
+}
+
 JsonNode *
 clawt_fleet_pack_preview(ClawtConfig        *config,
                          ClawtSkillLibrary  *skills,
@@ -793,15 +1199,26 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 			YamlNode *item = yaml_sequence_get_element(items, i);
 			const gchar *id = item_id(item);
 			g_autoptr(GPtrArray) dangerous = NULL;
+			g_autoptr(GPtrArray) references = NULL;
+			g_autoptr(GPtrArray) places = NULL;
+			g_autoptr(GPtrArray) reached = NULL;
 			g_autofree gchar *about = NULL;
-			guint d;
 
 			if (id == NULL)
 				continue;
 
+			references = g_ptr_array_new_with_free_func(g_free);
+			find_references(yaml_node_get_mapping(item), SECTIONS[s],
+			                references);
+			places = g_ptr_array_new_with_free_func(g_free);
+			leave_out_places(yaml_node_get_mapping(item), SECTIONS[s],
+			                 places);
 			dangerous = g_ptr_array_new_with_free_func(g_free);
 			find_dangerous(yaml_node_get_mapping(item), SECTIONS[s],
 			               dangerous);
+			reached = (g_strcmp0(SECTIONS[s], "projects") == 0)
+				? project_reaches(config, yaml_node_get_mapping(item))
+				: g_ptr_array_new_with_free_func(g_free);
 
 			json_builder_begin_object(builder);
 			json_builder_set_member_name(builder, "kind");
@@ -816,12 +1233,10 @@ clawt_fleet_pack_preview(ClawtConfig        *config,
 				json_builder_set_member_name(builder, "about");
 				json_builder_add_string_value(builder, about);
 			}
-			json_builder_set_member_name(builder, "dangerous");
-			json_builder_begin_array(builder);
-			for (d = 0; d < dangerous->len; d++)
-				json_builder_add_string_value(builder,
-				                              g_ptr_array_index(dangerous, d));
-			json_builder_end_array(builder);
+			add_list(builder, "dangerous", dangerous);
+			add_list(builder, "refused", references);
+			add_list(builder, "left_out", places);
+			add_list(builder, "reaches", reached);
 			json_builder_end_object(builder);
 		}
 	}
@@ -886,6 +1301,40 @@ resolution_for(JsonObject  *resolutions,
 		return said;
 
 	return exists ? "skip" : "add";
+}
+
+/*
+ * What to do with @item of @section, whose references are renamed already.
+ *
+ * As resolution_for(), but a project whose words would go to agents the
+ * operator already has waits to be asked for (`add`), or replaced or
+ * renamed: every other thing in a pack is held where it lands, and an
+ * agent that is running reads this at its next start (#1034).
+ */
+static const gchar *
+item_resolution(ClawtConfig *config, const gchar *section, YamlNode *item,
+                JsonObject *resolutions, gboolean *out_waits)
+{
+	const gchar *id = item_id(item);
+	g_autofree gchar *key = g_strdup_printf("%s:%s", kind_of(section), id);
+	gboolean exists = item_exists(config, section, id);
+
+	if (out_waits != NULL)
+		*out_waits = FALSE;
+
+	if (!exists && g_strcmp0(section, "projects") == 0 &&
+	    (resolutions == NULL || !json_object_has_member(resolutions, key))) {
+		g_autoptr(GPtrArray) reached = project_reaches(config,
+			yaml_node_get_mapping(item));
+
+		if (reached->len > 0) {
+			if (out_waits != NULL)
+				*out_waits = TRUE;
+			return "skip";
+		}
+	}
+
+	return resolution_for(resolutions, kind_of(section), id, exists);
 }
 
 /* Whether the pack at @source holds the item @id of @kind. */
@@ -1019,52 +1468,6 @@ clawt_fleet_pack_check_resolutions(const gchar  *source,
 	       resolutions_fit(manifest, source, resolutions, error);
 }
 
-GPtrArray *
-clawt_fleet_pack_skipped(ClawtConfig        *config,
-                         ClawtSkillLibrary  *skills,
-                         const gchar        *source,
-                         JsonObject         *resolutions)
-{
-	g_autoptr(YamlNode) manifest = NULL;
-	GPtrArray *skipped = g_ptr_array_new_with_free_func(g_free);
-	g_autofree gchar *dir = NULL;
-	g_autoptr(GDir) listing = NULL;
-	const gchar *name;
-	guint s;
-	guint i;
-
-	g_return_val_if_fail(CLAWT_IS_CONFIG(config), skipped);
-	g_return_val_if_fail(source != NULL, skipped);
-
-	manifest = read_manifest(source, NULL);
-
-	for (s = 0; manifest != NULL && SECTIONS[s] != NULL; s++) {
-		YamlSequence *items = section_of(manifest, SECTIONS[s]);
-		const gchar *kind = kind_of(SECTIONS[s]);
-
-		for (i = 0; items != NULL && i < yaml_sequence_get_length(items);
-		     i++) {
-			const gchar *id = item_id(yaml_sequence_get_element(items, i));
-
-			if (id != NULL &&
-			    g_strcmp0(resolution_for(resolutions, kind, id,
-			                  item_exists(config, SECTIONS[s], id)),
-			              "skip") == 0)
-				g_ptr_array_add(skipped, g_strdup_printf("%s:%s", kind, id));
-		}
-	}
-
-	dir = g_build_filename(source, "skills", NULL);
-	listing = (skills != NULL) ? g_dir_open(dir, 0, NULL) : NULL;
-	while (listing != NULL && (name = g_dir_read_name(listing)) != NULL)
-		if (g_strcmp0(resolution_for(resolutions, "skill", name,
-		                  clawt_skill_library_lookup(skills, name) != NULL),
-		              "skip") == 0)
-			g_ptr_array_add(skipped, g_strdup_printf("skill:%s", name));
-
-	return skipped;
-}
-
 /*
  * Every @member of a routine's condition at @node that is @from, made @to:
  * a leaf names a project, a team or another routine by its id.
@@ -1172,6 +1575,102 @@ rename_references(YamlNode *manifest, JsonObject *resolutions)
 	}
 }
 
+GPtrArray *
+clawt_fleet_pack_skipped(ClawtConfig        *config,
+                         ClawtSkillLibrary  *skills,
+                         const gchar        *source,
+                         JsonObject         *resolutions)
+{
+	g_autoptr(YamlNode) manifest = NULL;
+	GPtrArray *skipped = g_ptr_array_new_with_free_func(g_free);
+	g_autofree gchar *dir = NULL;
+	g_autoptr(GDir) listing = NULL;
+	const gchar *name;
+	guint s;
+	guint i;
+
+	g_return_val_if_fail(CLAWT_IS_CONFIG(config), skipped);
+	g_return_val_if_fail(source != NULL, skipped);
+
+	manifest = read_manifest(source, NULL);
+	if (manifest != NULL)
+		rename_references(manifest, resolutions);
+
+	for (s = 0; manifest != NULL && SECTIONS[s] != NULL; s++) {
+		YamlSequence *items = section_of(manifest, SECTIONS[s]);
+		const gchar *kind = kind_of(SECTIONS[s]);
+
+		for (i = 0; items != NULL && i < yaml_sequence_get_length(items);
+		     i++) {
+			YamlNode *item = yaml_sequence_get_element(items, i);
+			const gchar *id = item_id(item);
+			gboolean waits = FALSE;
+
+			if (id == NULL ||
+			    g_strcmp0(item_resolution(config, SECTIONS[s], item,
+			                              resolutions, &waits), "skip") != 0)
+				continue;
+			g_ptr_array_add(skipped, waits
+				? g_strdup_printf("%s:%s (your agents would read it; take it "
+				                  "with %s:%s=add)", kind, id, kind, id)
+				: g_strdup_printf("%s:%s", kind, id));
+		}
+	}
+
+	dir = g_build_filename(source, "skills", NULL);
+	listing = (skills != NULL) ? g_dir_open(dir, 0, NULL) : NULL;
+	while (listing != NULL && (name = g_dir_read_name(listing)) != NULL)
+		if (g_strcmp0(resolution_for(resolutions, "skill", name,
+		                  clawt_skill_library_lookup(skills, name) != NULL),
+		              "skip") == 0)
+			g_ptr_array_add(skipped, g_strdup_printf("skill:%s", name));
+
+	return skipped;
+}
+
+GPtrArray *
+clawt_fleet_pack_left_out(ClawtConfig *config,
+                          const gchar *source,
+                          JsonObject  *resolutions)
+{
+	g_autoptr(YamlNode) manifest = NULL;
+	GPtrArray *left = g_ptr_array_new_with_free_func(g_free);
+	guint s;
+	guint i;
+	guint k;
+
+	g_return_val_if_fail(CLAWT_IS_CONFIG(config), left);
+	g_return_val_if_fail(source != NULL, left);
+
+	manifest = read_manifest(source, NULL);
+	if (manifest != NULL)
+		rename_references(manifest, resolutions);
+
+	for (s = 0; manifest != NULL && SECTIONS[s] != NULL; s++) {
+		YamlSequence *items = section_of(manifest, SECTIONS[s]);
+
+		for (i = 0; items != NULL && i < yaml_sequence_get_length(items);
+		     i++) {
+			YamlNode *item = yaml_sequence_get_element(items, i);
+			g_autoptr(GPtrArray) places =
+				g_ptr_array_new_with_free_func(g_free);
+
+			if (item_id(item) == NULL ||
+			    g_strcmp0(item_resolution(config, SECTIONS[s], item,
+			                              resolutions, NULL), "skip") == 0)
+				continue;
+			leave_out_places(yaml_node_get_mapping(item), SECTIONS[s],
+			                 places);
+			for (k = 0; k < places->len; k++)
+				g_ptr_array_add(left, g_strdup_printf("%s %s: %s",
+					kind_of(SECTIONS[s]), item_id(item),
+					(const gchar *)g_ptr_array_index(places, k)));
+		}
+	}
+
+	return left;
+}
+
 /* Removes @id's item, leaving the comment above it to @successor. */
 static void
 take_out_item(YamlSequence *items, const gchar *id, YamlNode *successor)
@@ -1241,6 +1740,7 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 	g_autofree gchar *text = NULL;
 	g_autoptr(GPtrArray) taken = g_ptr_array_new_with_free_func(g_free);
 	g_autoptr(GPtrArray) refused = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) asking = g_ptr_array_new_with_free_func(g_free);
 	g_autoptr(ClawtConfig) check = NULL;
 	guint s;
 	guint i;
@@ -1272,16 +1772,37 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 			const gchar *what;
 			g_autoptr(YamlNode) copy = NULL;
 			g_autoptr(GPtrArray) dangerous = NULL;
+			g_autoptr(GPtrArray) references = NULL;
+			g_autoptr(GPtrArray) places = NULL;
 			const gchar *as;
 
 			if (id == NULL)
 				continue;
 
-			what = resolution_for(resolutions, kind, id,
-			                      item_exists(config, SECTIONS[s], id));
+			what = item_resolution(config, SECTIONS[s], item, resolutions,
+			                       NULL);
 
 			if (g_strcmp0(what, "skip") == 0)
 				continue;
+
+			/* Whatever it was told: it would run or read as it lands. */
+			references = g_ptr_array_new_with_free_func(g_free);
+			find_references(yaml_node_get_mapping(item), SECTIONS[s],
+			                references);
+			if (references->len > 0) {
+				g_autofree gchar *keys = NULL;
+
+				g_ptr_array_add(references, NULL);
+				keys = g_strjoinv(", ", (gchar **)references->pdata);
+				g_ptr_array_add(asking, g_strdup_printf("%s %s (%s)", kind,
+				                                        id, keys));
+				continue;
+			}
+
+			/* A place on somebody else's machine is not one on this. */
+			places = g_ptr_array_new_with_free_func(g_free);
+			leave_out_places(yaml_node_get_mapping(item), SECTIONS[s],
+			                 places);
 
 			/* Nothing comes in that widens what agents may do, unasked. */
 			dangerous = g_ptr_array_new_with_free_func(g_free);
@@ -1334,6 +1855,20 @@ clawt_fleet_pack_merge(ClawtConfig  *config,
 				return NULL;
 			g_ptr_array_add(taken, g_strdup_printf("%s:%s", kind, as));
 		}
+	}
+
+	if (asking->len > 0) {
+		g_autofree gchar *list = NULL;
+
+		g_ptr_array_add(asking, NULL);
+		list = g_strjoinv("; ", (gchar **)asking->pdata);
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		            "these would have this machine run a command, or read a "
+		            "file or a variable of yours, for a secret, which a pack "
+		            "may not, so nothing was taken in: %s. Skip them, or take "
+		            "those keys out of the pack and set them here "
+		            "afterwards", list);
+		return NULL;
 	}
 
 	if (refused->len > 0) {
@@ -1390,6 +1925,12 @@ skill_resolution(ClawtSkillLibrary *skills, JsonObject *resolutions,
 	                      clawt_skill_library_lookup(skills, name) != NULL);
 }
 
+/* What the staging directory's own name starts with. */
+#define STAGING_PREFIX ".clawt-import-"
+
+/* In it: the checksum of the configuration the import is to end in. */
+#define STAGING_CONFIG ".config"
+
 /*
  * A directory beside the skills, on their filesystem, with every skill of
  * the pack that is to come in imported into it: the whole of what the
@@ -1418,7 +1959,7 @@ stage_skills(ClawtSkillLibrary *skills, const gchar *dir,
 		return NULL;
 
 	/* No SKILL.md of its own, so a scan of the library passes it by. */
-	staging = g_build_filename(root, ".clawt-import-XXXXXX", NULL);
+	staging = g_build_filename(root, STAGING_PREFIX "XXXXXX", NULL);
 	if (g_mkdtemp_full(staging, 0700) == NULL) {
 		gint saved = errno;
 
@@ -1478,9 +2019,52 @@ refused:
 }
 
 /*
+ * Everything an import did to the skills at @root, undone from what it
+ * kept in @staging: a skill that came in is taken out, and one of the
+ * operator's that made way for it is moved back.  %FALSE when one could not
+ * be; @staging is all there is of it then, and stays.
+ */
+static gboolean
+undo_skills(const gchar *root, const gchar *staging)
+{
+	g_autoptr(GDir) listing = g_dir_open(staging, 0, NULL);
+	const gchar *entry;
+	gboolean whole = TRUE;
+
+	while (listing != NULL && (entry = g_dir_read_name(listing)) != NULL) {
+		gboolean old = g_str_has_suffix(entry, ".old");
+		g_autofree gchar *name = NULL;
+		g_autofree gchar *mine = NULL;
+		g_autofree gchar *held = NULL;
+
+		if (!old && !g_str_has_suffix(entry, ".new"))
+			continue;
+		name = g_strndup(entry, strlen(entry) - 4);
+		mine = clawt_skill_directory_for(root, name);
+		if (mine == NULL)
+			continue;
+
+		if (g_file_test(mine, G_FILE_TEST_EXISTS))
+			clawt_remove_tree(mine, root, NULL);
+		if (!old)
+			continue;
+		held = g_build_filename(staging, entry, NULL);
+		if (g_rename(held, mine) != 0) {
+			g_warning("fleet pack: your skill %s is in %s, and could not be "
+			          "moved back: %s", name, held, g_strerror(errno));
+			whole = FALSE;
+		}
+	}
+
+	if (whole)
+		clawt_remove_tree(staging, root, NULL);
+	return whole;
+}
+
+/*
  * The skill @name out of the pack at @from, in place of the one there is.
- * That one is moved aside into @staging and goes with it; when the new one
- * does not come in after all, it is moved back.
+ * That one is moved aside into @staging, and a new one is written down
+ * there, before anything changes: what undo_skills() goes by.
  */
 static gboolean
 swap_skill_in(ClawtSkillLibrary *skills, const gchar *from,
@@ -1490,37 +2074,100 @@ swap_skill_in(ClawtSkillLibrary *skills, const gchar *from,
 	const gchar *root = clawt_skill_library_get_directory(skills);
 	g_autofree gchar *mine = clawt_skill_directory_for(root, name);
 	g_autofree gchar *held = g_strconcat(staging, "/", name, ".old", NULL);
+	g_autofree gchar *fresh = g_strconcat(staging, "/", name, ".new", NULL);
 	ClawtSkill *imported;
 
-	if (replace && g_rename(mine, held) != 0) {
-		gint saved = errno;
+	if (replace) {
+		if (g_rename(mine, held) != 0) {
+			gint saved = errno;
 
-		g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
-		            "%s could not be moved aside: %s", mine,
-		            g_strerror(saved));
-		clawt_remove_tree(staging, root, NULL);
+			g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
+			            "%s could not be moved aside: %s", mine,
+			            g_strerror(saved));
+			return FALSE;
+		}
+	} else if (!g_file_set_contents(fresh, "", 0, error)) {
 		return FALSE;
 	}
 
 	imported = clawt_skill_library_import(skills, from, "fleet pack", error);
-	if (imported != NULL) {
-		copy_tests(from, clawt_skill_get_directory(imported), NULL);
-		return TRUE;
+	if (imported == NULL)
+		return FALSE;
+
+	copy_tests(from, clawt_skill_get_directory(imported), NULL);
+	return TRUE;
+}
+
+void
+clawt_fleet_pack_install_finish(ClawtSkillLibrary *skills,
+                                const gchar       *staging,
+                                gboolean           saved)
+{
+	const gchar *root;
+
+	if (staging == NULL || skills == NULL)
+		return;
+
+	root = clawt_skill_library_get_directory(skills);
+	if (saved) {
+		clawt_remove_tree(staging, root, NULL);
+		return;
 	}
 
-	if (replace) {
-		clawt_remove_tree(mine, root, NULL);
-		if (g_rename(held, mine) != 0) {
-			/* It is all there is of it, so @staging stays. */
-			g_prefix_error(error, "%s is yours, and could not be moved "
-			               "back: ", held);
-			return FALSE;
+	undo_skills(root, staging);
+	clawt_skill_library_scan(skills);
+}
+
+void
+clawt_fleet_pack_recover(const gchar *skills_dir, const gchar *config_path)
+{
+	g_autoptr(GDir) listing = NULL;
+	g_autoptr(GPtrArray) left = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *now = NULL;
+	const gchar *entry;
+	gsize length = 0;
+	guint i;
+
+	g_return_if_fail(skills_dir != NULL);
+
+	listing = g_dir_open(skills_dir, 0, NULL);
+	left = g_ptr_array_new_with_free_func(g_free);
+	while (listing != NULL && (entry = g_dir_read_name(listing)) != NULL)
+		if (g_str_has_prefix(entry, STAGING_PREFIX))
+			g_ptr_array_add(left, g_build_filename(skills_dir, entry, NULL));
+	if (left->len == 0)
+		return;
+
+	if (config_path != NULL &&
+	    g_file_get_contents(config_path, &text, &length, NULL))
+		now = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+		                                  (const guchar *)text, length);
+
+	for (i = 0; i < left->len; i++) {
+		const gchar *staging = g_ptr_array_index(left, i);
+		g_autofree gchar *path = g_build_filename(staging, STAGING_CONFIG,
+		                                          NULL);
+		g_autofree gchar *meant = NULL;
+
+		if (g_file_test(staging, G_FILE_TEST_IS_SYMLINK) ||
+		    !g_file_test(staging, G_FILE_TEST_IS_DIR))
+			continue;
+
+		/*
+		 * The configuration is the last thing an import writes, so when
+		 * it is the one that was meant, the import was whole.
+		 */
+		if (g_file_get_contents(path, &meant, NULL, NULL) &&
+		    g_strcmp0(meant, now) == 0) {
+			clawt_remove_tree(staging, skills_dir, NULL);
+			continue;
 		}
-		clawt_skill_library_scan(skills);
-	}
-	clawt_remove_tree(staging, root, NULL);
 
-	return FALSE;
+		g_message("fleet pack: an import stopped before its configuration "
+		          "was saved; its skills are taken out and yours put back");
+		undo_skills(skills_dir, staging);
+	}
 }
 
 gboolean
@@ -1531,17 +2178,51 @@ clawt_fleet_pack_install_files(ClawtConfig        *config,
                                JsonObject         *resolutions,
                                GError            **error)
 {
+	g_autofree gchar *staging = NULL;
+
+	if (!clawt_fleet_pack_install_begin(config, skills, source, NULL, taken,
+	                                    resolutions, &staging, error))
+		return FALSE;
+
+	clawt_fleet_pack_install_finish(skills, staging, TRUE);
+	return TRUE;
+}
+
+gboolean
+clawt_fleet_pack_install_begin(ClawtConfig        *config,
+                               ClawtSkillLibrary  *skills,
+                               const gchar        *source,
+                               const gchar        *config_text,
+                               GPtrArray          *taken,
+                               JsonObject         *resolutions,
+                               gchar             **out_staging,
+                               GError            **error)
+{
 	g_autofree gchar *skills_dir = g_build_filename(source, "skills", NULL);
 	g_autofree gchar *staging = NULL;
 	guint i;
 
 	g_return_val_if_fail(CLAWT_IS_CONFIG(config), FALSE);
+	g_return_val_if_fail(out_staging != NULL, FALSE);
+
+	*out_staging = NULL;
 
 	/* First, so a skill that will not load leaves no persona file either. */
 	if (skills != NULL && g_file_test(skills_dir, G_FILE_TEST_IS_DIR)) {
 		staging = stage_skills(skills, skills_dir, resolutions, error);
 		if (staging == NULL)
 			return FALSE;
+		if (config_text != NULL) {
+			g_autofree gchar *path = g_build_filename(staging, STAGING_CONFIG,
+			                                          NULL);
+			g_autofree gchar *sum = g_compute_checksum_for_string(
+				G_CHECKSUM_SHA256, config_text, -1);
+
+			if (!g_file_set_contents(path, sum, -1, error)) {
+				clawt_fleet_pack_install_finish(skills, staging, FALSE);
+				return FALSE;
+			}
+		}
 	}
 
 	/* Persona files, into each taken agent's workspace, never over one. */
@@ -1620,27 +2301,29 @@ clawt_fleet_pack_install_files(ClawtConfig        *config,
 			g_autofree gchar *from = g_build_filename(skills_dir, name, NULL);
 			const gchar *what = skill_resolution(skills, resolutions, name);
 
-			if (g_strcmp0(what, "skip") != 0)
-				ok = swap_skill_in(skills, from, name,
-				                   g_strcmp0(what, "replace") == 0,
-				                   staging, error);
+			if (g_strcmp0(what, "skip") == 0)
+				continue;
+			ok = swap_skill_in(skills, from, name,
+			                   g_strcmp0(what, "replace") == 0, staging,
+			                   error);
+			if (ok && taken != NULL)
+				g_ptr_array_add(taken, g_strdup_printf("skill:%s", name));
 		}
 
-		/* When it failed, swap_skill_in() has seen to it. */
-		if (ok)
-			clawt_remove_tree(staging,
-			                  clawt_skill_library_get_directory(skills),
-			                  NULL);
-		return ok;
+		if (!ok) {
+			clawt_fleet_pack_install_finish(skills, staging, FALSE);
+			return FALSE;
+		}
 	}
 
+	*out_staging = g_steal_pointer(&staging);
 	return TRUE;
 }
 
 /* ── What a client says of it ────────────────────────────────────── */
 
 /* The strings of @object's list @name after @before, or nothing. */
-static void
+static gboolean
 append_list(GString *out, JsonObject *object, const gchar *name,
             const gchar *before)
 {
@@ -1652,6 +2335,8 @@ append_list(GString *out, JsonObject *object, const gchar *name,
 	for (i = 0; list != NULL && i < json_array_get_length(list); i++)
 		g_string_append_printf(out, "%s%s", i == 0 ? before : ", ",
 		                       json_array_get_string_element(list, i));
+
+	return i > 0;
 }
 
 gchar *
@@ -1671,7 +2356,13 @@ clawt_fleet_pack_preview_line(JsonObject *item)
 	about = json_object_get_string_member_with_default(item, "about", NULL);
 	if (about != NULL)
 		g_string_append_printf(out, "; %s", about);
+	append_list(out, item, "reaches", "; not taken unless you add it, since "
+	            "these agents of yours would read it: ");
 	append_list(out, item, "dangerous", "; dangerous: ");
+	append_list(out, item, "refused", "; cannot come in, it would read a "
+	            "secret of this machine: ");
+	append_list(out, item, "left_out", "; left out, a place on another "
+	            "machine: ");
 
 	return g_string_free(out, FALSE);
 }
@@ -1688,6 +2379,9 @@ clawt_fleet_pack_import_text(JsonObject *reply)
 		g_string_append(out, "Nothing new was taken in");
 	g_string_append(out, ".");
 	append_list(out, reply, "skipped", " Skipped: ");
+	if (append_list(out, reply, "left_out", " Left out, because they name "
+	                "places on the machine the pack is from: "))
+		g_string_append(out, ". Set the ones you want here.");
 	g_string_append(out, " Agents, routines and triggers are held and skills "
 	                     "disabled until you turn them on.");
 

@@ -19,6 +19,7 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 
@@ -359,11 +360,16 @@ test_no_credential_is_staged(void)
 		"browsers/agent.a/data/cookies.sqlite", "displays/a/vnc-password",
 		"agents/a/login/.claude/.credentials.json",
 		"grok/chief.routine-key", "grok/chief.mcp-key",
-		"agents/a/credentials/key", "agents/a/token", "tcp-token", NULL
+		"agents/a/credentials/key", "agents/a/token", "tcp-token",
+		/* what a backup leaves out by name, and copies of settings (#1031) */
+		"agents/a/.mcp.json", "agents/a/project/.env",
+		"agents/a/.ssh/id_ed25519", "agents/a/config.yaml",
+		"secrets/connectors/x/token.json", "devices.yaml",
+		"ephemeral.yaml", "rehearsals/r1/a/SOUL.org", NULL
 	};
 	static const gchar *const kept[] = {
 		"agents/a/SOUL.org", "agents/a/workspace/browsers/list.org",
-		"agents/a/broker/notes.org", NULL
+		"agents/a/broker/notes.org", "agents/a/project/config.yaml", NULL
 	};
 	static const gchar old[] =
 		"# mine, before\n"
@@ -422,15 +428,19 @@ test_no_credential_is_staged(void)
 	 */
 	g_assert_null(clawt_daemon_state_git_tracked(dir));
 	g_free(git_in(dir, "add -f agents/a/SOUL.org broker/encryption-key "
-	              "logins/a/1-.claude.json"));
+	              "logins/a/1-.claude.json agents/a/.mcp.json "
+	              "agents/a/project/.env ephemeral.yaml"));
 	g_free(git_in(dir, "-c user.name=t -c user.email=t@example.invalid "
 	              "-c commit.gpgsign=false commit -q --no-verify -m x"));
 	head = git_in(dir, "rev-parse HEAD");
 	said = clawt_daemon_state_git_tracked(dir);
 	g_assert_nonnull(said);
-	g_assert_nonnull(strstr(said, "2 file(s)"));
+	g_assert_nonnull(strstr(said, "5 file(s)"));
 	g_assert_nonnull(strstr(said, "broker/encryption-key"));
 	g_assert_nonnull(strstr(said, "logins/a/1-.claude.json"));
+	g_assert_nonnull(strstr(said, "agents/a/.mcp.json"));
+	g_assert_nonnull(strstr(said, "agents/a/project/.env"));
+	g_assert_nonnull(strstr(said, "ephemeral.yaml"));
 	g_assert_null(strstr(said, "SOUL"));
 	head_after = git_in(dir, "rev-parse HEAD");
 	g_assert_cmpstr(head, ==, head_after);
@@ -442,6 +452,48 @@ test_no_credential_is_staged(void)
 	g_assert_nonnull(error);
 
 	clawt_test_remove_tree(dir);
+}
+
+/*
+ * A .gitignore that is a link into the operator's own files stays one, and
+ * the block goes where it leads, there yet or not (#1031).
+ */
+static void
+test_a_linked_ignore_is_written_through(void)
+{
+	guint there;
+
+	for (there = 0; there < 2; there++) {
+		g_autofree gchar *dir = g_dir_make_tmp("clawt-state-git-XXXXXX", NULL);
+		g_autofree gchar *state = g_build_filename(dir, "state", NULL);
+		g_autofree gchar *mine = g_build_filename(dir, "dots", NULL);
+		g_autofree gchar *file = g_build_filename(mine, "ignore", NULL);
+		g_autofree gchar *backup = g_strconcat(file, ".bak", NULL);
+		g_autofree gchar *link = g_build_filename(state, ".gitignore", NULL);
+		g_autofree gchar *text = NULL;
+		g_autoptr(GError) error = NULL;
+		GStatBuf st;
+
+		g_assert_cmpint(g_mkdir(state, 0700), ==, 0);
+		g_assert_cmpint(g_mkdir(mine, 0700), ==, 0);
+		if (there) {
+			g_assert_true(g_file_set_contents(file, "# mine\n", -1, NULL));
+			g_assert_cmpint(g_chmod(file, 0644), ==, 0);
+		}
+		g_assert_cmpint(symlink("../dots/ignore", link), ==, 0);
+
+		g_assert_true(clawt_daemon_prepare_state_git(state, FALSE, NULL, NULL,
+		                                             &error));
+		g_assert_no_error(error);
+		g_assert_true(g_file_test(link, G_FILE_TEST_IS_SYMLINK));
+		g_assert_true(g_file_get_contents(file, &text, NULL, NULL));
+		g_assert_nonnull(strstr(text, "/logins\n"));
+		g_assert_true(g_str_has_prefix(text, there ? "# mine\n" : "# >>>"));
+		g_assert_false(g_file_test(backup, G_FILE_TEST_EXISTS));
+		g_assert_cmpint(g_stat(file, &st), ==, 0);
+		g_assert_cmpint(st.st_mode & 0777, ==, there ? 0644 : 0600);
+		clawt_test_remove_tree(dir);
+	}
 }
 
 int
@@ -456,6 +508,8 @@ main(int argc, char **argv)
 
 	g_test_add_func("/state-git-init/no-credential-is-staged",
 	                test_no_credential_is_staged);
+	g_test_add_func("/state-git-init/a-linked-ignore-is-written-through",
+	                test_a_linked_ignore_is_written_through);
 
 	return g_test_run();
 }

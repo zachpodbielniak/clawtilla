@@ -112,16 +112,34 @@ test_roundtrip(void)
 		g_assert_cmpint(g_chmod(pgdata, 0000), ==, 0);
 	}
 	{
-		g_auto(GStrv) credentials = NULL;
+		g_auto(GStrv) left_out = NULL;
+		g_auto(GStrv) kept = NULL;
 		const gchar *const *said;
+		static const gchar *const names[] = {
+			"broker", "browsers", "grok/chief.routine-key", "secrets", "token",
+			"tcp-token", ".mcp.json", "agents/bot/config.yaml", NULL
+		};
 
-		clawt_backup_create_report(state, archive, NULL, &credentials, &error);
+		clawt_backup_create_report(state, archive, NULL, &left_out, &error);
 		g_assert_no_error(error);
-		said = (const gchar *const *)credentials;
-		g_assert_true(g_strv_contains(said, "broker"));
-		g_assert_true(g_strv_contains(said, "browsers"));
-		g_assert_true(g_strv_contains(said, "grok/chief.routine-key"));
+		said = (const gchar *const *)left_out;
+		/* Everything, not only what had no telling name (#1034). */
+		for (i = 0; names[i] != NULL; i++)
+			if (!g_strv_contains(said, names[i]))
+				g_error("the report does not name %s", names[i]);
 		g_assert_false(g_strv_contains(said, "grok/notes.org"));
+
+		/* And whoever restores it is told the same, by the archive. */
+		result = clawt_backup_restore_report(archive, NULL, &kept, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(kept);
+		g_assert_cmpuint(g_strv_length(kept), ==, g_strv_length(left_out));
+		for (i = 0; kept[i] != NULL; i++)
+			g_assert_true(g_strv_contains(said, kept[i]));
+		g_assert_null(strstr(result, "left-out"));
+		g_assert_nonnull(strstr(clawt_backup_to_have_again("logins"), "sign in"));
+		g_assert_null(clawt_backup_to_have_again("agents/bot/config.yaml"));
+		g_clear_pointer(&result, g_free);
 	}
 	result = clawt_backup_restore(archive, NULL, &error);
 	g_assert_null(strstr(result, "mailserver"));
@@ -150,6 +168,9 @@ test_roundtrip(void)
 	path = g_build_filename(dest, "events", "today.ndjson", NULL);
 	g_assert_true(g_file_get_contents(path, &contents, NULL, &error));
 	g_assert_cmpstr(contents, ==, "event\n");
+	g_free(g_steal_pointer(&path));
+	path = g_build_filename(dest, ".clawtilla-left-out", NULL);
+	g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
 	g_assert_null(clawt_backup_restore(archive, dest, &error));
 	g_clear_error(&error);
 	g_assert_false(clawt_backup_create(state, archive, &error));
@@ -420,6 +441,11 @@ test_cli(void)
 		guint i;
 		g_assert_cmpint(g_mkdir(state, 0700), ==, 0);
 		g_assert_true(g_file_set_contents(file, "agents: []\n", -1, &error));
+		{
+			g_autofree gchar *login = g_build_filename(state, "logins", "a", NULL);
+
+			g_assert_cmpint(g_mkdir_with_parents(login, 0700), ==, 0);
+		}
 		for (i = 0; i < G_N_ELEMENTS(commands); i++) {
 			g_clear_pointer(&out, g_free);
 			g_clear_pointer(&err, g_free);
@@ -427,7 +453,15 @@ test_cli(void)
 			g_assert_no_error(error);
 			g_assert_true(g_spawn_check_wait_status(status, &error));
 			g_assert_no_error(error);
-			g_assert_cmpstr(err, ==, "");
+			/* What is left out is said when it is made and when it is
+			 * restored; a preview is the list and nothing else. */
+			g_test_message("%s", err);
+			if (i == 1) {
+				g_assert_cmpstr(err, ==, "");
+			} else {
+				g_assert_nonnull(strstr(err, "sign in to each CLI"));
+				g_assert_nonnull(strstr(err, "(logins)"));
+			}
 			if (i == 1) {
 				g_assert_nonnull(strstr(out, "config.yaml"));
 				g_assert_false(g_file_test(dest, G_FILE_TEST_EXISTS));

@@ -4979,8 +4979,9 @@ cmd_fleet(int argc, char *argv[])
     if (verb == NULL || argc < 4 || g_strcmp0(verb, "help") == 0) {
         g_print("Usage: clawtilla fleet export <dir>\n"
                 "       clawtilla fleet import <dir> [--preview] "
-                "[--skip KIND:ID] [--replace KIND:ID]\n"
-                "                              [--rename KIND:ID=NEWID] "
+                "[--skip KIND:ID] [--add KIND:ID]\n"
+                "                              [--replace KIND:ID] "
+                "[--rename KIND:ID=NEWID] "
                 "[--allow-dangerous]\n\n"
                 "A pack holds the agents, teams, routines, triggers and "
                 "projects,\neach agent's persona files and the library's "
@@ -4990,6 +4991,10 @@ cmd_fleet(int argc, char *argv[])
                 "told;\nagents, routines and triggers arrive held, skills "
                 "disabled, and nothing\nthat turns on a dangerous setting "
                 "or runs a command comes in without\n--allow-dangerous. "
+                "A project that agents you have would read waits for --add.\n"
+                "Settings that name a place on the other machine are left "
+                "out, and an item\nthat would read a secret of this one is "
+                "refused.\n"
                 "KIND:ID is as --preview lists it (routine:nightly);\n"
                 "one that is not in the pack is refused.\n\n"
                 "Examples:\n"
@@ -5066,6 +5071,8 @@ cmd_fleet(int argc, char *argv[])
                 what = "skip";
             else if (g_strcmp0(argv[arg], "--replace") == 0)
                 what = "replace";
+            else if (g_strcmp0(argv[arg], "--add") == 0)
+                what = "add";
 
             if (what != NULL) {
                 g_string_append_printf(resolutions, "%s%s=%s",
@@ -5112,6 +5119,8 @@ cmd_fleet(int argc, char *argv[])
             JsonArray *taken = json_object_get_array_member(said, "taken");
             JsonArray *skipped = json_object_has_member(said, "skipped")
                 ? json_object_get_array_member(said, "skipped") : NULL;
+            JsonArray *left_out = json_object_has_member(said, "left_out")
+                ? json_object_get_array_member(said, "left_out") : NULL;
             guint i;
 
             g_print("Taken in (agents, routines and triggers are held: start "
@@ -5124,6 +5133,12 @@ cmd_fleet(int argc, char *argv[])
             for (i = 0; skipped != NULL && i < json_array_get_length(skipped);
                  i++)
                 g_print("  %s\n", json_array_get_string_element(skipped, i));
+            if (left_out != NULL && json_array_get_length(left_out) > 0)
+                g_print("Left out, because they name places on the machine "
+                        "the pack is from:\n");
+            for (i = 0;
+                 left_out != NULL && i < json_array_get_length(left_out); i++)
+                g_print("  %s\n", json_array_get_string_element(left_out, i));
         }
         return EXIT_SUCCESS;
     }

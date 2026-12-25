@@ -91,6 +91,33 @@ resolutions_of(JsonObject *payload, JsonObject **out, GError **error)
 	return TRUE;
 }
 
+typedef struct {
+	gchar *staging;
+} FleetImport;
+
+static void
+fleet_import_free(gpointer data)
+{
+	FleetImport *import = data;
+
+	g_free(import->staging);
+	g_free(import);
+}
+
+/*
+ * The configuration is on disk, or was refused: the pack's skills stay, or
+ * go and the operator's come back.  A daemon that dies before this does it
+ * at its next start.
+ */
+static void
+fleet_import_saved(ClawtDaemon *self, const GError *refused, gpointer data)
+{
+	FleetImport *import = data;
+
+	clawt_fleet_pack_install_finish(self->skills, import->staging,
+	                                refused == NULL);
+}
+
 /* @items as the list @name. */
 static void
 add_strings(JsonBuilder *builder, const gchar *name, GPtrArray *items)
@@ -183,6 +210,8 @@ clawt_daemon_handle_fleet(
 	{
 		g_autoptr(GPtrArray) taken = NULL;
 		g_autoptr(GPtrArray) skipped = NULL;
+		g_autoptr(GPtrArray) left_out = NULL;
+		g_autofree gchar *staging = NULL;
 		g_autoptr(JsonBuilder) builder = json_builder_new();
 		g_autofree gchar *text = NULL;
 
@@ -196,6 +225,7 @@ clawt_daemon_handle_fleet(
 		/* Before anything lands, or everything would be there already. */
 		skipped = clawt_fleet_pack_skipped(self->config, self->skills, dir,
 		                                   resolutions);
+		left_out = clawt_fleet_pack_left_out(self->config, dir, resolutions);
 
 		/*
 		 * The persona files first, into the workspaces the merged config
@@ -214,8 +244,9 @@ clawt_daemon_handle_fleet(
 			 */
 			if (merged == NULL ||
 			    !clawt_daemon_config_renders(self, merged, &error) ||
-			    !clawt_fleet_pack_install_files(merged, self->skills, dir,
-			                                    taken, resolutions, &error))
+			    !clawt_fleet_pack_install_begin(merged, self->skills, dir,
+			                                    text, taken, resolutions,
+			                                    &staging, &error))
 				return clawt_ipc_error_new(request, error->code,
 				                           error->message);
 		}
@@ -236,9 +267,21 @@ clawt_daemon_handle_fleet(
 			saved = clawt_config_save_text(self->config, text, note, &error);
 			clawt_change_actor_pop();
 
-			if (!saved ||
-			    !clawt_daemon_reload_after_save(self, NULL, NULL, NULL,
-			                                    &error))
+			/* Before the reload, which reads the skills again. */
+			if (saved && staging != NULL && self->save_outcomes != NULL) {
+				FleetImport *import = g_new0(FleetImport, 1);
+
+				import->staging = g_steal_pointer(&staging);
+				clawt_daemon_after_save(self, fleet_import_saved, import,
+				                        fleet_import_free);
+			}
+
+			if (saved)
+				saved = clawt_daemon_reload_after_save(self, NULL, NULL,
+				                                       NULL, &error);
+			clawt_fleet_pack_install_finish(self->skills, staging, saved);
+
+			if (!saved)
 				return clawt_ipc_error_new(request, error->code,
 				                           error->message);
 		}
@@ -246,6 +289,7 @@ clawt_daemon_handle_fleet(
 		json_builder_begin_object(builder);
 		add_strings(builder, "taken", taken);
 		add_strings(builder, "skipped", skipped);
+		add_strings(builder, "left_out", left_out);
 		json_builder_end_object(builder);
 
 		return clawt_ipc_response_new(request, json_builder_get_root(builder));

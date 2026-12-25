@@ -160,7 +160,7 @@ build(ClawtLrgApp *app)
     pack.resolutions = clawt_lrg_entry(NULL,
                                        "agent:scout=rename:scout2, ...");
     clawt_lrg_form_add(form, "On import", pack.resolutions,
-                       "skip, replace or rename:<id>, per kind:id.");
+                       "skip, add, replace or rename:<id>, per kind:id.");
     pack.dangerous = clawt_lrg_switch("Allow dangerous settings", FALSE);
     clawt_lrg_take(form, pack.dangerous);
     clawt_lrg_take(box, form);

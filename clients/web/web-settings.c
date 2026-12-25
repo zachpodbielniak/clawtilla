@@ -409,7 +409,7 @@ pack_content(const gchar *preview)
         if (i == 2) {
             clawt_web_add(form, clawt_web_field("Resolutions", "resolutions",
                 NULL, "agent:scout=rename:scout2, team:crew=replace, "
-                      "routine:nightly=skip"));
+                      "routine:nightly=skip, project:site=add"));
             clawt_web_add(form, clawt_web_switch_field(
                 "Allow dangerous settings", "allow_dangerous",
                 "Items that turn on host control, sudo, scripts ...", FALSE));

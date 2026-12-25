@@ -17,16 +17,6 @@
 
 static gboolean safe_path(const gchar *path);
 
-/* Only the generated per-agent config contains resolved credentials.
- * Project files named config.yaml inside workspaces are ordinary state. */
-static gboolean
-generated_config(const gchar *path)
-{
-	g_auto(GStrv) parts = g_strsplit(path, "/", -1);
-	return g_strv_length(parts) == 3 && g_str_equal(parts[0], "agents") &&
-		g_str_equal(parts[2], "config.yaml");
-}
-
 /* One error domain keeps filesystem and format failures usable by every client. */
 static gboolean
 fail(GError **error, const gchar *message)
@@ -35,99 +25,179 @@ fail(GError **error, const gchar *message)
 	return FALSE;
 }
 
-/* Configuration and arbitrary workspace files may contain inline credentials.
- * This policy excludes known credential locations; it is not a content scrubber. */
-static gboolean
-excluded(const gchar *name)
-{
-	return g_str_equal(name, ".") || g_str_equal(name, "..") ||
-		g_str_equal(name, ".git") || g_str_equal(name, ".env") ||
-		g_str_equal(name, ".mcp.json") || g_str_equal(name, ".ssh") ||
-		g_str_equal(name, "secrets") ||
-		g_str_equal(name, "credentials") || g_str_equal(name, "token") ||
-		g_str_equal(name, "tcp-token") || g_str_equal(name, "daemon.lock") ||
-		g_str_equal(name, "sessions");
-}
+/* The list of what was left out, inside the archive; never restored. */
+#define LEFT_OUT ".clawtilla-left-out"
+
+/* It is read by a person: a million of an agent's `token` files are not. */
+#define LEFT_OUT_LIMIT (256 * 1024)
+
+/* What a place below is about. */
+enum {
+	AT_ANY_DEPTH = 1 << 0,  /* a name, rather than a path from the top */
+	NOT_IN_ARCHIVE = 1 << 1,
+	NOT_IN_GIT = 1 << 2,    /* a credential, or a copy of one */
+	WAS_ARCHIVED = 1 << 3   /* once: an archive that has it is still good */
+};
 
 /*
- * Credential locations by path, relative to the state directory, each
- * with the writer that puts a credential there.  The names above are
- * matched at any depth; these are places whose names say nothing, and
- * every one was archived in plain text while the help said credentials
- * were excluded (VENTURE #877).  In a component `*` is any run of
- * characters.  A new writer of a credential under the state directory
- * adds its row here, and the state directory's .gitignore has it too
- * (clawt_backup_credential_paths()): the two were separate lists, and each
- * lacked rows the other had (#1031, #1034).
+ * Every place under the state directory that a backup or a git repository
+ * must not have, and what somebody does to have it again.
  *
- * @restorable marks the rows added since: archives made before hold such
- * files, and one of them is still a whole backup.  A new row says TRUE.
+ * One table, because there were two and each lacked rows the other had: a
+ * backup held the browsers' cookies and git was offered the logins (#1031,
+ * #1034).  The archive, the .gitignore block, the warning about files git
+ * already tracks and both reports of a backup read it.  A new writer of a
+ * credential under the state directory adds its row here.  In a component
+ * `*` is any run of characters.
+ *
+ * It names places; it is not a content scrubber.  Configuration and
+ * arbitrary workspace files may hold credentials of their own.
  */
 static const struct {
-	const gchar *path;
-	gboolean     restorable;
-} credential_paths[] = {
+	const gchar *place;
+	guint        about;
+	const gchar *again;     /* nullable: nothing to do */
+} places[] = {
+	{ ".git", AT_ANY_DEPTH | NOT_IN_ARCHIVE,
+	  "history of a repository: clone it again, or copy it yourself" },
+	{ "daemon.lock", AT_ANY_DEPTH | NOT_IN_ARCHIVE, NULL },
+	{ "sessions", AT_ANY_DEPTH | NOT_IN_ARCHIVE,
+	  "sessions of the CLIs: agents begin new ones" },
+	{ ".env", AT_ANY_DEPTH | NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "variables of a project: write them again" },
+	{ ".mcp.json", AT_ANY_DEPTH | NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "tool servers: clawtilla writes its own again when the agent starts; "
+	  "put back the ones you added" },
+	{ ".ssh", AT_ANY_DEPTH | NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "SSH keys: copy or make them again" },
+	{ "secrets", AT_ANY_DEPTH | NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "stored secrets and connector sign-ins: connect each connector again "
+	  "and write each secret file the configuration names" },
+	{ "credentials", AT_ANY_DEPTH | NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "agents' credentials: rendered again from the configuration's "
+	  "references, once those resolve" },
+	{ "token", AT_ANY_DEPTH | NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "tokens: the daemon makes its own again at its start" },
+	{ "tcp-token", AT_ANY_DEPTH | NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "the owner token: made again; give it to clients that connect with it" },
+	/* Resolved secrets.  A project's own config.yaml is ordinary state. */
+	{ "agents/*/config.yaml", NOT_IN_ARCHIVE | NOT_IN_GIT, NULL },
 	/* clawt-mailserver.c: the Stalwart admin password and its data dir */
-	{ "mailserver", FALSE },
+	{ "mailserver", NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "the mail server, with its mail and its accounts: set it up again" },
 	/*
 	 * clawt-broker.c: its encryption key, JWT secret, database password
 	 * and each agent's and team's key.  Whole, because the key without
 	 * the database is nothing -- and the database is a sub-uid's, 0700,
 	 * so asking to read it refused the fleet's whole backup.
 	 */
-	{ "broker/keys", FALSE },
-	{ "broker", TRUE },
+	{ "broker", NOT_IN_ARCHIVE | NOT_IN_GIT | WAS_ARCHIVED,
+	  "the integration broker: restore its own backup, or connect its "
+	  "services again" },
+	{ "broker/keys", NOT_IN_ARCHIVE | NOT_IN_GIT, NULL },
 	/* clawt-agent-login.c: every confined agent's copy of its CLI login */
-	{ "logins", FALSE },
+	{ "logins", NOT_IN_ARCHIVE | NOT_IN_GIT,
+	  "confined agents' logins: sign in to each CLI on this machine, and "
+	  "they are copied again" },
 	/* where a rehearsal copy's was before 0.100.0 */
-	{ "agents/*/login", FALSE },
+	{ "agents/*/login", NOT_IN_ARCHIVE | NOT_IN_GIT, NULL },
 	/* daemon-browser.c: profiles, with the cookies of every sign-in */
-	{ "browsers", TRUE },
+	{ "browsers", NOT_IN_ARCHIVE | NOT_IN_GIT | WAS_ARCHIVED,
+	  "browser profiles: sign in to each site again" },
 	/* clawt-display-server.c: this start's VNC password */
-	{ "displays", TRUE },
+	{ "displays", NOT_IN_ARCHIVE | NOT_IN_GIT | WAS_ARCHIVED, NULL },
 	/* daemon-grok.c: what starts a bot, and its MCP key's digest */
-	{ "grok/*.routine-key", TRUE },
-	{ "grok/*.mcp-key", TRUE },
+	{ "grok/*.routine-key", NOT_IN_ARCHIVE | NOT_IN_GIT | WAS_ARCHIVED,
+	  "Grok bots: connect each again" },
+	{ "grok/*.mcp-key", NOT_IN_ARCHIVE | NOT_IN_GIT | WAS_ARCHIVED,
+	  "Grok bots: connect each again" },
+	/*
+	 * State a restored fleet needs, so archived: which devices may
+	 * connect, a helper's settings, with its parent's `env:` written out,
+	 * and copies of agents' workspaces.
+	 */
+	{ "devices.yaml", NOT_IN_GIT, NULL },
+	{ "ephemeral.yaml", NOT_IN_GIT, NULL },
+	{ "rehearsals", NOT_IN_GIT, NULL },
 };
 
-GStrv
-clawt_backup_credential_paths(void)
-{
-	g_autoptr(GStrvBuilder) paths = g_strv_builder_new();
-	guint i;
-
-	for (i = 0; i < G_N_ELEMENTS(credential_paths); i++)
-		g_strv_builder_add(paths, credential_paths[i].path);
-
-	return g_strv_builder_end(paths);
-}
-
 /*
- * Whether @path is, or is inside, one of credential_paths; with @restoring,
- * one that no archive ever held.
+ * The row of places that @path is, or is inside of, with every flag of
+ * @with and none of @without; -1 when there is none.
  */
-static gboolean
-credential_path(const gchar *path, gboolean restoring)
+static gint
+place_of(const gchar *path, guint with, guint without)
 {
 	g_auto(GStrv) parts = g_strsplit(path, "/", -1);
 	guint i;
 
-	for (i = 0; i < G_N_ELEMENTS(credential_paths); i++) {
+	for (i = 0; i < G_N_ELEMENTS(places); i++) {
 		g_auto(GStrv) pattern = NULL;
 		guint j;
 
-		if (restoring && credential_paths[i].restorable)
+		if ((places[i].about & with) != with ||
+			(places[i].about & without) != 0)
 			continue;
-		pattern = g_strsplit(credential_paths[i].path, "/", -1);
+		if (places[i].about & AT_ANY_DEPTH) {
+			if (g_strv_contains((const gchar *const *)parts, places[i].place))
+				return (gint)i;
+			continue;
+		}
+		pattern = g_strsplit(places[i].place, "/", -1);
 		for (j = 0; pattern[j] != NULL; j++) {
 			if (parts[j] == NULL ||
 				!g_pattern_match_simple(pattern[j], parts[j]))
 				break;
 		}
 		if (pattern[j] == NULL)
-			return TRUE;
+			return (gint)i;
 	}
-	return FALSE;
+	return -1;
+}
+
+GStrv
+clawt_backup_git_patterns(void)
+{
+	g_autoptr(GStrvBuilder) patterns = g_strv_builder_new();
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(places); i++) {
+		if (!(places[i].about & NOT_IN_GIT))
+			continue;
+		g_strv_builder_take(patterns, g_strconcat(
+			(places[i].about & AT_ANY_DEPTH) ? "**/" : "",
+			places[i].place, NULL));
+	}
+
+	return g_strv_builder_end(patterns);
+}
+
+const gchar *
+clawt_backup_to_have_again(const gchar *path)
+{
+	gint row;
+
+	g_return_val_if_fail(path != NULL, NULL);
+
+	row = place_of(path, NOT_IN_ARCHIVE, 0);
+	return row >= 0 ? places[row].again : NULL;
+}
+
+GStrv
+clawt_backup_all_to_have_again(void)
+{
+	g_autoptr(GStrvBuilder) all = g_strv_builder_new();
+	const gchar *last = NULL;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(places); i++) {
+		if (places[i].again != NULL && g_strcmp0(places[i].again, last) != 0)
+			g_strv_builder_add(all, places[i].again);
+		if (places[i].again != NULL)
+			last = places[i].again;
+	}
+
+	return g_strv_builder_end(all);
 }
 
 /* Read with a hard cap before allocating, and never follow a final symlink. */
@@ -207,7 +277,7 @@ agents_link(const gchar *path)
 static gboolean
 collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 	gsize *total, guint *entries, guint depth, GPtrArray *links,
-	GPtrArray *credentials, GError **error)
+	GPtrArray *left_out, GError **error)
 {
 	g_autofree gchar *proc = g_strdup_printf("/proc/self/fd/%d", fd);
 	g_autoptr(GDir) dir = NULL;
@@ -226,16 +296,15 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 		g_autofree gchar *sum = NULL;
 		gint child;
 
-		if (excluded(name))
+		/* The list of a backup this tree was restored from is not ours. */
+		if (*prefix == '\0' && g_str_equal(name, LEFT_OUT))
 			continue;
 		if (++*entries > ENTRY_LIMIT)
 			return fail(error, "Backup exceeds entry limit");
 		path = *prefix ? g_strconcat(prefix, "/", name, NULL) : g_strdup(name);
-		if (generated_config(path))
-			continue;
 		/* Before it is opened: some of these cannot be. */
-		if (credential_path(path, FALSE)) {
-			g_ptr_array_add(credentials, g_strdup(path));
+		if (place_of(path, NOT_IN_ARCHIVE, 0) >= 0) {
+			g_ptr_array_add(left_out, g_strdup(path));
 			continue;
 		}
 		if (!safe_path(path))
@@ -257,7 +326,7 @@ collect(gint fd, const gchar *prefix, GVariantBuilder *builder,
 			child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 			if (child < 0)
 				return fail_at(error, path, g_strerror(errno));
-			if (!collect(child, path, builder, total, entries, depth + 1, links, credentials, error)) {
+			if (!collect(child, path, builder, total, entries, depth + 1, links, left_out, error)) {
 				close(child);
 				return FALSE;
 			}
@@ -302,12 +371,33 @@ take_strings(GPtrArray *array)
 	return (gchar **)g_ptr_array_free(array, FALSE);
 }
 
+/* @left_out as a member of the archive, for whoever restores it. */
+static void
+add_left_out(GVariantBuilder *builder, GPtrArray *left_out)
+{
+	g_autoptr(GString) list = g_string_new(NULL);
+	g_autofree gchar *sum = NULL;
+	guint i;
+
+	for (i = 0; i < left_out->len; i++) {
+		const gchar *path = g_ptr_array_index(left_out, i);
+
+		/* An agent names its files; one name is one line. */
+		if (strpbrk(path, "\r\n") == NULL && g_utf8_validate(path, -1, NULL) &&
+			list->len < LEFT_OUT_LIMIT)
+			g_string_append_printf(list, "%s\n", path);
+	}
+	sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, list->str, (gssize)list->len);
+	g_variant_builder_add(builder, "(ss@ay)", LEFT_OUT, sum,
+		g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, list->str, list->len, 1));
+}
+
 gboolean
 clawt_backup_create_report(const gchar *state_dir, const gchar *archive,
-	gchar ***out_links, gchar ***out_credentials, GError **error)
+	gchar ***out_links, gchar ***out_left_out, GError **error)
 {
 	g_autoptr(GPtrArray) links = g_ptr_array_new_with_free_func(g_free);
-	g_autoptr(GPtrArray) credentials = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) left_out = g_ptr_array_new_with_free_func(g_free);
 	gint fd, lock_fd;
 	struct stat lock_stat;
 	GVariantBuilder builder;
@@ -334,11 +424,13 @@ clawt_backup_create_report(const gchar *state_dir, const gchar *archive,
 		return fail(error, "Cannot lock state directory; stop the daemon before backup");
 	}
 	g_variant_builder_init(&builder, G_VARIANT_TYPE("a(ssay)"));
-	ok = collect(fd, "", &builder, &total, &entries, 0, links, credentials, error);
-	if (ok)
+	ok = collect(fd, "", &builder, &total, &entries, 0, links, left_out, error);
+	if (ok) {
+		add_left_out(&builder, left_out);
 		payload = g_variant_ref_sink(g_variant_builder_end(&builder));
-	else
+	} else {
 		g_variant_builder_clear(&builder);
+	}
 	close(fd);
 	if (!ok) {
 		close(lock_fd);
@@ -364,8 +456,8 @@ clawt_backup_create_report(const gchar *state_dir, const gchar *archive,
 		return fail(error, io_error->message);
 	if (out_links != NULL)
 		*out_links = take_strings(g_steal_pointer(&links));
-	if (out_credentials != NULL)
-		*out_credentials = take_strings(g_steal_pointer(&credentials));
+	if (out_left_out != NULL)
+		*out_left_out = take_strings(g_steal_pointer(&left_out));
 	return ok;
 }
 
@@ -381,14 +473,15 @@ safe_path(const gchar *path)
 	/* Bound attacker-controlled input before allocating one entry per
 	 * separator. The enclosing archive cap is far too large for a path. */
 	parts = g_strsplit(path, "/", -1);
-	if (generated_config(path) || credential_path(path, TRUE))
+	if (place_of(path, NOT_IN_ARCHIVE, WAS_ARCHIVED) >= 0)
 		return FALSE;
 	for (p = (const guchar *)path; *p; p++) {
 		if (*p < 32 || *p == 127)
 			return FALSE;
 	}
 	for (i = 0; parts[i] != NULL; i++) {
-		if (!*parts[i] || excluded(parts[i]) || i > 64)
+		if (!*parts[i] || g_str_equal(parts[i], ".") ||
+			g_str_equal(parts[i], "..") || i > 64)
 			return FALSE;
 	}
 	return TRUE;
@@ -440,6 +533,43 @@ restore_file(gint root, const gchar *path, GVariant *data, GError **error)
 gchar *
 clawt_backup_restore(const gchar *archive, const gchar *destination, GError **error)
 {
+	return clawt_backup_restore_report(archive, destination, NULL, error);
+}
+
+/* The paths in the member @data that name a place of the table. */
+static gchar **
+read_left_out(GVariant *data)
+{
+	g_autoptr(GStrvBuilder) paths = g_strv_builder_new();
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) lines = NULL;
+	const gchar *raw;
+	gsize size;
+	guint i;
+
+	raw = g_variant_get_fixed_array(data, &size, 1);
+	text = g_strndup(raw != NULL ? raw : "", MIN(size, 2 * LEFT_OUT_LIMIT));
+	lines = g_strsplit(text, "\n", -1);
+
+	/* Printed, and an archive is only as good as who sent it. */
+	for (i = 0; lines[i] != NULL; i++) {
+		const guchar *p = (const guchar *)lines[i];
+
+		while (*p >= 32 && *p != 127)
+			p++;
+		if (*p == '\0' && g_utf8_validate(lines[i], -1, NULL) &&
+			place_of(lines[i], NOT_IN_ARCHIVE, 0) >= 0)
+			g_strv_builder_add(paths, lines[i]);
+	}
+
+	return g_strv_builder_end(paths);
+}
+
+gchar *
+clawt_backup_restore_report(const gchar *archive, const gchar *destination,
+	gchar ***out_left_out, GError **error)
+{
+	g_auto(GStrv) left_out = NULL;
 	g_autoptr(GBytes) bytes = NULL;
 	g_autoptr(GBytes) body = NULL;
 	g_autoptr(GVariant) payload = NULL;
@@ -484,6 +614,10 @@ clawt_backup_restore(const gchar *archive, const gchar *destination, GError **er
 			return NULL;
 		}
 		g_hash_table_add(paths, g_strdup(path));
+		if (g_str_equal(path, LEFT_OUT)) {
+			left_out = read_left_out(data);
+			continue;
+		}
 		g_string_append_printf(manifest, "%s\n", path);
 	}
 	/* Detect file/directory collisions during verification, not halfway through restore. */
@@ -501,8 +635,11 @@ clawt_backup_restore(const gchar *archive, const gchar *destination, GError **er
 			}
 		}
 	}
-	if (destination == NULL)
+	if (destination == NULL) {
+		if (out_left_out != NULL)
+			*out_left_out = g_steal_pointer(&left_out);
 		return g_string_free(g_steal_pointer(&manifest), FALSE);
+	}
 	if (g_mkdir(destination, 0700) != 0) {
 		fail(error, "Restore requires a new destination directory with an existing parent");
 		return NULL;
@@ -516,11 +653,15 @@ clawt_backup_restore(const gchar *archive, const gchar *destination, GError **er
 		const gchar *path;
 		g_autoptr(GVariant) data = NULL;
 		g_variant_get_child(payload, i, "(&s&s@ay)", &path, NULL, &data);
+		if (g_str_equal(path, LEFT_OUT))
+			continue;
 		if (!restore_file(root, path, data, error)) {
 			close(root);
 			return NULL;
 		}
 	}
 	close(root);
+	if (out_left_out != NULL)
+		*out_left_out = g_steal_pointer(&left_out);
 	return g_string_free(g_steal_pointer(&manifest), FALSE);
 }
