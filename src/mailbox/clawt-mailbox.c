@@ -234,6 +234,7 @@ static const gchar *SCHEMA_SQL =
 	"  operator_typed INTEGER NOT NULL DEFAULT 0,"
 	"  stuck_since INTEGER NOT NULL DEFAULT 0,"
 	"  review_of INTEGER NOT NULL DEFAULT 0,"
+	"  brief INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL,"
     "  not_before INTEGER NOT NULL DEFAULT 0,"
     "  expires_at INTEGER NOT NULL DEFAULT 0,"
@@ -507,6 +508,20 @@ apply_schema(sqlite3 *db, GError **error)
 	}
 
 	/*
+	 * Since 0.106.0 (VENTURE #1033): that an item is its task's brief,
+	 * and for which owner.  Absent means unknown, and such an item is
+	 * still judged by its text.
+	 */
+	if (!has_column(db, "items", "brief") &&
+		sqlite3_exec(db,
+			"ALTER TABLE items ADD COLUMN brief"
+			" INTEGER NOT NULL DEFAULT 0",
+			NULL, NULL, NULL) != SQLITE_OK) {
+		set_sqlite_error(error, db, "adding brief to the mailbox");
+		return FALSE;
+	}
+
+	/*
 	 * Since VENTURE #230: the CLI session a turn ran in, as its agent
 	 * reported it, so a restart can resume that session rather than
 	 * hand the message over again.  Absent means unknown, which is a
@@ -588,6 +603,8 @@ item_from_row(sqlite3_stmt *stmt)
 	clawt_mailbox_item_set_stuck_since(item, sqlite3_column_int64(stmt, 30));
 	clawt_mailbox_item_set_review_of(item,
 		(guint)MAX(sqlite3_column_int(stmt, 31), 0));
+	clawt_mailbox_item_set_brief(item,
+		(guint)MAX(sqlite3_column_int(stmt, 32), 0));
 
     return item;
 }
@@ -598,7 +615,7 @@ item_from_row(sqlite3_stmt *stmt)
     "created_at, not_before, expires_at, invites_reply, " \
 	"request_room, request_origin, request_task, model, composed, one_way, " \
 	"consult, room_round, chain, replays, message_id, operator_typed, " \
-	"stuck_since, review_of"
+	"stuck_since, review_of, brief"
 
 /* ── Depth ───────────────────────────────────────────────────────── */
 
@@ -2324,9 +2341,9 @@ post_item(ClawtMailbox      *self,
             " attempts, created_at, not_before, expires_at, invites_reply,"
 			" request_room, request_origin, request_task, model, composed,"
 			" one_way, consult, room_round, chain, message_id,"
-			" operator_typed, replays, stuck_since, review_of)"
+			" operator_typed, replays, stuck_since, review_of, brief)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
-            "?,?)",
+            "?,?,?)",
             -1, &stmt, NULL) != SQLITE_OK) {
         set_sqlite_error(error, self->db, "queueing a message");
         return NULL;
@@ -2384,6 +2401,7 @@ post_item(ClawtMailbox      *self,
 	sqlite3_bind_int(stmt, 29, (gint)clawt_mailbox_item_get_replays(item));
 	sqlite3_bind_int64(stmt, 30, clawt_mailbox_item_get_stuck_since(item));
 	sqlite3_bind_int(stmt, 31, (gint)clawt_mailbox_item_get_review_of(item));
+	sqlite3_bind_int(stmt, 32, (gint)clawt_mailbox_item_get_brief(item));
 
 	/*
 	 * Held: in temp.held and in the table first.  An id already held is

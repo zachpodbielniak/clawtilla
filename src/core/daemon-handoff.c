@@ -263,6 +263,17 @@ handoff_notice(ClawtHandoff *handoff, ClawtTask *task, gboolean held)
     g_autofree gchar *waiting = NULL;
     g_autofree gchar *reason = NULL;
     g_autofree gchar *prompt = NULL;
+    const gchar *again = "";
+
+    /*
+     * An agent that had it before may have been handed its first brief and
+     * not have come to it: that one is with its CLI, out of reach, and
+     * read as a second piece of work it was done twice (#1033).
+     */
+    if (clawt_task_has_left(task, clawt_handoff_get_to_agent(handoff)))
+        again = " You had it before. If an earlier assignment of this same "
+                "task still reaches you, before this or after, it is this "
+                "work: do it once.";
 
     /*
      * The reason and the task's prompt are agents' words inside the
@@ -276,12 +287,13 @@ handoff_notice(ClawtHandoff *handoff, ClawtTask *task, gboolean held)
     waiting = waiting_paragraph(task, clawt_handoff_get_to_agent(handoff));
 
     return g_strdup_printf(
-        "[clawtilla] %s has handed you task %s. %s\n\nWhy you: %s%s\n\n"
+        "[clawtilla] %s has handed you task %s. %s%s\n\nWhy you: %s%s\n\n"
         "What the task is:\n%s%s",
         clawt_handoff_get_from_agent(handoff), clawt_task_get_id(task),
         held ? "It was held until now and nobody has started it: it is "
                "yours to do."
              : "It is yours now -- they are no longer working on it.",
+        again,
         reason != NULL ? reason : "not said", waiting,
         prompt != NULL ? prompt : "(nothing recorded)", guidance);
 }
@@ -439,6 +451,34 @@ hand_on_held(ClawtDaemon *self, ClawtHandoff *handoff, ClawtTask *task)
 }
 
 /* ── Running one ─────────────────────────────────────────────────── */
+
+/*
+ * Whether @taker's mailbox has had the notice that begins @round of
+ * @task_id: a stop came between sending it and moving the task.  Sent
+ * again when the daemon was back, it was the same work twice.
+ */
+static gboolean
+was_told(ClawtAgent *taker, const gchar *task_id, guint round)
+{
+	ClawtMailboxFilter everything = { -1, 0, TRUE };
+	ClawtMailbox *mailbox = clawt_agent_get_mailbox(taker);
+	g_autoptr(GPtrArray) items = NULL;
+	guint i;
+
+	if (mailbox == NULL)
+		return FALSE;
+
+	items = clawt_mailbox_list(mailbox, &everything);
+	for (i = 0; items != NULL && i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+
+		if (clawt_mailbox_item_get_brief(item) == round &&
+		    g_strcmp0(clawt_mailbox_item_get_task_id(item), task_id) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
 
 /*
  * Carries out a handoff that is at the front of the queue.
@@ -639,7 +679,10 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
     body = handoff_notice(handoff, task, FALSE);
 
 	/* The same refusals clawt_mailbox_router_send_to() made, kept. */
-	if (self->router != NULL && from != NULL && to != NULL) {
+	if (g_strcmp0(clawt_task_get_assignee(task), to) != 0 &&
+	    was_told(taker, task_id, clawt_task_get_owner_round(task) + 1)) {
+		sent = TRUE;
+	} else if (self->router != NULL && from != NULL && to != NULL) {
 		g_autoptr(ClawtMessage) message = NULL;
 		const gchar *target = NULL;
 		const gchar *sender = NULL;
@@ -671,6 +714,9 @@ run_one(ClawtDaemon *self, ClawtHandoff *handoff)
 		if (g_strcmp0(target, to) != 0)
 			clawt_message_set_only_for(message, to);
 		clawt_message_set_task_id(message, task_id);
+		/* For the round that begins when it moves, below. */
+		clawt_message_set_brief(message, clawt_task_get_owner_round(task) +
+			(g_strcmp0(clawt_task_get_assignee(task), to) != 0 ? 1 : 0));
 		clawt_message_set_depth(message, clawt_handoff_get_depth(handoff));
 		clawt_message_set_priority(message, CLAWT_PRIORITY_NORMAL);
 		clawt_message_set_composed(message, TRUE);

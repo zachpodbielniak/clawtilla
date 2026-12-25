@@ -526,6 +526,21 @@ GPtrArray *clawt_task_get_owner_history(ClawtTask *self);
 gboolean clawt_task_has_left(ClawtTask *self, const gchar *agent_id);
 
 /**
+ * clawt_task_get_owner_round:
+ * @self: a #ClawtTask
+ *
+ * How many times the task has been given to somebody: 1 for whoever it
+ * was created for, one more at every handoff.  A brief is marked with it
+ * (clawt_message_set_brief()), so one from before a handoff is known for
+ * what it is even when the task has come back to the same agent.
+ *
+ * Returns: the round, at least 1
+ *
+ * Since: 0.106.0
+ */
+guint clawt_task_get_owner_round(ClawtTask *self);
+
+/**
  * clawt_task_transfer_owner:
  * @self: a #ClawtTask
  * @new_owner: who owns it now

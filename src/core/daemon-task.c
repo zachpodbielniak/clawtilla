@@ -291,9 +291,9 @@ clawt_daemon_deliver_operator_task(
 	guidance = clawt_task_assignment_guidance_for(task);
 	body = g_strconcat(work, guidance, NULL);
 
-	if (clawt_mailbox_router_send_to(self->router, "user",
-	                                 clawt_task_get_assignee(task), body,
-	                                 clawt_task_get_id(task), 0, error) >= 0) {
+	if (clawt_mailbox_router_send_brief(self->router, "user",
+	                                    clawt_task_get_assignee(task), body,
+	                                    task, error) >= 0) {
 		note_operator_request(self, task);
 		return TRUE;
 	}
@@ -328,6 +328,7 @@ deliver_cli_assignment(
 	/* The contract's own line is genuine; the agent's part is escaped. */
 	clawt_message_set_composed(message, TRUE);
 	clawt_message_set_task_id(message, clawt_task_get_id(task));
+	clawt_message_set_brief(message, clawt_task_get_owner_round(task));
 	clawt_message_set_depth(message, 1 +
 		(room != NULL && clawt_agent_is_typing_in(agent, room)
 			? clawt_agent_get_hop_depth_in(agent, room)
@@ -5890,6 +5891,8 @@ send_held_delivery(
 	clawt_message_set_depth(message,
 		(gint)json_object_get_int_member_with_default(delivery, "depth", 0));
 	clawt_message_set_hand_over(message, TRUE);
+	clawt_message_set_brief(message, clawt_task_get_owner_round(
+		clawt_task_manager_get(self->tasks, task_id)));
 	/* The daemon's own notice, its quoted parts escaped as it was held. */
 	clawt_message_set_composed(message, composed);
 	if (composed)

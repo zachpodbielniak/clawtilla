@@ -2207,6 +2207,7 @@ queue_attempt(
 	}
 	clawt_message_set_composed(message, TRUE);
 	clawt_message_set_task_id(message, clawt_task_get_id(task));
+	clawt_message_set_brief(message, clawt_task_get_owner_round(task));
 	clawt_message_set_model(message, clawt_task_get_model(task));
 	clawt_message_set_depth(message, 0);
 

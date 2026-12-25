@@ -834,9 +834,9 @@ run_one(
 		"answer as you would for real, and finish your turn: your final "
 		"message is what is checked.", test->input, test->name, name);
 
-	if (clawt_mailbox_router_send_to(self->router, "skill-test",
-	                                 clawt_room_get_id(room), body,
-	                                 clawt_task_get_id(task), 0, error) < 0) {
+	if (clawt_mailbox_router_send_brief(self->router, "skill-test",
+	                                    clawt_room_get_id(room), body, task,
+	                                    error) < 0) {
 		clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
 		                        (error != NULL && *error != NULL)
 		                            ? (*error)->message

@@ -39,6 +39,7 @@ struct _ClawtMailboxItem {
 	gboolean operator_typed;
 	gint64   stuck_since;  /* the stall a stuck notice reports, or 0 */
 	guint    review_of;    /* the review a request asks for, or 0 */
+	guint    brief;        /* the owner round a task's brief is for, or 0 */
 	gboolean consult;
 	guint    replays;
 	guint    round;
@@ -123,6 +124,7 @@ clawt_mailbox_item_copy(ClawtMailboxItem *self)
 	copy->operator_typed = self->operator_typed;
 	copy->stuck_since = self->stuck_since;
 	copy->review_of = self->review_of;
+	copy->brief = self->brief;
 	copy->consult = self->consult;
 	copy->replays = self->replays;
 	copy->round = self->round;
@@ -280,6 +282,25 @@ clawt_mailbox_item_set_composed(
 ){
 	g_return_if_fail(self != NULL);
 	self->composed = composed;
+}
+
+guint
+clawt_mailbox_item_get_brief(
+	ClawtMailboxItem *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+
+	return self->brief;
+}
+
+void
+clawt_mailbox_item_set_brief(
+	ClawtMailboxItem *self,
+	guint brief
+){
+	g_return_if_fail(self != NULL);
+
+	self->brief = brief;
 }
 
 guint

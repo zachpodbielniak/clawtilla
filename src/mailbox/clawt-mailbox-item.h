@@ -219,6 +219,32 @@ void clawt_mailbox_item_set_composed(ClawtMailboxItem *self,
                                      gboolean          composed);
 
 /**
+ * clawt_mailbox_item_get_brief:
+ * @self: a #ClawtMailboxItem
+ *
+ * Whether this is a task's brief -- the work itself, handed to whoever is
+ * to do it -- and which one: the task's clawt_task_get_owner_round() it
+ * was written for.
+ *
+ * Returns: the round, or 0 for anything else, and for a brief
+ *   queued by a version that did not mark them
+ *
+ * Since: 0.106.0
+ */
+guint clawt_mailbox_item_get_brief(ClawtMailboxItem *self);
+
+/**
+ * clawt_mailbox_item_set_brief:
+ * @self: a #ClawtMailboxItem
+ * @brief: the round, or 0
+ *
+ * Set by the router from clawt_message_get_brief().
+ *
+ * Since: 0.106.0
+ */
+void clawt_mailbox_item_set_brief(ClawtMailboxItem *self, guint brief);
+
+/**
  * clawt_mailbox_item_get_review_of:
  * @self: a #ClawtMailboxItem
  *

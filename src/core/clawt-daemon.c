@@ -1157,9 +1157,8 @@ clawt_daemon_pod_action(const gchar *action, GHashTable *params,
 
         clawt_task_manager_start(self->tasks, clawt_task_get_id(task));
 
-        if (clawt_mailbox_router_send_to(self->router, "user", agent, prompt,
-                                         clawt_task_get_id(task), 0,
-                                         &refused) < 0) {
+        if (clawt_mailbox_router_send_brief(self->router, "user", agent,
+                                            prompt, task, &refused) < 0) {
             /* Nobody has it, so it is not left running. */
             clawt_task_manager_fail(self->tasks, clawt_task_get_id(task),
                                     refused->message);
@@ -1725,6 +1724,7 @@ on_routine_checkout(ClawtDaemon *self, ClawtTask *task,
         const gchar *fail_why;
 
         clawt_message_set_task_id(message, job->task_id);
+        clawt_message_set_brief(message, clawt_task_get_owner_round(task));
         clawt_message_set_model(message, routine_model(self, job->routine_id));
         clawt_message_set_by_hand(message, job->by_hand);
 
@@ -1900,6 +1900,7 @@ run_routine(const gchar *routine_id, const gchar *agent_id,
         const gchar *why;
 
         clawt_message_set_task_id(message, clawt_task_get_id(task));
+        clawt_message_set_brief(message, clawt_task_get_owner_round(task));
         clawt_message_set_model(message, routine_model(self, routine_id));
 
         /*
@@ -7003,6 +7004,9 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 		composed != NULL ? composed : body);
 	clawt_message_set_composed(message, composed != NULL);
 	clawt_message_set_task_id(message, task_id);
+	if (composed != NULL && assignment != NULL)
+		clawt_message_set_brief(message,
+			clawt_task_get_owner_round(assignment));
 	clawt_message_set_depth(message, depth);
 	clawt_message_set_priority(message, priority);
 
@@ -10392,6 +10396,7 @@ rehand_task(ClawtDaemon *self, ClawtTask *task, GError **error)
     clawt_message_set_composed(message, TRUE);
     clawt_message_set_redelivery(message, TRUE);
     clawt_message_set_task_id(message, clawt_task_get_id(task));
+    clawt_message_set_brief(message, clawt_task_get_owner_round(task));
     clawt_message_set_model(message, clawt_task_get_model(task));
     clawt_message_set_depth(message, 0);
 

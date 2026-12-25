@@ -1166,6 +1166,14 @@ clawt_task_has_left(ClawtTask *self, const gchar *agent_id)
     return FALSE;
 }
 
+guint
+clawt_task_get_owner_round(ClawtTask *self)
+{
+    g_return_val_if_fail(self != NULL, 1);
+
+    return (self->owners != NULL) ? MAX(self->owners->len, 1) : 1;
+}
+
 gboolean
 clawt_task_transfer_owner(ClawtTask *self, const gchar *new_owner)
 {

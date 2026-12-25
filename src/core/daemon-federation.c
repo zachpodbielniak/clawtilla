@@ -6826,6 +6826,7 @@ start_remote_task(
     clawt_message_set_delivered_body(message, delivered);
     clawt_message_set_composed(message, TRUE);
     clawt_message_set_task_id(message, clawt_task_get_id(task));
+    clawt_message_set_brief(message, clawt_task_get_owner_round(task));
     clawt_message_set_depth(message, depth + 1);
     g_hash_table_replace(self->fed_room_depth, g_strdup(clawt_room_get_id(room)),
                          GINT_TO_POINTER(depth + 1));
