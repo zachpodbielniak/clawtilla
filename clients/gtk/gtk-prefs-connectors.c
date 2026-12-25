@@ -590,7 +590,8 @@ build_apps_switch(ClawtWindow *self, const gchar *name, gboolean active)
         ADW_ACTION_ROW(row),
         "When a tool ships an interactive view, it appears in the "
         "conversation. The view is the server's own code, run in your "
-        "browser in a sandbox; this window links to it in the web client.");
+        "browser in a sandbox, and may tell the server what it is shown; "
+        "this window links to it in the web client.");
     adw_switch_row_set_active(ADW_SWITCH_ROW(row), active);
 
     choice->window = self;

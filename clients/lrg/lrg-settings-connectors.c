@@ -610,8 +610,8 @@ apps_toggle(ClawtLrgApp *app, const gchar *name, gboolean current)
     clawt_lrg_take(box, toggle);
     clawt_lrg_take(box, clawt_lrg_paragraph(
         "When one of its tools ships an interactive view, the call appears "
-        "in the conversation as an app. The view is the server's own code; "
-        "the web client runs it in a sandboxed frame, and here it opens in "
+        "in the conversation as an app. The view is the server's own code, "
+        "and may tell the server what it is shown; the web client runs it in a sandboxed frame, and here it opens in "
         "the browser.", "muted"));
 
     return box;
