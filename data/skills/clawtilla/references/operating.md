@@ -31,7 +31,7 @@ clawtilla agent list          # STATE running, LINK up (link takes a few seconds
 clawtilla chat researcher     # or: clawtilla send researcher "hello"
 ```
 
-Config path: `-c PATH`, else `~/.clawtilla/config.yaml`. A missing file loads defaults. The daemon renders `<state_dir>/agents/<id>/config.yaml` from it on every start and reload; that file is generated, edits there are lost. `clawtilla config render <agent>` shows it without writing.
+Config path: `-c PATH`, else `~/.clawtilla/config.yaml`. A missing file loads defaults. The daemon renders `<state_dir>/agents/<id>/config.yaml` (`<state_dir>/launch/<id>/` with `computer.confine_tools`) from it on every start and reload; that file is generated, edits there are lost. `clawtilla config render <agent>` shows it without writing.
 
 ### `clawtillad` options
 
@@ -138,7 +138,7 @@ clawtilla backup restore ~/fleet.clawt ~/restored    # destination must not exis
 systemctl --user start clawtilla
 ```
 
-- Keeps root `config.yaml` (secret references only), workspaces, mailboxes, memories, `tasks.db`, transcripts, events, `routines.yaml`, `revisions.db`. Excludes at every depth: `secrets`, `credentials`, `token`, `tcp-token`, `daemon.lock`, `sessions`, `.git`, `.env`, `.ssh`, `.mcp.json`, and generated `agents/<id>/config.yaml`. Symlinks are never followed. Under `agents/` they are left out and named on stderr: assigned skills' links are made again at agent start, an agent's own (a venv, `node_modules/.bin`) need their tool run again, and `agents/<id>` itself (an `agent import --link` agent) is a directory to back up yourself. A symlink anywhere else fails creation. Limits 256 MiB archive, 64 MiB per file; larger fleets use the tar recipe in `docs/maintenance.org`.
+- Keeps root `config.yaml` (secret references only), workspaces, mailboxes, memories, `tasks.db`, transcripts, events, `routines.yaml`, `revisions.db`. Excludes at every depth: `secrets`, `credentials`, `token`, `tcp-token`, `daemon.lock`, `sessions`, `.git`, `.env`, `.ssh`, `.mcp.json`, and generated `agents/<id>/config.yaml` and `launch/`. Symlinks are never followed. Under `agents/` they are left out and named on stderr: assigned skills' links are made again at agent start, an agent's own (a venv, `node_modules/.bin`) need their tool run again, and `agents/<id>` itself (an `agent import --link` agent) is a directory to back up yourself. A symlink anywhere else fails creation. Limits 256 MiB archive, 64 MiB per file; larger fleets use the tar recipe in `docs/maintenance.org`.
 - Restored files are 0600/dirs 0700 (restore executable bits). Not encrypted. VM disks, XDG data, external workspaces and secret stores are not included (VMs are rebuilt from image + seed).
 - After restoring and pointing the daemon at it: start, `clawtilla config validate`, `clawtilla agent list`; reconnect connectors (`clawtilla connector connect <name>`). Tokens and rendered configs regenerate.
 - Alternatives: `clawtilla fleet export <dir>` / `fleet import <dir> --preview` (portable pack, no secrets); `clawtilla history list|show|diff|restore` for config, persona and skill versions.

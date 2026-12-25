@@ -31,18 +31,6 @@
  */
 #define MATRIX_GLIB_MARKER "matrix-forget"
 
-/* One file's answer, and what the file was when it was given. */
-typedef struct {
-	dev_t    device;
-	ino_t    inode;
-	goffset  size;
-	gint64   mtime;
-	gboolean has;
-} MatrixGlibProbe;
-
-G_LOCK_DEFINE_STATIC(matrix_glib_probes);
-static GHashTable *matrix_glib_probes = NULL;
-
 gchar *
 clawt_matrix_state_dir(const gchar *agent_state_dir,
                        const gchar *agent_name)
@@ -177,7 +165,7 @@ clawt_matrix_state_forget(const gchar  *libreclaw,
 	if (timeout_seconds == 0)
 		timeout_seconds = CLAWT_MATRIX_FORGET_TIMEOUT_SECONDS;
 
-	config = g_build_filename(agent_state_dir, "config.yaml", NULL);
+	config = clawt_agent_launch_find_config(agent_state_dir);
 
 	/*
 	 * A context of this thread's own, pushed as its default, so the
@@ -268,110 +256,14 @@ clawt_matrix_state_forget(const gchar  *libreclaw,
 	return ok;
 }
 
-/*
- * Whether @data holds @needle, without memmem(): gnu89 and glibc's
- * feature macros make it a declaration we would have to ask for, and
- * this runs once per build of a binary.
- */
-static gboolean
-bytes_contain(const gchar *data, gsize length, const gchar *needle)
-{
-	gsize needle_length = strlen(needle);
-	const gchar *at = data;
-	const gchar *end = data + length;
-
-	if (needle_length == 0 || length < needle_length)
-		return FALSE;
-
-	while ((gsize)(end - at) >= needle_length) {
-		const gchar *first = memchr(at, needle[0],
-		                            (gsize)(end - at) - needle_length + 1);
-
-		if (first == NULL)
-			return FALSE;
-
-		if (memcmp(first, needle, needle_length) == 0)
-			return TRUE;
-
-		at = first + 1;
-	}
-
-	return FALSE;
-}
-
 gboolean
 clawt_libreclaw_has_matrix_glib(const gchar  *libreclaw,
                                 gboolean     *out_has,
                                 GError      **error)
 {
-	GStatBuf st;
-	MatrixGlibProbe *probe;
-	g_autoptr(GMappedFile) mapped = NULL;
-	GError *local = NULL;
-	gboolean has;
-
 	g_return_val_if_fail(libreclaw != NULL, FALSE);
 	g_return_val_if_fail(out_has != NULL, FALSE);
 
-	*out_has = FALSE;
-
-	if (g_stat(libreclaw, &st) != 0) {
-		gint saved = errno;
-
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
-		            "cannot read %s to see whether it has the "
-		            "matrix-glib channel: %s", libreclaw,
-		            g_strerror(saved));
-		return FALSE;
-	}
-
-	/* A rebuild in place changes the size or the time, a mv the inode. */
-	G_LOCK(matrix_glib_probes);
-
-	probe = (matrix_glib_probes != NULL)
-	        ? g_hash_table_lookup(matrix_glib_probes, libreclaw) : NULL;
-
-	if (probe != NULL && probe->device == st.st_dev &&
-	    probe->inode == st.st_ino && probe->size == (goffset)st.st_size &&
-	    probe->mtime == (gint64)st.st_mtime) {
-		*out_has = probe->has;
-		G_UNLOCK(matrix_glib_probes);
-		return TRUE;
-	}
-
-	G_UNLOCK(matrix_glib_probes);
-
-	mapped = g_mapped_file_new(libreclaw, FALSE, &local);
-
-	if (mapped == NULL) {
-		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-		            "cannot read %s to see whether it has the "
-		            "matrix-glib channel: %s", libreclaw, local->message);
-		g_error_free(local);
-		return FALSE;
-	}
-
-	has = bytes_contain(g_mapped_file_get_contents(mapped),
-	                    g_mapped_file_get_length(mapped),
-	                    MATRIX_GLIB_MARKER);
-
-	G_LOCK(matrix_glib_probes);
-
-	if (matrix_glib_probes == NULL)
-		matrix_glib_probes = g_hash_table_new_full(g_str_hash,
-		                                           g_str_equal, g_free,
-		                                           g_free);
-
-	probe = g_new0(MatrixGlibProbe, 1);
-	probe->device = st.st_dev;
-	probe->inode = st.st_ino;
-	probe->size = (goffset)st.st_size;
-	probe->mtime = (gint64)st.st_mtime;
-	probe->has = has;
-	g_hash_table_replace(matrix_glib_probes, g_strdup(libreclaw), probe);
-
-	G_UNLOCK(matrix_glib_probes);
-
-	*out_has = has;
-	return TRUE;
+	return clawt_libreclaw_contains(libreclaw, MATRIX_GLIB_MARKER,
+	                                "the matrix-glib channel", out_has, error);
 }

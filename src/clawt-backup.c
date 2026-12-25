@@ -64,6 +64,8 @@ static const gchar *const credential_paths[] = {
 	"broker/keys",
 	/* clawt-agent-login.c: every confined agent's copy of its CLI login */
 	"logins",
+	/* clawt-agent-launch.c: MCP servers with their `env`, rendered again */
+	"launch",
 	/* where a rehearsal copy's was before 0.100.0 */
 	"agents/*/login",
 	NULL

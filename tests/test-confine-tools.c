@@ -426,7 +426,8 @@ test_settings_deny_without_the_hook(void)
     g_autoptr(ClawtConfig) config = fleet(dir, NULL, CONFINED);
     ClawtAgentConfig *agent = clawt_config_get_agent(config, "coder");
     g_autofree gchar *state = g_build_filename(dir, "state-coder", NULL);
-    g_autofree gchar *settings = clawt_workspace_claude_settings_path(state);
+    g_autofree gchar *settings = clawt_agent_launch_settings_path(agent,
+                                                                  state);
     g_autofree gchar *contents = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     g_autoptr(GError) error = NULL;

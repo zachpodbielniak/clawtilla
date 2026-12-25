@@ -770,6 +770,10 @@ static const gchar GIT_BLOCK[] =
     "*.db-shm\n"
     "agents/*/sessions/\n"
     "stores/\n"
+    "launch/\n"
+    "logins/\n"
+    "browsers/\n"
+    "displays/\n"
     "agents/*.discarded/\n"
     "sessions.reset-*/\n"
     "spent/\n"
@@ -8466,6 +8470,13 @@ start_agent_launch_prepare(ClawtDaemon *self, const gchar *agent_id,
                 built = CLAWT_AGENT_RUNTIME(
                     clawt_process_runtime_new(config, config_path));
             runtime = built;
+        } else if (CLAWT_IS_EMBEDDED_RUNTIME(runtime)) {
+            clawt_agent_runtime_bind_config(runtime, config);
+            clawt_embedded_runtime_set_config_path(
+                CLAWT_EMBEDDED_RUNTIME(runtime), config_path);
+        } else {
+            clawt_process_runtime_set_config_path(
+                CLAWT_PROCESS_RUNTIME(runtime), config_path);
         }
 
         if (CLAWT_IS_PROCESS_RUNTIME(runtime) &&

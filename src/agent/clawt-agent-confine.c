@@ -1336,6 +1336,10 @@ grant_mcp_targets(ClawtSandbox        *sandbox,
         !grant_mcp_servers(sandbox, config, ours, TRUE, sockets, error))
         return FALSE;
 
+    /* Its CLI is given clawtilla's servers alone: nothing to bind for. */
+    if (clawt_agent_confine_tools_wanted(config))
+        return TRUE;
+
     theirs = read_mcp_servers(workspace);
 
     return theirs == NULL ||
@@ -1590,6 +1594,20 @@ clawt_agent_confine_build(ClawtAgentConfig     *config,
      * case it is already in.
      */
     grant_daemon_path(sandbox, state_dir, TRUE);
+
+    /*
+     * And what it is started from (clawt-agent-launch.h), as a directory
+     * so that a renewed file is seen in the box.  Read-only, except where
+     * libreclaw's own configuration is in it: libreclaw keeps its Matrix
+     * place and its restart note beside that, and the CLI in this box has
+     * no tool to write a file with.
+     */
+    if (state_dir != NULL) {
+        g_autofree gchar *launch = clawt_agent_launch_dir(state_dir);
+
+        grant_daemon_path(sandbox, launch,
+                          clawt_agent_confine_tools_wanted(config));
+    }
 
     /*
      * The mounts the agent is told about, at their host spelling --

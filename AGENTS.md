@@ -1516,9 +1516,11 @@ Other VM facts:
   It binds each connector's *directory* (`secrets.dir/connectors/<name>/`),
   never the file: the daemon writes credentials by rename, and a bind of
   the file kept showing the inode the box started with, so the first
-  renewal was invisible inside. A confined relay reads the clawtilla.yaml
-  its box started with, which is a file bind too -- hence
-  `clawt_connector_find_token_file()`. Under `gated` the relay goes out
+  renewal was invisible inside. An agent's relay never reads the
+  fleet's clawtilla.yaml -- every other agent is in it -- but a
+  `relay.yaml` with its own connectors (`clawt_config_dup_relay_yaml()`),
+  as old as the last render, hence `clawt_connector_find_token_file()`. A
+  key a relay starts to read is added there. Under `gated` the relay goes out
   through the gate (`CLAWT_EGRESS_PROXY_ENV`), never around it.
 - **A box never binds the live CLI login, and a file the agent writes adds
   nothing to its box.** Each confined agent has its own login under
@@ -1530,6 +1532,15 @@ Other VM facts:
   only what is granted already. And a path *anybody* named is judged by
   who can move it: `grant_mode()` leaves out one that goes through a link
   the agent can write.
+- **What a CLI is started from is not where the agent's computer writes.**
+  By default an agent's workspace *is* its state directory, so a container
+  has both mounted writable. `<state_dir>/launch/<id>/`
+  (`clawt-agent-launch.c`) is in no computer: a `computer.confine_tools`
+  agent's `config.yaml`, `claude-settings.json` and `mcp.json`
+  (`ai.mcp_config`, clawtilla's servers alone) are there, and every
+  agent's `relay.yaml`. Ask `clawt_agent_launch_*_path()`, never build the
+  path. A libreclaw without `ai.mcp_config` is refused for such an agent
+  (`clawt_agent_launch_check_libreclaw()`), never started.
 - **A protection with no failing check is not tested.** Adding one to
   `clawt_sandbox_wrap_argv()` means a `ClawtSandboxMutation` flag, a
   probe check, and a row in `tests/test-sandbox-probe.c`'s table.

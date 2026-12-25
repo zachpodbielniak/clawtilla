@@ -381,6 +381,17 @@ void clawt_file_plan_mcp(ClawtFilePlan *self,
                          GHashTable    *wanted);
 
 /**
+ * clawt_file_plan_mcp_own: (skip)
+ * @self: a #ClawtFilePlan
+ * @path: where to write them
+ *
+ * Has the .mcp.json op added last also write clawtilla's servers, and no
+ * others, to @path: what a CLI is given that must not start what the
+ * agent's computer leaves in the workspace.
+ */
+void clawt_file_plan_mcp_own(ClawtFilePlan *self, const gchar *path);
+
+/**
  * clawt_file_plan_mcp_env: (skip)
  * @self: a plan
  * @server: the `clawtilla-NAME` key of an entry given to the last mcp op

@@ -1,0 +1,341 @@
+/*
+ * clawt-agent-launch.c - What an agent's process is started from
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ */
+
+#include "clawtilla.h"
+
+#include <errno.h>
+#include <glib/gstdio.h>
+#include <string.h>
+
+#include "agent/clawt-agent-launch.h"
+
+#define AGENTS   "agents"
+#define LAUNCH   "launch"
+
+/*
+ * Text a libreclaw that knows the key has in it: the key as its log names
+ * it, which no symbol or other string of an older one spells.
+ */
+#define MCP_CONFIG_MARKER "ai.mcp_config"
+
+/*
+ * Weak, for an embedded agent: the library is linked into this process,
+ * so there is no executable to look in, and one from before the key is
+ * not a reason for clawtilla not to build.
+ */
+extern const gchar *lc_config_get_mcp_config(LcConfig *self)
+	__attribute__((weak));
+
+/* ── Where ───────────────────────────────────────────────────────── */
+
+gchar *
+clawt_agent_launch_root(
+	const gchar *state_root
+){
+	g_return_val_if_fail(state_root != NULL, NULL);
+
+	return g_build_filename(state_root, LAUNCH, NULL);
+}
+
+gchar *
+clawt_agent_launch_dir(
+	const gchar *agent_state_dir
+){
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *parent = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *top = NULL;
+
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+
+	id = g_path_get_basename(agent_state_dir);
+	parent = g_path_get_dirname(agent_state_dir);
+	name = g_path_get_basename(parent);
+	top = g_path_get_dirname(parent);
+
+	if (g_strcmp0(name, AGENTS) != 0)
+		return g_build_filename(agent_state_dir, LAUNCH, NULL);
+
+	return g_build_filename(top, LAUNCH, id, NULL);
+}
+
+gchar *
+clawt_agent_launch_state_dir(
+	const gchar *config_path
+){
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *parent = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *top = NULL;
+
+	g_return_val_if_fail(config_path != NULL, NULL);
+
+	dir = g_path_get_dirname(config_path);
+	id = g_path_get_basename(dir);
+	parent = g_path_get_dirname(dir);
+	name = g_path_get_basename(parent);
+	top = g_path_get_dirname(parent);
+
+	if (g_strcmp0(name, LAUNCH) == 0)
+		return g_build_filename(top, AGENTS, id, NULL);
+
+	/*
+	 * An agent called "launch" has its own state directory of that name,
+	 * in agents/; only outside one is it clawt_agent_launch_dir()'s.
+	 */
+	if (g_strcmp0(id, LAUNCH) == 0 && g_strcmp0(name, AGENTS) != 0)
+		return g_steal_pointer(&parent);
+
+	return g_steal_pointer(&dir);
+}
+
+/* @name in the launch directory for a confined agent, else beside it. */
+static gchar *
+path_for(
+	ClawtAgentConfig *agent,
+	const gchar      *agent_state_dir,
+	const gchar      *name
+){
+	g_autofree gchar *dir = NULL;
+
+	if (!clawt_agent_confine_tools_wanted(agent))
+		return g_build_filename(agent_state_dir, name, NULL);
+
+	dir = clawt_agent_launch_dir(agent_state_dir);
+	return g_build_filename(dir, name, NULL);
+}
+
+gchar *
+clawt_agent_launch_config_path(
+	ClawtAgentConfig *agent,
+	const gchar      *agent_state_dir
+){
+	g_return_val_if_fail(agent != NULL, NULL);
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+
+	return path_for(agent, agent_state_dir, "config.yaml");
+}
+
+gchar *
+clawt_agent_launch_find_config(
+	const gchar *agent_state_dir
+){
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+
+	dir = clawt_agent_launch_dir(agent_state_dir);
+	path = g_build_filename(dir, "config.yaml", NULL);
+
+	if (g_file_test(path, G_FILE_TEST_EXISTS))
+		return g_steal_pointer(&path);
+
+	return g_build_filename(agent_state_dir, "config.yaml", NULL);
+}
+
+gchar *
+clawt_agent_launch_settings_path(
+	ClawtAgentConfig *agent,
+	const gchar      *agent_state_dir
+){
+	g_return_val_if_fail(agent != NULL, NULL);
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+
+	return path_for(agent, agent_state_dir, "claude-settings.json");
+}
+
+gchar *
+clawt_agent_launch_mcp_path(
+	const gchar *agent_state_dir
+){
+	g_autofree gchar *dir = NULL;
+
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+
+	dir = clawt_agent_launch_dir(agent_state_dir);
+	return g_build_filename(dir, "mcp.json", NULL);
+}
+
+gchar *
+clawt_agent_launch_relay_path(
+	const gchar *agent_state_dir
+){
+	g_autofree gchar *dir = NULL;
+
+	g_return_val_if_fail(agent_state_dir != NULL, NULL);
+
+	dir = clawt_agent_launch_dir(agent_state_dir);
+	return g_build_filename(dir, "relay.yaml", NULL);
+}
+
+/* ── What a libreclaw can do ─────────────────────────────────────── */
+
+/* One file's answer, and what the file was when it was given. */
+typedef struct {
+	dev_t    device;
+	ino_t    inode;
+	goffset  size;
+	gint64   mtime;
+	gboolean has;
+} Probe;
+
+G_LOCK_DEFINE_STATIC(probes);
+static GHashTable *probes = NULL;       /* "marker\npath" -> Probe */
+
+/*
+ * Whether @data holds @needle, without memmem(): gnu89 and glibc's
+ * feature macros make it a declaration we would have to ask for, and
+ * this runs once per build of a binary.
+ */
+static gboolean
+bytes_contain(const gchar *data, gsize length, const gchar *needle)
+{
+	gsize needle_length = strlen(needle);
+	const gchar *at = data;
+	const gchar *end = data + length;
+
+	if (needle_length == 0 || length < needle_length)
+		return FALSE;
+
+	while ((gsize)(end - at) >= needle_length) {
+		const gchar *first = memchr(at, needle[0],
+		                            (gsize)(end - at) - needle_length + 1);
+
+		if (first == NULL)
+			return FALSE;
+
+		if (memcmp(first, needle, needle_length) == 0)
+			return TRUE;
+
+		at = first + 1;
+	}
+
+	return FALSE;
+}
+
+gboolean
+clawt_libreclaw_contains(
+	const gchar  *libreclaw,
+	const gchar  *marker,
+	const gchar  *feature,
+	gboolean     *out_has,
+	GError      **error
+){
+	GStatBuf st;
+	Probe *probe;
+	g_autoptr(GMappedFile) mapped = NULL;
+	g_autoptr(GError) local = NULL;
+	g_autofree gchar *key = NULL;
+
+	g_return_val_if_fail(libreclaw != NULL, FALSE);
+	g_return_val_if_fail(marker != NULL, FALSE);
+	g_return_val_if_fail(feature != NULL, FALSE);
+	g_return_val_if_fail(out_has != NULL, FALSE);
+
+	*out_has = FALSE;
+
+	if (g_stat(libreclaw, &st) != 0) {
+		gint saved = errno;
+
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+		            "cannot read %s to see whether it has %s: %s",
+		            libreclaw, feature, g_strerror(saved));
+		return FALSE;
+	}
+
+	key = g_strconcat(marker, "\n", libreclaw, NULL);
+
+	/* A rebuild in place changes the size or the time, a mv the inode. */
+	G_LOCK(probes);
+	probe = probes != NULL ? g_hash_table_lookup(probes, key) : NULL;
+	if (probe != NULL && probe->device == st.st_dev &&
+	    probe->inode == st.st_ino && probe->size == (goffset)st.st_size &&
+	    probe->mtime == (gint64)st.st_mtime) {
+		*out_has = probe->has;
+		G_UNLOCK(probes);
+		return TRUE;
+	}
+	G_UNLOCK(probes);
+
+	mapped = g_mapped_file_new(libreclaw, FALSE, &local);
+	if (mapped == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "cannot read %s to see whether it has %s: %s",
+		            libreclaw, feature, local->message);
+		return FALSE;
+	}
+
+	*out_has = bytes_contain(g_mapped_file_get_contents(mapped),
+	                         g_mapped_file_get_length(mapped), marker);
+
+	G_LOCK(probes);
+	if (probes == NULL)
+		probes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		                               g_free);
+	probe = g_new0(Probe, 1);
+	probe->device = st.st_dev;
+	probe->inode = st.st_ino;
+	probe->size = (goffset)st.st_size;
+	probe->mtime = (gint64)st.st_mtime;
+	probe->has = *out_has;
+	g_hash_table_replace(probes, g_steal_pointer(&key), probe);
+	G_UNLOCK(probes);
+
+	return TRUE;
+}
+
+gboolean
+clawt_libreclaw_takes_mcp_config(
+	const gchar  *libreclaw,
+	gboolean     *out_takes,
+	GError      **error
+){
+	g_return_val_if_fail(out_takes != NULL, FALSE);
+
+	if (libreclaw == NULL) {
+		*out_takes = lc_config_get_mcp_config != NULL;
+		return TRUE;
+	}
+
+	return clawt_libreclaw_contains(libreclaw, MCP_CONFIG_MARKER,
+	                                "ai.mcp_config", out_takes, error);
+}
+
+gboolean
+clawt_agent_launch_check_libreclaw(
+	gboolean      confined,
+	const gchar  *libreclaw,
+	GError      **error
+){
+	gboolean takes = FALSE;
+
+	if (!confined)
+		return TRUE;
+
+	/* Not known is not started: this is what the confinement rests on. */
+	if (!clawt_libreclaw_takes_mcp_config(libreclaw, &takes, error)) {
+		g_prefix_error(error, "computer.confine_tools: ");
+		return FALSE;
+	}
+
+	if (takes)
+		return TRUE;
+
+	g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+	            "computer.confine_tools: %s does not know ai.mcp_config, so "
+	            "the agent's CLI would also start what its computer leaves in "
+	            "the workspace. Rebuild libreclaw from the version this "
+	            "clawtilla is pinned to, or set defaults.libreclaw_binary to "
+	            "one that has it",
+	            libreclaw != NULL ? libreclaw
+	                              : "the libreclaw built into clawtillad");
+	return FALSE;
+}

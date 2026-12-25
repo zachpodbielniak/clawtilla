@@ -48,6 +48,18 @@ ClawtEmbeddedRuntime *clawt_embedded_runtime_new(ClawtAgentConfig *config,
                                                  GMainContext     *main_context);
 
 /**
+ * clawt_embedded_runtime_set_config_path:
+ * @self: a #ClawtEmbeddedRuntime
+ * @path: the rendered libreclaw config.yaml to run against
+ *
+ * As clawt_process_runtime_set_config_path(), for the next start.
+ *
+ * Since: 0.106.0
+ */
+void clawt_embedded_runtime_set_config_path(ClawtEmbeddedRuntime *self,
+                                            const gchar          *path);
+
+/**
  * clawt_embedded_runtime_get_app:
  * @self: a #ClawtEmbeddedRuntime
  *

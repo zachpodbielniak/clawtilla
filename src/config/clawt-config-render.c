@@ -1549,8 +1549,23 @@ render_agent(ClawtConfig       *config,
      * validator has already disabled an agent whose CLI or computer
      * cannot carry it.
      */
-    if (clawt_agent_confine_tools_wanted(agent))
+    if (clawt_agent_confine_tools_wanted(agent)) {
         append_key_bool(out, 2, "confine_tools", TRUE);
+
+        /*
+         * And the only MCP servers it starts, in place of the workspace's
+         * .mcp.json: the workspace is what the agent's computer writes,
+         * and a server is a program on this machine.  A libreclaw that
+         * does not know the key is not started
+         * (clawt_agent_launch_check_libreclaw()).
+         */
+        if (state_dir != NULL) {
+            g_autofree gchar *servers =
+                clawt_agent_launch_mcp_path(state_dir);
+
+            append_key_value(out, 2, "mcp_config", servers);
+        }
+    }
     /*
      * The program an acp agent is (libreclaw's ai.command, since 0.28.0),
      * only for that provider: another CLI has nothing to start it with.
@@ -1633,7 +1648,7 @@ render_agent(ClawtConfig       *config,
 
         if (settings_wanted) {
             g_autofree gchar *settings =
-                clawt_workspace_claude_settings_path(state_dir);
+                clawt_agent_launch_settings_path(agent, state_dir);
 
             append_key_value(out, 4, "settings_path", settings);
         }
@@ -2309,8 +2324,21 @@ clawt_config_plan_agent_files(ClawtConfig       *config,
      * agent's config.yaml, unchanged, on every verb that changes the
      * fleet -- 500 fsyncs on a 500-agent fleet for one agent.set.
      */
-    config_path = g_build_filename(state_dir, "config.yaml", NULL);
+    config_path = clawt_agent_launch_config_path(agent, state_dir);
     clawt_file_plan_write(plan, config_path, rendered, 0600, TRUE, 0);
+
+    /* One of the two is read; the other would be found first, or wrong. */
+    {
+        g_autofree gchar *beside = g_build_filename(state_dir, "config.yaml",
+                                                    NULL);
+        g_autofree gchar *launch = clawt_agent_launch_dir(state_dir);
+        g_autofree gchar *apart = g_build_filename(launch, "config.yaml",
+                                                   NULL);
+
+        clawt_file_plan_remove(plan,
+                               g_strcmp0(config_path, beside) == 0 ? apart
+                                                                   : beside);
+    }
 
     if (out_config_path != NULL)
         *out_config_path = g_steal_pointer(&config_path);

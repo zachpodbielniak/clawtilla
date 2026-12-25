@@ -194,6 +194,19 @@ clawt_process_runtime_set_binary(ClawtProcessRuntime *self, const gchar *path)
 }
 
 void
+clawt_process_runtime_set_config_path(ClawtProcessRuntime *self,
+                                      const gchar         *path)
+{
+    g_autofree gchar *copy = g_strdup(path);
+
+    g_return_if_fail(CLAWT_IS_PROCESS_RUNTIME(self));
+    g_return_if_fail(path != NULL);
+
+    g_free(self->config_path);
+    self->config_path = g_steal_pointer(&copy);
+}
+
+void
 clawt_process_runtime_set_wants_matrix_glib(ClawtProcessRuntime *self,
                                             gboolean             wants)
 {
@@ -628,6 +641,7 @@ typedef struct {
     gchar               *binary;          /* the override, or NULL */
     gchar               *config_path;
     gboolean             wants_matrix_glib;
+    gboolean             confine_tools;
     ClawtRuntimeNetwork  network;
     gchar               *gate_socket;
     gchar               *relay;           /* the override, or NULL */
@@ -699,6 +713,7 @@ start_plan_new(ClawtProcessRuntime *self)
         plan->agent_id = g_strdup(clawt_agent_config_get_id(config));
         plan->provider = g_strdup(
             clawt_agent_config_get_string(config, "model.provider"));
+        plan->confine_tools = clawt_agent_confine_tools_wanted(config);
     }
     if (self->environment != NULL)
         plan->environment = g_hash_table_ref(self->environment);
@@ -887,7 +902,9 @@ start_plan_run(StartPlan *plan, GError **error)
         return FALSE;
     }
 
-    if (!check_matrix_glib_binary(plan->wants_matrix_glib, binary, error))
+    if (!check_matrix_glib_binary(plan->wants_matrix_glib, binary, error) ||
+        !clawt_agent_launch_check_libreclaw(plan->confine_tools, binary,
+                                            error))
         return FALSE;
 
     argv[0] = binary;

@@ -1289,7 +1289,8 @@ static void
 plan_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
                      const gchar *state_dir, ClawtFilePlan *plan)
 {
-    g_autofree gchar *path = clawt_workspace_claude_settings_path(state_dir);
+    g_autofree gchar *path = clawt_agent_launch_settings_path(agent,
+                                                              state_dir);
     g_autofree gchar *cli = NULL;
     g_autofree gchar *token_file = NULL;
     g_autofree gchar *command = NULL;
@@ -1301,6 +1302,18 @@ plan_claude_settings(ClawtAgentConfig *agent, const gchar *daemon_socket,
     gint ask_timeout;
     gint deadline;
     gint timeout;
+
+    /* And not a second one where the other kind of agent has it. */
+    {
+        g_autofree gchar *beside =
+            clawt_workspace_claude_settings_path(state_dir);
+        g_autofree gchar *launch = clawt_agent_launch_dir(state_dir);
+        g_autofree gchar *apart = g_build_filename(
+            launch, "claude-settings.json", NULL);
+
+        clawt_file_plan_remove(plan, g_strcmp0(path, beside) == 0 ? apart
+                                                                  : beside);
+    }
 
     if (!hook && !claude) {
         clawt_file_plan_remove(plan, path);
@@ -1590,20 +1603,15 @@ build_integration_server(ClawtIntegrationBinding  *binding,
  * the workspace was last rendered, which for an hour-long access token
  * is almost never the one that works.
  */
-GStrv
-clawt_workspace_connector_relay_argv(ClawtConfig *config,
-                                     const gchar *connector,
-                                     const gchar *agent_id,
-                                     const gchar *daemon_socket,
-                                     gboolean     app_call)
+static GStrv
+relay_argv(const gchar *config_path,
+           const gchar *connector,
+           const gchar *agent_id,
+           const gchar *daemon_socket,
+           gboolean     app_call)
 {
     GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
-    const gchar *config_path;
 
-    g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
-    g_return_val_if_fail(connector != NULL, NULL);
-
-    config_path = clawt_config_get_path(config);
     g_ptr_array_add(argv, sibling_binary_path("clawtilla"));
 
     /*
@@ -1640,24 +1648,40 @@ clawt_workspace_connector_relay_argv(ClawtConfig *config,
     return (GStrv)g_ptr_array_free(argv, FALSE);
 }
 
+/* The relay the daemon runs itself, outside any box. */
+GStrv
+clawt_workspace_connector_relay_argv(ClawtConfig *config,
+                                     const gchar *connector,
+                                     const gchar *agent_id,
+                                     const gchar *daemon_socket,
+                                     gboolean     app_call)
+{
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+    g_return_val_if_fail(connector != NULL, NULL);
+
+    return relay_argv(clawt_config_get_path(config), connector, agent_id,
+                      daemon_socket, app_call);
+}
+
 GStrv
 clawt_workspace_view_relay_argv(ClawtConfig *config,
                                 const gchar *agent_id,
                                 const gchar *daemon_socket)
 {
     GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
-    const gchar *config_path = config != NULL ? clawt_config_get_path(config)
-                                              : NULL;
+
+    /*
+     * Not named: the relay asks the daemon for everything, and an agent's
+     * box is given each file its servers' command lines name -- which
+     * made this one the way the whole fleet's configuration got in.
+     */
+    (void)config;
 
     g_return_val_if_fail(agent_id != NULL, NULL);
 
     g_ptr_array_add(argv, sibling_binary_path("clawtilla"));
 
     /* Global options before the verb, as for the connector relay. */
-    if (config_path != NULL) {
-        g_ptr_array_add(argv, g_strdup("--config"));
-        g_ptr_array_add(argv, g_strdup(config_path));
-    }
     if (daemon_socket != NULL) {
         g_ptr_array_add(argv, g_strdup("--socket"));
         g_ptr_array_add(argv, g_strdup(daemon_socket));
@@ -1677,15 +1701,20 @@ clawt_workspace_view_relay_argv(ClawtConfig *config,
     return (GStrv)g_ptr_array_free(argv, FALSE);
 }
 
+/*
+ * An agent's connector.  Its relay runs where the agent does, so what it
+ * reads is @relay_config, with that agent's connectors in it, and never
+ * the fleet's own file: every other agent, address and path is in that.
+ */
 static JsonObject *
-build_connector_server(ClawtConfig             *config,
+build_connector_server(const gchar             *relay_config,
                        ClawtIntegrationBinding *binding,
                        const gchar             *daemon_socket)
 {
     JsonObject *entry = json_object_new();
     JsonArray *args = json_array_new();
-    g_auto(GStrv) argv = clawt_workspace_connector_relay_argv(
-        config, clawt_integration_binding_get_name(binding),
+    g_auto(GStrv) argv = relay_argv(
+        relay_config, clawt_integration_binding_get_name(binding),
         clawt_integration_binding_get_agent_id(binding), daemon_socket,
         FALSE);
     guint i;
@@ -1794,6 +1823,10 @@ clawt_workspace_plan_mcp_config(ClawtConfig      *config,
     g_autoptr(JsonObject) desktop = NULL;
     JsonArray *args;
     g_autofree gchar *workspace = NULL;
+    g_autofree gchar *launch = NULL;
+    g_autofree gchar *relay_config = NULL;
+    g_autofree gchar *own_servers = NULL;
+    gboolean connectors = FALSE;
     guint e;
 
     g_return_val_if_fail(agent != NULL, FALSE);
@@ -1805,6 +1838,11 @@ clawt_workspace_plan_mcp_config(ClawtConfig      *config,
         return TRUE;
 
     clawt_workspace_plan_roots(agent, plan);
+
+    launch = clawt_agent_launch_dir(state_dir);
+    relay_config = clawt_agent_launch_relay_path(state_dir);
+    own_servers = clawt_agent_launch_mcp_path(state_dir);
+    clawt_file_plan_ensure_dir(plan, launch, 0700);
 
     envs = g_ptr_array_new_with_free_func(planned_env_free);
 
@@ -1866,8 +1904,9 @@ clawt_workspace_plan_mcp_config(ClawtConfig      *config,
             PlannedEnv *env = NULL;
 
             if (g_strcmp0(type, "connector") == 0) {
-                entry = build_connector_server(config, binding,
+                entry = build_connector_server(relay_config, binding,
                                                daemon_socket);
+                connectors = TRUE;
             } else if (g_strcmp0(type, "mcp") == 0) {
                 env = g_new0(PlannedEnv, 1);
                 entry = build_integration_server(binding, secrets_dir, env,
@@ -1974,6 +2013,15 @@ clawt_workspace_plan_mcp_config(ClawtConfig      *config,
                             entry);
     }
 
+    /* 0600, like the file it is taken from. */
+    if (connectors) {
+        g_autofree gchar *text = clawt_config_dup_relay_yaml(config, agent);
+
+        clawt_file_plan_write(plan, relay_config, text, 0600, TRUE, 0);
+    } else {
+        clawt_file_plan_remove(plan, relay_config);
+    }
+
     /*
      * The CLI's own tools are gated by a different file, planned with this
      * one because both are what an agent's CLI is handed at start.
@@ -1997,6 +2045,12 @@ clawt_workspace_plan_mcp_config(ClawtConfig      *config,
                                 g_steal_pointer(&env->refs),
                                 env->base_dir, env->timeout, env->what);
     }
+
+    /* Last: it is said about the op above. */
+    if (clawt_agent_confine_tools_wanted(agent))
+        clawt_file_plan_mcp_own(plan, own_servers);
+    else
+        clawt_file_plan_remove(plan, own_servers);
 
     return TRUE;
 }

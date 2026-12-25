@@ -128,6 +128,10 @@ Config file: `-c PATH`, else `~/.clawtilla/config.yaml` (called `clawtilla.yaml`
 | `credentials/` | GENERATED from secret references, 0600 |
 | `sessions/libreclaw.db` | libreclaw's database (token_usage rows: spend comes from here) |
 
+### `<state_dir>/launch/<id>/` (0.106.0; GENERATED, in no computer)
+
+`relay.yaml` (what its connectors' relays read) for every agent with a connector; with `computer.confine_tools` also `config.yaml`, `claude-settings.json` and `mcp.json`, which are then not in `agents/<id>/`.
+
 ### `<state_dir>/stores/<id>/` (0.105.0; daemon-only, in no box)
 
 | Path | What |

@@ -302,6 +302,7 @@
 #include "office/clawt-office-camera.h"
 #include "office/clawt-office-board.h"
 #include "agent/clawt-agent-confine.h"
+#include "agent/clawt-agent-launch.h"
 #include "agent/clawt-agent-login.h"
 #include "agent/clawt-agent-store.h"
 
