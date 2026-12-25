@@ -416,6 +416,8 @@ test_the_manager_rekeys_a_renamed_agents_rooms(void)
     g_autofree gchar *old_path = NULL;
     g_autofree gchar *new_path = NULL;
     g_autoptr(ClawtMessage) message = NULL;
+    g_autoptr(ClawtMessage) late = NULL;
+    g_autoptr(ClawtMessage) answer = NULL;
     g_autoptr(GPtrArray) history = NULL;
     ClawtRoom *room;
     ClawtRoom *group;
@@ -432,6 +434,12 @@ test_the_manager_rekeys_a_renamed_agents_rooms(void)
     new_path = clawt_room_manager_get_transcript_path(rooms, new_id);
     g_assert_cmpint(g_rename(old_path, new_path), ==, 0);
 
+    /* Said after the file was copied: not in it, and not lost either. */
+    late = clawt_message_new(old_id, "user", "and the guests?");
+    clawt_room_append(room, late, NULL);
+    answer = clawt_message_new(old_id, "kudu", "three of them");
+    clawt_room_append(room, answer, NULL);
+
     g_assert_cmpuint(clawt_room_manager_rename_agent(rooms, "kudu", "zebra"),
                      ==, 2);
 
@@ -440,9 +448,17 @@ test_the_manager_rekeys_a_renamed_agents_rooms(void)
     g_assert_nonnull(room);
     g_assert_true(clawt_room_has_member(room, "zebra"));
     history = clawt_room_get_history(room, 0);
-    g_assert_cmpuint(history->len, ==, 1);
+    g_assert_cmpuint(history->len, ==, 3);
     g_assert_cmpstr(clawt_message_get_body(g_ptr_array_index(history, 0)), ==,
                     "the morning brief");
+    g_assert_cmpstr(clawt_message_get_sender_id(
+                        g_ptr_array_index(history, 1)), ==, "user");
+    g_assert_cmpstr(clawt_message_get_body(g_ptr_array_index(history, 2)), ==,
+                    "three of them");
+    g_assert_cmpstr(clawt_message_get_sender_id(
+                        g_ptr_array_index(history, 2)), ==, "zebra");
+    g_assert_cmpstr(clawt_message_get_room_id(
+                        g_ptr_array_index(history, 2)), ==, new_id);
     g_assert_true(clawt_room_has_member(group, "zebra"));
     g_assert_false(clawt_room_has_member(group, "kudu"));
 

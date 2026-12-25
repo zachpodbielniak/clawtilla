@@ -193,6 +193,16 @@ clawt_message_copy(ClawtMessage *self)
 }
 
 void
+clawt_message_set_sender_id(ClawtMessage *self, const gchar *sender_id)
+{
+    g_return_if_fail(self != NULL);
+    g_return_if_fail(sender_id != NULL);
+
+    g_free(self->sender_id);
+    self->sender_id = g_strdup(sender_id);
+}
+
+void
 clawt_message_free(ClawtMessage *self)
 {
     if (self == NULL)

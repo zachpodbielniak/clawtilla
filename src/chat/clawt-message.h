@@ -168,6 +168,16 @@ const gchar *clawt_message_get_model(ClawtMessage *self);
 void clawt_message_set_room_id(ClawtMessage *self, const gchar *room_id);
 
 /**
+ * clawt_message_set_sender_id:
+ * @self: a #ClawtMessage
+ * @sender_id: who said it
+ *
+ * Replaces who the message is from.  For an agent that was renamed: what
+ * it said is said by its new id.
+ */
+void clawt_message_set_sender_id(ClawtMessage *self, const gchar *sender_id);
+
+/**
  * clawt_message_set_request_context:
  * @self: a #ClawtMessage
  * @room: (nullable): the conversation in which the request was made

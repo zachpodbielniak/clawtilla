@@ -1008,6 +1008,36 @@ clawt_room_manager_remove(ClawtRoomManager *self, const gchar *room_id)
     return TRUE;
 }
 
+/*
+ * What was said in @old and is not in @room, which has just read the file
+ * the caller moved.  A line reaches its file on the store writer, so one
+ * still queued when the file was copied is in the file later but was in
+ * no renamed room until the next start: the conversation looked empty.
+ * Only ever the last ones, the file being written in order.
+ */
+static void
+carry_history(ClawtRoom *old, ClawtRoom *room, const gchar *from,
+              const gchar *to)
+{
+    g_autoptr(GPtrArray) said = clawt_room_get_history(old, 0);
+    guint first = said->len;
+    guint i;
+
+    while (first > 0 &&
+           clawt_room_get_message(room, clawt_message_get_id(
+               g_ptr_array_index(said, first - 1))) == NULL)
+        first--;
+
+    for (i = first; i < said->len; i++) {
+        ClawtMessage *message = g_ptr_array_index(said, i);
+
+        clawt_message_set_room_id(message, clawt_room_get_id(room));
+        if (g_strcmp0(clawt_message_get_sender_id(message), from) == 0)
+            clawt_message_set_sender_id(message, to);
+        clawt_room_restore(room, message);
+    }
+}
+
 guint
 clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
                                 const gchar *to)
@@ -1027,6 +1057,7 @@ clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
     for (i = 0; i < ids->len; i++) {
         const gchar *room_id = g_ptr_array_index(ids, i);
         ClawtRoom *room = g_hash_table_lookup(self->rooms, room_id);
+        g_autoptr(ClawtRoom) old = NULL;
         g_autofree gchar *renamed = NULL;
         g_autofree gchar *name = NULL;
 
@@ -1049,6 +1080,7 @@ clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
          * transcript the caller moved to its new name.
          */
         name = g_strdup(clawt_room_get_name(room));
+        old = g_object_ref(room);
         clawt_room_manager_remove(self, room_id);
 
         if (g_str_has_prefix(renamed, "dm:")) {
@@ -1064,6 +1096,10 @@ clawt_room_manager_rename_agent(ClawtRoomManager *self, const gchar *from,
             clawt_room_manager_get_inbox(self, renamed + strlen("inbox:"),
                                          to);
         }
+
+        room = g_hash_table_lookup(self->rooms, renamed);
+        if (room != NULL)
+            carry_history(old, room, from, to);
 
         changed++;
     }
