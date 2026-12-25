@@ -351,8 +351,13 @@ clawt_daemon_teardown_files_done(ClawtDaemon *self, const gchar *agent_id,
 {
     g_return_if_fail(CLAWT_IS_DAEMON(self));
 
-    /* Not waited for to the end: the record is what finishes it. */
-    if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_TIMEOUT))
+    /*
+     * Not waited for to the end, or something could not be removed: the
+     * record is what finishes it.  Only what lies outside the roots is
+     * not going to be removed the next time either.
+     */
+    if (error != NULL && !g_error_matches(error, CLAWT_ERROR,
+                                          CLAWT_ERROR_INVALID_ARGUMENT))
         return;
 
     record_strike(self, agent_id, "files");
@@ -528,6 +533,13 @@ on_resumed_files(gboolean ok, gboolean was_linked, const GError *error,
     if (ok)
         g_message("agent %s: its files are removed, as its removal asked",
                   resume->agent_id);
+    else if (!g_error_matches(error, CLAWT_ERROR,
+                              CLAWT_ERROR_INVALID_ARGUMENT))
+        g_warning("agent %s was removed and some of its files are not (%s). "
+                  "Delete them, or %s/teardowns/%s" RECORD_SUFFIX " to keep "
+                  "them", resume->agent_id,
+                  error != NULL ? error->message : "?",
+                  resume->daemon->state_dir, resume->agent_id);
     else
         /* A path outside the roots stays outside them: said once. */
         g_warning("agent %s was removed and its files are not (%s): "

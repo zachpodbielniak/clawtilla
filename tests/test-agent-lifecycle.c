@@ -986,6 +986,48 @@ test_a_removal_is_not_finished_on_a_guess(void)
     fixture_teardown(&fixture);
 }
 
+/* Files that could not be removed stay on the record until they are. */
+static void
+test_what_is_left_stays_on_the_record(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *file = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *inner = NULL;
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *record = NULL;
+
+    if (geteuid() == 0) {
+        g_test_skip("root removes from a read-only directory");
+        return;
+    }
+
+    fixture_setup(&fixture, QEMU_AGENT);
+    fixture_down(&fixture);
+
+    file = put_file(&fixture, "gnu");
+    dir = g_path_get_dirname(file);
+    inner = g_build_filename(dir, "locked", NULL);
+    kept = g_build_filename(inner, "file", NULL);
+    write_file(kept, "x\n");
+    g_assert_cmpint(g_chmod(inner, 0500), ==, 0);
+    record = put_record(&fixture, "gnu", dir, FALSE);
+
+    fixture_up(&fixture);
+    wait_removed(&fixture);
+    g_assert_true(g_file_test(kept, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(record, G_FILE_TEST_EXISTS));
+    fixture_down(&fixture);
+
+    g_assert_cmpint(g_chmod(inner, 0700), ==, 0);
+    fixture_up(&fixture);
+    wait_removed(&fixture);
+    g_assert_false(g_file_test(dir, G_FILE_TEST_EXISTS));
+    g_assert_false(g_file_test(record, G_FILE_TEST_EXISTS));
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * A machine nobody could be asked about, podomation's module being
  * missing, stays on the record through the removal and the next start.
@@ -3878,6 +3920,8 @@ main(int argc, char **argv)
                     test_a_cut_short_removal_is_finished);
     g_test_add_func("/agent-lifecycle/remove/not-on-a-guess",
                     test_a_removal_is_not_finished_on_a_guess);
+    g_test_add_func("/agent-lifecycle/remove/left-stays-on-the-record",
+                    test_what_is_left_stays_on_the_record);
     g_test_add_func("/agent-lifecycle/remove/unasked-stays-on-the-record",
                     test_an_unasked_machine_stays_on_the_record);
     g_test_add_func("/agent-lifecycle/remove/keeps-the-loop",

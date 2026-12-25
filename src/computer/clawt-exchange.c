@@ -313,6 +313,8 @@ typedef struct {
     gint64    mtime;
     gint64    size;
     guint     entries;  /* of a box's item, how many are in it */
+    gint64    changed;  /* its ctime in nanoseconds, which nobody can set */
+    guint     weight;   /* the entries of all items of its size in the box */
 } FileEntry;
 
 static void
@@ -379,6 +381,8 @@ file_entry_new(ClawtWalk *walk, const gchar *name, const struct stat *info)
     entry->device = info->st_dev;
     entry->inode = info->st_ino;
     entry->mtime = (gint64)info->st_mtime;
+    entry->changed = (gint64)info->st_ctim.tv_sec * 1000000000 +
+                     (gint64)info->st_ctim.tv_nsec;
 
     return entry;
 }
@@ -547,17 +551,55 @@ by_mtime(gconstpointer a, gconstpointer b)
     return 0;
 }
 
-/* The fullest first, and of two as full the older. */
+/* Of the size there is most of first, and of that the newest first. */
 static gint
-by_entries(gconstpointer a, gconstpointer b)
+by_weight(gconstpointer a, gconstpointer b)
 {
     const FileEntry *left = *(FileEntry * const *)a;
     const FileEntry *right = *(FileEntry * const *)b;
 
-    if (left->entries != right->entries)
-        return left->entries > right->entries ? -1 : 1;
+    if (left->weight != right->weight)
+        return left->weight > right->weight ? -1 : 1;
+    if (left->changed != right->changed)
+        return left->changed > right->changed ? -1 : 1;
 
-    return by_mtime(a, b);
+    return 0;
+}
+
+/*
+ * Whose an item is cannot be told: every computer writes as the user the
+ * daemon runs as.  But whatever filled the box is most of what is in it,
+ * so the items are put together by size -- loose files, small directories,
+ * larger ones, each up to twice the one before -- and each is given the
+ * entries of all of its size.  A hundred thousand loose files then weigh
+ * more than one directory of a hundred, which is somebody else's.
+ */
+static void
+weigh_items(GPtrArray *full)
+{
+    g_autoptr(GHashTable) sizes = g_hash_table_new_full(g_str_hash,
+                                                        g_str_equal,
+                                                        g_free, NULL);
+    guint pass;
+    guint i;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < full->len; i++) {
+            FileEntry *item = g_ptr_array_index(full, i);
+            const gchar *end = strchr(item->path, '/');
+            g_autofree gchar *key = g_strdup_printf(
+                "%u/%.*s", g_bit_storage(item->entries),
+                end != NULL ? (gint)(end - item->path)
+                            : (gint)strlen(item->path), item->path);
+            guint sum = GPOINTER_TO_UINT(g_hash_table_lookup(sizes, key));
+
+            if (pass == 0)
+                g_hash_table_replace(sizes, g_steal_pointer(&key),
+                                     GUINT_TO_POINTER(sum + item->entries));
+            else
+                item->weight = sum;
+        }
+    }
 }
 
 /* How many entries @box, the first name of a path, still has in @items. */
@@ -583,8 +625,9 @@ box_count(GHashTable *boxes, const gchar *path)
 }
 
 /*
- * Takes the fullest items of each directory that holds too much until
- * half of the limit is left of what was counted.  Returns how many went.
+ * Takes from each directory that holds too much what there is most of
+ * (weigh_items()) until half of the limit is left of what was counted.
+ * Returns how many items went.
  */
 static guint
 thin_out(const gchar *root, GPtrArray *full)
@@ -602,7 +645,8 @@ thin_out(const gchar *root, GPtrArray *full)
         box_change(boxes, item->path, (gint)item->entries);
     }
 
-    g_ptr_array_sort(full, by_entries);
+    weigh_items(full);
+    g_ptr_array_sort(full, by_weight);
 
     for (i = 0; i < full->len; i++) {
         FileEntry *item = g_ptr_array_index(full, i);
@@ -615,8 +659,8 @@ thin_out(const gchar *root, GPtrArray *full)
     }
 
     if (removed > 0)
-        g_message("exchange: removed %u of the fullest entries of director"
-                  "ies in %s that held more than %d files and directories",
+        g_message("exchange: removed %u entries of directories in %s "
+                  "that held more than %d files and directories",
                   removed, root, limit);
 
     return removed;

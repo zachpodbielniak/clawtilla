@@ -3521,9 +3521,13 @@ sweep has to end (since 0.106.0, VENTURE #1030).  Nothing more than 64
 levels down is looked at: a directory there counts as over the limit
 whatever is in it, and is removed whole, also when it holds nothing but
 more directories.  And one agent's directory, like ~shared/~, may hold
-500000 files and directories: past that the entries in it with the most in
-them are removed until half of that is left, and no other agent's are
-touched.  The log says how much of either there was.  Both apply only while
+500000 files and directories.  Past that, what there is most of in it (loose
+files, or directories of about one size) is removed, the newest first, until
+half of the limit is left.  An agent's own directory is counted by itself, so
+no other agent's is touched.  In ~shared/~ everybody writes as the same user,
+so clawtilla cannot know whose a file is: what filled it goes first, but files
+of another agent that look the same and are newer go with it.  Keep nothing in
+~shared/~ that has no other copy.  The log says how much of either there was.  Both apply only while
 the size limit is on; with ~exchange_max_bytes: 0~ nothing is removed.
 
 ** Desktop control

@@ -5343,6 +5343,7 @@ struct _ClawtAgentPurge {
     gboolean            try_all;          /* a failure does not stop the rest */
     gboolean            log_failures;
     gboolean            ok;
+    gboolean            left;             /* a failure that may pass */
     gboolean            was_linked;
     gchar              *error;
     gboolean            stopped;          /* a failure: the transcripts stay */
@@ -5427,6 +5428,10 @@ purge_note_failure(ClawtAgentPurge *purge,
                    const GError    *error)
 {
     purge->ok = FALSE;
+
+    /* Outside its root is where it stays; anything else is tried again. */
+    if (!g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT))
+        purge->left = TRUE;
 
     if (purge->error == NULL && error != NULL)
         purge->error = g_strdup(error->message);
@@ -5514,6 +5519,24 @@ purge_transcripts(ClawtAgentPurge *purge)
     return ok;
 }
 
+/*
+ * Why something is left: %CLAWT_ERROR_INVALID_ARGUMENT when it is not
+ * clawtilla's to remove, which clawt_daemon_teardown_files_done() takes
+ * as the end of it, and %CLAWT_ERROR_FAILED when it could not be.
+ */
+static void
+purge_set_error(ClawtAgentPurge *purge, GError **error)
+{
+    const gchar *why = purge->error != NULL ? purge->error : "not removed";
+
+    if (purge->left)
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "%s; the next start of the daemon tries again", why);
+    else
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_INVALID_ARGUMENT, why);
+}
+
 static gboolean
 purge_done_idle(gpointer data)
 {
@@ -5521,9 +5544,7 @@ purge_done_idle(gpointer data)
     g_autoptr(GError) error = NULL;
 
     if (!purge->ok)
-        g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                            purge->error != NULL ? purge->error
-                                                 : "not removed");
+        purge_set_error(purge, &error);
 
     if (purge->done != NULL)
         purge->done(purge->ok, purge->was_linked, error, purge->done_data);
@@ -6002,9 +6023,7 @@ clawt_daemon_agent_purge_finish(ClawtDaemon      *self,
     ok = purge->ok;
 
     if (!ok)
-        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
-                            purge->error != NULL ? purge->error
-                                                 : "not removed");
+        purge_set_error(purge, error);
 
     clawt_agent_purge_free(purge);
     return ok;
