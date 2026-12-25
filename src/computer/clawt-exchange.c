@@ -10,10 +10,13 @@
 #include "clawtilla.h"
 #include "computer/clawt-exchange.h"
 
-#include <glib/gstdio.h>
-
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 struct _ClawtExchange {
     GObject parent_instance;
@@ -276,7 +279,9 @@ clawt_exchange_list(ClawtExchange *self, const gchar *relative)
 }
 
 typedef struct {
-    gchar  *path;
+    gchar  *path;       /* below the exchange's root */
+    dev_t   device;
+    ino_t   inode;
     gint64  mtime;
     gint64  size;
 } FileEntry;
@@ -299,45 +304,103 @@ clawt_exchange_set_walk_delay(guint microseconds)
     g_atomic_int_set(&collect_delay_us, (gint)microseconds);
 }
 
+/*
+ * The files under @fd, which is taken over, with paths from @where.
+ *
+ * Every agent's computer has a directory in here that it can write, so
+ * each one is entered from the one above and never through a link: a name
+ * asked about and then opened again from the top could be a link to the
+ * operator's own files by then, and the sweep would delete those.
+ */
 static void
-collect(const gchar *dir_path, GPtrArray *out)
+collect_at(gint fd, const gchar *where, GPtrArray *out)
 {
-    g_autoptr(GDir) dir = g_dir_open(dir_path, 0, NULL);
-    const gchar *name;
+    DIR *dir = fdopendir(fd);
+    struct dirent *item;
 
-    if (dir == NULL)
+    if (dir == NULL) {
+        close(fd);
         return;
+    }
 
-    while ((name = g_dir_read_name(dir)) != NULL) {
-        g_autofree gchar *child = g_build_filename(dir_path, name, NULL);
-        GStatBuf info;
+    while ((item = readdir(dir)) != NULL) {
+        g_autofree gchar *child = NULL;
+        struct stat info;
         gint delay = g_atomic_int_get(&collect_delay_us);
+
+        if (strcmp(item->d_name, ".") == 0 ||
+            strcmp(item->d_name, "..") == 0)
+            continue;
 
         if (delay > 0)
             g_usleep((gulong)delay);
 
-        if (g_lstat(child, &info) != 0)
+        if (fstatat(fd, item->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0)
             continue;
 
-        /*
-         * Symlinks are counted but never followed.  A link into the wider
-         * filesystem would make the sweep delete files outside the
-         * exchange entirely.
-         */
         if (S_ISLNK(info.st_mode))
             continue;
 
+        child = (*where != '\0')
+                ? g_strconcat(where, "/", item->d_name, NULL)
+                : g_strdup(item->d_name);
+
         if (S_ISDIR(info.st_mode)) {
-            collect(child, out);
+            gint below = openat(fd, item->d_name,
+                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                O_CLOEXEC);
+
+            if (below >= 0)
+                collect_at(below, child, out);
         } else {
             FileEntry *entry = g_new0(FileEntry, 1);
 
             entry->path = g_steal_pointer(&child);
+            entry->device = info.st_dev;
+            entry->inode = info.st_ino;
             entry->mtime = (gint64)info.st_mtime;
             entry->size = (gint64)info.st_size;
             g_ptr_array_add(out, entry);
         }
     }
+
+    closedir(dir);
+}
+
+static void
+collect(const gchar *root, GPtrArray *out)
+{
+    gint fd = clawt_beneath_open_dir(root, NULL, FALSE, NULL);
+
+    if (fd >= 0)
+        collect_at(fd, "", out);
+}
+
+/*
+ * Removes one file the walk found, if it is still that file.  Its
+ * directory is opened again from the root, following nothing, and the
+ * name in it has to be the inode that was measured: anything else was put
+ * there since, and is not what was judged old or too much.
+ */
+static gboolean
+remove_entry(const gchar *root, const FileEntry *entry)
+{
+    g_autofree gchar *parent = g_path_get_dirname(entry->path);
+    g_autofree gchar *name = g_path_get_basename(entry->path);
+    struct stat info;
+    gboolean gone;
+    gint dir;
+
+    dir = clawt_beneath_open_dir(root, parent, FALSE, NULL);
+    if (dir < 0)
+        return FALSE;
+
+    gone = fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+           info.st_dev == entry->device && info.st_ino == entry->inode &&
+           unlinkat(dir, name, 0) == 0;
+    close(dir);
+
+    return gone;
 }
 
 gint64
@@ -406,7 +469,7 @@ sweep_root(const gchar *root, gint64 max_bytes, gint max_age_days)
         if (!too_old && !over_cap)
             continue;
 
-        if (g_unlink(entry->path) != 0)
+        if (!remove_entry(root, entry))
             continue;
 
         total -= entry->size;

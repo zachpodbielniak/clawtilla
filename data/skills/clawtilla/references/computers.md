@@ -193,7 +193,7 @@ clawtilla cp ~/notes.org researcher:/mnt/clawtilla/exchange/researcher/   # one 
 - Every change applies at the computer's next start ("takes effect at the next start").
 - A relabel walks every file under the source at every start; rootless podman cannot relabel files you do not own, so such a mount is **refused** on add (use `relabel: none`, which on SELinux means visible but unreadable -- mount a copy you own).
 - Validation does not stop a source inside `daemon.state_dir` or `secrets.dir`: check by hand.
-- Every computer that shares host paths gets `/mnt/clawtilla/workspace` (rw; off with `computer.workspace: false`) and `/mnt/clawtilla/exchange` (off with `computer.exchange: false`): `shared/` rw for all, `<agent-id>/` rw for its owner and ro for others. Host side is `defaults.exchange_dir`; `exchange_max_bytes` is never enforced (empty it yourself). On a shared machine workspaces are `/mnt/clawtilla/workspaces/<agent>`.
+- Every computer that shares host paths gets `/mnt/clawtilla/workspace` (rw; off with `computer.workspace: false`) and `/mnt/clawtilla/exchange` (off with `computer.exchange: false`): `shared/` rw for all, `<agent-id>/` rw for its owner and ro for others. Host side is `defaults.exchange_dir`; `exchange_max_bytes` removes the oldest files past it (0 = no cap). On a shared machine workspaces are `/mnt/clawtilla/workspaces/<agent>`.
 
 ## SELinux levels on shared folders
 

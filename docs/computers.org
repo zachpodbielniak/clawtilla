@@ -3504,12 +3504,12 @@ clawtilla cp ~/notes.org researcher:/mnt/clawtilla/exchange/researcher/
   agent's description states both
 - drag-and-drop into the GTK computer panel
 
-*Nothing bounds it today.*  ~clawt_exchange_sweep()~ removes oldest-first
-and never follows a symlink out of the directory, and it is called from
-nowhere -- not by the daemon's minute sweep, not on start, not by a CLI
-verb.  ~defaults.exchange_max_bytes~ is handed to the exchange at
-construction and is read only inside that function, so the cap has never
-once been applied.  The exchange grows until somebody empties it.
+*What bounds it.*  ~defaults.exchange_max_bytes~, applied when an agent
+starts, before a file is put there and by the daemon's periodic sweep:
+~clawt_exchange_sweep()~ removes the oldest files until the rest fit, and 0
+turns it off.  Every agent's computer writes a directory in here, so the
+sweep opens each directory from the one above it, never through a link, and
+removes a file only while it is still the one it measured.
 
 ** Desktop control
 
