@@ -890,6 +890,24 @@ Both are switched off by ~stream_steps: false~.  The reasoning, and why
 a step is deliberately not a message, is in
 [[file:orchestration.org::#turn-steps][Watching a turn while it runs]].
 
+*** What is typed and not saved yet
+:PROPERTIES:
+:CUSTOM_ID: unsaved-settings
+:END:
+
+An agent's page is read again for many reasons that are not yours: a turn ends, a picture is saved, somebody else changes the agent, the configuration is reloaded.  In the GTK and libregnum clients the settings you have changed and not saved stay as you left them, with the keyboard where it was, and every setting you have not touched takes the daemon's new value.  The web client redraws only the panels around its form, never the form.  A setting stops being an edit when it is saved, and edits belong to the agent they were typed for: choosing another agent drops them.
+
+Choosing another agent also takes the last one's page away at once, buttons and all, rather than when the next one's answer arrives, and a confirmation already open is about the agent it names.  Switching to another daemon empties every page the same way, the operator profile included: *Save profile* does nothing until that daemon's own profile has been read.
+
+A text setting emptied and saved goes back to its default, a container image or a VM's cores, memory and disk among them.
+
+*** When the configuration is read again
+:PROPERTIES:
+:CUSTOM_ID: configuration-reloaded
+:END:
+
+~clawtilla config reload~, or anything else that has the daemon read =clawtilla.yaml= again, publishes ~daemon.reloaded~.  Every graphical client then reads the fleet again, and the GTK and libregnum clients the page in front too, once for a burst of reloads.  A conversation is not configuration and is left alone.
+
 *** Settings that take a fixed set of values
 :PROPERTIES:
 :CUSTOM_ID: fixed-choices
@@ -1330,6 +1348,8 @@ by looking at it.
 
 Each agent's own Integrations group, in the agent inspector, shows which
 of these that agent actually has and whether each is healthy.
+
+Each shared one has a switch there for that agent, in the GTK and libregnum clients.  One whose scope is every agent is drawn on and greyed: turning one agent off it is a decision about the whole fleet, so it is made in Settings, by changing the scope.  A switch the daemon refuses goes back to what is true.
 
 See [[file:integrations.org][integrations.org]].
 

@@ -44,7 +44,10 @@ static struct {
     LrgWidget *operator_view;
     LrgWidget *operator_path;
     LrgWidget *operator_learned;
+    LrgWidget *operator_save;
     gchar     *operator_loaded;   /* the text as last read */
+
+    guint      fleet;             /* the ClawtLrgApp:fleet all this is of */
 } state;
 
 /*
@@ -113,6 +116,10 @@ on_recalled(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     g_autoptr(GPtrArray) hits = NULL;
     guint i;
 
+    /* another daemon now, and these are not its conversations */
+    if (GPOINTER_TO_UINT(user_data) != app->fleet)
+        return;
+
     clawt_lrg_clear(state.recall_list);
 
     if (reply == NULL) {
@@ -168,7 +175,7 @@ recall(ClawtLrgApp *app)
     }
 
     clawt_lrg_request(app, "memory.recall", payload, CLAWT_LRG_REQUEST_NONE,
-                      on_recalled, NULL, NULL);
+                      on_recalled, GUINT_TO_POINTER(app->fleet), NULL);
 }
 
 void
@@ -348,6 +355,10 @@ on_operator(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     const gchar *path;
     guint i;
 
+    /* the last daemon's profile, arriving under the next one's */
+    if (GPOINTER_TO_UINT(user_data) != app->fleet)
+        return;
+
     clawt_lrg_clear(state.operator_learned);
 
     if (reply == NULL) {
@@ -377,6 +388,7 @@ on_operator(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     g_free(state.operator_loaded);
     state.operator_loaded = g_strdup(text != NULL ? text : "");
+    lrg_widget_set_enabled(state.operator_save, TRUE);
 
     lrg_label_set_text(LRG_LABEL(state.operator_path),
                        path != NULL ? path : "");
@@ -414,16 +426,32 @@ static void
 load_operator(ClawtLrgApp *app)
 {
     clawt_lrg_request(app, "operator.get", NULL, CLAWT_LRG_QUIET,
-                      on_operator, NULL, NULL);
+                      on_operator, GUINT_TO_POINTER(app->fleet), NULL);
+}
+
+/* A save on its way: what was sent, and the daemon it was sent to. */
+typedef struct {
+    gchar *text;
+    guint  fleet;
+} OperatorSave;
+
+static void
+operator_save_free(gpointer data)
+{
+    OperatorSave *save = data;
+
+    g_free(save->text);
+    g_free(save);
 }
 
 static void
 on_operator_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                   gpointer user_data)
 {
+    OperatorSave *save = user_data;
     g_autofree gchar *refused = NULL;
 
-    if (reply == NULL)
+    if (reply == NULL || save->fleet != app->fleet)
         return;
 
     /*
@@ -431,7 +459,7 @@ on_operator_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
      * replace the editor again.
      */
     g_free(state.operator_loaded);
-    state.operator_loaded = g_strdup(user_data);
+    state.operator_loaded = g_strdup(save->text);
 
     /*
      * A toast rather than a banner: this answers a question somebody is
@@ -449,12 +477,19 @@ static void
 on_operator_save(LrgButton *button, gpointer user_data)
 {
     ClawtLrgApp *app = user_data;
-    g_autofree gchar *text = clawt_lrg_editor_text(state.operator_view);
+    OperatorSave *save;
 
+    /* not read yet: what is on screen is not an edit of this profile */
+    if (state.operator_loaded == NULL || state.fleet != app->fleet)
+        return;
+
+    save = g_new0(OperatorSave, 1);
+    save->text = clawt_lrg_editor_text(state.operator_view);
+    save->fleet = app->fleet;
     clawt_lrg_request(app, "operator.set",
-                      clawt_ipc_payload_new("text", text, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_operator_saved,
-                      g_strdup(text), g_free);
+                      clawt_ipc_payload_new("text", save->text, NULL),
+                      CLAWT_LRG_REQUEST_NONE, on_operator_saved, save,
+                      operator_save_free);
 }
 
 /* ── The page ─────────────────────────────────────────────────────── */
@@ -569,9 +604,13 @@ build(ClawtLrgApp *app)
     lrg_widget_set_valign(state.operator_path, LRG_ALIGN_CENTER);
     clawt_lrg_add(save_line, state.operator_path);
     g_object_unref(state.operator_path);
-    clawt_lrg_take(save_line, clawt_lrg_button("Save profile", "primary",
-                                               G_CALLBACK(on_operator_save),
-                                               app));
+    state.operator_save = clawt_lrg_button("Save profile", "primary",
+                                           G_CALLBACK(on_operator_save),
+                                           app);
+    /* until the profile has been read, there is nothing here to save */
+    lrg_widget_set_enabled(state.operator_save, FALSE);
+    clawt_lrg_add(save_line, state.operator_save);
+    g_object_unref(state.operator_save);
     clawt_lrg_take(body, save_line);
 
     clawt_lrg_take(body, clawt_lrg_section("What the fleet recorded"));
@@ -584,6 +623,28 @@ build(ClawtLrgApp *app)
 }
 
 /*
+ * Everything here described another daemon.  What was typed into the
+ * profile went on being offered as an edit of the next daemon's, and
+ * Save would have written one fleet's operator over the other's (#1034).
+ */
+static void
+forget(ClawtLrgApp *app)
+{
+    state.fleet = app->fleet;
+
+    lrg_text_input_set_text(LRG_TEXT_INPUT(state.recall_entry), "");
+    show_recall_prompt();
+    lrg_text_input_set_text(LRG_TEXT_INPUT(state.memory_entry), "");
+
+    g_clear_pointer(&state.operator_loaded, g_free);
+    lrg_text_editor_set_text(LRG_TEXT_EDITOR(state.operator_view), "");
+    lrg_label_set_text(LRG_LABEL(state.operator_path), "");
+    clawt_lrg_clear(state.operator_learned);
+    lrg_widget_set_visible(state.operator_banner, FALSE);
+    lrg_widget_set_enabled(state.operator_save, FALSE);
+}
+
+/*
  * A page that has to read something reads it when it is opened.  Three
  * round trips fill it, and filling it on every connect would pay for all
  * of them whether or not anybody looks.  The recall results are left as
@@ -592,6 +653,9 @@ build(ClawtLrgApp *app)
 static void
 refresh(ClawtLrgApp *app)
 {
+    if (state.fleet != app->fleet)
+        forget(app);
+
     load_operator(app);
     load_memories(app);
 }

@@ -23,11 +23,12 @@ on_mailbox_item_action(GtkButton *button, gpointer user_data)
     ClawtWindow *self = user_data;
     const gchar *item_id = g_object_get_data(G_OBJECT(button), "item-id");
     const gchar *kind = g_object_get_data(G_OBJECT(button), "kind");
+    const gchar *agent = g_object_get_data(G_OBJECT(button), "agent-id");
     g_autoptr(JsonNode) reply = NULL;
 
     reply = clawt_window_request(
         self, kind,
-        clawt_build_payload("agent", self->selected_agent, "item", item_id,
+        clawt_build_payload("agent", agent, "item", item_id,
                             NULL));
 
     if (reply != NULL)
@@ -51,10 +52,15 @@ on_mailbox_purge(GtkButton *button, gpointer user_data)
     /*
      * Per-agent: the daemon resolves a mailbox from the payload and
      * refuses without one. A fleet-wide sweep is not a thing it offers.
+     * The one whose items are listed, which the agent just chosen in the
+     * sidebar is not yet.
      */
+    if (self->mailbox_agent == NULL)
+        return;
+
     reply = clawt_window_request(
         self, "mailbox.purge",
-        clawt_build_payload("agent", self->selected_agent, NULL));
+        clawt_build_payload("agent", self->mailbox_agent, NULL));
 
     if (reply == NULL)
         return;
@@ -78,8 +84,8 @@ on_mailbox_purge(GtkButton *button, gpointer user_data)
  * attempts has nothing to be put back into.
  */
 static void
-add_mailbox_row(ClawtWindow *self, GtkListBox *list, JsonObject *item,
-                gboolean dead)
+add_mailbox_row(ClawtWindow *self, GtkListBox *list, const gchar *agent,
+                JsonObject *item, gboolean dead)
 {
     GtkWidget *row = adw_action_row_new();
     GtkWidget *ack;
@@ -117,6 +123,8 @@ add_mailbox_row(ClawtWindow *self, GtkListBox *list, JsonObject *item,
         g_object_set_data_full(G_OBJECT(requeue), "item-id",
                                g_strdup(clawt_json_string(item, "id", "")),
                                g_free);
+        g_object_set_data_full(G_OBJECT(requeue), "agent-id",
+                               g_strdup(agent), g_free);
         g_object_set_data(G_OBJECT(requeue), "kind", "mailbox.requeue");
         g_signal_connect(requeue, "clicked",
                          G_CALLBACK(on_mailbox_item_action), self);
@@ -127,6 +135,7 @@ add_mailbox_row(ClawtWindow *self, GtkListBox *list, JsonObject *item,
     g_object_set_data_full(G_OBJECT(ack), "item-id",
                            g_strdup(clawt_json_string(item, "id", "")),
                            g_free);
+    g_object_set_data_full(G_OBJECT(ack), "agent-id", g_strdup(agent), g_free);
     g_object_set_data(G_OBJECT(ack), "kind", "mailbox.ack");
     g_signal_connect(ack, "clicked", G_CALLBACK(on_mailbox_item_action),
                      self);
@@ -136,21 +145,40 @@ add_mailbox_row(ClawtWindow *self, GtkListBox *list, JsonObject *item,
     gtk_list_box_append(list, row);
 }
 
+/* Nobody's mailbox is on the page. */
+void
+clawt_gtk_mailbox_forget(ClawtWindow *self)
+{
+    g_clear_pointer(&self->mailbox_agent, g_free);
+    clawt_gtk_clear_list(self->mailbox_list);
+    gtk_label_set_text(self->mailbox_summary, "No agent selected.");
+}
+
 static void
 refresh_mailbox_once(ClawtWindow *self)
 {
+    g_autofree gchar *agent = g_strdup(self->selected_agent);
     g_autoptr(JsonNode) reply = NULL;
     JsonArray *items;
     guint i;
 
+    g_clear_pointer(&self->mailbox_agent, g_free);
     clawt_gtk_clear_list(self->mailbox_list);
 
-    if (self->selected_agent == NULL)
+    if (agent == NULL) {
+        clawt_gtk_mailbox_forget(self);
         return;
+    }
 
     reply = clawt_window_request(
         self, "mailbox.list",
-        clawt_build_payload("agent", self->selected_agent, NULL));
+        clawt_build_payload("agent", agent, NULL));
+
+    /* another was chosen inside the wait: its own list is asked for next */
+    if (g_strcmp0(agent, self->selected_agent) != 0)
+        return;
+
+    self->mailbox_agent = g_strdup(agent);
 
     if (reply == NULL)
         return;
@@ -167,7 +195,7 @@ refresh_mailbox_once(ClawtWindow *self)
     }
 
     for (i = 0; i < json_array_get_length(items); i++)
-        add_mailbox_row(self, self->mailbox_list,
+        add_mailbox_row(self, self->mailbox_list, agent,
                         json_array_get_object_element(items, i), FALSE);
 
     if (json_object_has_member(clawt_payload_of(reply), "follow_ups")) {
@@ -180,7 +208,7 @@ refresh_mailbox_once(ClawtWindow *self)
 
         gtk_label_set_text(self->mailbox_summary, summary);
         for (i = 0; i < json_array_get_length(held); i++)
-            add_mailbox_row(self, self->mailbox_list,
+            add_mailbox_row(self, self->mailbox_list, agent,
                             json_array_get_object_element(held, i), FALSE);
     }
 
@@ -192,14 +220,14 @@ refresh_mailbox_once(ClawtWindow *self)
     {
         g_autoptr(JsonNode) dead = clawt_window_request(
             self, "mailbox.dead",
-            clawt_build_payload("agent", self->selected_agent, NULL));
+            clawt_build_payload("agent", agent, NULL));
 
-        if (dead != NULL) {
+        if (dead != NULL && g_strcmp0(agent, self->mailbox_agent) == 0) {
             JsonArray *letters = json_object_get_array_member(
                 clawt_payload_of(dead), "items");
 
             for (i = 0; i < json_array_get_length(letters); i++)
-                add_mailbox_row(self, self->mailbox_list,
+                add_mailbox_row(self, self->mailbox_list, agent,
                                 json_array_get_object_element(letters, i),
                                 TRUE);
         }

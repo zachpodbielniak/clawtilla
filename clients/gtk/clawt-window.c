@@ -580,6 +580,42 @@ clawt_gtk_set_row_text(GtkWidget *row, const gchar *title, const gchar *subtitle
 }
 
 /*
+ * A group's title and description as plain text.  AdwPreferencesGroup
+ * reads both as markup and has no property to turn that off, so they are
+ * escaped here; NULL takes the text away.
+ */
+void
+clawt_gtk_group_set_title(GtkWidget *group, const gchar *title)
+{
+    g_autofree gchar *escaped =
+        g_markup_escape_text(title != NULL ? title : "", -1);
+
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), escaped);
+}
+
+void
+clawt_gtk_group_set_description(GtkWidget *group, const gchar *description)
+{
+    g_autofree gchar *escaped = description != NULL
+        ? g_markup_escape_text(description, -1) : NULL;
+
+    adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group),
+                                          escaped);
+}
+
+/* A banner whose text is plain; AdwBanner:use-markup defaults to TRUE. */
+GtkWidget *
+clawt_gtk_banner_new(const gchar *text)
+{
+    GtkWidget *banner = adw_banner_new("");
+
+    adw_banner_set_use_markup(ADW_BANNER(banner), FALSE);
+    adw_banner_set_title(ADW_BANNER(banner), text != NULL ? text : "");
+
+    return banner;
+}
+
+/*
  * One explanatory line under a row, whichever kind of row it is.
  *
  * ADW_ACTION_ROW() is a runtime cast, so calling an AdwActionRow method
@@ -606,6 +642,9 @@ clawt_gtk_set_row_hint(GtkWidget *row, const gchar *hint)
 
     if (hint == NULL)
         return;
+
+    if (ADW_IS_PREFERENCES_ROW(row))
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
 
     if (ADW_IS_ACTION_ROW(row)) {
         adw_action_row_set_subtitle(ADW_ACTION_ROW(row), hint);
@@ -854,8 +893,15 @@ refresh_selected_once(ClawtWindow *self)
     g_autofree gchar *asked = g_strdup(self->selected_agent);
     JsonObject *agent;
 
-    if (asked == NULL)
+    /*
+     * Nobody, so nobody's page: the last agent's stayed up, with every
+     * button on it live, after a room was opened or the daemon changed.
+     */
+    if (asked == NULL) {
+        clawt_gtk_inspector_forget(self);
+        clawt_gtk_mailbox_forget(self);
         return;
+    }
 
     reply = clawt_window_request(
         self, "agent.show",
@@ -2936,10 +2982,17 @@ build_alerts_panel(ClawtWindow *self)
 
 /* ── Events ──────────────────────────────────────────────────────── */
 
+static void reload_soon(ClawtWindow *self);
+
 static void
 handle_event(ClawtWindow *self, ClawtEvent *event)
 {
     const gchar *kind = clawt_event_get_kind(event);
+
+    if (g_strcmp0(kind, "daemon.reloaded") == 0) {
+        reload_soon(self);
+        return;
+    }
 
     /*
      * Before the branches that return.  The board listens for agent
@@ -3290,6 +3343,7 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
                 g_autofree gchar *subtitle =
                     g_strdup_printf("%s of %s", done_text, total_text);
 
+                /* plain-row: row (two sizes, written here) */
                 adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
             }
         }
@@ -3986,7 +4040,8 @@ clawt_gtk_image_chooser_build(ImageChooser *chooser, ClawtWindow *window,
     if (want != NULL && *want != '\0' && !matched) {
         gtk_editable_set_text(GTK_EDITABLE(chooser->entry), want);
         chosen = (images != NULL) ? json_array_get_length(images) : 0;
-    } else if (want == NULL && fallback != NULL && images != NULL) {
+    } else if ((want == NULL || *want == '\0') && fallback != NULL &&
+               images != NULL) {
         for (i = 0; i < json_array_get_length(images); i++) {
             if (g_strcmp0(clawt_json_string(
                     json_array_get_object_element(images, i),
@@ -5430,6 +5485,8 @@ on_import_agent(GtkButton *button, gpointer user_data)
                               dialog->id_entry);
 
     dialog->from_row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(dialog->from_row),
+                                       FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(dialog->from_row),
                                   "Workspace");
     adw_action_row_set_subtitle(ADW_ACTION_ROW(dialog->from_row),
@@ -5732,6 +5789,31 @@ clawt_window_set_remembered(ClawtWindow *self, gboolean remembered)
 }
 
 /*
+ * Everything the window holds about a fleet, but for the transcript.
+ *
+ * One list for the four times it is wanted -- the first connection, a gap
+ * in the events, another daemon, a reloaded configuration -- because each
+ * had a list of its own and each left something out: after a switch the
+ * Triggers and Skills pages went on showing the last daemon's (VENTURE
+ * #1034), with live buttons, until an event about one happened to come.
+ */
+static void
+read_the_fleet(ClawtWindow *self)
+{
+    clawt_gtk_refresh_agents(self);
+    clawt_gtk_refresh_selected(self);
+    clawt_gtk_refresh_tasks(self);
+    clawt_gtk_refresh_decisions(self);
+    clawt_gtk_refresh_grok_badge(self);
+    clawt_gtk_refresh_notices(self);
+    clawt_gtk_refresh_routines(self);
+    clawt_gtk_refresh_triggers(self);
+    clawt_gtk_refresh_flow(self);
+    clawt_gtk_skill_commands_forget(self);
+    clawt_gtk_refresh_skills(self);
+}
+
+/*
  * Re-reads a window whose daemon has just appeared.
  *
  * From an idle rather than inline in ::connected, and both halves of
@@ -5757,14 +5839,7 @@ reload_after_connect(gpointer user_data)
         return G_SOURCE_REMOVE;
 
     note_daemon_version(self);
-    clawt_gtk_refresh_agents(self);
-    clawt_gtk_refresh_selected(self);
-    clawt_gtk_refresh_tasks(self);
-    clawt_gtk_refresh_decisions(self);
-    clawt_gtk_refresh_grok_badge(self);
-    clawt_gtk_refresh_notices(self);
-    clawt_gtk_refresh_routines(self);
-    clawt_gtk_refresh_skills(self);
+    read_the_fleet(self);
     clawt_gtk_load_history(self);
 
     /*
@@ -5804,6 +5879,47 @@ reload_after_gap(gpointer user_data)
         on_page_shown(self);
 
     return G_SOURCE_REMOVE;
+}
+
+/*
+ * The configuration was read again (`daemon.reloaded`): by somebody's
+ * `clawtilla config reload`, or by the daemon after a change of its own.
+ * No other event says what in it is different, so what is on screen was
+ * the old file until something else redrew it (VENTURE #1034).
+ *
+ * The page on screen is read as well, as after a gap.  The transcript is
+ * not: a reload changes no message, and reading it again would lose the
+ * reader's place.
+ */
+static gboolean
+reload_after_reload(gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    self->reload_timer = 0;
+
+    if (self->client == NULL)
+        return G_SOURCE_REMOVE;
+
+    read_the_fleet(self);
+
+    if (self->client != NULL)
+        on_page_shown(self);
+
+    if (self->client != NULL && self->settings != NULL)
+        clawt_gtk_refresh_settings_connectors(self);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* A burst of them -- one per agent of an import -- is one reading. */
+static void
+reload_soon(ClawtWindow *self)
+{
+    if (self->reload_timer == 0)
+        self->reload_timer = g_timeout_add_full(
+            G_PRIORITY_DEFAULT_IDLE, 300, reload_after_reload,
+            g_object_ref(self), g_object_unref);
 }
 
 /*
@@ -6018,8 +6134,38 @@ forget_daemon_state(ClawtWindow *self)
     if (self->collapsed_teams != NULL)
         g_hash_table_remove_all(self->collapsed_teams);
 
+    /*
+     * And the pages.  Every one of them is read again below or when it is
+     * next opened, but a daemon that is slow, or does not answer, left the
+     * last one's agents, triggers and profile there to be acted on -- and
+     * a Save of that profile wrote it to the new daemon (VENTURE #1034).
+     */
+    clawt_gtk_inspector_forget(self);
+    clawt_gtk_mailbox_forget(self);
+    clawt_gtk_operator_forget(self);
+    clawt_gtk_skill_commands_forget(self);
+    g_clear_pointer(&self->steps_agent, g_free);
+    if (self->skill_box != NULL)
+        clawt_gtk_clear_box(GTK_BOX(self->skill_box));
+
+    {
+        GtkListBox *const lists[] = {
+            self->sidebar, self->task_list, self->incident_list,
+            self->decision_list, self->routine_list, self->trigger_list,
+            self->delivery_list, self->flow_list, self->activity_list,
+            self->issues_list, self->fleet_list, self->fleet_warnings,
+            self->office_list, self->grok_bot_list, self->grok_job_list,
+            self->recall_list, self->computer_mount_list,
+            self->exchange_list, GTK_LIST_BOX(self->steps_list)
+        };
+        guint i;
+
+        for (i = 0; i < G_N_ELEMENTS(lists); i++)
+            if (lists[i] != NULL)
+                clawt_gtk_clear_list(lists[i]);
+    }
+
     clawt_gtk_reset_transcript(self);
-    clawt_gtk_clear_list(self->sidebar);
     clawt_gtk_set_activity(self, NULL);
 }
 
@@ -6213,13 +6359,15 @@ switch_connection(ClawtWindow *self, ClawtConnection *connection)
      * switched away from is worse than no banner.
      */
     note_daemon_version(self);
+    read_the_fleet(self);
 
-    clawt_gtk_refresh_agents(self);
-    clawt_gtk_refresh_tasks(self);
-    clawt_gtk_refresh_decisions(self);
-    clawt_gtk_refresh_grok_badge(self);
-    clawt_gtk_refresh_notices(self);
-    clawt_gtk_refresh_routines(self);
+    /* the page on screen is otherwise read only when it is opened */
+    if (self->client == current)
+        on_page_shown(self);
+
+    /* switched again, or closed, inside one of those waits */
+    if (self->client != current)
+        return;
 
     {
         g_autofree gchar *where = clawt_connection_describe(connection);
@@ -7522,6 +7670,10 @@ on_settings_closed(AdwDialog *dialog, gpointer user_data)
 static void
 on_page_shown(ClawtWindow *self)
 {
+    /* nobody to ask: a switch emptied the lists before the next answered */
+    if (self->client == NULL)
+        return;
+
     if (clawt_gtk_current_page(self) == CLAWT_PAGE_TASKS) {
         clawt_gtk_refresh_tasks(self);
         return;
@@ -7554,6 +7706,10 @@ on_page_shown(ClawtWindow *self)
     }
     if (clawt_gtk_current_page(self) == CLAWT_PAGE_SPEND) {
         clawt_gtk_refresh_spend(self);
+        return;
+    }
+    if (clawt_gtk_current_page(self) == CLAWT_PAGE_TRIGGERS) {
+        clawt_gtk_refresh_triggers(self);
         return;
     }
     if (clawt_gtk_current_page(self) != CLAWT_PAGE_MEMORY)
@@ -8580,14 +8736,14 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
      * down -- that list is navigation and losing a connection is not a
      * reason to move it.
      */
-    self->connection_banner = adw_banner_new("");
+    self->connection_banner = clawt_gtk_banner_new("");
     adw_banner_set_revealed(ADW_BANNER(self->connection_banner), FALSE);
     g_signal_connect(self->connection_banner, "button-clicked",
                      G_CALLBACK(on_banner_button), self);
     gtk_box_append(GTK_BOX(content), self->connection_banner);
 
     /* Over a conversation with another fleet's agent (0.68.0). */
-    self->fed_banner = adw_banner_new("");
+    self->fed_banner = clawt_gtk_banner_new("");
     adw_banner_set_revealed(ADW_BANNER(self->fed_banner), FALSE);
     gtk_widget_add_css_class(self->fed_banner, "clawt-fed-banner");
     gtk_box_append(GTK_BOX(content), self->fed_banner);
@@ -8968,6 +9124,9 @@ clawt_window_finalize(GObject *object)
 
     g_free(self->selected_agent);
     g_free(self->pending_open);
+    g_free(self->mailbox_agent);
+    g_free(self->steps_agent);
+    g_free(self->operator_shown);
     g_free(self->inspector_computer);
     g_free(self->last_toast);
     g_clear_pointer(&self->settings_bars, g_hash_table_unref);

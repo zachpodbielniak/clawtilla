@@ -91,6 +91,8 @@ typedef struct {
     /* mounts and exchange */
     LrgWidget          *mount_list;
     LrgWidget          *exchange_list;
+
+    ClawtLrgSubject     drawn;      /* whose views those are */
 } ComputerPage;
 
 static ComputerPage cp;
@@ -174,32 +176,49 @@ on_lifecycle_done(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
 /* The kind is chosen from a literal at each branch: `make parity` greps. */
 static void
-send_lifecycle(ClawtLrgApp *app, const gchar *verb)
+send_lifecycle(ClawtLrgApp *app, const gchar *agent_id, const gchar *verb)
 {
-    if (app->agent_id == NULL)
+    if (agent_id == NULL)
         return;
 
     if (g_strcmp0(verb, "start") == 0)
         clawt_lrg_request(app, "computer.start",
-                          agent_payload_with_remove(app->agent_id),
+                          agent_payload_with_remove(agent_id),
                           CLAWT_LRG_REQUEST_NONE, on_lifecycle_done,
-                          g_strdup(app->agent_id), g_free);
+                          g_strdup(agent_id), g_free);
     else if (g_strcmp0(verb, "stop") == 0)
         clawt_lrg_request(app, "computer.stop",
-                          agent_payload_with_remove(app->agent_id),
+                          agent_payload_with_remove(agent_id),
                           CLAWT_LRG_REQUEST_NONE, on_lifecycle_done,
-                          g_strdup(app->agent_id), g_free);
+                          g_strdup(agent_id), g_free);
     else
         clawt_lrg_request(app, "computer.restart",
-                          agent_payload_with_remove(app->agent_id),
+                          agent_payload_with_remove(agent_id),
                           CLAWT_LRG_REQUEST_NONE, on_lifecycle_done,
-                          g_strdup(app->agent_id), g_free);
+                          g_strdup(agent_id), g_free);
+}
+
+/* The machine the dialog was about, whoever is selected by the answer. */
+typedef struct {
+    gchar       *agent_id;
+    const gchar *verb;      /* a literal */
+} LifecycleAsk;
+
+static void
+lifecycle_ask_free(gpointer data)
+{
+    LifecycleAsk *ask = data;
+
+    g_free(ask->agent_id);
+    g_free(ask);
 }
 
 static void
 on_lifecycle_confirmed(ClawtLrgApp *app, gpointer user_data)
 {
-    send_lifecycle(app, user_data);
+    LifecycleAsk *ask = user_data;
+
+    send_lifecycle(app, ask->agent_id, ask->verb);
 }
 
 /*
@@ -215,12 +234,17 @@ on_lifecycle(LrgButton *button, gpointer user_data)
     const gchar *verb = g_object_get_data(G_OBJECT(button), "clawt-verb");
     JsonObject *agent = clawt_lrg_selected_agent(app);
     g_autofree gchar *body = NULL;
+    LifecycleAsk *ask;
 
     if (g_strcmp0(verb, "start") == 0 ||
         !clawt_ipc_payload_boolean(agent, "computer_stop_removes", FALSE)) {
-        send_lifecycle(app, verb);
+        send_lifecycle(app, app->agent_id, verb);
         return;
     }
+
+    ask = g_new0(LifecycleAsk, 1);
+    ask->agent_id = g_strdup(app->agent_id);
+    ask->verb = verb;
 
     body = clawt_lrg_computer_stop_warning(app->agent_id);
     clawt_lrg_confirm(app,
@@ -229,7 +253,7 @@ on_lifecycle(LrgButton *button, gpointer user_data)
                           : "Restart this machine, and lose it?",
                       body,
                       g_strcmp0(verb, "stop") == 0 ? "Stop" : "Restart",
-                      TRUE, on_lifecycle_confirmed, (gpointer)verb, NULL);
+                      TRUE, on_lifecycle_confirmed, ask, lifecycle_ask_free);
 }
 
 static void
@@ -247,11 +271,8 @@ on_rebuilt(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 static void
 on_rebuild_confirmed(ClawtLrgApp *app, gpointer user_data)
 {
-    if (app->agent_id == NULL)
-        return;
-
     clawt_lrg_request(app, "computer.rebuild",
-                      clawt_ipc_payload_new("agent", app->agent_id, NULL),
+                      clawt_ipc_payload_new("agent", user_data, NULL),
                       CLAWT_LRG_REQUEST_NONE, on_rebuilt, NULL, NULL);
 }
 
@@ -264,6 +285,11 @@ on_rebuild_confirmed(ClawtLrgApp *app, gpointer user_data)
 static void
 on_rebuild(LrgButton *button, gpointer user_data)
 {
+    ClawtLrgApp *app = user_data;
+
+    if (app->agent_id == NULL)
+        return;
+
     clawt_lrg_confirm(
         user_data, "Rebuild this computer?",
         "Everything in it is destroyed and it is built again from the image."
@@ -271,7 +297,8 @@ on_rebuild(LrgButton *button, gpointer user_data)
         "boot -- the login, the desktop, the packages -- which are otherwise "
         "fixed for the life of the machine. It is also how to get one back "
         "that was deleted outside clawtilla.\n\nThe agent has to be stopped.",
-        "Rebuild", TRUE, on_rebuild_confirmed, NULL, NULL);
+        "Rebuild", TRUE, on_rebuild_confirmed, g_strdup(app->agent_id),
+        g_free);
 }
 
 static LrgWidget *
@@ -543,6 +570,26 @@ screen_clear_picture(void)
     g_clear_object(&cp.texture);
 }
 
+/* Empties the browser and folder views, for the agent there is now. */
+static void
+views_clear(void)
+{
+    if (cp.browser_line != NULL)
+        clawt_lrg_paragraph_set_text(cp.browser_line, "");
+
+    if (cp.browser_picture != NULL)
+        lrg_image_set_texture(LRG_IMAGE(cp.browser_picture), NULL);
+
+    g_clear_object(&cp.browser_texture);
+    g_clear_pointer(&cp.browser_vault, json_object_unref);
+
+    if (cp.browser_secrets != NULL)
+        clawt_lrg_clear(cp.browser_secrets);
+
+    if (cp.mount_list != NULL)
+        clawt_lrg_clear(cp.mount_list);
+}
+
 /*
  * The agent the screen describes.  The watch on the old one goes
  * *before* the id is replaced -- unsubscribing after would name the new
@@ -552,6 +599,14 @@ static void
 screen_follow_agent(ClawtLrgApp *app)
 {
     gboolean was_watching = cp.watching;
+
+    /*
+     * What the other views hold of the last agent -- its browser's page,
+     * the folders it was given -- goes with it.  The browser's is a
+     * picture somebody reads a click's place off.
+     */
+    if (clawt_lrg_subject_moved(app, &cp.drawn))
+        views_clear();
 
     if (g_strcmp0(app->agent_id, cp.screen_agent) == 0)
         return;

@@ -33,16 +33,17 @@ on_memory_undo(
 	ClawtWindow *self = user_data;
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 	g_autoptr(JsonNode) reply = NULL;
+	const gchar *agent = g_object_get_data(G_OBJECT(button), "clawt-agent");
 	const gchar *scope = g_object_get_data(G_OBJECT(button), "clawt-scope");
 	gint64 id = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(button),
 		"clawt-entry"));
 
-	if (self->selected_agent == NULL)
+	if (agent == NULL)
 		return;
 
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "agent");
-	json_builder_add_string_value(builder, self->selected_agent);
+	json_builder_add_string_value(builder, agent);
 	json_builder_set_member_name(builder, "scope");
 	json_builder_add_string_value(builder, scope != NULL ? scope : "agent");
 	json_builder_set_member_name(builder, "id");
@@ -64,6 +65,8 @@ clawt_gtk_refresh_memory_review(
 	ClawtWindow *self
 ){
 	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *agent = NULL;
+	GtkListBox *list;
 	JsonObject *root;
 	JsonArray *entries;
 	gint64 now = g_get_real_time();
@@ -71,14 +74,26 @@ clawt_gtk_refresh_memory_review(
 
 	refresh_memory_proposals(self);
 
-	if (self->inspector_memory_review == NULL || self->selected_agent == NULL)
+	/*
+	 * Whose page it is, not who is selected: an entry's number means
+	 * something in one agent's store only, and an Undo pressed on this
+	 * agent's list took back a change of the one just chosen (VENTURE
+	 * #1034).  Each button carries the agent it is about.
+	 */
+	list = self->inspector_memory_review;
+	agent = g_strdup(clawt_gtk_inspector_agent(self));
+
+	if (list == NULL || agent == NULL)
 		return;
 
 	reply = clawt_window_request_quiet(self, "memory.journal",
-		clawt_build_payload("agent", self->selected_agent, NULL));
+		clawt_build_payload("agent", agent, NULL));
 
-	/* The request iterates the loop; the inspector may have gone. */
-	if (self->inspector_memory_review == NULL)
+	/*
+	 * The request iterates the loop; the page may have gone, or be
+	 * another's, which has asked for its own.
+	 */
+	if (self->inspector_memory_review != list)
 		return;
 
 	gtk_list_box_remove_all(self->inspector_memory_review);
@@ -138,6 +153,8 @@ clawt_gtk_refresh_memory_review(
 			gtk_widget_set_valign(undo, GTK_ALIGN_CENTER);
 			gtk_widget_add_css_class(undo, "flat");
 			gtk_widget_set_tooltip_text(undo, "Undo this change");
+			g_object_set_data_full(G_OBJECT(undo), "clawt-agent",
+				g_strdup(agent), g_free);
 			g_object_set_data_full(G_OBJECT(undo), "clawt-scope",
 				g_strdup(scope), g_free);
 			g_object_set_data(G_OBJECT(undo), "clawt-entry",
@@ -208,16 +225,17 @@ on_proposal_answer(
 ){
 	ClawtWindow *self = user_data;
 	g_autoptr(JsonNode) reply = NULL;
+	const gchar *agent = g_object_get_data(G_OBJECT(button), "clawt-agent");
 	const gchar *id = g_object_get_data(G_OBJECT(button), "clawt-proposal");
 	gboolean accept = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button),
 		"clawt-accept"));
 
-	if (self->selected_agent == NULL || id == NULL)
+	if (agent == NULL || id == NULL)
 		return;
 
 	reply = clawt_window_request(self, accept ? "memory.proposal_accept"
 		: "memory.proposal_reject",
-		clawt_build_payload("agent", self->selected_agent, "id", id, NULL));
+		clawt_build_payload("agent", agent, "id", id, NULL));
 
 	if (reply != NULL)
 		clawt_window_toast(self, accept
@@ -233,15 +251,14 @@ on_review_now(
 	gpointer   user_data
 ){
 	ClawtWindow *self = user_data;
+	const gchar *agent = g_object_get_data(G_OBJECT(button), "clawt-agent");
 	g_autoptr(JsonNode) reply = NULL;
 
-	(void)button;
-
-	if (self->selected_agent == NULL)
+	if (agent == NULL)
 		return;
 
 	reply = clawt_window_request(self, "memory.review",
-		clawt_build_payload("agent", self->selected_agent, NULL));
+		clawt_build_payload("agent", agent, NULL));
 
 	if (reply != NULL)
 		clawt_window_toast(self, "Reviewing. Its suggestions appear here "
@@ -326,20 +343,21 @@ refresh_memory_proposals(
 	ClawtWindow *self
 ){
 	g_autoptr(JsonNode) reply = NULL;
+	g_autofree gchar *agent = g_strdup(clawt_gtk_inspector_agent(self));
+	GtkListBox *list = self->inspector_memory_proposals;
 	JsonObject *root;
 	JsonArray *proposals;
 	gint64 now = g_get_real_time();
 	guint i;
 
-	if (self->inspector_memory_proposals == NULL ||
-		self->selected_agent == NULL)
+	if (list == NULL || agent == NULL)
 		return;
 
 	reply = clawt_window_request_quiet(self, "memory.proposals",
-		clawt_build_payload("agent", self->selected_agent, NULL));
+		clawt_build_payload("agent", agent, NULL));
 
-	/* The request iterates the loop; the inspector may have gone. */
-	if (self->inspector_memory_proposals == NULL)
+	/* gone, or another agent's page by now: see the journal above */
+	if (self->inspector_memory_proposals != list)
 		return;
 
 	gtk_list_box_remove_all(self->inspector_memory_proposals);
@@ -380,6 +398,8 @@ refresh_memory_proposals(
 		gtk_widget_set_sensitive(now_button,
 			clawt_json_boolean(root, "enabled", FALSE) &&
 			!clawt_json_boolean(root, "running", FALSE));
+		g_object_set_data_full(G_OBJECT(now_button), "clawt-agent",
+			g_strdup(agent), g_free);
 		g_signal_connect(now_button, "clicked", G_CALLBACK(on_review_now),
 			self);
 		adw_action_row_add_suffix(ADW_ACTION_ROW(row), now_button);
@@ -437,6 +457,10 @@ refresh_memory_proposals(
 			g_strdup(id), g_free);
 		g_object_set_data_full(G_OBJECT(reject), "clawt-proposal",
 			g_strdup(id), g_free);
+		g_object_set_data_full(G_OBJECT(accept), "clawt-agent",
+			g_strdup(agent), g_free);
+		g_object_set_data_full(G_OBJECT(reject), "clawt-agent",
+			g_strdup(agent), g_free);
 		g_object_set_data(G_OBJECT(accept), "clawt-accept",
 			GINT_TO_POINTER(TRUE));
 		g_signal_connect(accept, "clicked", G_CALLBACK(on_proposal_answer),

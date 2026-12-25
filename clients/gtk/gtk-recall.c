@@ -36,8 +36,7 @@ placeholder_row(const gchar *title, const gchar *subtitle)
 {
     GtkWidget *row = adw_action_row_new();
 
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+    clawt_gtk_set_row_text(row, title, subtitle);
     gtk_widget_set_sensitive(row, FALSE);
 
     return row;
@@ -63,6 +62,7 @@ section_label(const gchar *text)
 static void
 refresh_recall_once(ClawtWindow *self)
 {
+    g_autoptr(ClawtClient) client = NULL;
     g_autoptr(JsonNode) reply = NULL;
     const gchar *query;
     JsonArray *hits;
@@ -85,10 +85,14 @@ refresh_recall_once(ClawtWindow *self)
         return;
     }
 
+    if (self->client == NULL)
+        return;
+
+    client = g_object_ref(self->client);
     reply = clawt_window_request(self, "memory.recall",
                                  clawt_build_payload("query", query, NULL));
 
-    if (reply == NULL)
+    if (reply == NULL || self->client != client)
         return;
 
     hits = json_object_get_array_member(clawt_payload_of(reply), "hits");
@@ -137,12 +141,15 @@ refresh_recall_once(ClawtWindow *self)
         subtitle = g_strdup_printf("%s in %s", from,
                                    clawt_json_string(hit, "room", "?"));
 
-        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
-                                      clawt_json_string(hit, "body", ""));
+        /*
+         * The message as it was written, and all of it.  Read as markup, a
+         * message holding "<" or "&" drew an empty row (VENTURE #1034).
+         */
+        clawt_gtk_set_row_text(row, clawt_json_string(hit, "body", ""),
+                               subtitle);
         adw_preferences_row_set_title_selectable(ADW_PREFERENCES_ROW(row),
                                                  TRUE);
-        gtk_label_set_wrap(GTK_LABEL(gtk_widget_get_first_child(row)), TRUE);
-        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+        adw_action_row_set_title_lines(ADW_ACTION_ROW(row), 0);
 
         if (when != NULL) {
             g_autofree gchar *day = g_date_time_format(when, "%Y-%m-%d");
@@ -180,30 +187,90 @@ on_recall_activate(GtkEntry *entry, gpointer user_data)
 
 /* ── The operator profile ────────────────────────────────────────── */
 
+/* Returns: (transfer full): what is in the editor */
+static gchar *
+operator_text(ClawtWindow *self)
+{
+    GtkTextBuffer *buffer =
+        gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->operator_view));
+    GtkTextIter start;
+    GtkTextIter end;
+
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+
+    return gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+}
+
+/*
+ * What the daemon said, in the editor -- unless something has been typed
+ * there since it was last said.  Every look at this page asks again, and
+ * going to another page and back threw away a half-written profile.
+ */
+static void
+operator_show(ClawtWindow *self, const gchar *text)
+{
+    g_autofree gchar *now = operator_text(self);
+
+    if (g_strcmp0(now, self->operator_shown != NULL
+                           ? self->operator_shown : "") == 0 &&
+        g_strcmp0(now, text) != 0)
+        gtk_text_buffer_set_text(
+            gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->operator_view)),
+            text, -1);
+
+    g_free(self->operator_shown);
+    self->operator_shown = g_strdup(text);
+}
+
+void
+clawt_gtk_operator_forget(ClawtWindow *self)
+{
+    g_clear_pointer(&self->operator_shown, g_free);
+
+    if (self->operator_view != NULL)
+        gtk_text_buffer_set_text(
+            gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->operator_view)),
+            "", -1);
+    if (self->operator_banner != NULL)
+        gtk_widget_set_visible(self->operator_banner, FALSE);
+    if (self->operator_learned != NULL)
+        clawt_gtk_clear_list(self->operator_learned);
+}
+
 static void
 on_operator_save(GtkButton *button, gpointer user_data)
 {
     ClawtWindow *self = user_data;
-    GtkTextBuffer *buffer;
-    GtkTextIter start;
-    GtkTextIter end;
+    g_autoptr(ClawtClient) client = NULL;
     g_autofree gchar *text = NULL;
     g_autoptr(JsonNode) reply = NULL;
 
     (void)button;
 
-    if (self->operator_view == NULL)
+    if (self->operator_view == NULL || self->client == NULL)
         return;
 
-    buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->operator_view));
-    gtk_text_buffer_get_bounds(buffer, &start, &end);
-    text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+    /*
+     * Nothing has been read from this daemon yet, so what is here is not
+     * a change to its profile and would replace one nobody has seen.
+     */
+    if (self->operator_shown == NULL) {
+        clawt_window_toast(self, "The profile has not been read yet, so "
+                                 "nothing was saved.");
+        clawt_gtk_refresh_operator(self);
+        return;
+    }
 
+    client = g_object_ref(self->client);
+    text = operator_text(self);
     reply = clawt_window_request(self, "operator.set",
                                  clawt_build_payload("text", text, NULL));
 
-    if (reply == NULL)
+    if (reply == NULL || self->client != client)
         return;
+
+    g_free(self->operator_shown);
+    self->operator_shown = g_strdup(text);
 
     /*
      * A toast rather than a banner: this answers a question somebody is
@@ -217,26 +284,25 @@ on_operator_save(GtkButton *button, gpointer user_data)
 static void
 refresh_operator_once(ClawtWindow *self)
 {
+    g_autoptr(ClawtClient) client = NULL;
     g_autoptr(JsonNode) reply = NULL;
     JsonObject *payload;
     JsonArray *learned;
-    GtkTextBuffer *buffer;
-    const gchar *text;
     guint i;
 
-    if (self->operator_view == NULL || self->operator_learned == NULL)
+    if (self->operator_view == NULL || self->operator_learned == NULL ||
+        self->client == NULL)
         return;
 
+    client = g_object_ref(self->client);
     reply = clawt_window_request(self, "operator.get", NULL);
 
-    if (reply == NULL)
+    /* another daemon by now, whose own profile is asked for next */
+    if (reply == NULL || self->client != client)
         return;
 
     payload = clawt_payload_of(reply);
-    text = clawt_json_string(payload, "text", "");
-
-    buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->operator_view));
-    gtk_text_buffer_set_text(buffer, text, -1);
+    operator_show(self, clawt_json_string(payload, "text", ""));
 
     if (self->operator_banner != NULL) {
         /*
@@ -293,11 +359,9 @@ refresh_operator_once(ClawtWindow *self)
                 day != NULL ? ", " : "", day != NULL ? day : "");
         }
 
-        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
-                                      clawt_json_string(memory, "content",
-                                                        ""));
-        gtk_label_set_wrap(GTK_LABEL(gtk_widget_get_first_child(row)), TRUE);
-        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+        clawt_gtk_set_row_text(row, clawt_json_string(memory, "content", ""),
+                               subtitle);
+        adw_action_row_set_title_lines(ADW_ACTION_ROW(row), 0);
 
         gtk_list_box_append(self->operator_learned, row);
     }
@@ -349,7 +413,7 @@ clawt_gtk_build_recall_page(ClawtWindow *self)
     gtk_box_append(GTK_BOX(column), GTK_WIDGET(self->recall_list));
 
     /* ── The operator profile ── */
-    self->operator_banner = adw_banner_new("");
+    self->operator_banner = clawt_gtk_banner_new("");
     gtk_widget_set_visible(self->operator_banner, FALSE);
     gtk_box_append(GTK_BOX(column), self->operator_banner);
 

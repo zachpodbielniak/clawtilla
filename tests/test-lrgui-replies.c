@@ -957,6 +957,13 @@ test_a_rule_is_added_to_the_rules_there_are(void)
     press(front(), "Remove");
     settle();
     g_assert_cmpuint(json_array_get_length(rules_written()), ==, 0);
+
+    /* one that is gone already is said to be, and nothing is written */
+    answers("federation.rules", "{\"rules\":[\"tag:z: reach=all\"]}");
+    g_ptr_array_set_size(daemon_.asked, 0);
+    press(front(), "Remove");
+    settle();
+    g_assert_null(rules_written());
 }
 
 /* A create form stays up until it is answered, and is one request. */
@@ -1468,6 +1475,293 @@ test_a_choice_survives_its_list(void)
     g_assert_cmpstr(clawt_lrg_combo_id(combo), ==, chosen);
 }
 
+/* ── The agent a page is of ───────────────────────────────────────── */
+
+/* Longer than the window waits before it acts on a burst of events. */
+static void
+settle_long(void)
+{
+    gint64 end = g_get_monotonic_time() + 400000;
+
+    while (g_get_monotonic_time() < end)
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(1000);
+
+    settle();
+}
+
+static const gchar ANN[] =
+    "{\"agent\":{\"id\":\"ann\",\"name\":\"Ann\",\"state\":\"running\","
+    "\"computer\":\"container\"},"
+    "\"settings\":{\"name\":\"Ann\",\"model.provider\":\"claude-code\","
+    "\"model.model\":\"sonnet\",\"team\":\"desk\"}}";
+static const gchar BOB[] =
+    "{\"agent\":{\"id\":\"bob\",\"name\":\"Bob\",\"state\":\"running\"},"
+    "\"settings\":{\"name\":\"Bob\"}}";
+
+/*
+ * Until the next agent's page has come there is no button of the last
+ * one's to press: each acts on the agent selected, which is another.
+ */
+static void
+test_no_button_is_left_from_the_last_agent(void)
+{
+    set_up();
+    answers("agent.show ann", ANN);
+    answers("agent.show bob", BOB);
+    clawt_lrg_show_page(app, CLAWT_PAGE_AGENT);
+    settle();
+    g_assert_nonnull(find_in(front(), is_button, "Delete this agent"));
+    hold("agent.show");
+    clawt_lrg_select_agent(app, "bob");
+    until_held("agent.show");
+    settle();
+    g_assert_null(find_in(front(), is_button, "Delete this agent"));
+    g_assert_null(find_in(front(), is_button, "Save changes"));
+    release("agent.show", BOB);
+    g_assert_nonnull(find_in(front(), is_button, "Delete this agent"));
+
+    /* and the mailbox, whose Ack would go to the other one's */
+    clawt_lrg_select_agent(app, "ann");
+    answers("mailbox.list ann",
+            "{\"items\":[{\"id\":\"m1\",\"from\":\"user\",\"body\":\"hello "
+            "there\",\"state\":\"pending\"}]}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_MAILBOX);
+    settle();
+    g_assert_nonnull(find_in(front(), is_button, "Ack"));
+    hold("mailbox.list");
+    clawt_lrg_select_agent(app, "bob");
+    until_held("mailbox.list");
+    settle();
+    g_assert_null(find_in(front(), is_button, "Ack"));
+    release("mailbox.list", "{\"items\":[]}");
+
+    /* the steps saved from one agent's screen, and the offer to stop it */
+    clawt_lrg_select_agent(app, "ann");
+    answers("steps.list ann",
+            "{\"saved\":[{\"name\":\"log in\",\"steps\":[\"a\"]}]}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_COMPUTER);
+    settle();
+    if (find_in(front(), is_button, "Replay") != NULL) {
+        hold("steps.list");
+        clawt_lrg_select_agent(app, "bob");
+        until_held("steps.list");
+        settle();
+        g_assert_null(find_in(front(), is_button, "Replay"));
+        release("steps.list", "{\"saved\":[]}");
+    } else {
+        /* only drawn on the Screen view, which this agent does not have */
+        g_test_message("no steps on screen");
+    }
+
+    clawt_lrg_select_agent(app, "ann");
+    answers("turn.rescue ann",
+            "{\"offers\":[{\"room\":\"dm:user:ann\",\"seconds\":600,"
+            "\"choices\":[\"opus\"]}]}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_CHAT);
+    settle();
+    g_assert_true(shows("trying another model sends the same"));
+    hold("turn.rescue");
+    clawt_lrg_select_agent(app, "bob");
+    until_held("turn.rescue");
+    settle();
+    g_assert_false(shows("trying another model sends the same"));
+    release("turn.rescue", "{\"offers\":[]}");
+}
+
+/* "Reset?" about one agent, answered with another selected. */
+static void
+test_a_confirmed_reset_is_of_the_agent_asked_about(void)
+{
+    set_up();
+    answers("agent.show ann", ANN);
+    answers("agent.show bob", BOB);
+    clawt_lrg_show_page(app, CLAWT_PAGE_AGENT);
+    settle();
+    press(front(), "Reset session");
+    clawt_lrg_select_agent(app, "bob");
+    settle();
+    press(front(), "Reset");
+    settle();
+    g_assert_cmpuint(times_asked("agent.reset"), ==, 1);
+    g_assert_cmpstr(clawt_ipc_payload_string(last_asked("agent.reset"),
+                                             "agent"), ==, "ann");
+}
+
+/* Whether a save sent @key as @value. */
+static gboolean
+was_set(const gchar *key, const gchar *value)
+{
+    guint i;
+
+    for (i = 0; i < daemon_.asked->len; i++) {
+        Asked *asked = g_ptr_array_index(daemon_.asked, i);
+        JsonObject *payload = asked->payload != NULL
+            ? json_node_get_object(asked->payload) : NULL;
+
+        if (g_strcmp0(asked->kind, "agent.set") == 0 &&
+            g_strcmp0(clawt_ipc_payload_string(payload, "key"), key) == 0 &&
+            g_strcmp0(clawt_ipc_payload_string(payload, "value"), value) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static LrgWidget *last_match;
+
+/* Finds nothing, and leaves the last one it passed in `last_match`. */
+static gboolean
+note_button(LrgWidget *widget, gconstpointer label)
+{
+    if (is_button(widget, label))
+        last_match = widget;
+
+    return FALSE;
+}
+
+/*
+ * What is typed and not saved outlives the page being read again, and a
+ * setting nobody touched follows the daemon.
+ */
+static void
+test_unsaved_settings_survive_a_redraw(void)
+{
+    LrgWidget *name;
+    LrgWidget *team;
+
+    set_up();
+    answers("agent.show ann", ANN);
+    answers("team.list", "{\"teams\":[{\"id\":\"desk\",\"name\":\"desk\"},"
+                         "{\"id\":\"den\",\"name\":\"den\"}]}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_AGENT);
+    settle();
+    name = find_in(front(), holds_text, "Ann");
+    g_assert_nonnull(name);
+    lrg_text_input_set_text(LRG_TEXT_INPUT(name), "Annabel");
+    lrg_canvas_set_focused_widget(app->canvas, name);
+    lrg_text_input_set_cursor_position(LRG_TEXT_INPUT(name), 3);
+    team = find_in(front(), offers_item, "den");
+    g_assert_nonnull(team);
+    g_assert_cmpstr(clawt_lrg_combo_id(team), ==, "desk");
+    lrg_combo_box_set_selected(LRG_COMBO_BOX(team), 0);
+    press(front(), "Add a fallback");
+    settle();
+    g_assert_true(shows("Fallback 1"));
+
+    /* somebody else gave it a note and reloaded */
+    answers("agent.show ann",
+            "{\"agent\":{\"id\":\"ann\",\"name\":\"Ann\","
+            "\"state\":\"running\",\"computer\":\"container\"},"
+            "\"settings\":{\"name\":\"Ann\","
+            "\"model.provider\":\"claude-code\",\"model.model\":\"sonnet\","
+            "\"team\":\"desk\",\"runtime.cli_path\":\"/opt/cli\"}}");
+    publish(clawt_event_new("daemon.reloaded", NULL));
+    settle_long();
+    g_assert_cmpuint(times_asked("agent.show"), ==, 2);
+    g_assert_nonnull(find_in(front(), holds_text, "/opt/cli"));
+    g_assert_true(shows("Fallback 1"));
+    team = find_in(front(), offers_item, "den");
+    g_assert_cmpstr(clawt_lrg_combo_id(team), !=, "desk");
+    name = find_in(front(), holds_text, "Annabel");
+    g_assert_nonnull(name);
+    /* and the keyboard is where it was */
+    g_assert_true(lrg_canvas_get_focused_widget(app->canvas) == name);
+    g_assert_cmpint(lrg_text_input_get_cursor_position(
+                        LRG_TEXT_INPUT(name)), ==, 3);
+
+    /* the picture has a Remove of its own, above it */
+    find_in(front(), note_button, "Remove");
+    g_assert_nonnull(last_match);
+    g_signal_emit_by_name(last_match, "clicked");
+    settle();
+    g_assert_false(shows("Fallback 1"));
+    press(front(), "Save changes");
+    settle();
+    g_assert_true(was_set("name", "Annabel"));
+    g_assert_true(was_set("team", ""));
+
+    /* saved, so no longer an edit: the page shows the daemon's own */
+    answers("agent.show ann",
+            "{\"agent\":{\"id\":\"ann\",\"name\":\"Ann\","
+            "\"state\":\"running\"},\"settings\":{\"name\":\"Annie\"}}");
+    publish(clawt_event_new("daemon.reloaded", NULL));
+    settle_long();
+    g_assert_null(find_in(front(), holds_text, "Annabel"));
+    g_assert_nonnull(find_in(front(), holds_text, "Annie"));
+}
+
+/* ── The configuration read again ─────────────────────────────────── */
+
+/* An agent added to the file, and `config reload` typed in a terminal. */
+static void
+test_a_reload_is_drawn(void)
+{
+    set_up();
+    clawt_lrg_show_page(app, CLAWT_PAGE_SKILLS);
+    settle();
+    g_ptr_array_set_size(daemon_.asked, 0);
+    answers("agent.list",
+            "{\"agents\":[{\"id\":\"ann\",\"name\":\"Ann\","
+            "\"state\":\"running\",\"dm_room\":\"dm:user:ann\"},"
+            "{\"id\":\"cyd\",\"name\":\"Cydney\",\"state\":\"stopped\","
+            "\"dm_room\":\"dm:user:cyd\"}]}");
+
+    /* a burst is one read */
+    publish(clawt_event_new("daemon.reloaded", NULL));
+    publish(clawt_event_new("daemon.reloaded", NULL));
+    settle_long();
+    g_assert_cmpuint(times_asked("agent.list"), ==, 1);
+    g_assert_cmpuint(times_asked("skill.list"), ==, 1);
+    g_assert_true(shows("Cydney"));
+
+    /* a conversation is not configuration, and is not read again */
+    clawt_lrg_show_page(app, CLAWT_PAGE_CHAT);
+    settle();
+    g_ptr_array_set_size(daemon_.asked, 0);
+    publish(clawt_event_new("daemon.reloaded", NULL));
+    settle_long();
+    g_assert_cmpuint(times_asked("agent.list"), ==, 1);
+    g_assert_cmpuint(times_asked("room.history"), ==, 0);
+}
+
+/* What was typed about one fleet's operator is not saved to another's. */
+static void
+test_the_operator_of_one_fleet_is_not_saved_to_another(void)
+{
+    g_autoptr(ClawtConnection) connection = NULL;
+    g_autofree gchar *text = NULL;
+
+    set_up();
+    answers("operator.get",
+            "{\"text\":\"the first fleet's\",\"enabled\":true}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_MEMORY);
+    settle();
+    lrg_text_editor_set_text(LRG_TEXT_EDITOR(find_in(front(), is_editor,
+                                                     NULL)),
+                             "the first fleet's, edited");
+
+    connection = clawt_connection_copy(app->connection);
+    answers("operator.get",
+            "{\"text\":\"the second fleet's\",\"enabled\":true}");
+    hold("operator.get");
+    clawt_lrg_app_switch_connection(app, connection);
+    settle();
+    clawt_lrg_show_page(app, CLAWT_PAGE_MEMORY);
+    until_held("operator.get");
+    settle();
+    g_ptr_array_set_size(daemon_.asked, 0);
+
+    /* not read yet, so nothing here is an edit of it */
+    press(front(), "Save profile");
+    settle();
+    g_assert_cmpuint(times_asked("operator.set"), ==, 0);
+    release("operator.get",
+            "{\"text\":\"the second fleet's\",\"enabled\":true}");
+    text = clawt_lrg_editor_text(find_in(front(), is_editor, NULL));
+    g_assert_cmpstr(text, ==, "the second fleet's");
+}
+
 /* Stopping the idle ones stops the ones the dialog counted. */
 static void
 test_the_idle_ones_are_the_ones_counted(void)
@@ -1496,6 +1790,7 @@ test_the_idle_ones_are_the_ones_counted(void)
     g_assert_cmpstr(subject_of(last_asked("agent.stop")), ==, "ann");
 }
 
+#ifdef CLAWT_HAVE_OFFICE
 static guint
 count_buttons(LrgWidget *widget, const gchar *label)
 {
@@ -1529,6 +1824,7 @@ test_the_custodians_are_drawn_once(void)
     release("office.custodians", "{\"team\":null}");
     g_assert_cmpuint(count_buttons(app->root, "Create custodial team"), ==, 1);
 }
+#endif
 
 static gboolean
 is_expander(LrgWidget *widget, gconstpointer title)
@@ -1760,6 +2056,16 @@ main(int argc, char *argv[])
     clawt_ipc_server_start(daemon_.server, &error);
     g_assert_no_error(error);
 
+    g_test_add_func("/lrgui/replies/no-button-is-left-from-the-last-agent",
+                    test_no_button_is_left_from_the_last_agent);
+    g_test_add_func("/lrgui/replies/a-reset-is-of-the-agent-asked-about",
+                    test_a_confirmed_reset_is_of_the_agent_asked_about);
+    g_test_add_func("/lrgui/replies/unsaved-settings-survive-a-redraw",
+                    test_unsaved_settings_survive_a_redraw);
+    g_test_add_func("/lrgui/replies/a-reload-is-drawn",
+                    test_a_reload_is_drawn);
+    g_test_add_func("/lrgui/replies/one-fleets-operator-is-not-anothers",
+                    test_the_operator_of_one_fleet_is_not_saved_to_another);
     g_test_add_func("/lrgui/replies/refused-form-stays-up",
                     test_a_refused_form_stays_up);
     g_test_add_func("/lrgui/replies/a-form-waits-for-its-answer",

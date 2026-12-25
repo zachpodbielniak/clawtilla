@@ -2764,11 +2764,14 @@ on_menu_action(GSimpleAction *action, GVariant *parameter, gpointer user_data)
      * not looking at is how the wrong one goes.
      */
     if (g_strcmp0(name, "delete") == 0) {
-        if (self->menu_agent != NULL &&
-            g_strcmp0(self->menu_agent, self->selected_agent) != 0)
-            clawt_gtk_select_agent(self, self->menu_agent);
+        g_autofree gchar *agent = g_strdup(self->menu_agent != NULL
+            ? self->menu_agent : self->selected_agent);
 
-        clawt_gtk_delete_agent(self);
+        if (agent != NULL && g_strcmp0(agent, self->selected_agent) != 0)
+            clawt_gtk_select_agent(self, agent);
+
+        /* named: another may have been chosen while that one was opened */
+        clawt_gtk_delete_agent(self, agent);
         return;
     }
 

@@ -845,6 +845,24 @@ void       clawt_lrg_add(LrgWidget *parent, LrgWidget *child);
 /* Adds and drops the caller's reference: for freshly made children. */
 void       clawt_lrg_take(LrgWidget *parent, LrgWidget *child);
 
+/*
+ * Whose content a page or a panel is showing: an agent, of one daemon.
+ * One about the selected agent goes on showing the last one's rows until
+ * the reply about this one arrives, with every button in them live -- and
+ * the buttons ask about the selected agent.
+ */
+typedef struct {
+    gchar *agent_id;    /* nullable */
+    guint  fleet;       /* ClawtLrgApp:fleet; 0 is nothing drawn yet */
+} ClawtLrgSubject;
+
+/*
+ * Whether @subject is another agent, or another daemon's, than the one
+ * selected -- in which case it is set to that one, and the caller clears
+ * what it drew before it asks for anything.
+ */
+gboolean   clawt_lrg_subject_moved(ClawtLrgApp *app, ClawtLrgSubject *subject);
+
 /* Stagger an entrance: @index is the child's position, for the delay. */
 void       clawt_lrg_appear(ClawtLrgApp *app, LrgWidget *widget, guint index);
 

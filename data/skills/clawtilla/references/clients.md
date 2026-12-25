@@ -58,6 +58,8 @@ The page list is the library's `ClawtPage` / `ClawtSection` table (`clawt_sectio
 
 A section's tab shows the sum of its pages' badges (Decisions waiting surface on Work). Settings (connections, appearance, integrations, connectors, teams, history, fleet hold, devices...) sit behind the app menu / `/settings`. Slash commands in the composer are the same set in every client.
 
+An agent's page in GTK and lrg keeps what the operator changed and did not save when it is read again; settings nobody touched follow the daemon. So after changing an agent for the operator, tell them if they have that page open with edits of their own: their Save sends their edits over yours. `clawtilla config reload` (`daemon.reloaded`) redraws the fleet in every client and the page in front in GTK and lrg; no client needs restarting. An integration with `scope: all` cannot be switched off for one agent from its page: change the scope (`clawtilla integration scope NAME a,b`).
+
 GTK, web and lrg put named sessions in the chat header: the open list, new, rename, archive, delete and reset. The room is `session:<agent>:<sid>`. `/session` and `/reset` in that room act on it; `/reset` in the main `dm:` room does not. `clawtilla-lrg --open` of a peer conversation clears a named session that was open on that agent. The contract is `docs/sessions.org`; the room and the libreclaw key are in [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 
 Appearance is per client machine, not in the fleet config: `$XDG_CONFIG_HOME/clawtilla/appearance.yaml`, shared by gtk and lrg (lrg also reads its own `lrg_*` keys: motion, material, background, accent, scale).
