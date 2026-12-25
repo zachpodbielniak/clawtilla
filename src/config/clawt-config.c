@@ -4849,12 +4849,19 @@ warn_block_keys(ClawtConfig *self,
                 !clawt_config_schema_check_text(entry, path,
                                                 yaml_node_get_string(node),
                                                 &why)) {
+                /* A number that is out of range is still that number. */
+                gboolean whole = entry->type == CLAWT_SCHEMA_INT &&
+                    g_ascii_string_to_signed(yaml_node_get_string(node), 10,
+                                             G_MININT64, G_MAXINT64, NULL,
+                                             NULL);
                 g_autofree gchar *said = g_strdup_printf(
-                    "%s%s%s; it reads as %s",
+                    "%s%s%s%s",
                     (where != NULL) ? where : "", (where != NULL) ? ": " : "",
                     why->message,
-                    entry->type == CLAWT_SCHEMA_INT
-                        ? "the number it starts with, or 0" : "false");
+                    whole ? ""
+                    : entry->type == CLAWT_SCHEMA_INT
+                        ? "; it reads as the number it starts with, or 0"
+                        : "; it reads as false");
 
                 /* once: two rows can spell one path inside an agent */
                 if (!g_ptr_array_find_with_equal_func(self->warnings, said,
@@ -7076,6 +7083,30 @@ clawt_config_get_int(ClawtConfig *self, const gchar *key)
     const gchar *value = clawt_config_get_string(self, key);
 
     return (value != NULL) ? g_ascii_strtoll(value, NULL, 10) : 0;
+}
+
+gboolean
+clawt_config_get_port(ClawtConfig  *self,
+                      const gchar  *key,
+                      guint16      *port,
+                      GError      **error)
+{
+    gint64 number;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), FALSE);
+    g_return_val_if_fail(port != NULL, FALSE);
+
+    number = clawt_config_get_int(self, key);
+
+    if (number < 0 || number > G_MAXUINT16) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID,
+                    "%s is %" G_GINT64_FORMAT "; a port is 0 to 65535", key,
+                    number);
+        return FALSE;
+    }
+
+    *port = (guint16)number;
+    return TRUE;
 }
 
 gdouble

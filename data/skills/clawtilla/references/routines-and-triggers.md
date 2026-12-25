@@ -165,7 +165,7 @@ Events: `routine.ran` (a run *started*; never a failure), `routine.changed`, `ro
 
 ## Triggers
 
-Receiver is off by default and binds loopback + tailnet address only (never `0.0.0.0`). Paths: `GET /health`, `POST /hooks/<endpoint>`. Listener binds at daemon start: restart after enabling.
+Receiver is off by default and binds loopback + tailnet address only (never `0.0.0.0`). Paths: `GET /health`, `POST /hooks/<endpoint>`. Listener binds at daemon start: restart after enabling. A port over 65535 is refused when set, reported by `config validate`, and never listened on.
 
 ```yaml
 daemon:

@@ -38,8 +38,11 @@ start_pkce(ClawtDaemon   *self,
     g_autofree gchar *state = clawt_oauth_pkce_verifier();
     g_autofree gchar *challenge = NULL;
     g_autofree gchar *url = NULL;
-    gint64 port = clawt_config_get_int(self->config,
-                                       "connectors.redirect_port");
+    guint16 port = 0;
+
+    if (!clawt_config_get_port(self->config, "connectors.redirect_port",
+                               &port, error))
+        return NULL;
 
     flow->verifier = clawt_oauth_pkce_verifier();
 

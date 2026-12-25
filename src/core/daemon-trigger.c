@@ -1408,7 +1408,13 @@ clawt_daemon_triggers_start(ClawtDaemon *self)
     if (!clawt_config_get_boolean(self->config, "daemon.webhook_enabled"))
         return;
 
-    port = (guint16)clawt_config_get_int(self->config, "daemon.webhook_port");
+    /* Refused rather than cut down to a port nobody configured. */
+    if (!clawt_config_get_port(self->config, "daemon.webhook_port", &port,
+                               &error)) {
+        g_warning("triggers: %s; nothing can trigger this fleet from "
+                  "outside until it is", error->message);
+        return;
+    }
 
     self->ingress = clawt_webhook_ingress_new(port, MAX_DELIVERY_BYTES);
 

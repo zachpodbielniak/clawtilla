@@ -314,6 +314,82 @@ end_to_end_teardown(EndToEnd *fixture)
     g_clear_pointer(&fixture->config_path, g_free);
 }
 
+static void
+drop_warning(const gchar *domain, GLogLevelFlags level, const gchar *message,
+             gpointer data)
+{
+    guint *said = data;
+
+    (void)domain;
+    (void)level;
+
+    if (strstr(message, "0 to 65535") != NULL)
+        (*said)++;
+}
+
+/*
+ * A port that is none is not cut down to one that is: 70001 was served
+ * on 4465, where nothing had been told to call.  The receiver stays down
+ * and the daemon says so; the IPC listener somebody switched on refuses
+ * the start instead, as any address it cannot take does.
+ */
+static void
+test_a_number_that_is_no_port_listens_nowhere(void)
+{
+    static const gchar *const listeners[] = {
+        "  webhook_enabled: true\n  webhook_port: 70001\n",
+        "  tcp_enabled: true\n  tcp_port: 70001\n",
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(listeners); i++) {
+        g_autofree gchar *dir = g_dir_make_tmp("clawt-port-XXXXXX", NULL);
+        g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+        g_autofree gchar *yaml = g_strdup_printf(
+            "daemon:\n  tailscale: false\n  state_dir: \"%s/state\"\n"
+            "  socket: \"%s/daemon.sock\"\n  automation_dir: \"%s/pods\"\n"
+            "%s"
+            "skills:\n  dir: \"%s/skills\"\n"
+            "secrets:\n  dir: \"%s/secrets\"\n"
+            "defaults:\n  workspace_root: \"%s/agents\"\n",
+            dir, dir, dir, listeners[i], dir, dir, dir);
+        g_autoptr(GMainContext) context = g_main_context_new();
+        g_autoptr(ClawtDaemon) daemon = NULL;
+        g_autoptr(GError) error = NULL;
+        GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+        guint said = 0;
+        guint handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_WARNING,
+                                          drop_warning, &said);
+        gboolean started;
+
+        g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+        g_main_context_push_thread_default(context);
+        daemon = clawt_daemon_new(path, context);
+        started = clawt_daemon_start(daemon, &error);
+
+        g_assert_cmpuint(said, >=, 1);
+
+        if (i == 0) {
+            g_assert_no_error(error);
+            g_assert_true(started);
+            g_assert_null(daemon->ingress);
+        } else {
+            g_assert_false(started);
+            g_assert_nonnull(strstr(error->message, "daemon.tcp_port"));
+            g_assert_nonnull(strstr(error->message, "0 to 65535"));
+        }
+
+        clawt_daemon_stop(daemon);
+        clawt_test_daemon_stopped();
+        while (g_main_context_iteration(context, FALSE))
+            ;
+        g_main_context_pop_thread_default(context);
+        g_log_remove_handler("Clawtilla", handler);
+        g_log_set_always_fatal(fatal);
+        clawt_test_remove_tree(dir);
+    }
+}
+
 /*
  * One request, driven to completion by pumping the one context both
  * halves live on.
@@ -1364,6 +1440,8 @@ main(int argc, char *argv[])
                     test_it_binds_the_loopback_and_says_what_bound);
     g_test_add_func("/webhook/unstarted-listens-nowhere",
                     test_an_unstarted_ingress_is_listening_nowhere);
+    g_test_add_func("/webhook/no-port-listens-nowhere",
+                    test_a_number_that_is_no_port_listens_nowhere);
     g_test_add_func("/webhook/end-to-end", test_the_delivery_path_end_to_end);
     g_test_add_func("/webhook/command-secret-keeps-the-loop",
                     test_a_command_secret_keeps_the_loop);

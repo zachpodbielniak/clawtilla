@@ -147,7 +147,8 @@ static const ClawtSchemaEntry schema[] = {
   "127.0.0.1", NULL,
   "Address to bind when tcp_enabled is true.", "0.1.0" },
 
-{ "daemon.tcp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_COMMENTED,
+{ "daemon.tcp_port", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED | CLAWT_SCHEMA_FLAG_PORT,
   "8792", NULL,
   "Port to bind for tcp_enabled and for tailscale. Both use this one.", "0.1.0" },
 
@@ -288,7 +289,8 @@ static const ClawtSchemaEntry schema[] = {
   "/health and the secret /hooks/... paths -- never the IPC surface --\n"
   "so putting it behind a tunnel exposes nothing else.", "0.2.0" },
 
-{ "daemon.webhook_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_COMMENTED,
+{ "daemon.webhook_port", CLAWT_SCHEMA_INT,
+  CLAWT_SCHEMA_FLAG_COMMENTED | CLAWT_SCHEMA_FLAG_PORT,
   "8788", NULL,
   "Port the trigger receiver listens on.\n"
   "\n"
@@ -2697,13 +2699,13 @@ static const ClawtSchemaEntry schema[] = {
 { "integrations.imap_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: IMAP server hostname.", "0.2.0" },
 
-{ "integrations.imap_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "integrations.imap_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "993", NULL, "email: IMAP port.", "0.2.0" },
 
 { "integrations.smtp_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "email: SMTP server hostname.", "0.2.0" },
 
-{ "integrations.smtp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "integrations.smtp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "587", NULL, "email: SMTP port.", "0.2.0" },
 
 { "integrations.username", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
@@ -2748,7 +2750,7 @@ static const ClawtSchemaEntry schema[] = {
   "no email sender is trusted. Rendered as\n"
   "`channels.email.trusted_authserv_id`.", "0.95.0" },
 
-{ "integrations.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "integrations.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   NULL, NULL,
   "webhook: the port to listen on. Must differ per agent -- two agents\n"
   "cannot bind the same one, and the second to start simply fails.", "0.2.0" },
@@ -3299,7 +3301,7 @@ static const ClawtSchemaEntry schema[] = {
   "the agent sees only a refusal from a service it was using a minute\n"
   "ago.", "0.2.0" },
 
-{ "connectors.redirect_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "connectors.redirect_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "8765", NULL,
   "Loopback port for the authorization-code flow's redirect.\n"
   "\n"
@@ -3517,7 +3519,7 @@ static const ClawtSchemaEntry schema[] = {
   "Turning it on or off restarts the broker. `clawtilla broker serve on`\n"
   "and every client's Broker row set it.", "0.80.0" },
 
-{ "broker.serve_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "broker.serve_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "47443", NULL,
   "The tailnet HTTPS port broker.serve uses.\n"
   "\n"
@@ -3540,13 +3542,13 @@ static const ClawtSchemaEntry schema[] = {
   "while Funnel is on, and another machine's cannot be checked from\n"
   "here. Overrides broker.serve's URL when both are set.", "0.80.0" },
 
-{ "broker.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "broker.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "47400", NULL,
   "The host port of the gateway's MCP endpoint and API.\n"
   "\n"
   "For jentic this is also its dashboard, which shares the port.", "0.24.0" },
 
-{ "broker.dashboard_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "broker.dashboard_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "47300", NULL,
   "The host port of AnythingMCP's dashboard.\n"
   "\n"
@@ -3621,12 +3623,12 @@ static const ClawtSchemaEntry schema[] = {
   "here -- never 0.0.0.0 on a machine with a public interface.",
   "0.79.0" },
 
-{ "mailserver.http_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "mailserver.http_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "47480", NULL,
   "managed: the host port of Stalwart's web admin and JMAP API.",
   "0.79.0" },
 
-{ "mailserver.smtp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "mailserver.smtp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "47425", NULL,
   "managed: the host port of Stalwart's inbound SMTP (its port 25).\n"
   "\n"
@@ -3688,7 +3690,7 @@ static const ClawtSchemaEntry schema[] = {
   "sends directly, which is right only for a server with a public\n"
   "address and reverse DNS of its own.", "0.79.0" },
 
-{ "mailserver.relay_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "mailserver.relay_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "587", NULL,
   "managed: the smarthost's submission port (587 with STARTTLS).",
   "0.79.0" },
@@ -5975,7 +5977,7 @@ static const ClawtSchemaEntry schema[] = {
   "lines, under the agent's confinement: e.g. [firefox, \"foot -e htop\"].\n"
   "One that does not start is logged; the others still are.", "0.51.0" },
 
-{ "agents.computer.display.vnc_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.display.vnc_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "0", NULL,
   "Xvnc's VNC port on 127.0.0.1. 0 picks a free one at each start.\n"
   "\n"
@@ -6558,7 +6560,7 @@ static const ClawtSchemaEntry schema[] = {
   "installed the VM still runs, and this key is the way to reach it.",
   "0.1.0" },
 
-{ "agents.computer.vm.ssh_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.computer.vm.ssh_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "22", NULL,
   "Port SSH is reached on. Ignored when clawtilla is forwarding a port of\n"
   "its own choosing, which is the default.", "0.1.0" },
@@ -6983,13 +6985,13 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.integrations.email.imap_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "IMAP server hostname.", "0.1.0" },
 
-{ "agents.integrations.email.imap_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.integrations.email.imap_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "993", NULL, "IMAP port.", "0.1.0" },
 
 { "agents.integrations.email.smtp_host", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
   NULL, NULL, "SMTP server hostname.", "0.1.0" },
 
-{ "agents.integrations.email.smtp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.integrations.email.smtp_port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "587", NULL, "SMTP port.", "0.1.0" },
 
 { "agents.integrations.email.username", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
@@ -7017,7 +7019,7 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.integrations.webhook.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "false", NULL, "Whether the webhook channel is active.", "0.1.0" },
 
-{ "agents.integrations.webhook.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE,
+{ "agents.integrations.webhook.port", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PORT,
   "0", NULL,
   "Port to listen on. 0 asks the kernel for a free one, which is what you\n"
   "want with several agents: a fixed port means the second agent to start\n"
@@ -7635,15 +7637,31 @@ clawt_config_schema_check_text(const ClawtSchemaEntry  *entry,
                     "(yes, no, on, off, 1 and 0 mean the same)", text, label);
         return FALSE;
 
-    case CLAWT_SCHEMA_INT:
-        if (g_ascii_string_to_signed(text, 10, G_MININT64, G_MAXINT64,
-                                     NULL, NULL))
-            return TRUE;
+    case CLAWT_SCHEMA_INT: {
+        gint64 number = 0;
 
-        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
-                    "'%s' is not a value for %s: it takes a whole number",
-                    text, label);
-        return FALSE;
+        if (!g_ascii_string_to_signed(text, 10, G_MININT64, G_MAXINT64,
+                                      &number, NULL)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "'%s' is not a value for %s: it takes a whole number",
+                        text, label);
+            return FALSE;
+        }
+
+        /*
+         * A port is sixteen bits, and whatever reads a larger number
+         * keeps the low sixteen: 70001 listened on 4465.
+         */
+        if ((entry->flags & CLAWT_SCHEMA_FLAG_PORT) &&
+            (number < 0 || number > G_MAXUINT16)) {
+            g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                        "'%s' is not a value for %s: a port is 0 to 65535",
+                        text, label);
+            return FALSE;
+        }
+
+        return TRUE;
+    }
 
     case CLAWT_SCHEMA_DOUBLE: {
         gchar *end = NULL;

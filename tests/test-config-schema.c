@@ -924,6 +924,73 @@ test_agent_references_are_strings(void)
     g_assert_cmpuint(marked, >=, 14);
 }
 
+/*
+ * A port is a port wherever it is written.  Each was read with a cast,
+ * so 70001 was saved, called valid, and listened on as 4465.
+ */
+static void
+test_a_port_is_a_port(void)
+{
+    gsize count = 0;
+    const ClawtSchemaEntry *entries = clawt_config_schema_get(&count);
+    guint ports = 0;
+    gsize i;
+
+    for (i = 0; i < count; i++) {
+        const ClawtSchemaEntry *entry = &entries[i];
+        g_autoptr(GError) error = NULL;
+
+        if (entry->type != CLAWT_SCHEMA_INT ||
+            (!g_str_has_suffix(entry->key, "_port") &&
+             !g_str_has_suffix(entry->key, ".port")))
+            continue;
+
+        g_test_message("%s", entry->key);
+        ports++;
+        g_assert_true(entry->flags & CLAWT_SCHEMA_FLAG_PORT);
+        g_assert_true(clawt_config_schema_check_text(entry, entry->key,
+                                                     "65535", &error));
+        g_assert_no_error(error);
+        g_assert_true(clawt_config_schema_check_text(entry, entry->key, "0",
+                                                     &error));
+        g_assert_no_error(error);
+        g_assert_false(clawt_config_schema_check_text(entry, entry->key,
+                                                      "70001", &error));
+        g_assert_nonnull(strstr(error->message, "0 to 65535"));
+        g_clear_error(&error);
+        g_assert_false(clawt_config_schema_check_text(entry, entry->key,
+                                                      "-1", &error));
+    }
+
+    g_assert_cmpuint(ports, >=, 5);
+}
+
+/* One in the file already is said at load, which `config validate` reads. */
+static void
+test_a_bad_port_is_said_at_load(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = clawt_config_load_from_string(
+        "daemon:\n  webhook_port: 70001\n  tcp_port: 7788\n", &error);
+    GPtrArray *warnings;
+    guint16 port = 1;
+
+    g_assert_no_error(error);
+    warnings = clawt_config_get_warnings(config);
+    g_assert_cmpuint(warnings->len, ==, 1);
+    g_assert_nonnull(strstr(g_ptr_array_index(warnings, 0), "webhook_port"));
+    g_assert_nonnull(strstr(g_ptr_array_index(warnings, 0), "0 to 65535"));
+
+    g_assert_false(clawt_config_get_port(config, "daemon.webhook_port", &port,
+                                         &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_INVALID);
+    g_assert_cmpuint(port, ==, 1);
+    g_clear_error(&error);
+    g_assert_true(clawt_config_get_port(config, "daemon.tcp_port", &port,
+                                        &error));
+    g_assert_cmpuint(port, ==, 7788);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -971,6 +1038,9 @@ main(int argc, char *argv[])
                     test_model_fallbacks_is_a_setting);
     g_test_add_func("/schema/dangerous-flagged",
                     test_dangerous_options_are_flagged_in_output);
+    g_test_add_func("/schema/a-port-is-a-port", test_a_port_is_a_port);
+    g_test_add_func("/schema/a-bad-port-is-said-at-load",
+                    test_a_bad_port_is_said_at_load);
     g_test_add_func("/schema/inert-options-admit-it",
                     test_inert_options_admit_it);
 

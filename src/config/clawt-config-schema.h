@@ -72,6 +72,7 @@ typedef enum {
  * @CLAWT_SCHEMA_FLAG_ARGV: a list of strings that is a command's argv
  * @CLAWT_SCHEMA_FLAG_AGENT_REF: its value, a value in its list, or a key
  *   of its mapping, may be an agent's id
+ * @CLAWT_SCHEMA_FLAG_PORT: a number that is a port, 0 to 65535
  *
  * @CLAWT_SCHEMA_FLAG_COMMENTED is what keeps `--generate-config` usable:
  * a starter file that set every option would be a wall of defaults, so
@@ -118,7 +119,8 @@ typedef enum {
     CLAWT_SCHEMA_FLAG_PER_AGENT = 1 << 3,
     CLAWT_SCHEMA_FLAG_INERT     = 1 << 4,
     CLAWT_SCHEMA_FLAG_ARGV      = 1 << 5,
-    CLAWT_SCHEMA_FLAG_AGENT_REF = 1 << 6
+    CLAWT_SCHEMA_FLAG_AGENT_REF = 1 << 6,
+    CLAWT_SCHEMA_FLAG_PORT      = 1 << 7
 } ClawtSchemaFlags;
 
 /**

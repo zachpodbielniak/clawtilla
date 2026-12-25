@@ -14513,8 +14513,11 @@ daemon_start(ClawtDaemon *self, GError **error)
     clawt_daemon_view_start(self);
 
     {
-        guint16 port =
-            (guint16)clawt_config_get_int(self->config, "daemon.tcp_port");
+        g_autoptr(GError) port_error = NULL;
+        guint16 port = 0;
+        gboolean port_ok = clawt_config_get_port(self->config,
+                                                 "daemon.tcp_port", &port,
+                                                 &port_error);
         gboolean want_network;
 
         /*
@@ -14538,6 +14541,26 @@ daemon_start(ClawtDaemon *self, GError **error)
              */
             if (clawt_config_get_boolean(self->config, "daemon.tailscale"))
                 tailnet_address = clawt_tailscale_find_address();
+
+            /*
+             * A port that is none: an error for the address somebody
+             * switched on, and a warning for the tailnet's, which is a
+             * convenience and never stops the daemon.
+             */
+            if (!port_ok && tcp) {
+                g_propagate_error(error, g_steal_pointer(&port_error));
+                clawt_link_server_stop(self->link_server);
+
+                if (self->main_context != NULL)
+                    g_main_context_pop_thread_default(self->main_context);
+                return FALSE;
+            }
+
+            if (!port_ok && tailnet_address != NULL) {
+                g_warning("ipc: %s; not listening on the tailnet",
+                          port_error->message);
+                g_clear_pointer(&tailnet_address, g_free);
+            }
 
             want_network = tcp || tailnet_address != NULL;
         }
