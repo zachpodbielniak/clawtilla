@@ -31,7 +31,6 @@ if [ "${CLAWT_TEST_INTEGRATION:-0}" != "1" ]; then
 fi
 
 BUILD="${CLAWT_BUILD_DIR:-build/debug}"
-DISPLAY_NUM="${CLAWT_TEST_DISPLAY:-:95}"
 
 [ -x "$BUILD/clawtilla-lrg" ] || {
     echo "test-lrg-rooms: skipped (no clawtilla-lrg in $BUILD; build with LRG_BACKEND=1)"
@@ -45,13 +44,37 @@ command -v Xvfb >/dev/null 2>&1 || {
 
 RUN=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/clawt-lrgroom-XXXXXX")
 
+DAEMON_PID=""
+XVFB_PID=""
+
+# Only what was started here, by pid.  This went by name, and closed the
+# client of whoever ran it (VENTURE #1034).
 cleanup () {
-    pkill -f "clawtilla-lrg --socket $RUN/d.sock" 2>/dev/null || true
-    pkill -f "clawtillad --config $RUN/config.yaml" 2>/dev/null || true
-    pkill -f "Xvfb $DISPLAY_NUM" 2>/dev/null || true
+    for pid in "$DAEMON_PID" "$XVFB_PID"
+    do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
     rm -rf "$RUN"
 }
 trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# Whether a process started here still runs.  One that has died and not
+# been waited for still answers kill -0.
+is_up () {
+    [ -n "$1" ] && kill -0 "$1" 2>/dev/null &&
+        ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
+
+# Nor does anything here read or write the files of whoever runs it, or
+# find their session bus: the client is one per session, and theirs would
+# have been handed the window.
+mkdir -m 700 "$RUN/rt" "$RUN/home"
+export HOME="$RUN/home" XDG_RUNTIME_DIR="$RUN/rt"
+# an address with nothing at it: with none at all, a bus would be started
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/rt/no-bus"
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
 
 fail () {
     echo "test-lrg-rooms: FAILED: $*"
@@ -104,6 +127,7 @@ daemon:
   automation_dir: "$RUN/pods"
 defaults:
   workspace_root: "$RUN/agents"
+  autostart: false
 agents:
   - id: alice
     name: Alice
@@ -116,7 +140,8 @@ agents:
 EOF
 
 "$BUILD/clawtillad" --config "$RUN/config.yaml" > "$RUN/daemon.log" 2>&1 &
-sleep 2
+DAEMON_PID=$!
+wait_for 20 test -S "$RUN/d.sock" || fail "the daemon did not start"
 
 CLI="$BUILD/clawtilla --socket=$RUN/d.sock"
 $CLI room create standup --members alice,bob,carol >/dev/null 2>&1 \
@@ -147,8 +172,25 @@ tree_says activity "Activity" || fail "the Activity page did not build"
 tree_says decisions "Decisions" || fail "the Decisions page did not build"
 
 # 5. a real window draws frames under Xvfb, not a black rectangle
-Xvfb "$DISPLAY_NUM" -screen 0 1280x800x24 > "$RUN/xvfb.log" 2>&1 &
-sleep 2
+# A display of its own.  The X server picks a free number and says which:
+# a number written here may be somebody's screen already, and everything
+# below would then click on it.
+if [ -n "${CLAWT_TEST_DISPLAY:-}" ]
+then
+    DISPLAY_NUM="$CLAWT_TEST_DISPLAY"
+    Xvfb "$DISPLAY_NUM" -screen 0 1280x800x24 -nolisten tcp \
+        > "$RUN/xvfb.log" 2>&1 &
+    XVFB_PID=$!
+    sleep 2
+else
+    Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp \
+        3> "$RUN/display" > "$RUN/xvfb.log" 2>&1 &
+    XVFB_PID=$!
+    wait_for 10 test -s "$RUN/display" || fail "Xvfb did not start"
+    DISPLAY_NUM=":$(cat "$RUN/display")"
+fi
+
+is_up "$XVFB_PID" || fail "Xvfb did not start"
 
 env -u XDG_SESSION_TYPE WAYLAND_DISPLAY=no-wayland-here DISPLAY="$DISPLAY_NUM" \
     CLAWT_LRG_SCREENSHOT="$RUN/shot.png" CLAWT_LRG_SCREENSHOT_FRAMES=90 \

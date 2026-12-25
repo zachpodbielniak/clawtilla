@@ -196,6 +196,8 @@ behind is charged to the binary that left it.  A failing test is not
 checked: its directories are the evidence.  ~tools/clawt-test-floor.sh~
 is handed the number of binaries that ran, as before.
 
+~tools/clawt-kill-by-name.sh~ (run by ~tests/test-kill-by-name.sh~, VENTURE #1034) refuses a script under ~tests/~ or ~tools/~, or a makefile, that stops a program by its name -- ~pkill~, ~killall~, ~pidof~, a ~kill~ fed from ~ps~ -- or asks by name whether one is running.  Whoever runs the tests has a client and a daemon of their own open, and two integration scripts closed them.  Keep the pid of what you start and use that.
+
 ~tools/clawt-test-children.sh~ is the same check for processes (VENTURE
 #599): after each test it looks for a process still in the process
 group ~timeout~ made for the test, or carrying the test's ~TMPDIR~ or a
