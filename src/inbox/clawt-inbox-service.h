@@ -153,8 +153,8 @@ clawt_inbox_service_set_account(
  * @label: the inbox
  *
  * Stops watching an inbox.  Its rows stay in the store -- a removed
- * integration put back keeps its schedule -- until
- * clawt_inbox_store_forget().
+ * integration put back keeps its schedule -- until another mailbox takes
+ * the label (clawt_inbox_store_set_source()) or clawt_inbox_store_forget().
  */
 void
 clawt_inbox_service_remove_account(

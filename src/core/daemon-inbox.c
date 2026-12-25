@@ -557,6 +557,27 @@ finish_account(
 	config.max_wakes_per_hour = (guint)CLAMP(
 		clawt_integration_binding_get_int(binding, "max_wakes_per_hour"), 0, 120);
 
+	/*
+	 * The label may have named another mailbox before -- removed and
+	 * added again as another service, or pointed at another address --
+	 * and a cursor is an answer to one service about one mailbox.  Asked
+	 * here because every way of adding an account comes through here, a
+	 * hand edit while the daemon was stopped included.
+	 */
+	{
+		const gchar *address = clawt_integration_binding_get_string(binding,
+		                                                            "address");
+		g_autofree gchar *lower = g_ascii_strdown(address != NULL
+		                                          ? address : "", -1);
+		g_autofree gchar *source = g_strdup_printf("%s %s",
+			clawt_integration_binding_get_info(binding)->id, lower);
+
+		if (clawt_inbox_store_set_source(self->inbox_store, agent_id, label, source))
+			g_message("inbox: %s/%s: now reads another mailbox, so what was "
+			          "kept about the old one is forgotten and new mail "
+			          "counts from now", agent_id, label);
+	}
+
 	clawt_inbox_service_set_account(self->inbox_service, &config, backend);
 	g_hash_table_replace(self->inbox_prints, g_strdup(key), g_strdup(print));
 

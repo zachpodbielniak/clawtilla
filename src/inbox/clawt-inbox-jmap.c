@@ -1810,8 +1810,16 @@ on_changes(
 	root = api_finish(task, result, &error);
 	changes = root != NULL ? response_for(root, "c", &error) : NULL;
 	if (changes == NULL) {
-		/* RFC 8620 5.2: the state is too old to diff from */
-		if (error != NULL && strstr(error->message, "cannotCalculateChanges") != NULL) {
+		/*
+		 * RFC 8620 5.2: the state is too old to diff from.  A server
+		 * handed one it never issued may call that invalidArguments
+		 * instead -- the state is the only argument here that is not
+		 * ours to get right -- and asking again with the same one was
+		 * the same refusal at every poll for ever.
+		 */
+		if (error != NULL &&
+		    (strstr(error->message, "cannotCalculateChanges") != NULL ||
+		     strstr(error->message, "refused c: invalidArguments") != NULL)) {
 			catch_up(task);
 			return;
 		}

@@ -36,6 +36,7 @@ typedef struct {
 	GSocketAddress *address;
 	guint           max_objects;     /* the session's maxObjectsInGet */
 	guint           created;         /* how many Email/changes reports */
+	const gchar    *changes_error;   /* Email/changes refuses with this */
 	gchar          *session_state;   /* the session resource's state */
 	gchar          *response_state;  /* what API responses carry */
 	gboolean        unauthorised;    /* the API answers 401 */
@@ -111,6 +112,19 @@ answer_call(JsonBuilder *b, const gchar *name, JsonObject *args,
 		json_builder_set_member_name(b, "list");
 		json_builder_add_value(b, parse(
 			"[{\"id\":\"I\",\"email\":\"" ADDRESS "\"}]"));
+		json_builder_end_object(b);
+	} else if (g_strcmp0(name, "Email/changes") == 0 &&
+	           fake.changes_error != NULL) {
+		json_builder_add_string_value(b, "error");
+		json_builder_begin_object(b);
+		json_builder_set_member_name(b, "type");
+		json_builder_add_string_value(b, fake.changes_error);
+		json_builder_end_object(b);
+	} else if (g_strcmp0(name, "Email/query") == 0) {
+		json_builder_add_string_value(b, name);
+		json_builder_begin_object(b);
+		json_builder_set_member_name(b, "ids");
+		json_builder_add_value(b, parse("[\"q1\",\"q2\"]"));
 		json_builder_end_object(b);
 	} else if (g_strcmp0(name, "Email/changes") == 0) {
 		guint i;
@@ -505,6 +519,43 @@ test_a_poll_survives_a_rediscovery(void)
 	fake_stop();
 }
 
+/*
+ * A state the server never issued: whichever of the two errors it uses to
+ * say so, the poll starts again from what is in the inbox and leaves a
+ * cursor that works.  Any other refusal is still a failed poll.
+ */
+static void
+test_a_state_the_server_refuses_is_replaced(void)
+{
+	static const gchar *const refusals[] = {
+		"cannotCalculateChanges", "invalidArguments"
+	};
+	PollWait wait;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(refusals); i++) {
+		g_autoptr(ClawtInboxJmap) backend = NULL;
+
+		fake_start(500);
+		fake.changes_error = refusals[i];
+		backend = fake_backend();
+
+		poll_once(backend, "2026-12-25T05:08:25.722832Z", &wait);
+		g_assert_no_error(wait.error);
+		g_assert_cmpuint(wait.arrivals->len, ==, 2);
+		g_assert_cmpstr(wait.cursor, ==, "s1");
+		poll_wait_clear(&wait);
+
+		fake.changes_error = "accountNotFound";
+		poll_once(backend, "s1", &wait);
+		g_assert_nonnull(wait.error);
+		poll_wait_clear(&wait);
+
+		g_clear_object(&backend);
+		fake_stop();
+	}
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -515,6 +566,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/inbox-jmap/changed-session-rediscovered",
 	                test_a_changed_session_is_discovered_again);
 
+	g_test_add_func("/inbox-jmap/refused-state-is-replaced",
+	                test_a_state_the_server_refuses_is_replaced);
 	g_test_add_func("/inbox-jmap/poll-survives-rediscovery",
 	                test_a_poll_survives_a_rediscovery);
 

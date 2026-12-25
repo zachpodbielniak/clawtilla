@@ -1235,6 +1235,75 @@ test_a_failed_rebuild_keeps_the_running_account(
 	teardown(&fixture);
 }
 
+/* The config with @from written as @to, taken up by a reload. */
+static void
+reload_with(
+	Fixture     *fixture,
+	const gchar *from,
+	const gchar *to
+){
+	g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+	                                          NULL);
+	g_autofree gchar *yaml = config_text(fixture->dir, "");
+	g_autoptr(GString) edited = g_string_new(yaml);
+
+	if (from != NULL)
+		g_assert_cmpuint(g_string_replace(edited, from, to, 1), ==, 1);
+	g_assert_true(g_file_set_contents(path, edited->str, -1, NULL));
+	g_assert_true(clawt_daemon_reload(fixture->daemon, NULL));
+	wait_for_resolutions(fixture);
+}
+
+/*
+ * A cursor belongs to the mailbox it came from.  An AgentMail inbox taken
+ * out and a Stalwart one put in under the same name handed the new one
+ * the old one's timestamp, which its server refused at every poll, so no
+ * mail ever arrived.  The same inbox put back carries on where it was.
+ */
+static void
+test_a_cursor_does_not_outlive_its_mailbox(
+	void
+){
+	static const gchar *const others[][2] = {
+		{ "type: agentmail", "type: stalwart" },
+		{ "address: \"" INBOX "\"", "address: \"other@agentmail.test\"" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(others); i++) {
+		Fixture fixture = { 0 };
+		ClawtInboxStore *store;
+		g_autoptr(GPtrArray) labels = NULL;
+		g_autofree gchar *kept = NULL;
+		g_autofree gchar *after = NULL;
+		const gchar *label;
+
+		setup(&fixture, "");
+		store = fixture.daemon->inbox_store;
+		labels = clawt_inbox_service_labels_for(fixture.daemon->inbox_service,
+		                                        "alpha");
+		g_assert_cmpuint(labels->len, ==, 1);
+		label = g_ptr_array_index(labels, 0);
+		clawt_inbox_store_set_cursor(store, "alpha", label, "theirs");
+
+		/* out, and the same one back: it is the same mailbox */
+		reload_with(&fixture, "agents: [alpha]", "agents: [beta]");
+		reload_with(&fixture, NULL, NULL);
+		kept = clawt_inbox_store_get_cursor(store, "alpha", label);
+		g_assert_cmpstr(kept, ==, "theirs");
+
+		/* out, and another under the same name */
+		reload_with(&fixture, "agents: [alpha]", "agents: [beta]");
+		reload_with(&fixture, others[i][0], others[i][1]);
+		g_assert_nonnull(clawt_inbox_service_get_backend(
+			fixture.daemon->inbox_service, "alpha", label));
+		after = clawt_inbox_store_get_cursor(store, "alpha", label);
+		g_assert_cmpstr(after, ==, NULL);
+
+		teardown(&fixture);
+	}
+}
+
 /*
  * A credential that fails the first time is tried again: a password
  * manager still locked at daemon start left the inbox off until somebody
@@ -1402,6 +1471,8 @@ main(
 	                test_a_command_credential_does_not_hold_the_loop);
 	g_test_add_func("/inbox-agentmail/failed-rebuild-keeps-the-account",
 	                test_a_failed_rebuild_keeps_the_running_account);
+	g_test_add_func("/inbox-agentmail/cursor-does-not-outlive-its-mailbox",
+	                test_a_cursor_does_not_outlive_its_mailbox);
 	g_test_add_func("/inbox-agentmail/first-failure-is-tried-again",
 	                test_a_first_failure_is_tried_again);
 	g_test_add_func("/inbox-agentmail/mail-is-claimed-by-the-wake",
