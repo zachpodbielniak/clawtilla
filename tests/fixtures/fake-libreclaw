@@ -55,7 +55,14 @@ then
     # agent asked to stop took the runtime's full grace period and was
     # SIGKILLed -- a warning about a hung child, from a fixture that was
     # only meant to stay up.  `wait` is interruptible; `sleep` is not.
-    sleep "${FAKE_LIBRECLAW_SLEEP}" &
+    # A SIGKILL runs no trap, and a loaded machine outlasts a stop's grace
+    # period now and then, so the sleep is told to go with this shell.
+    if command -v setpriv > /dev/null 2>&1
+    then
+        setpriv --pdeathsig TERM sleep "${FAKE_LIBRECLAW_SLEEP}" &
+    else
+        sleep "${FAKE_LIBRECLAW_SLEEP}" &
+    fi
     wait $!
 fi
 
