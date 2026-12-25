@@ -16,9 +16,11 @@
 
 #include <ai-glib.h>
 #include <glib/gstdio.h>
+#include <libreclaw.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <yaml-glib.h>
 
 #include "clawt-test-util.h"
 
@@ -531,27 +533,118 @@ test_the_clis_git(Fixture *f, gconstpointer data)
 	g_assert_null(strstr(rendered, "GIT_DIR"));
 }
 
+/* @name in the ai.environment of the rendered configuration. */
+static gchar *
+rendered_variable(const gchar *config, const gchar *name)
+{
+	g_autoptr(YamlParser) parser = yaml_parser_new();
+	g_autoptr(GError) error = NULL;
+	YamlMapping *ai;
+	YamlMapping *map;
+
+	g_assert_true(yaml_parser_load_from_data(parser, config, -1, &error));
+	g_assert_no_error(error);
+	ai = yaml_mapping_get_mapping_member(
+		yaml_node_get_mapping(yaml_parser_get_root(parser)), "ai");
+	g_assert_nonnull(ai);
+	if (!yaml_mapping_has_member(ai, "environment"))
+		return NULL;
+	map = yaml_mapping_get_mapping_member(ai, "environment");
+	g_assert_nonnull(map);
+	return g_strdup(yaml_mapping_get_string_member(map, name));
+}
+
 /*
- * A tmux server is one for every agent, and keeps the environment of the
- * one that started it: there the variables are in the configuration only.
+ * A tmux server is one for every agent, so a CLI in it has its git
+ * variables from ai.environment alone: the daemon's when its tools are
+ * confined, and always the ones the operator gave the agent.
  */
 static void
 test_a_shared_tmux(Fixture *f, gconstpointer data)
 {
-	g_autofree gchar *agent = g_strdup_printf(
-		"%s    model:\n      provider: claude-tmux\n"
-		"    env:\n      " STAND_IN ": \"%s\"\n", CONFINED, f->dir);
-	g_autoptr(ClawtConfig) config = fleet(f, "", agent);
-	g_autofree gchar *got = NULL;
-	g_autofree gchar *rendered = NULL;
+	static const struct {
+		const gchar *computer;
+		const gchar *model;
+		gboolean     confined;
+		gboolean     tmux;
+	} cases[] = {
+		{ CONFINED, "provider: claude-tmux", TRUE, TRUE },
+		{ "", "provider: claude-tmux", FALSE, TRUE },
+		{ CONFINED, "fallbacks:\n        - provider: claude-tmux\n"
+		  "          model: claude-sonnet-5-6\n"
+		  "          account: other", TRUE, TRUE },
+		{ CONFINED, "provider: claude-code", TRUE, FALSE },
+		{ "", "provider: claude-code", FALSE, FALSE },
+	};
+	g_autofree gchar *top = g_strdup_printf(
+		"accounts:\n  - id: mine\n    provider: claude-tmux\n"
+		"    config_dir: \"%s/login\"\n"
+		"  - id: other\n    provider: claude-tmux\n    pay_per_use: true\n"
+		"    config_dir: \"%s/other\"\n", f->dir, f->dir);
+	guint i;
 
 	(void)data;
 
 	g_assert_cmpint(g_mkdir_with_parents(f->state, 0700), ==, 0);
-	got = environment_of_the_cli(f, config);
-	g_assert_null(value_in(got, "GIT_DIR"));
-	rendered = text_of(f->launch, "config.yaml");
-	g_assert_nonnull(strstr(rendered, "    GIT_DIR: "));
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *agent = g_strdup_printf(
+			"%s    model:\n      %s\n%s"
+			"    env:\n      " STAND_IN ": \"%s\"\n"
+			"      GIT_SSH_COMMAND: \"ssh -i 'a: b' #1\"\n"
+			"      GIT_CONFIG_COUNT: \"7\"\n"
+			"      \"GIT_BAD: x\": \"1\"\n"
+			"      MINE: secret\n", cases[i].computer, cases[i].model,
+			i < 2 ? "      account: mine\n" : "", f->dir);
+		g_autoptr(ClawtConfig) config = fleet(f, top, agent);
+		g_autofree gchar *git_dir = clawt_agent_launch_git_dir(f->state);
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *got = NULL;
+		g_autofree gchar *rendered = NULL;
+		g_autofree gchar *ssh = NULL;
+		g_autofree gchar *count = NULL;
+		g_autofree gchar *dir = NULL;
+		g_autofree gchar *in_process = NULL;
+		g_autoptr(LcConfig) read = lc_config_new();
+		g_autoptr(GError) error = NULL;
+		struct stat st;
+
+		g_test_message("%s", agent);
+		got = environment_of_the_cli(f, config);
+		/* nobody else's any more, so the process has it as well */
+		dir = value_in(got, "GIT_DIR");
+		g_assert_cmpstr(dir, ==, cases[i].confined ? git_dir : NULL);
+		in_process = value_in(got, "GIT_SSH_COMMAND");
+		g_assert_cmpstr(in_process, ==, "ssh -i 'a: b' #1");
+
+		path = g_build_filename(cases[i].confined ? f->launch : f->state,
+		                        "config.yaml", NULL);
+		g_assert_cmpint(lstat(path, &st), ==, 0);
+		g_assert_cmpint(st.st_mode & 07777, ==, 0600);
+		g_assert_true(g_file_get_contents(path, &rendered, NULL, NULL));
+		g_assert_true(lc_config_load_from_path(read, path, &error));
+		g_assert_no_error(error);
+
+		g_clear_pointer(&dir, g_free);
+		dir = rendered_variable(rendered, "GIT_DIR");
+		g_assert_cmpstr(dir, ==, cases[i].confined ? git_dir : NULL);
+		ssh = rendered_variable(rendered, "GIT_SSH_COMMAND");
+		g_assert_cmpstr(ssh, ==, cases[i].tmux ? "ssh -i 'a: b' #1" : NULL);
+		count = rendered_variable(rendered, "GIT_CONFIG_COUNT");
+		g_assert_cmpstr(count, ==, cases[i].confined ? "2"
+		                           : cases[i].tmux ? "7" : NULL);
+
+		/* git's variables only, and an account by its own key */
+		g_assert_null(strstr(rendered, "secret"));
+		g_assert_null(strstr(rendered, "GIT_BAD"));
+		g_assert_null(strstr(rendered, "CLAUDE_CONFIG_DIR"));
+		if (i < 2) {
+			g_autofree gchar *login = g_strdup_printf(
+				"\n  config_dir: \"%s/login\"", f->dir);
+
+			g_assert_nonnull(strstr(rendered, login));
+		}
+	}
 }
 
 /* The repository is new each time, whatever became of it. */

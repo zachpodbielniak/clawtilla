@@ -1839,7 +1839,11 @@ and the next start goes on with it.  Removing them first lost the race to
 both of those writers.  A reply of ~files: removed~ means the directories
 are gone.  A purge that fails partway reports ~files: <reason>~ and the
 agent is still removed from the fleet -- the alternative is a fleet entry
-nobody can get rid of because a directory was read-only.
+nobody can get rid of because a directory was read-only.  The removal's record
+then stays (since 0.106.0, VENTURE #1030), and every start of the daemon tries
+the rest again until it has gone, or until you delete
+~<state_dir>/teardowns/<id>.yaml~ to keep it.  A directory outside clawtilla's
+own roots is never removed, so it does not keep the record.
 
 *An encrypted Matrix agent's keys are forgotten by libreclaw first*
 (since 0.93.0, VENTURE #475).  When the state directory holds Matrix

@@ -171,6 +171,28 @@ layout_for(const gchar *cli, const gchar *login)
 	return NULL;
 }
 
+const gchar *
+clawt_login_nth_loaded_dir(const gchar *provider, const gchar *login,
+                           guint nth)
+{
+	const gchar *cli = cli_of(provider);
+	const Layout *layout;
+	guint i;
+
+	g_return_val_if_fail(login != NULL, NULL);
+
+	layout = cli != NULL ? layout_for(cli, login) : NULL;
+	if (layout == NULL)
+		return NULL;
+
+	for (i = 0; layout->dirs != NULL && layout->dirs[i] != NULL; i++) {
+		if (i == nth)
+			return layout->dirs[i];
+	}
+
+	return NULL;
+}
+
 /* ── The plan ────────────────────────────────────────────────────── */
 
 typedef struct {

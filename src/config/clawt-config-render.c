@@ -231,17 +231,90 @@ append_key_int(GString *out, guint indent, const gchar *key, gint64 value)
     g_string_append_printf(out, "%s: %" G_GINT64_FORMAT "\n", key, value);
 }
 
-/* ai.environment, by clawt_agent_launch_git_environment(). */
+/* Whether any CLI the agent may be on is driven through tmux. */
+static gboolean
+runs_in_tmux(ClawtAgentConfig *agent)
+{
+    g_autoptr(GPtrArray) fallbacks = clawt_agent_config_get_fallbacks(agent);
+    guint i;
+
+    if (g_strcmp0(lc_provider_type_normalize(
+                      clawt_agent_config_get_string(agent, "model.provider"),
+                      "agent"), "claude-tmux") == 0)
+        return TRUE;
+
+    for (i = 0; i < fallbacks->len; i++) {
+        const ClawtModelFallback *entry = g_ptr_array_index(fallbacks, i);
+
+        if (g_strcmp0(lc_provider_type_normalize(entry->provider, "agent"),
+                      "claude-tmux") == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* Whether @name is one of git's variables and nothing but a name. */
+static gboolean
+is_git_variable(const gchar *name)
+{
+    const gchar *p;
+
+    if (!g_str_has_prefix(name, "GIT_"))
+        return FALSE;
+
+    for (p = name; *p != '\0'; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '_')
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+/*
+ * ai.environment, which libreclaw starts every CLI of the agent with: for
+ * the CLIs that do not have their environment from the agent's process.
+ *
+ * With confined tools, what their git is told
+ * (clawt_agent_launch_git_environment()); the one that matters to is an
+ * embedded agent's, which has the daemon's.  And a CLI in tmux is a child
+ * of a server all agents share: ai-glib keeps every GIT_* of that away
+ * from it, so the ones the operator gave this agent are named here too.
+ * They may hold a credential, and the file is 0600.
+ */
 static void
-append_git_environment(GString *out, const gchar *state_dir)
+append_cli_environment(GString *out, ClawtAgentConfig *agent,
+                       const gchar *state_dir)
 {
     g_autoptr(GHashTable) variables =
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    g_autofree gchar *git_dir = clawt_agent_launch_git_dir(state_dir);
     g_autoptr(GList) names = NULL;
     GList *at;
 
-    clawt_agent_launch_git_environment(variables, git_dir);
+    if (runs_in_tmux(agent)) {
+        g_autoptr(GHashTable) env = clawt_agent_config_get_env(agent);
+        GHashTableIter iter;
+        gpointer key;
+        gpointer value;
+
+        g_hash_table_iter_init(&iter, env);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            if (is_git_variable(key) && value != NULL)
+                g_hash_table_replace(variables, g_strdup(key),
+                                     g_strdup(value));
+        }
+    }
+
+    /* Last, so that nothing the agent's env: says undoes it. */
+    if (clawt_agent_confine_tools_wanted(agent) && state_dir != NULL) {
+        g_autofree gchar *git_dir = clawt_agent_launch_git_dir(state_dir);
+
+        clawt_agent_launch_git_environment(variables, git_dir);
+    }
+
+    if (g_hash_table_size(variables) == 0)
+        return;
+
     names = g_list_sort(g_hash_table_get_keys(variables),
                         (GCompareFunc)g_strcmp0);
 
@@ -1651,16 +1724,9 @@ render_agent(ClawtConfig       *config,
                 clawt_agent_launch_mcp_path(state_dir);
 
             append_key_value(out, 2, "mcp_config", servers);
-
-            /*
-             * What its CLI's own git is told.  The process of an agent
-             * has it in its environment already; this is for the CLIs
-             * that do not take theirs from there: one of an embedded
-             * agent, and one in the tmux server that agents share.
-             */
-            append_git_environment(out, state_dir);
         }
     }
+    append_cli_environment(out, agent, state_dir);
     /*
      * The program an acp agent is (libreclaw's ai.command, since 0.28.0),
      * only for that provider: another CLI has nothing to start it with.

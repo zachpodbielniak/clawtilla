@@ -643,7 +643,6 @@ typedef struct {
     gchar               *config_path;
     gboolean             wants_matrix_glib;
     gboolean             confine_tools;
-    gboolean             shares_tmux;     /* a CLI in tmux, and no box */
     ClawtRuntimeNetwork  network;
     gchar               *gate_socket;
     gchar               *relay;           /* the override, or NULL */
@@ -694,29 +693,6 @@ start_plan_free(gpointer data)
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(StartPlan, start_plan_free)
 
-/* Whether any CLI the agent may be on is driven through tmux. */
-static gboolean
-runs_in_tmux(ClawtAgentConfig *config)
-{
-    g_autoptr(GPtrArray) fallbacks = clawt_agent_config_get_fallbacks(config);
-    guint i;
-
-    if (g_strcmp0(lc_provider_type_normalize(
-                      clawt_agent_config_get_string(config, "model.provider"),
-                      "agent"), "claude-tmux") == 0)
-        return TRUE;
-
-    for (i = 0; i < fallbacks->len; i++) {
-        const ClawtModelFallback *entry = g_ptr_array_index(fallbacks, i);
-
-        if (g_strcmp0(lc_provider_type_normalize(entry->provider, "agent"),
-                      "claude-tmux") == 0)
-            return TRUE;
-    }
-
-    return FALSE;
-}
-
 /* The copy, on the thread that owns the runtime.  Reads no file. */
 static StartPlan *
 start_plan_new(ClawtProcessRuntime *self)
@@ -739,7 +715,6 @@ start_plan_new(ClawtProcessRuntime *self)
         plan->provider = g_strdup(
             clawt_agent_config_get_string(config, "model.provider"));
         plan->confine_tools = clawt_agent_confine_tools_wanted(config);
-        plan->shares_tmux = self->sandbox == NULL && runs_in_tmux(config);
     }
     if (self->environment != NULL)
         plan->environment = g_hash_table_ref(self->environment);
@@ -1004,14 +979,8 @@ start_plan_run(StartPlan *plan, GError **error)
             if (!clawt_agent_launch_make_git_dir(git_dir, error))
                 return FALSE;
 
-            /*
-             * Not where a CLI runs in tmux: the server is one for every
-             * agent and keeps the environment of whichever started it, so
-             * the others would lose their repositories.  There it is
-             * ai.environment in the rendered configuration alone.
-             */
-            dropped = plan->shares_tmux
-                ? 0 : clawt_agent_launch_git_environment(merged, git_dir);
+            /* A tmux pane has it from ai.environment, like an embedded CLI. */
+            dropped = clawt_agent_launch_git_environment(merged, git_dir);
             if (dropped > 0)
                 g_message("agent %s: %u GIT_* variable%s of its env: %s not "
                           "used: with computer.confine_tools its CLI has no "

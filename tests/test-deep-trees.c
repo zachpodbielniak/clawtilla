@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "clawt-test-util.h"
@@ -73,6 +74,24 @@ teardown(Fixture *f, gconstpointer data)
 	g_assert_true(clawt_remove_tree(f->dir, above, NULL));
 	g_free(f->dir);
 	g_free(f->root);
+}
+
+/*
+ * In place of libc's, for the whole binary: a disk on which nothing can be
+ * moved until @moves_refused moves have been asked for.
+ */
+static gint moves_refused = 0;
+
+int
+renameat(int from_dir, const char *from, int to_dir, const char *to)
+{
+	if (g_atomic_int_get(&moves_refused) > 0) {
+		g_atomic_int_add(&moves_refused, -1);
+		errno = ENOSPC;
+		return -1;
+	}
+
+	return (int)syscall(SYS_renameat2, from_dir, from, to_dir, to, 0);
 }
 
 /* @levels directories under @root/@name with a file of LEAF bytes in the
@@ -319,6 +338,71 @@ test_too_many_entries(Fixture *f, gconstpointer data)
 	g_assert_true(there(f->root, "neighbour/d/d/leaf"));
 }
 
+/* @count loose files, or directories of @each files, called @what-N. */
+static void
+fill(const gchar *box, const gchar *what, guint count, guint each)
+{
+	guint i;
+	guint j;
+
+	for (i = 0; i < count; i++) {
+		g_autofree gchar *path = g_strdup_printf("%s/%s-%u", box, what, i);
+
+		if (each == 0)
+			g_assert_true(g_file_set_contents(path, "x", 1, NULL));
+		else
+			g_assert_cmpint(g_mkdir(path, 0700), ==, 0);
+		for (j = 0; j < each; j++) {
+			g_autofree gchar *in = g_strdup_printf("%s/%u", path, j);
+
+			g_assert_true(g_file_set_contents(in, "x", 1, NULL));
+		}
+	}
+}
+
+/*
+ * In shared/ nobody can tell whose a file is, so what one agent filled it
+ * with goes, whatever its shape, and not the fuller or older thing of
+ * another agent beside it.
+ */
+static void
+test_a_flood_is_what_goes(Fixture *f, gconstpointer data)
+{
+	static const guint each[] = { 0, 3 };
+	g_autofree gchar *box = g_build_filename(f->root, "shared", NULL);
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < G_N_ELEMENTS(each); i++) {
+		g_autoptr(ClawtExchange) exchange =
+			clawt_exchange_new(f->root, G_MAXINT64);
+		Sweep sweep = { NULL, 0, 0, 0 };
+		guint k;
+
+		g_assert_cmpint(g_mkdir(box, 0700), ==, 0);
+		fill(box, "report", 1, 40);
+		fill(box, "loose", 5, 0);
+		/* a later time than the coarse clock gave those */
+		g_usleep(20000);
+		fill(box, "flood", each[i] == 0 ? 2000 : 500, each[i]);
+
+		clawt_exchange_set_box_entries(1000);
+		sweep.exchange = exchange;
+		g_thread_join(g_thread_new("sweep", sweep_thread, &sweep));
+		clawt_exchange_set_box_entries(0);
+
+		g_assert_cmpuint(sweep.removed, >, 0);
+		g_assert_true(there(box, "report-0/39"));
+		for (k = 0; k < 5; k++) {
+			g_autofree gchar *name = g_strdup_printf("loose-%u", k);
+
+			g_assert_true(there(box, name));
+		}
+		clawt_test_remove_tree(box);
+	}
+}
+
 static void
 test_measured_and_removed(Fixture *f, gconstpointer data)
 {
@@ -353,6 +437,59 @@ test_measured_and_removed(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	close(dir);
 	g_assert_false(there(f->root, "kept"));
+}
+
+/*
+ * A directory that cannot be moved up is left for later and the rest goes,
+ * and it is tried again for as long as something went.  What is left in
+ * the end is an error, and goes the next time.
+ */
+static void
+test_a_full_disk(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *tree = g_build_filename(f->root, "tree", NULL);
+	g_autoptr(GError) error = NULL;
+	guint i;
+	gint dir;
+
+	(void)data;
+
+	dir = open(f->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	g_assert_cmpint(dir, >=, 0);
+
+	/* Room once the shallow half is gone. */
+	g_assert_cmpint(g_mkdir(tree, 0700), ==, 0);
+	for (i = 0; i < 6; i++) {
+		g_autofree gchar *name = g_strdup_printf("%u", i);
+
+		make_deep(tree, name, i % 2 == 0 ? 200 : 3, 0);
+	}
+	g_atomic_int_set(&moves_refused, 3);
+	g_assert_true(clawt_beneath_remove_at(dir, "tree", tree, &error));
+	g_assert_no_error(error);
+	g_assert_false(there(f->root, "tree"));
+
+	/* Never any: the shallow half goes all the same. */
+	g_assert_cmpint(g_mkdir(tree, 0700), ==, 0);
+	for (i = 0; i < 6; i++) {
+		g_autofree gchar *name = g_strdup_printf("%u", i);
+
+		make_deep(tree, name, i % 2 == 0 ? 200 : 3, 0);
+	}
+	g_atomic_int_set(&moves_refused, G_MAXINT);
+	g_assert_false(clawt_beneath_remove_at(dir, "tree", tree, &error));
+	g_atomic_int_set(&moves_refused, 0);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE);
+	g_clear_error(&error);
+	for (i = 0; i < 6; i++) {
+		g_autofree gchar *name = g_strdup_printf("%u", i);
+
+		g_assert_true(there(tree, name) == (i % 2 == 0));
+	}
+
+	g_assert_true(clawt_beneath_remove_at(dir, "tree", tree, &error));
+	g_assert_no_error(error);
+	close(dir);
 }
 
 /*
@@ -459,6 +596,8 @@ main(gint argc, gchar **argv)
 	ADD("too-many-entries", test_too_many_entries);
 	ADD("swept-in-linear-time", test_swept_in_linear_time);
 	ADD("removed-in-linear-time", test_removed_in_linear_time);
+	ADD("a-full-disk", test_a_full_disk);
+	ADD("a-flood-is-what-goes", test_a_flood_is_what_goes);
 	ADD("wide-deep-and-linked", test_wide_deep_and_linked);
 	ADD("measured-and-removed", test_measured_and_removed);
 	ADD("a-removal-that-cannot", test_a_removal_that_cannot);

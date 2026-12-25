@@ -1802,7 +1802,8 @@ void clawt_daemon_teardown_adopted(ClawtDaemon *self, const gchar *agent_id);
 void clawt_daemon_teardown_computer_done(ClawtDaemon  *self,
                                          const gchar  *agent_id,
                                          const GError *error);
-/* @error with CLAWT_ERROR_TIMEOUT: they are still going, so it stays. */
+/* Struck off without @error, and with CLAWT_ERROR_INVALID_ARGUMENT, which is a
+ * path outside the roots; with any other something is left, so it stays. */
 void clawt_daemon_teardown_files_done(ClawtDaemon  *self,
                                       const gchar  *agent_id,
                                       const GError *error);

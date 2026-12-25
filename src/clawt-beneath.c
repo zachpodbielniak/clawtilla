@@ -896,6 +896,9 @@ typedef struct {
 	const gchar  *shown;    /* what the top is called */
 	gint          refused;  /* why the entry now entered was not unlinked */
 	guint64       moves;    /* directories moved up to the top so far */
+	guint64       gone;     /* entries removed so far */
+	guint         left;     /* of this pass, directories left where they are */
+	GError       *why;      /* why the first of them was */
 	GError      **error;
 } RemoveWalk;
 
@@ -930,8 +933,10 @@ move_to_top(ClawtWalk *walk, RemoveWalk *remove, gint dir, const gchar *name)
 {
 	guint tries;
 
-	if (unlinkat(dir, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
+	if (unlinkat(dir, name, AT_REMOVEDIR) == 0 || errno == ENOENT) {
+		remove->gone++;
 		return TRUE;
+	}
 
 	for (tries = 0; tries < 100; tries++) {
 		g_autofree gchar *up = g_strdup_printf(
@@ -968,12 +973,19 @@ on_remove_walk(ClawtWalk *walk, ClawtWalkEvent event, gint dir,
 		 * directory is gone in one step, and only a directory has a
 		 * next one.
 		 */
-		if (unlinkat(dir, name, 0) == 0 || errno == ENOENT)
+		if (unlinkat(dir, name, 0) == 0 || errno == ENOENT) {
+			remove->gone++;
 			return CLAWT_WALK_NEXT;
+		}
 		remove->refused = errno;
 		return CLAWT_WALK_ENTER;
 	case CLAWT_WALK_LEFT:
-		if (unlinkat(dir, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
+		if (unlinkat(dir, name, AT_REMOVEDIR) == 0 || errno == ENOENT) {
+			remove->gone++;
+			return CLAWT_WALK_NEXT;
+		}
+		/* What was left further down is still in it. */
+		if (remove->left > 0 && (errno == ENOTEMPTY || errno == EEXIST))
 			return CLAWT_WALK_NEXT;
 		errnum = errno;
 		break;
@@ -987,8 +999,17 @@ on_remove_walk(ClawtWalk *walk, ClawtWalkEvent event, gint dir,
 	case CLAWT_WALK_DEEP:
 		if (move_to_top(walk, remove, dir, name))
 			return CLAWT_WALK_NEXT;
+		/*
+		 * Left where it is, and the rest goes on: a move needs room on
+		 * the disk, and removing the rest is what makes some.
+		 */
 		errnum = errno;
-		break;
+		remove->left++;
+		if (remove->why == NULL) {
+			below = shown_below(walk, remove->shown, name);
+			set_errno(&remove->why, errnum, "remove", below);
+		}
+		return CLAWT_WALK_NEXT;
 	}
 
 	below = shown_below(walk, remove->shown, name);
@@ -1001,10 +1022,11 @@ gboolean
 clawt_beneath_remove_at(gint dir, const gchar *name, const gchar *shown,
                         GError **error)
 {
-	RemoveWalk remove = { NULL, 0, 0, NULL };
+	RemoveWalk remove = { NULL, 0, 0, 0, 0, NULL, NULL };
 	g_autoptr(GError) local = NULL;
 	guint passes = 0;
 	guint64 moves;
+	guint64 gone;
 	gint saved;
 
 	g_return_val_if_fail(name != NULL, FALSE);
@@ -1017,7 +1039,10 @@ clawt_beneath_remove_at(gint dir, const gchar *name, const gchar *shown,
 	remove.shown = shown;
 	remove.error = &local;
 
-	/* Again as long as something was moved up: that is still there. */
+	/*
+	 * Again as long as something was moved up, which is still there, or
+	 * was left where it is by a pass that removed something else.
+	 */
 	do {
 		gint child;
 
@@ -1044,14 +1069,24 @@ clawt_beneath_remove_at(gint dir, const gchar *name, const gchar *shown,
 		}
 
 		moves = remove.moves;
+		gone = remove.gone;
+		remove.left = 0;
+		g_clear_error(&remove.why);
 		if (!clawt_walk(child, on_remove_walk, &remove)) {
 			if (local != NULL)
 				g_propagate_error(error, g_steal_pointer(&local));
 			else
 				set_errno(error, errno, "read", shown);
+			g_clear_error(&remove.why);
 			return FALSE;
 		}
-	} while (remove.moves > moves);
+	} while (remove.moves > moves ||
+	         (remove.left > 0 && remove.gone > gone));
+
+	if (remove.why != NULL) {
+		g_propagate_error(error, g_steal_pointer(&remove.why));
+		return FALSE;
+	}
 
 	if (unlinkat(dir, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
 		set_errno(error, errno, "remove", shown);

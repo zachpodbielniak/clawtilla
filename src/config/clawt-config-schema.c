@@ -5726,7 +5726,9 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "So is one that could write in a CLI's login directory -- the usual one\n"
   "or an account's -- because its workspace, a shared folder, a host path\n"
-  "or the exchange holds it: the hooks in there run on the host.\n"
+  "or the exchange holds it: the hooks in there run on the host. A link\n"
+  "in such a directory counts as well, unless what it leads to is held\n"
+  "read-only by the agent's computer (docs/computers.org).\n"
   "\n"
   "The CLI's flags and the agent's prompt change, so it takes effect at\n"
   "the agent's next reset. The agent's own, not the shared machine's,\n"
@@ -6946,7 +6948,10 @@ static const ClawtSchemaEntry schema[] = {
   "With computer.confine_tools the GIT_* variables that name a repository\n"
   "or its configuration are not taken from here: the agent's CLI is given\n"
   "an empty repository of the daemon's, and its git work is done inside\n"
-  "its computer.", "0.1.0" },
+  "its computer.\n"
+  "\n"
+  "A claude-tmux CLI is a child of a tmux server that agents share: only\n"
+  "the GIT_* variables set here are sure to reach it.", "0.1.0" },
 
 { "agents.credentials", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Secret references for this agent, written to credential files at 0600.\n"
