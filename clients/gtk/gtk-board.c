@@ -246,6 +246,7 @@ ensure_filters(ClawtWindow *self)
     if (board->picked)
         return;
 
+    /* selection-now: the filter begins at whoever is on screen as it is drawn */
     want = board->force_agent != NULL ? board->force_agent
                                       : self->selected_agent;
     board->filling = TRUE;
@@ -1089,6 +1090,44 @@ clawt_gtk_board_agent_reset(ClawtWindow *self)
 }
 
 void
+clawt_gtk_board_on_reload(ClawtWindow *self)
+{
+    board_of(self)->filters_ready = FALSE;
+}
+
+void
+clawt_gtk_board_forget(ClawtWindow *self)
+{
+    Board *board = board_of(self);
+
+    clawt_gtk_board_agent_reset(self);
+    g_clear_pointer(&board->card_agent, g_free);
+    g_clear_pointer(&board->card_model, clawt_lrg_board_free);
+    g_clear_pointer(&board->model, clawt_lrg_board_free);
+    g_clear_pointer(&board->force_agent, g_free);
+
+    /*
+     * The next daemon's agents are chosen from afresh: an id kept here
+     * picked whoever has the same name there.
+     */
+    board->filters_ready = FALSE;
+    board->picked = FALSE;
+
+    if (board->agent == NULL)
+        return;
+
+    g_ptr_array_set_size(board->agent_ids, 0);
+    g_ptr_array_set_size(board->team_ids, 0);
+    fill_combo(board, board->agent, board->agent_ids, NULL, "id", "name",
+               "(team lead)");
+    fill_combo(board, board->team, board->team_ids, NULL, "id", "name",
+               "This agent's team");
+    set_banner(board, NULL);
+    redraw_board(board);
+    gtk_widget_queue_draw(GTK_WIDGET(board->timeline));
+}
+
+void
 clawt_gtk_board_mount_agent(ClawtWindow *self)
 {
     Board *board = board_of(self);
@@ -1098,7 +1137,8 @@ clawt_gtk_board_mount_agent(ClawtWindow *self)
     board->card = group;
     board->card_body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     g_free(board->card_agent);
-    board->card_agent = g_strdup(self->selected_agent);
+    /* the page's agent: drawing the page waits, and the choice moves on */
+    board->card_agent = g_strdup(clawt_gtk_inspector_agent(self));
     g_clear_pointer(&board->card_model, clawt_lrg_board_free);
 
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Board");
@@ -1111,7 +1151,7 @@ clawt_gtk_board_mount_agent(ClawtWindow *self)
 
     open = gtk_button_new_with_label("Open board");
     g_object_set_data_full(G_OBJECT(open), "agent",
-                           g_strdup(self->selected_agent), g_free);
+                           g_strdup(board->card_agent), g_free);
     g_signal_connect(open, "clicked", G_CALLBACK(on_open_board), board);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), open);
     gtk_box_append(self->inspector, group);

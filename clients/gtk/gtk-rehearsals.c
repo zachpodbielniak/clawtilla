@@ -224,6 +224,23 @@ clear_report(Rehearsals *reh, const gchar *text)
 	sync_buttons(reh);
 }
 
+void
+clawt_gtk_rehearsals_forget(ClawtWindow *self)
+{
+	Rehearsals *reh = reh_of(self);
+
+	g_clear_pointer(&reh->selected, g_free);
+
+	if (reh->list == NULL)
+		return;
+
+	reh->filling = TRUE;
+	clawt_gtk_clear_list(GTK_LIST_BOX(reh->list));
+	reh->filling = FALSE;
+	set_banner(reh, NULL);
+	clear_report(reh, "Choose a rehearsal to read its report.");
+}
+
 /* One report, as libclawt writes it, with its held lines marked. */
 static void
 show_report(Rehearsals *reh, JsonObject *report)

@@ -193,6 +193,7 @@ on_navigate(GSimpleAction *action, GVariant *parameter, gpointer user_data)
 		guint j;
 		for (j = 0; j < clawt_section_page_count(section); j++) {
 			ClawtPage page = clawt_section_page_nth(section, j);
+			/* selection-now: a page opens for whoever is chosen by then */
 			if (self->selected_agent == NULL && page != CLAWT_PAGE_MEMORY)
 				continue;
 			navigation_add(nav, clawt_page_label(page), clawt_section_label(section), clawt_page_nick(page), 2, NULL);

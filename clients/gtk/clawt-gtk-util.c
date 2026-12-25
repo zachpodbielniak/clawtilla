@@ -144,6 +144,64 @@ clawt_gtk_request(ClawtClient *client, const gchar *kind, JsonNode *payload,
     return reply;
 }
 
+/* ── Where the person was ────────────────────────────────────────── */
+
+ClawtGtkPlace *
+clawt_gtk_place_new(ClawtWindow *self)
+{
+    ClawtGtkPlace *place = g_new0(ClawtGtkPlace, 1);
+
+    place->client = (self->client != NULL) ? g_object_ref(self->client) : NULL;
+    place->agent = g_strdup(self->selected_agent);
+    place->room_entry = g_strdup(self->selected_room_entry);
+    place->session = g_strdup(self->selected_session);
+    place->sid = g_strdup(self->selected_session_sid);
+    place->session_name = g_strdup(self->selected_session_name);
+    place->conversation = g_strdup(self->selected_conversation);
+    place->page = clawt_gtk_current_page(self);
+
+    return place;
+}
+
+void
+clawt_gtk_place_free(ClawtGtkPlace *place)
+{
+    if (place == NULL)
+        return;
+
+    g_clear_object(&place->client);
+    g_free(place->agent);
+    g_free(place->room_entry);
+    g_free(place->session);
+    g_free(place->sid);
+    g_free(place->session_name);
+    g_free(place->conversation);
+    g_free(place);
+}
+
+gboolean
+clawt_gtk_place_agent_holds(const ClawtGtkPlace *place, ClawtWindow *self)
+{
+    return place->client == self->client &&
+           g_strcmp0(place->agent, self->selected_agent) == 0 &&
+           g_strcmp0(place->room_entry, self->selected_room_entry) == 0;
+}
+
+gboolean
+clawt_gtk_place_holds(const ClawtGtkPlace *place, ClawtWindow *self)
+{
+    return clawt_gtk_place_agent_holds(place, self) &&
+           g_strcmp0(place->session, self->selected_session) == 0 &&
+           g_strcmp0(place->conversation, self->selected_conversation) == 0;
+}
+
+gboolean
+clawt_gtk_place_page_holds(const ClawtGtkPlace *place, ClawtWindow *self)
+{
+    return clawt_gtk_place_holds(place, self) &&
+           place->page == clawt_gtk_current_page(self);
+}
+
 /* ── Profile pictures ────────────────────────────────────────────── */
 
 /*

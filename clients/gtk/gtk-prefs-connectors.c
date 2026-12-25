@@ -109,7 +109,8 @@ on_connector_begun(GObject *source, GAsyncResult *result, gpointer user_data)
     begun = clawt_client_request_finish(CLAWT_CLIENT(source), result, &error);
     connector_flow_toast(flow, error, begun);
 
-    if (begun == NULL || self->client == NULL)
+    /* the sign-in is the daemon's that began it, wherever the window went */
+    if (begun == NULL || self->client != CLAWT_CLIENT(source))
         return;
 
     root = clawt_payload_of(begun);

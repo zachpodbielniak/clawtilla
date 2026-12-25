@@ -1106,22 +1106,28 @@ JsonNode *
 clawt_gtk_skill_commands(ClawtWindow *self)
 {
     g_autoptr(JsonBuilder) builder = NULL;
+    g_autoptr(ClawtGtkPlace) place = clawt_gtk_place_new(self);
+    g_autoptr(JsonNode) reply = NULL;
 
     if (self->slash_commands != NULL)
         return self->slash_commands;
 
-    if (self->selected_agent == NULL)
+    if (place->agent == NULL)
         return NULL;
 
     builder = json_builder_new();
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "agent");
-    json_builder_add_string_value(builder, self->selected_agent);
+    json_builder_add_string_value(builder, place->agent);
     json_builder_end_object(builder);
 
-    self->slash_commands = clawt_window_request(self, "skill.commands",
-                                                json_builder_get_root(
-                                                    builder));
+    reply = clawt_window_request(self, "skill.commands",
+                                 json_builder_get_root(builder));
+
+    /* somebody else's by now, or answered already by a keystroke since */
+    if (clawt_gtk_place_agent_holds(place, self) &&
+        self->slash_commands == NULL)
+        self->slash_commands = g_steal_pointer(&reply);
 
     return self->slash_commands;
 }

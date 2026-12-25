@@ -2202,9 +2202,15 @@ versions apart.
   inside it** -- another agent chosen, the window or dialog closed, the
   daemon switched. Ask through `clawt_gtk_request()` (it counts the wait,
   which is what defers a close), present and close dialogs with
-  `clawt_gtk_present_dialog()` / `clawt_gtk_close_dialog()`, copy the agent
-  before the first request and check the selection after each. Save wrote
-  half of one agent's settings onto another (VENTURE #998).
+  `clawt_gtk_present_dialog()` / `clawt_gtk_close_dialog()`, and take a
+  `ClawtGtkPlace` before the first request: act on what it holds, and ask
+  `clawt_gtk_place_holds()` before drawing the answer. Save wrote half of
+  one agent's settings onto another (VENTURE #998), and `/session new`
+  opened on whoever had been clicked meanwhile (#1035). `make
+  gtk-selection` refuses a function that reads the selection after a wait;
+  `selection-now: WHY` in a comment answers it. A daemon switch waits for
+  the last wait to end, so `self->client` is the same one after a request,
+  and closes the dialogs open on the old daemon.
 - A popover parented to a leaf widget is one of that widget's children: to a
   `GtkListBox` it makes a remove-loop spin for ever; to a `GtkEntry` the window
   **never maps at all** -- no window, no log line, nothing to attach to.

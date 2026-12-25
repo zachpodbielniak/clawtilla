@@ -567,6 +567,7 @@ on_rules_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer 
 /* One change to the rules: the rule to take out, or the one to add. */
 typedef struct {
     gchar *drop;
+    guint  occurrence;      /* which of the rules that read like @drop */
     gchar *added;
 } RuleChange;
 
@@ -618,7 +619,7 @@ on_rules_to_change(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpoin
     if (reply == NULL)
         return;
 
-    payload = clawt_fed_rules_change(reply, change->drop, change->added, &why);
+    payload = clawt_fed_rules_change(reply, change->drop, change->occurrence, change->added, &why);
     if (payload == NULL) {
         clawt_lrg_toast(app, why->message);
         refresh(app);
@@ -633,7 +634,7 @@ on_rules_to_change(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpoin
 
 /* Takes @drop out of the rules or puts @added in; the daemon checks each. */
 static void
-change_rules(ClawtLrgApp *app, const gchar *drop, const gchar *added)
+change_rules(ClawtLrgApp *app, const gchar *drop, guint occurrence, const gchar *added)
 {
     RuleChange *change;
 
@@ -644,6 +645,7 @@ change_rules(ClawtLrgApp *app, const gchar *drop, const gchar *added)
     change = g_new0(RuleChange, 1);
     fed.changing++;
     change->drop = g_strdup(drop);
+    change->occurrence = occurrence;
     change->added = g_strdup(added);
     clawt_lrg_request(app, "federation.rules", NULL, CLAWT_LRG_REQUEST_NONE,
                       on_rules_to_change, change, rule_change_free);
@@ -652,7 +654,9 @@ change_rules(ClawtLrgApp *app, const gchar *drop, const gchar *added)
 static void
 on_rule_remove(LrgButton *button, gpointer user_data)
 {
-    change_rules(user_data, g_object_get_data(G_OBJECT(button), "clawt-rule"), NULL);
+    change_rules(user_data, g_object_get_data(G_OBJECT(button), "clawt-rule"),
+                 GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "clawt-occurrence")),
+                 NULL);
 }
 
 static void
@@ -662,7 +666,7 @@ on_rule_add(LrgButton *button, gpointer user_data)
 
     (void)button;
     if (rule != NULL && *rule != '\0')
-        change_rules(user_data, NULL, rule);
+        change_rules(user_data, NULL, 0, rule);
 }
 
 static void
@@ -689,6 +693,8 @@ on_rules(ClawtLrgApp *app, JsonNode *reply, const GError *error, gpointer user_d
         LrgWidget *remove = clawt_lrg_button("Remove", NULL, G_CALLBACK(on_rule_remove), app);
 
         g_object_set_data_full(G_OBJECT(remove), "clawt-rule", g_strdup(rule), g_free);
+        g_object_set_data(G_OBJECT(remove), "clawt-occurrence",
+                          GUINT_TO_POINTER(clawt_fed_rules_occurrence(list, i)));
         lrg_widget_set_fill_weight(text, 1.0f);
         lrg_label_set_ellipsize(LRG_LABEL(text), TRUE);
         clawt_lrg_take(line, text);

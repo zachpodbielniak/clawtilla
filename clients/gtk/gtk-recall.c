@@ -205,15 +205,21 @@ operator_text(ClawtWindow *self)
  * What the daemon said, in the editor -- unless something has been typed
  * there since it was last said.  Every look at this page asks again, and
  * going to another page and back threw away a half-written profile.
+ *
+ * What it was typed over stays noted then, and not the newer text: a save
+ * says what it began from, and naming a version the person never saw had
+ * the daemon write over it (on_operator_save()).
  */
 static void
 operator_show(ClawtWindow *self, const gchar *text)
 {
     g_autofree gchar *now = operator_text(self);
 
-    if (g_strcmp0(now, self->operator_shown != NULL
-                           ? self->operator_shown : "") == 0 &&
-        g_strcmp0(now, text) != 0)
+    if (self->operator_shown != NULL && g_strcmp0(now, text) != 0 &&
+        g_strcmp0(now, self->operator_shown) != 0)
+        return;
+
+    if (g_strcmp0(now, text) != 0)
         gtk_text_buffer_set_text(
             gtk_text_view_get_buffer(GTK_TEXT_VIEW(self->operator_view)),
             text, -1);
@@ -237,13 +243,33 @@ clawt_gtk_operator_forget(ClawtWindow *self)
         clawt_gtk_clear_list(self->operator_learned);
 }
 
+/*
+ * The daemon has a newer version than the one that was edited.  It is what
+ * the next save begins from, now that the person has been told: a second
+ * press replaces it, and is their decision.
+ */
+static void
+operator_conflict(ClawtWindow *self)
+{
+    g_autoptr(JsonNode) reply = clawt_window_request(self, "operator.get",
+                                                     NULL);
+
+    if (reply == NULL)
+        return;
+
+    g_free(self->operator_shown);
+    self->operator_shown = g_strdup(clawt_json_string(clawt_payload_of(reply),
+                                                      "text", ""));
+    clawt_window_toast(self, CLAWT_OPERATOR_CONFLICT);
+}
+
 static void
 on_operator_save(GtkButton *button, gpointer user_data)
 {
     ClawtWindow *self = user_data;
-    g_autoptr(ClawtClient) client = NULL;
     g_autofree gchar *text = NULL;
     g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
 
     (void)button;
 
@@ -261,13 +287,19 @@ on_operator_save(GtkButton *button, gpointer user_data)
         return;
     }
 
-    client = g_object_ref(self->client);
     text = operator_text(self);
-    reply = clawt_window_request(self, "operator.set",
-                                 clawt_build_payload("text", text, NULL));
+    reply = clawt_gtk_request(self->client, "operator.set",
+                              clawt_build_payload("text", text, "base",
+                                                  self->operator_shown, NULL),
+                              &error);
 
-    if (reply == NULL || self->client != client)
+    if (reply == NULL) {
+        if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT))
+            operator_conflict(self);
+        else
+            clawt_window_toast(self, error->message);
         return;
+    }
 
     g_free(self->operator_shown);
     self->operator_shown = g_strdup(text);
@@ -284,7 +316,6 @@ on_operator_save(GtkButton *button, gpointer user_data)
 static void
 refresh_operator_once(ClawtWindow *self)
 {
-    g_autoptr(ClawtClient) client = NULL;
     g_autoptr(JsonNode) reply = NULL;
     JsonObject *payload;
     JsonArray *learned;
@@ -294,11 +325,9 @@ refresh_operator_once(ClawtWindow *self)
         self->client == NULL)
         return;
 
-    client = g_object_ref(self->client);
     reply = clawt_window_request(self, "operator.get", NULL);
 
-    /* another daemon by now, whose own profile is asked for next */
-    if (reply == NULL || self->client != client)
+    if (reply == NULL)
         return;
 
     payload = clawt_payload_of(reply);

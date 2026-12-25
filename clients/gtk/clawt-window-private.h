@@ -862,6 +862,17 @@ struct _ClawtWindow {
     JsonNode          *teams_seen;
 
     guint              reload_timer;      /* a daemon.reloaded to act on */
+
+    /*
+     * The daemon to go to once nothing is waiting for the current one's
+     * answer: connected already, and not this window's yet.
+     */
+    ClawtConnection   *switch_connection;
+    ClawtClient       *switch_client;
+    guint              switch_timer;      /* how long the old one may hold it */
+
+    /* an integration's switch is being sent; the next waits its turn */
+    gboolean           integration_switching;
     gboolean           refreshing[CLAWT_N_REFRESH];
     gboolean           refresh_again[CLAWT_N_REFRESH];
 
@@ -1692,6 +1703,9 @@ void clawt_gtk_inline_decision_append(ClawtWindow   *self,
 void clawt_gtk_inline_decisions_on_event(ClawtWindow *self,
                                          ClawtEvent  *event);
 
+/* The cards of a daemon the window has left, whose dialogs are closed. */
+void clawt_gtk_verify_prompts_forget(ClawtWindow *self);
+
 /**
  * clawt_gtk_verify_prompt_open:
  * @self: the window
@@ -1762,6 +1776,13 @@ clawt_gtk_refresh_exchange(ClawtWindow *self);
 
 void
 clawt_gtk_stop_watching_screen(ClawtWindow *self);
+
+/*
+ * Nobody's computer is on the page: the watch on the screen ends, on the
+ * daemon it was asked of, and what was typed, printed or pictured goes.
+ */
+void
+clawt_gtk_computer_forget(ClawtWindow *self);
 
 /* ── Defined in gtk-decisions.c: the decisions page ──────────────── */
 
@@ -1851,6 +1872,29 @@ clawt_gtk_schedule_shows_task(ClawtWindow *self, const gchar *task_id);
 
 GtkWidget *
 clawt_gtk_build_rehearsals_page(ClawtWindow *self);
+
+/*
+ * What these three pages read from a daemon the window has left: ids,
+ * filters, and the rows drawn from them.
+ */
+void
+clawt_gtk_rehearsals_forget(ClawtWindow *self);
+
+void
+clawt_gtk_schedule_forget(ClawtWindow *self);
+
+/*
+ * The configuration was read again, so there may be other agents and teams
+ * to filter by.
+ */
+void
+clawt_gtk_schedule_on_reload(ClawtWindow *self);
+
+void
+clawt_gtk_board_on_reload(ClawtWindow *self);
+
+void
+clawt_gtk_board_forget(ClawtWindow *self);
 
 void
 clawt_gtk_refresh_rehearsals(ClawtWindow *self);
@@ -1993,6 +2037,54 @@ clawt_gtk_wait_end(void);
 
 gboolean
 clawt_gtk_is_waiting(void);
+
+/*
+ * Where the person was when they pressed something: the daemon, the agent
+ * or group, the session or conversation, and the page.
+ *
+ * Every request here lets the window go on, so by its answer all of them
+ * may be somebody else's.  A handler takes one of these first, names its
+ * target from it in every request, and asks whether it still holds before
+ * it draws or opens anything (VENTURE #1034).
+ * tools/clawt-gtk-selection.sh refuses the selection read after a wait.
+ */
+typedef struct {
+    ClawtClient *client;        /* owned */
+    gchar       *agent;
+    gchar       *room_entry;
+    gchar       *session;       /* its room */
+    gchar       *sid;
+    gchar       *session_name;
+    gchar       *conversation;
+    ClawtPage    page;
+} ClawtGtkPlace;
+
+ClawtGtkPlace *
+clawt_gtk_place_new(ClawtWindow *self);
+
+void
+clawt_gtk_place_free(ClawtGtkPlace *place);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtGtkPlace, clawt_gtk_place_free)
+
+/* The same daemon and the same agent or group, whichever session. */
+gboolean
+clawt_gtk_place_agent_holds(const ClawtGtkPlace *place, ClawtWindow *self);
+
+/* And the same session or conversation: the transcript is still theirs. */
+gboolean
+clawt_gtk_place_holds(const ClawtGtkPlace *place, ClawtWindow *self);
+
+/* And the same page on screen. */
+gboolean
+clawt_gtk_place_page_holds(const ClawtGtkPlace *place, ClawtWindow *self);
+
+/*
+ * A dialog that is about this machine, not about the daemon it is on:
+ * the only kind that stays open when the window goes to another one.
+ */
+void
+clawt_gtk_dialog_outlives_daemon(AdwDialog *dialog);
 
 /*
  * clawt_client_request() inside such a pair.  The one spelling of a

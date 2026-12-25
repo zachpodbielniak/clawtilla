@@ -3133,6 +3133,12 @@ federation_content(ClawtWebApp *app, JsonObject *invite, JsonObject *preview,
             clawt_web_add(remove, clawt_web_text(rule, "mono"));
             /* by its text: its place in the list may be another rule's by then */
             clawt_web_add(remove, clawt_web_hidden("rule", rule));
+            {
+                g_autofree gchar *occurrence = g_strdup_printf(
+                    "%u", clawt_fed_rules_occurrence(rules, i));
+
+                clawt_web_add(remove, clawt_web_hidden("occurrence", occurrence));
+            }
             htmx_element_set_attribute(HTMX_ELEMENT(go), "type", "submit");
             clawt_web_add(remove, g_steal_pointer(&go));
             htmx_node_add_child(HTMX_NODE(body), HTMX_NODE(remove));
@@ -3278,6 +3284,8 @@ on_federation_rules(HtmxRequest *request, GHashTable *params, gpointer user_data
     g_autofree gchar *said = NULL;
     g_autofree gchar *rule = g_strdup(clawt_web_form_value(request, "rule") != NULL
                                       ? clawt_web_form_value(request, "rule") : "");
+    const gchar *nth = clawt_web_form_value(request, "occurrence");
+    guint occurrence = nth != NULL ? (guint)g_ascii_strtoull(nth, NULL, 10) : 0;
     gboolean remove = g_strcmp0(verb, "remove") == 0;
     JsonNode *change = NULL;
 
@@ -3288,7 +3296,8 @@ on_federation_rules(HtmxRequest *request, GHashTable *params, gpointer user_data
     if (*rule == '\0')
         said = g_strdup("Write a rule first.");
     else
-        change = clawt_fed_rules_change(now, remove ? rule : NULL, remove ? NULL : rule, &error);
+        change = clawt_fed_rules_change(now, remove ? rule : NULL, occurrence,
+                                        remove ? NULL : rule, &error);
 
     if (change != NULL) {
         reply = clawt_web_app_call(app, "federation.rules", change);

@@ -106,10 +106,30 @@ clawt_fed_health_glyph(
     return "\342\227\214";
 }
 
+guint
+clawt_fed_rules_occurrence(
+    JsonArray *rules,
+    guint      index
+){
+    const gchar *rule;
+    guint before = 0;
+    guint i;
+
+    g_return_val_if_fail(rules != NULL, 0);
+    g_return_val_if_fail(index < json_array_get_length(rules), 0);
+
+    rule = json_array_get_string_element(rules, index);
+    for (i = 0; i < index; i++)
+        if (g_strcmp0(json_array_get_string_element(rules, i), rule) == 0)
+            before++;
+    return before;
+}
+
 JsonNode *
 clawt_fed_rules_change(
     JsonNode     *reply,
     const gchar  *drop,
+    guint         occurrence,
     const gchar  *added,
     GError      **error
 ){
@@ -134,7 +154,8 @@ clawt_fed_rules_change(
     for (i = 0; i < json_array_get_length(list); i++) {
         const gchar *rule = json_array_get_string_element(list, i);
 
-        if (drop != NULL && !dropped && g_strcmp0(rule, drop) == 0)
+        if (drop != NULL && !dropped && g_strcmp0(rule, drop) == 0 &&
+            occurrence-- == 0)
             dropped = TRUE;
         else
             json_builder_add_string_value(b, rule);

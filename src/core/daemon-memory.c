@@ -634,6 +634,7 @@ clawt_daemon_handle_memory(
 
     if (g_strcmp0(kind, "operator.set") == 0) {
         const gchar *text = clawt_ipc_payload_string(payload, "text");
+        const gchar *base = clawt_ipc_payload_string(payload, "base");
         g_autoptr(GError) write_error = NULL;
 
         if (self->operator_profile == NULL)
@@ -643,6 +644,23 @@ clawt_daemon_handle_memory(
         if (text == NULL)
             return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                        "operator.set needs text");
+
+        /*
+         * The text replaces the whole file, so one that began from an
+         * older version would take somebody else's change with it --
+         * another client's, or an editor's.  A client that says what it
+         * began from is told instead.
+         */
+        if (base != NULL) {
+            g_autofree gchar *now =
+                clawt_operator_profile_read_text(self->operator_profile);
+
+            if (g_strcmp0(base, now != NULL ? now : "") != 0)
+                return clawt_ipc_error_new(request, CLAWT_ERROR_CONFIG_CONFLICT,
+                                           "The profile was changed somewhere "
+                                           "else since you opened it, so "
+                                           "nothing was saved.");
+        }
 
         if (!clawt_operator_profile_write_text(self->operator_profile, text,
                                                &write_error))

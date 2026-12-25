@@ -2933,6 +2933,29 @@ test_a_rule_is_removed_by_its_text(void)
 	g_assert_cmpstr(json_array_get_string_element(rules, 1), ==,
 	                "tag:b: reach=all");
 
+	/* of two that read alike, the one whose button it was */
+	{
+		g_autofree gchar *drawn = NULL;
+		g_autofree gchar *second = NULL;
+		g_autoptr(JsonNode) kept = NULL;
+
+		says(fixture.daemon, "federation.rules",
+		     "{\"rules\":[\"tag:a: reach=listed\",\"tag:b: reach=all\","
+		     "\"tag:a: reach=listed\"]}");
+		drawn = get(&fixture, "/settings/federation");
+		g_assert_nonnull(strstr(drawn, "name=\"occurrence\""));
+		second = post(&fixture, "/settings/federation-rules/remove",
+		              "rule=tag%3Aa%3A+reach%3Dlisted&occurrence=1");
+		g_assert_nonnull(strstr(second, "Saved."));
+		kept = rules_sent(fixture.daemon);
+		g_assert_nonnull(kept);
+		rules = json_object_get_array_member(
+			json_node_get_object(kept), "rules");
+		g_assert_cmpuint(json_array_get_length(rules), ==, 2);
+		g_assert_cmpstr(json_array_get_string_element(rules, 0), ==,
+		                "tag:a: reach=listed");
+	}
+
 	/* gone already: said, and nothing written */
 	says(fixture.daemon, "federation.rules",
 	     "{\"rules\":[\"tag:b: reach=all\"]}");

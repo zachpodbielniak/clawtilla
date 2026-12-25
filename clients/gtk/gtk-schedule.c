@@ -924,6 +924,39 @@ clawt_gtk_refresh_schedule(ClawtWindow *self)
 	} while (clawt_gtk_refresh_repeat(self, CLAWT_REFRESH_SCHEDULE));
 }
 
+/* The filters name agents and teams, and those have changed. */
+void
+clawt_gtk_schedule_on_reload(ClawtWindow *self)
+{
+	sched_of(self)->filters_ready = FALSE;
+}
+
+void
+clawt_gtk_schedule_forget(ClawtWindow *self)
+{
+	Sched *sched = sched_of(self);
+
+	if (sched->list == NULL)
+		return;
+
+	/* emptied, so no name of the old fleet is kept for the new one */
+	sched->filters_ready = FALSE;
+	g_ptr_array_set_size(sched->agent_ids, 0);
+	g_ptr_array_set_size(sched->team_ids, 0);
+	fill_combo(sched, sched->agent, sched->agent_ids, NULL, "id", "id");
+	fill_combo(sched, sched->team, sched->team_ids, NULL, "id", "name");
+
+	g_clear_pointer(&sched->cached, json_node_unref);
+	g_clear_pointer(&sched->marks, g_ptr_array_unref);
+	g_clear_pointer(&sched->zone_name, g_free);
+	g_hash_table_remove_all(sched->expanded);
+	sched->have_day = FALSE;
+	gtk_label_set_text(GTK_LABEL(sched->detail), "");
+	gtk_widget_set_visible(sched->detail, FALSE);
+	set_banner(sched, NULL);
+	draw_schedule(self);
+}
+
 gboolean
 clawt_gtk_schedule_shows_task(ClawtWindow *self, const gchar *task_id)
 {

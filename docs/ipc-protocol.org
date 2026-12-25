@@ -1239,10 +1239,14 @@ to guess which lines it may offer to change.  ~enabled~ is
 a client has to be able to say rather than showing an editor for a file
 nothing reads.
 
-~operator.set~ (~text~) → ~path~ and ~refused~.  Replaces the written
+~operator.set~ (~text~, ~base?~) → ~path~ and ~refused~.  Replaces the written
 half and re-renders every agent's ~USER.org~ at once -- a correction that
 reached no agent until the next daemon start is a correction somebody
 makes twice.
+~base~ is the text the edit began from (since 0.106.0): when the profile
+says something else by now, because another client or an editor changed
+it, the save is refused with ~config-conflict~ and nothing is written.
+Without ~base~ the text replaces whatever is there.
 
 *** tool.*
 

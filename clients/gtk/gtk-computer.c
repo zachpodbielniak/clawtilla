@@ -25,25 +25,66 @@
 
 #include <string.h>
 
+/* How long a daemon has to say that a watch has ended. */
+#define SCREEN_STOP_SECONDS (2)
+
 /* ── Shell ───────────────────────────────────────────────────────── */
+
+/*
+ * Whose computer the page is showing, copied, for a control on it to act
+ * on.
+ *
+ * The page's agent and not the selection's: the page is drawn from an
+ * answer that takes a moment, and a command typed at one agent's shell ran
+ * in the computer of whoever was chosen meanwhile.  Until the two agree
+ * nothing here is pressed for anybody -- the title names one agent and the
+ * page another, and guessing between them is what went wrong.
+ *
+ * Returns: (transfer full) (nullable): the agent id
+ */
+static gchar *
+page_agent(ClawtWindow *self)
+{
+    if (self->screen_agent == NULL)
+        return NULL;
+
+    if (g_strcmp0(self->screen_agent, self->selected_agent) != 0) {
+        clawt_window_toast(self, "Wait until this agent's computer is shown.");
+        return NULL;
+    }
+
+    return g_strdup(self->screen_agent);
+}
+
+/* What was typed and printed is one agent's: gone when the page is not. */
+static void
+clear_shell(ClawtWindow *self)
+{
+    gtk_editable_set_text(GTK_EDITABLE(self->exec_entry), "");
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(self->exec_output), "",
+                             -1);
+}
 
 static void
 on_exec(GtkWidget *widget, gpointer user_data)
 {
     ClawtWindow *self = user_data;
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *agent = NULL;
+    g_autofree gchar *command = NULL;
     GtkTextBuffer *buffer;
     GtkTextIter end;
-    const gchar *command;
 
     (void)widget;
 
-    if (self->selected_agent == NULL)
-        return;
-
-    command = gtk_editable_get_text(GTK_EDITABLE(self->exec_entry));
+    command = g_strdup(gtk_editable_get_text(GTK_EDITABLE(self->exec_entry)));
 
     if (command == NULL || *command == '\0')
+        return;
+
+    agent = page_agent(self);
+
+    if (agent == NULL)
         return;
 
     buffer = gtk_text_view_get_buffer(self->exec_output);
@@ -57,10 +98,10 @@ on_exec(GtkWidget *widget, gpointer user_data)
 
     reply = clawt_window_request(
         self, "computer.exec",
-        clawt_build_payload("agent", self->selected_agent, "command",
-                            command, NULL));
+        clawt_build_payload("agent", agent, "command", command, NULL));
 
-    if (reply == NULL)
+    /* The page is somebody else's by now, and so is its output. */
+    if (reply == NULL || g_strcmp0(agent, self->screen_agent) != 0)
         return;
 
     gtk_text_buffer_get_end_iter(buffer, &end);
@@ -77,7 +118,10 @@ on_exec(GtkWidget *widget, gpointer user_data)
                            clawt_json_string(clawt_payload_of(reply),
                                              "stderr", ""), -1);
 
-    gtk_editable_set_text(GTK_EDITABLE(self->exec_entry), "");
+    /* unless the next command is being typed already */
+    if (g_strcmp0(gtk_editable_get_text(GTK_EDITABLE(self->exec_entry)),
+                  command) == 0)
+        gtk_editable_set_text(GTK_EDITABLE(self->exec_entry), "");
 }
 
 /* ── Screen ──────────────────────────────────────────────────────── */
@@ -102,28 +146,40 @@ screen_set_watching(ClawtWindow *self, gboolean want)
     if (self->screen_agent == NULL && want)
         return;
 
+    /*
+     * Recorded whether or not the request succeeds, because a client that
+     * only remembered a successful subscribe would try again on every
+     * refresh against an agent that has no screen -- the shape this
+     * codebase has already been bitten by once, at the event subscription.
+     * And before it is sent: the tab can be left inside the wait, and a
+     * watch not on record yet was never let go.
+     */
+    self->screen_watching = want;
+
     if (want) {
         reply = clawt_window_request(
             self, "computer.observe",
             clawt_build_payload("agent", self->screen_agent,
                                 "watcher", CLAWT_GTK_WATCHER_NAME, NULL));
-
-        /*
-         * Recorded whether or not the request succeeded, because a
-         * client that only remembered a successful subscribe would try
-         * again on every refresh against an agent that has no screen --
-         * the shape this codebase has already been bitten by once, at
-         * the event subscription.
-         */
-        self->screen_watching = TRUE;
         return;
     }
 
-    reply = clawt_window_request(
-        self, "computer.observe_stop",
+    /*
+     * Letting go is a courtesy on the way to something else -- another
+     * agent, another daemon, a closed window -- so it is given a moment
+     * and no more, and its failure is nobody's toast: the watch is a lease
+     * and runs out by itself.
+     */
+    if (self->client == NULL || !clawt_client_is_connected(self->client))
+        return;
+
+    clawt_gtk_wait_begin();
+    reply = clawt_client_request_full(
+        self->client, "computer.observe_stop",
         clawt_build_payload("agent", self->screen_agent,
-                            "watcher", CLAWT_GTK_WATCHER_NAME, NULL));
-    self->screen_watching = FALSE;
+                            "watcher", CLAWT_GTK_WATCHER_NAME, NULL),
+        SCREEN_STOP_SECONDS, NULL);
+    clawt_gtk_wait_end();
 }
 
 /*
@@ -188,6 +244,7 @@ clawt_gtk_refresh_screen(ClawtWindow *self)
 {
     g_autoptr(JsonNode) status = NULL;
     g_autoptr(JsonNode) frame = NULL;
+    g_autofree gchar *agent = NULL;
     JsonObject *root;
     gboolean held;
     gboolean observable;
@@ -213,6 +270,8 @@ clawt_gtk_refresh_screen(ClawtWindow *self)
          */
         g_clear_pointer(&status, json_node_unref);
         g_clear_pointer(&frame, json_node_unref);
+        g_free(agent);
+        agent = g_strdup(self->screen_agent);
 
         /*
          * The lease is pushed forward on every redraw rather than only
@@ -224,7 +283,7 @@ clawt_gtk_refresh_screen(ClawtWindow *self)
         if (self->screen_watching) {
             g_autoptr(JsonNode) renewed = clawt_window_request(
                 self, "computer.observe",
-                clawt_build_payload("agent", self->screen_agent,
+                clawt_build_payload("agent", agent,
                                     "watcher", CLAWT_GTK_WATCHER_NAME,
                                     NULL));
 
@@ -233,7 +292,11 @@ clawt_gtk_refresh_screen(ClawtWindow *self)
 
         status = clawt_window_request(
             self, "computer.screen",
-            clawt_build_payload("agent", self->screen_agent, NULL));
+            clawt_build_payload("agent", agent, NULL));
+
+        /* another agent's page now: its own pass, asked for, draws it */
+        if (g_strcmp0(agent, self->screen_agent) != 0)
+            continue;
 
         if (status == NULL) {
             gtk_label_set_text(self->screen_status,
@@ -276,7 +339,10 @@ clawt_gtk_refresh_screen(ClawtWindow *self)
 
         frame = clawt_window_request(
             self, "computer.frame",
-            clawt_build_payload("agent", self->screen_agent, NULL));
+            clawt_build_payload("agent", agent, NULL));
+
+        if (g_strcmp0(agent, self->screen_agent) != 0)
+            continue;
 
         if (frame != NULL)
             screen_set_frame(self, clawt_payload_of(frame));
@@ -327,20 +393,48 @@ clawt_gtk_refresh_screen(ClawtWindow *self)
     } while (clawt_gtk_refresh_repeat(self, CLAWT_REFRESH_SCREEN));
 }
 
+/*
+ * No agent's screen: the watch goes, and what the controls beside the
+ * picture say or would send goes with it.
+ */
+static void
+screen_forget(ClawtWindow *self)
+{
+    screen_set_watching(self, FALSE);
+
+    g_clear_pointer(&self->screen_agent, g_free);
+    g_clear_pointer(&self->screen_viewer, g_free);
+    self->screen_held = FALSE;
+
+    if (self->screen_picture == NULL)
+        return;
+
+    gtk_picture_set_paintable(self->screen_picture, NULL);
+    gtk_label_set_text(self->screen_status, "No agent selected.");
+    gtk_editable_set_text(GTK_EDITABLE(self->screen_input), "");
+    gtk_editable_set_text(GTK_EDITABLE(self->screen_click), "");
+    gtk_widget_set_sensitive(GTK_WIDGET(self->screen_input), FALSE);
+    gtk_widget_set_sensitive(GTK_WIDGET(self->screen_click), FALSE);
+    gtk_widget_set_visible(self->screen_take, FALSE);
+    gtk_widget_set_visible(self->screen_release, FALSE);
+    gtk_widget_set_visible(self->screen_viewer_button, FALSE);
+}
+
 static void
 on_screen_take(GtkButton *button, gpointer user_data)
 {
     ClawtWindow *self = user_data;
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *agent = page_agent(self);
 
     (void)button;
 
-    if (self->screen_agent == NULL)
+    if (agent == NULL)
         return;
 
     reply = clawt_window_request(
         self, "computer.takeover",
-        clawt_build_payload("agent", self->screen_agent,
+        clawt_build_payload("agent", agent,
                             "holder", "the GTK client", NULL));
 
     if (reply == NULL)
@@ -357,15 +451,16 @@ on_screen_release(GtkButton *button, gpointer user_data)
 {
     ClawtWindow *self = user_data;
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *agent = page_agent(self);
 
     (void)button;
 
-    if (self->screen_agent == NULL)
+    if (agent == NULL)
         return;
 
     reply = clawt_window_request(
         self, "computer.release",
-        clawt_build_payload("agent", self->screen_agent, NULL));
+        clawt_build_payload("agent", agent, NULL));
 
     if (reply == NULL)
         return;
@@ -395,15 +490,21 @@ on_screen_viewer(GtkButton *button, gpointer user_data)
     JsonObject *root;
     const gchar *uri;
     g_autofree gchar *password = NULL;
+    g_autofree gchar *agent = NULL;
 
     (void)button;
 
-    if (self->screen_viewer == NULL || self->screen_agent == NULL)
+    if (self->screen_viewer == NULL)
+        return;
+
+    agent = page_agent(self);
+
+    if (agent == NULL)
         return;
 
     reply = clawt_window_request(
         self, "computer.viewer",
-        clawt_build_payload("agent", self->screen_agent, NULL));
+        clawt_build_payload("agent", agent, NULL));
 
     if (reply == NULL)
         return;
@@ -434,12 +535,18 @@ on_screen_input(GtkWidget *widget, gpointer user_data)
     ClawtWindow *self = user_data;
     g_autoptr(JsonNode) reply = NULL;
     g_autoptr(JsonBuilder) builder = json_builder_new();
+    g_autofree gchar *agent = NULL;
     const gchar *text;
     const gchar *click;
 
     (void)widget;
 
-    if (self->screen_agent == NULL || !self->screen_held)
+    if (!self->screen_held)
+        return;
+
+    agent = page_agent(self);
+
+    if (agent == NULL)
         return;
 
     text = gtk_editable_get_text(GTK_EDITABLE(self->screen_input));
@@ -447,7 +554,7 @@ on_screen_input(GtkWidget *widget, gpointer user_data)
 
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "agent");
-    json_builder_add_string_value(builder, self->screen_agent);
+    json_builder_add_string_value(builder, agent);
 
     if (text != NULL && *text != '\0') {
         /*
@@ -493,7 +600,7 @@ on_screen_input(GtkWidget *widget, gpointer user_data)
     reply = clawt_window_request(self, "computer.input",
                                  json_builder_get_root(builder));
 
-    if (reply == NULL)
+    if (reply == NULL || g_strcmp0(agent, self->screen_agent) != 0)
         return;
 
     gtk_editable_set_text(GTK_EDITABLE(self->screen_input), "");
@@ -506,6 +613,7 @@ void
 clawt_gtk_refresh_computer_mounts(ClawtWindow *self)
 {
     g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *agent = NULL;
     JsonArray *mounts;
     guint i;
 
@@ -518,16 +626,18 @@ clawt_gtk_refresh_computer_mounts(ClawtWindow *self)
     do {
         clawt_gtk_clear_list(self->computer_mount_list);
 
-        if (self->selected_agent == NULL)
+        if (self->screen_agent == NULL)
             continue;
 
+        g_free(agent);
+        agent = g_strdup(self->screen_agent);
         g_clear_pointer(&reply, json_node_unref);
 
         reply = clawt_window_request(
             self, "agent.mount.list",
-            clawt_build_payload("agent", self->selected_agent, NULL));
+            clawt_build_payload("agent", agent, NULL));
 
-        if (reply == NULL)
+        if (reply == NULL || g_strcmp0(agent, self->screen_agent) != 0)
             continue;
 
         mounts = json_object_get_array_member(clawt_payload_of(reply),
@@ -636,6 +746,10 @@ on_computer_view_changed(GObject *object, GParamSpec *spec,
 
     (void)spec;
 
+    /* the page of a window that is going away changes tabs too */
+    if (self->client == NULL)
+        return;
+
     name = adw_view_stack_get_visible_child_name(ADW_VIEW_STACK(object));
 
     /*
@@ -679,34 +793,51 @@ clawt_gtk_refresh_computer(ClawtWindow *self, JsonObject *agent)
         gtk_label_set_text(self->computer_state, shown != NULL ? shown : base);
     }
 
-    sync_screen_tab(self, agent);
-    clawt_gtk_browser_set_agent(self, agent);
-    clawt_gtk_refresh_saved_steps(self);
-
     /*
      * A different agent means the watch on the old one has to go, and it
      * has to go *before* the id is replaced -- unsubscribing after would
      * name whichever agent was selected next, leaving the first one
      * being grabbed for ever with nobody watching.
+     *
+     * Before anything else here waits, too: what is typed on this page
+     * goes to the agent it was drawn for.
      */
     if (g_strcmp0(now, self->screen_agent) != 0) {
-        gboolean was_watching = self->screen_watching;
+        screen_forget(self);
+        clear_shell(self);
 
-        screen_set_watching(self, FALSE);
+        /* the wait in there let another agent's page be drawn */
+        if (g_strcmp0(now, self->selected_agent) != 0)
+            return;
+
         g_free(self->screen_agent);
         self->screen_agent = g_strdup(now);
-        g_clear_pointer(&self->screen_viewer, g_free);
-        gtk_picture_set_paintable(self->screen_picture, NULL);
+        sync_screen_tab(self, agent);
 
-        if (was_watching)
-            screen_set_watching(self, TRUE);
+        {
+            ClawtComputerView view = clawt_computer_view_from_nick(
+                adw_view_stack_get_visible_child_name(self->computer_stack));
 
-        /* the tab reads its list when it is opened, and it is open */
-        if (clawt_computer_view_from_nick(
-                adw_view_stack_get_visible_child_name(self->computer_stack)) ==
-            CLAWT_COMPUTER_VIEW_MOUNTS)
-            clawt_gtk_refresh_computer_mounts(self);
+            /* the tab reads what it shows when it is opened, and it is open */
+            if (view == CLAWT_COMPUTER_VIEW_SCREEN) {
+                screen_set_watching(self, TRUE);
+                clawt_gtk_refresh_screen(self);
+            } else if (view == CLAWT_COMPUTER_VIEW_MOUNTS) {
+                clawt_gtk_refresh_computer_mounts(self);
+            }
+        }
+
+        if (g_strcmp0(now, self->screen_agent) != 0)
+            return;
+    } else {
+        sync_screen_tab(self, agent);
     }
+
+    clawt_gtk_browser_set_agent(self, agent);
+    clawt_gtk_refresh_saved_steps(self);
+
+    if (g_strcmp0(now, self->screen_agent) != 0)
+        return;
 
     /*
      * The state row is the only thing the daemon's own status adds over
@@ -718,7 +849,7 @@ clawt_gtk_refresh_computer(ClawtWindow *self, JsonObject *agent)
             self, "computer.status",
             clawt_build_payload("agent", now, NULL));
 
-        if (status != NULL) {
+        if (status != NULL && g_strcmp0(now, self->screen_agent) == 0) {
             g_autofree gchar *said = g_strdup_printf(
                 "%s \xe2\x80\x94 %s",
                 clawt_json_string(agent, "computer", "none"),
@@ -1004,4 +1135,18 @@ clawt_gtk_stop_watching_screen(ClawtWindow *self)
     clawt_gtk_browser_set_showing(self, FALSE);
     g_clear_pointer(&self->browser_agent, g_free);
     g_clear_pointer(&self->browser_vault, json_object_unref);
+}
+
+void
+clawt_gtk_computer_forget(ClawtWindow *self)
+{
+    if (self->computer_state == NULL)
+        return;
+
+    screen_forget(self);
+    clear_shell(self);
+    clawt_gtk_browser_forget(self);
+    clawt_gtk_clear_list(self->computer_mount_list);
+    gtk_widget_set_sensitive(GTK_WIDGET(self->exec_entry), FALSE);
+    gtk_label_set_text(self->computer_state, "No agent selected.");
 }

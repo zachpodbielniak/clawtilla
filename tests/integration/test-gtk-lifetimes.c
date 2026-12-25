@@ -33,6 +33,7 @@
 #include "../../clients/gtk/main.c"
 #undef main
 
+#include "../../clients/lrg/clawt-lrg-board-model.h"
 #include "clawt-gtk-fake.h"
 
 #define FLEET \
@@ -1430,7 +1431,7 @@ test_a_failed_paste_lets_the_window_go(void)
 	clipboard = gtk_widget_get_clipboard(GTK_WIDGET(f.window));
 	g_assert_true(gdk_clipboard_set_content(clipboard, offered));
 	gdk_clipboard_read_texture_async(clipboard, NULL, on_texture_pasted,
-	                                 g_object_ref(f.window));
+	                                 file_job_new(f.window));
 	settle(300);
 	g_assert_cmpuint(f.window->pending->len, ==, 0);
 	gtk_window_destroy(GTK_WINDOW(f.window));
@@ -1549,15 +1550,39 @@ test_messages_arriving_during_a_load(void)
 
 static ClawtConnection *elsewhere;
 
+/* Chosen inside a wait, so the window is still where it was. */
 static void
 go_elsewhere(Fixture *f)
 {
+	ClawtClient *client = f->window->client;
+
 	switch_connection(f->window, elsewhere);
+	g_assert_true(f->window->client == client);
+}
+
+/* The window is on the daemon it was sent to, and only that one. */
+static void
+arrived(Fixture *f)
+{
+	g_assert_true(f->window->client != f->client);
+	g_assert_null(f->window->switch_client);
+	g_assert_false(clawt_client_is_connected(f->client));
+}
+
+/* The end of a test that went to @other. */
+static void
+leave(Fixture *f, FakeDaemon *other)
+{
+	gtk_window_destroy(GTK_WINDOW(f->window));
+	f->window = NULL;
+	fixture_stop(f);
+	fake_stop(other);
 }
 
 /*
- * Another daemon chosen during a Save: what is left of it is not written
- * to the agent of the same name there.
+ * Another daemon chosen during a Save: the window goes there once the
+ * Save is over, so all of it is written where it was made and none of it
+ * to the agent of the same name on the other.
  */
 static void
 test_a_save_stays_with_its_daemon(void)
@@ -1566,6 +1591,7 @@ test_a_save_stays_with_its_daemon(void)
 	FakeDaemon *other = fake_start(ANSWERS, NULL);
 	g_autoptr(ClawtConnection) second =
 		clawt_connection_new_local("second", other->path);
+	g_autofree gchar *here = NULL;
 	g_autofree gchar *there = NULL;
 
 	fixture_start(&f, "agent.set");
@@ -1578,11 +1604,14 @@ test_a_save_stays_with_its_daemon(void)
 	                          TRUE);
 	press(GTK_WIDGET(f.window->inspector), "Save changes");
 
+	settle(100);
+	here = settings_sent(f.fake);
+	g_assert_cmpstr(here, ==, "scout description=Listens;"
+	                "scout tools.manage_fleet=true;");
 	there = settings_sent(other);
 	g_assert_cmpstr(there, ==, "");
-	g_assert_nonnull(strstr(f.window->last_toast, "not everything"));
-	fixture_stop(&f);
-	fake_stop(other);
+	arrived(&f);
+	leave(&f, other);
 }
 
 static void
@@ -1653,11 +1682,12 @@ test_a_message_stays_in_its_conversation(void)
 	f.step = go_elsewhere;
 	arrive(&f, message_event("m2", "for the first daemon"));
 	g_assert_cmpuint(f.steps, >, 0);
+	settle(50);
+	arrived(&f);
 	g_string_truncate(text, 0);
 	gather_text(GTK_WIDGET(f.window->transcript), text);
 	g_assert_null(strstr(text->str, "for the first daemon"));
-	fixture_stop(&f);
-	fake_stop(other);
+	leave(&f, other);
 }
 
 typedef struct {
@@ -2185,6 +2215,888 @@ test_no_page_is_left_of_the_last_fleet(void)
 	fake_stop(other);
 }
 
+/* ── Whose it is, after a wait (VENTURE #1035) ───────────────────── */
+
+/* How many of @kind were sent whose payload's @member is @value. */
+static guint
+count_sent_with(FakeDaemon *fake, const gchar *kind, const gchar *member,
+                const gchar *value)
+{
+	guint n = 0;
+	guint i;
+
+	g_mutex_lock(&fake->lock);
+	for (i = 0; i < fake->seen->len; i++) {
+		JsonNode *frame = g_ptr_array_index(fake->seen, i);
+
+		if (g_strcmp0(json_object_get_string_member(
+		                  json_node_get_object(frame), "kind"), kind) == 0 &&
+		    g_strcmp0(sent(frame, member), value) == 0)
+			n++;
+	}
+	g_mutex_unlock(&fake->lock);
+
+	return n;
+}
+
+#define SCOUTS_SESSION "dm:scout:user:s1"
+
+static const FakeAnswer SESSIONS[] = {
+	{ "agent.list", FLEET, 0 },
+	{ "agent.show", SHOWN, 0 },
+	{ "room.history", "{\"room\":\"dm:rover:user\",\"messages\":[]}", 0 },
+	{ "session.list", "{\"sessions\":[{\"sid\":\"s1\","
+	  "\"name\":\"Scout plans\",\"room\":\"" SCOUTS_SESSION "\"}]}", 0 },
+	{ "session.new", "{\"sid\":\"s1\",\"name\":\"Scout plans\","
+	  "\"room\":\"" SCOUTS_SESSION "\"}", 0 },
+	{ "session.rename", "{}", 0 },
+	{ "session.archive", "{}", 0 },
+	{ "session.delete", "{}", 0 },
+	{ "session.fork", "{\"sid\":\"s1\",\"name\":\"Scout plans\","
+	  "\"mode\":\"native\",\"room\":\"" SCOUTS_SESSION "\"}", 0 },
+	{ "skill.commands",
+	  "{\"commands\":[{\"name\":\"deploy\",\"description\":\"d\"}]}", 0 },
+	{ "skill.expand", "{\"prompt\":\"Deploy it now\"}", 0 },
+	{ "msg.send", "{}", 0 },
+	{ NULL, NULL, 0 }
+};
+
+static const gchar *
+session_answer(const gchar *kind)
+{
+	guint i;
+
+	for (i = 0; SESSIONS[i].kind != NULL; i++)
+		if (g_strcmp0(SESSIONS[i].kind, kind) == 0)
+			return SESSIONS[i].payload;
+
+	g_assert_not_reached();
+}
+
+/* Scout's chat, with @kind held and Rover chosen while it is. */
+static void
+session_start(Fixture *f, const gchar *kind)
+{
+	fixture_start(f, NULL);
+	f->fake->answers = SESSIONS;
+	clawt_gtk_select_agent(f->window, "scout");
+	settle(50);
+	f->fake->hold_kind = kind;
+	f->answer = session_answer(kind);
+	f->steps = 0;
+	f->step = choose_rover;
+}
+
+/*
+ * It is Rover's chat, and what is typed there is said to Rover and to
+ * nobody's session.
+ */
+static void
+says_to_rover(Fixture *f)
+{
+	g_autoptr(JsonNode) message = NULL;
+
+	settle(100);
+	g_assert_cmpuint(f->steps, >, 0);
+	f->fake->hold_kind = NULL;
+	g_assert_cmpstr(f->window->selected_agent, ==, "rover");
+	g_assert_null(f->window->selected_session);
+	g_assert_null(f->window->selected_session_sid);
+	g_assert_null(f->window->selected_session_name);
+
+	clawt_gtk_entry_set_text(f->window, "for rover only");
+	send_message(f);
+	settle(50);
+	message = fake_last(f->fake, "msg.send");
+	g_assert_nonnull(message);
+	g_assert_cmpstr(sent(message, "body"), ==, "for rover only");
+	g_assert_null(strstr(sent(message, "agent"), "scout"));
+	g_assert_null(strstr(sent(message, "room"), "scout"));
+	fixture_stop(f);
+}
+
+static void
+test_a_session_chosen_is_its_agents(void)
+{
+	Fixture f;
+
+	session_start(&f, "session.list");
+	g_action_activate(g_action_map_lookup_action(G_ACTION_MAP(f.window),
+	                                             "session"),
+	                  g_variant_new_string("s1"));
+	says_to_rover(&f);
+}
+
+static void
+test_a_new_session_is_its_agents(void)
+{
+	Fixture f;
+	g_autoptr(JsonNode) asked = NULL;
+
+	session_start(&f, "session.new");
+	clawt_gtk_entry_set_text(f.window, "/session new Plans");
+	send_message(&f);
+	asked = fake_last(f.fake, "session.new");
+	g_assert_nonnull(asked);
+	g_assert_cmpstr(sent(asked, "agent"), ==, "scout");
+	says_to_rover(&f);
+}
+
+static AdwDialog *
+open_dialog(Fixture *f)
+{
+	AdwDialog *dialog = adw_application_window_get_visible_dialog(
+		ADW_APPLICATION_WINDOW(f->window));
+
+	g_assert_nonnull(dialog);
+	return dialog;
+}
+
+/* The form was opened for Scout, and is answered on Rover's page. */
+static void
+test_a_session_form_is_its_agents(void)
+{
+	Fixture f;
+	g_autoptr(JsonNode) asked = NULL;
+	AdwDialog *dialog;
+
+	session_start(&f, "session.new");
+	f.step = NULL;
+	g_action_group_activate_action(G_ACTION_GROUP(f.window), "session-new",
+	                               NULL);
+	dialog = open_dialog(&f);
+	clawt_gtk_select_agent(f.window, "rover");
+	g_signal_emit_by_name(dialog, "response", "open");
+	asked = fake_last(f.fake, "session.new");
+	g_assert_nonnull(asked);
+	g_assert_cmpstr(sent(asked, "agent"), ==, "scout");
+	says_to_rover(&f);
+}
+
+/* The open session renamed, archived and deleted as Rover is chosen. */
+static void
+test_a_session_change_is_its_agents(void)
+{
+	static const struct {
+		const gchar *kind;
+		const gchar *command;
+	} cases[] = {
+		{ "session.rename", "/session rename Other" },
+		{ "session.archive", "/session archive" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fixture f;
+		g_autoptr(JsonNode) asked = NULL;
+
+		session_start(&f, cases[i].kind);
+		f.fake->hold_kind = NULL;
+		g_action_activate(g_action_map_lookup_action(
+			G_ACTION_MAP(f.window), "session"),
+			g_variant_new_string("s1"));
+		settle(50);
+		g_assert_cmpstr(f.window->selected_session, ==, SCOUTS_SESSION);
+		f.fake->hold_kind = cases[i].kind;
+		f.steps = 0;
+		clawt_gtk_entry_set_text(f.window, cases[i].command);
+		send_message(&f);
+		asked = fake_last(f.fake, cases[i].kind);
+		g_assert_nonnull(asked);
+		g_assert_cmpstr(sent(asked, "agent"), ==, "scout");
+		g_assert_cmpstr(sent(asked, "sid"), ==, "s1");
+		says_to_rover(&f);
+	}
+}
+
+static void
+test_a_fork_is_its_agents(void)
+{
+	Fixture f;
+	GtkWidget *row = g_object_ref_sink(gtk_label_new("x"));
+
+	session_start(&f, "session.fork");
+	g_object_set_data(G_OBJECT(row), "room", (gpointer)"dm:scout:user");
+	g_object_set_data(G_OBJECT(row), "message-id", (gpointer)"m1");
+	clawt_gtk_fork_popup(f.window, row);
+	press(f.window->fork_popover, "Fork from here");
+	g_assert_cmpuint(count_sent(f.fake, "session.fork"), ==, 1);
+	g_object_unref(row);
+	says_to_rover(&f);
+}
+
+/* A skill's command is expanded for Scout, and said to Scout. */
+static void
+test_a_skill_command_is_its_agents(void)
+{
+	Fixture f;
+	g_autoptr(JsonNode) message = NULL;
+
+	session_start(&f, "skill.expand");
+	clawt_gtk_entry_set_text(f.window, "/deploy");
+	settle(50);
+	send_message(&f);
+	settle(100);
+	g_assert_cmpuint(f.steps, >, 0);
+	message = fake_last(f.fake, "msg.send");
+	g_assert_nonnull(message);
+	g_assert_cmpstr(sent(message, "body"), ==, "Deploy it now");
+	g_assert_cmpstr(sent(message, "target"), !=, "");
+	g_assert_null(strstr(sent(message, "target"), "rover"));
+	g_assert_cmpstr(f.window->selected_agent, ==, "rover");
+	fixture_stop(&f);
+}
+
+#define MACHINE_OF(id) \
+	"{\"agent\":{\"id\":\"" id "\",\"name\":\"" id "\"," \
+	"\"state\":\"running\",\"caps\":\"computer desktop\"," \
+	"\"computer\":\"container\",\"desktop_enabled\":true," \
+	"\"provider\":\"claude-code\",\"model\":\"sonnet\"}," \
+	"\"integrations\":[],\"bindings\":[],\"identity\":{}}"
+
+static const FakeAnswer MACHINES[] = {
+	{ "agent.list", FLEET, 0 },
+	{ "agent.show", MACHINE_OF("scout"), 0 },
+	{ "computer.exec", "{\"stdout\":\"done\"}", 0 },
+	{ "computer.screen", "{\"observable\":true,\"held\":true,"
+	  "\"viewer\":\"vnc://x\"}", 0 },
+	{ "computer.observe_start", "{}", 0 },
+	{ "computer.observe_stop", "{}", 0 },
+	{ "computer.takeover", "{}", 0 },
+	{ "computer.act", "{}", 0 },
+	{ NULL, NULL, 0 }
+};
+
+static void
+run_command(Fixture *f)
+{
+	g_signal_emit_by_name(f->window->exec_entry, "activate");
+}
+
+/*
+ * A command typed at Scout's shell and run as Rover is being opened goes
+ * to nobody, and is not left there for Rover's.
+ */
+static void
+test_a_command_runs_where_it_was_typed(void)
+{
+	Fixture f;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = MACHINES;
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_refresh_selected(f.window);
+	settle(50);
+	gtk_editable_set_text(GTK_EDITABLE(f.window->exec_entry), "make clean");
+	f.fake->hold_kind = "agent.show";
+	f.answer = MACHINE_OF("rover");
+	f.steps = 0;
+	f.step = run_command;
+	clawt_gtk_select_agent(f.window, "rover");
+	settle(100);
+	g_assert_cmpuint(f.steps, >, 0);
+	g_assert_cmpuint(count_sent_with(f.fake, "computer.exec", "agent",
+	                                 "rover"), ==, 0);
+	g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(f.window->exec_entry)),
+	                ==, "");
+
+	/* and Rover's own does run there */
+	gtk_editable_set_text(GTK_EDITABLE(f.window->exec_entry), "make");
+	run_command(&f);
+	g_assert_cmpuint(count_sent_with(f.fake, "computer.exec", "agent",
+	                                 "rover"), ==, 1);
+	fixture_stop(&f);
+}
+
+/*
+ * The screen watched on one daemon is let go of there, and nothing on
+ * the page reaches the agent of the same name on the next.
+ */
+static void
+test_a_screen_stays_on_its_daemon(void)
+{
+	/* nobody to choose there, and everything else would work */
+	static const FakeAnswer THERE[] = {
+		{ "agent.list", "{\"agents\":[]}", 0 },
+		{ "computer.exec", "{\"stdout\":\"done\"}", 0 },
+		{ "computer.screen", "{\"observable\":true,\"held\":true,"
+		  "\"viewer\":\"vnc://x\"}", 0 },
+		{ "computer.takeover", "{}", 0 },
+		{ "computer.act", "{}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	FakeDaemon *other = fake_start(THERE, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+
+	fixture_start(&f, NULL);
+	f.fake->answers = MACHINES;
+	clawt_gtk_select_agent(f.window, "scout");
+	adw_view_stack_set_visible_child_name(f.window->computer_stack, "screen");
+	settle(200);
+	g_assert_true(f.window->screen_watching);
+	gtk_editable_set_text(GTK_EDITABLE(f.window->exec_entry), "for scout");
+	gtk_editable_set_text(GTK_EDITABLE(f.window->screen_input), "hello");
+
+	switch_connection(f.window, second);
+	settle(100);
+	arrived(&f);
+	g_assert_cmpuint(count_sent(f.fake, "computer.observe_stop"), ==, 1);
+	g_assert_null(f.window->screen_agent);
+	g_assert_false(f.window->screen_held);
+	g_assert_false(f.window->screen_watching);
+	g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(f.window->exec_entry)),
+	                ==, "");
+	g_assert_cmpstr(gtk_editable_get_text(
+		GTK_EDITABLE(f.window->screen_input)), ==, "");
+
+	g_signal_emit_by_name(f.window->screen_take, "clicked");
+	gtk_editable_set_text(GTK_EDITABLE(f.window->screen_input), "hello");
+	g_signal_emit_by_name(f.window->screen_input, "activate");
+	gtk_editable_set_text(GTK_EDITABLE(f.window->exec_entry), "make");
+	run_command(&f);
+	settle(1200);
+	g_assert_cmpuint(count_sent(other, "computer.takeover"), ==, 0);
+	g_assert_cmpuint(count_sent(other, "computer.act"), ==, 0);
+	g_assert_cmpuint(count_sent(other, "computer.exec"), ==, 0);
+	g_assert_cmpuint(count_sent(other, "computer.screen"), ==, 0);
+	leave(&f, other);
+}
+
+/* The rules in the last federation.rules that carried some, joined. */
+static gchar *
+rules_written(FakeDaemon *fake)
+{
+	GString *out = NULL;
+	guint i;
+
+	g_mutex_lock(&fake->lock);
+	for (i = fake->seen->len; i > 0 && out == NULL; i--) {
+		JsonObject *frame = json_node_get_object(
+			g_ptr_array_index(fake->seen, i - 1));
+		JsonObject *payload = json_object_has_member(frame, "payload")
+			? json_object_get_object_member(frame, "payload") : NULL;
+		JsonArray *rules;
+		guint j;
+
+		if (g_strcmp0(json_object_get_string_member(frame, "kind"),
+		              "federation.rules") != 0 || payload == NULL ||
+		    !json_object_has_member(payload, "rules"))
+			continue;
+
+		rules = json_object_get_array_member(payload, "rules");
+		out = g_string_new(NULL);
+		for (j = 0; j < json_array_get_length(rules); j++)
+			g_string_append_printf(out, "%s|",
+				json_array_get_string_element(rules, j));
+	}
+	g_mutex_unlock(&fake->lock);
+
+	return out != NULL ? g_string_free(out, FALSE) : NULL;
+}
+
+/* A rule removed as another fleet is chosen is removed from its own. */
+static void
+test_rules_stay_with_their_fleet(void)
+{
+	static const FakeAnswer THEIRS[] = {
+		{ "agent.list", "{\"agents\":[]}", 0 },
+		{ "federation.rules", "{\"rules\":[\"theirs: reach=none\"]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	FakeDaemon *other = fake_start(THEIRS, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	g_autofree gchar *here = NULL;
+	g_autofree gchar *there = NULL;
+
+	fixture_start(&f, "federation.rules");
+	f.answer = "{\"rules\":[\"x: reach=all\",\"y: reach=all\"]}";
+	elsewhere = second;
+	f.step = go_elsewhere;
+	change_rules(f.window, "x: reach=all", 0, NULL);
+	settle(100);
+	here = rules_written(f.fake);
+	there = rules_written(other);
+	g_assert_cmpstr(here, ==, "y: reach=all|");
+	g_assert_null(there);
+	arrived(&f);
+	leave(&f, other);
+}
+
+/* The nth widget under @root of @type, counting from 0. */
+static GtkWidget *
+nth_with_class(GtkWidget *root, const gchar *name, guint *n)
+{
+	GtkWidget *child;
+
+	if (gtk_widget_has_css_class(root, name) && (*n)-- == 0)
+		return root;
+
+	for (child = gtk_widget_get_first_child(root); child != NULL;
+	     child = gtk_widget_get_next_sibling(child)) {
+		GtkWidget *found = nth_with_class(child, name, n);
+
+		if (found != NULL)
+			return found;
+	}
+
+	return NULL;
+}
+
+/* The second of two rules that read alike, removed from its own row. */
+static void
+test_the_rule_pressed_is_the_rule_removed(void)
+{
+	static const FakeAnswer TWICE[] = {
+		{ "agent.list", FLEET, 0 },
+		{ "federation.status", "{\"enabled\":true,\"fleets\":[]}", 0 },
+		{ "federation.rules", "{\"rules\":[\"*: message=deny\","
+		  "\"fleet:lab: message=allow\",\"*: message=deny\"]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	GtkWidget *page;
+	GtkWidget *row;
+	GtkWidget *remove;
+	g_autofree gchar *written = NULL;
+	guint third = 2;
+	guint first = 0;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = TWICE;
+	page = g_object_ref_sink(clawt_gtk_build_federation_page(f.window));
+	clawt_gtk_refresh_settings_federation(f.window);
+	row = nth_with_class(f.window->settings_federation_rules,
+	                     "clawt-fed-rule", &third);
+	g_assert_nonnull(row);
+	remove = nth_with_class(row, "flat", &first);
+	g_assert_true(GTK_IS_BUTTON(remove));
+	g_signal_emit_by_name(remove, "clicked");
+	written = rules_written(f.fake);
+	g_assert_cmpstr(written, ==,
+	                "*: message=deny|fleet:lab: message=allow|");
+	f.window->settings_federation_rules = NULL;
+	f.window->settings_federation = NULL;
+	f.window->settings_federation_self = NULL;
+	f.window->settings_federation_activity = NULL;
+	fixture_stop(&f);
+	g_object_unref(page);
+}
+
+static void
+flip_back(Fixture *f)
+{
+	GtkWidget *row = find(GTK_WIDGET(f->window->inspector),
+	                      ADW_TYPE_SWITCH_ROW, "desk");
+
+	g_assert_nonnull(row);
+	adw_switch_row_set_active(ADW_SWITCH_ROW(row), FALSE);
+	settle(200);
+}
+
+/* On, and off again while that was being sent: it ends off. */
+static void
+test_a_switch_flipped_twice_ends_as_it_stands(void)
+{
+	Fixture f;
+	GtkWidget *row;
+	JsonArray *agents;
+	g_autoptr(JsonNode) update = NULL;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = SWITCHES;
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_refresh_selected(f.window);
+	row = find(GTK_WIDGET(f.window->inspector), ADW_TYPE_SWITCH_ROW, "desk");
+	g_assert_nonnull(row);
+	f.fake->hold_kind = "integration.list";
+	f.answer = SWITCHES[2].payload;
+	f.steps = 0;
+	f.step = flip_back;
+	adw_switch_row_set_active(ADW_SWITCH_ROW(row), TRUE);
+	settle(500);
+	g_assert_cmpuint(f.steps, >, 1);
+	update = fake_last(f.fake, "integration.update");
+	g_assert_nonnull(update);
+	agents = json_object_get_array_member(json_object_get_object_member(
+		json_node_get_object(update), "payload"), "agents");
+	g_assert_cmpuint(json_array_get_length(agents), ==, 0);
+	fixture_stop(&f);
+}
+
+static void
+redraw_page(Fixture *f)
+{
+	clawt_gtk_refresh_selected(f->window);
+}
+
+/* A Save the page was drawn again under, and then the old value back. */
+static void
+test_a_value_put_back_after_a_redraw(void)
+{
+	Fixture f;
+	g_autofree gchar *written = NULL;
+
+	fixture_start(&f, "agent.set");
+	clawt_gtk_select_agent(f.window, "scout");
+	gtk_editable_set_text(GTK_EDITABLE(f.window->description_row), "Listens");
+	f.steps = 0;
+	f.step = redraw_page;
+	press(GTK_WIDGET(f.window->inspector), "Save changes");
+	settle(200);
+	gtk_editable_set_text(GTK_EDITABLE(f.window->description_row),
+	                      "Looks around");
+	press(GTK_WIDGET(f.window->inspector), "Save changes");
+	written = settings_sent(f.fake);
+	g_assert_cmpstr(written, ==, "scout description=Listens;"
+	                "scout description=Looks around;");
+	fixture_stop(&f);
+}
+
+/* The same for the model, which is several rows and one choice. */
+static void
+test_a_model_put_back_after_a_redraw(void)
+{
+	static const FakeAnswer MODELS[] = {
+		{ "agent.list", FLEET, 0 },
+		{ "agent.show", SHOWN, 0 },
+		{ "model.list", "{\"providers\":[{\"id\":\"claude-code\","
+		  "\"label\":\"Claude Code\",\"agent\":true,\"models\":["
+		  "{\"id\":\"sonnet\",\"label\":\"Sonnet\"},"
+		  "{\"id\":\"opus\",\"label\":\"Opus\"}]}]}", 0 },
+		{ "agent.set", "{\"restart_required\":false}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	ModelChooser *models;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *written = NULL;
+	guint sonnet;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = MODELS;
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_refresh_selected(f.window);
+	models = &f.window->inspector_models;
+	sonnet = adw_combo_row_get_selected(ADW_COMBO_ROW(models->model_row));
+	adw_combo_row_set_selected(ADW_COMBO_ROW(models->model_row), sonnet + 1);
+	f.fake->hold_kind = "agent.set";
+	f.answer = "{\"restart_required\":false}";
+	f.steps = 0;
+	f.step = redraw_page;
+	press(GTK_WIDGET(f.window->inspector), "Save changes");
+	settle(200);
+	first = settings_sent(f.fake);
+	g_assert_nonnull(strstr(first, "opus"));
+	g_assert_null(strstr(first, "sonnet"));
+
+	models = &f.window->inspector_models;
+	adw_combo_row_set_selected(ADW_COMBO_ROW(models->model_row), sonnet);
+	press(GTK_WIDGET(f.window->inspector), "Save changes");
+	written = settings_sent(f.fake);
+	g_assert_nonnull(strstr(written, "sonnet"));
+	fixture_stop(&f);
+}
+
+/* Shows the page @child is on, whatever it is stacked in. */
+static void
+show_page_of(GtkWidget *child)
+{
+	GtkWidget *parent;
+
+	for (parent = gtk_widget_get_parent(child); parent != NULL;
+	     child = parent, parent = gtk_widget_get_parent(parent)) {
+		if (GTK_IS_STACK(parent))
+			gtk_stack_set_visible_child(GTK_STACK(parent), child);
+		if (ADW_IS_VIEW_STACK(parent))
+			adw_view_stack_set_visible_child(ADW_VIEW_STACK(parent),
+			                                 child);
+	}
+}
+
+/* The place on the Agent page is kept through a reload, twice. */
+static void
+test_a_reload_keeps_the_place_on_the_page(void)
+{
+	Fixture f;
+	GtkAdjustment *at;
+	guint i;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	show_page_of(GTK_WIDGET(f.window->inspector));
+	settle(500);
+	at = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(
+		gtk_widget_get_ancestor(GTK_WIDGET(f.window->inspector),
+		                        GTK_TYPE_SCROLLED_WINDOW)));
+	g_assert_cmpfloat(gtk_adjustment_get_upper(at), >, 1000);
+
+	for (i = 0; i < 3; i++) {
+		guint shown;
+
+		/* the last time with the keyboard in a row further up */
+		if (i == 2)
+			gtk_widget_grab_focus(f.window->description_row);
+		settle(100);
+		gtk_adjustment_set_value(at, 400);
+		settle(200);
+		shown = count_sent(f.fake, "agent.show");
+		arrive(&f, clawt_event_new("daemon.reloaded", NULL));
+		settle(1000);
+		g_assert_cmpuint(count_sent(f.fake, "agent.show"), >, shown);
+		g_assert_cmpfloat_with_epsilon(gtk_adjustment_get_value(at), 400,
+		                               2.0);
+	}
+	fixture_stop(&f);
+}
+
+/* Whether a label under @root holds @text. */
+static gboolean
+page_says(GtkWidget *root, const gchar *text)
+{
+	g_autoptr(GString) all = g_string_new(NULL);
+
+	gather_text(root, all);
+
+	return strstr(all->str, text) != NULL;
+}
+
+/* The Board view chosen, which asks for it. */
+static void
+draw_board(Fixture *f)
+{
+	press(GTK_WIDGET(f->window),
+	      clawt_lrg_board_view_label(CLAWT_LRG_BOARD_VIEW_BOARD));
+	settle(600);
+}
+
+/* The board's cards and the names in its filters are one fleet's. */
+static void
+test_a_board_is_one_fleets(void)
+{
+	static const FakeAnswer HERE[] = {
+		{ "agent.list", FLEET, 0 },
+		{ "agent.show", SHOWN, 0 },
+		{ "team.list", "{\"teams\":[]}", 0 },
+		{ "task.board", "{\"agent\":\"scout\",\"now\":1000,"
+		  "\"header\":{\"agent\":\"scout\",\"name\":\"BoardOfScout\"},"
+		  "\"columns\":[{\"id\":\"running\",\"title\":\"Running\","
+		  "\"cards\":[{\"id\":\"t1\",\"title\":\"Scouts task\","
+		  "\"state\":\"running\"}]}]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	static const FakeAnswer THERE[] = {
+		{ "agent.list", "{\"agents\":[{\"id\":\"other\","
+		  "\"name\":\"Other\",\"state\":\"running\"}]}", 0 },
+		{ "team.list", "{\"teams\":[]}", 0 },
+		{ "task.board", "{\"agent\":\"other\",\"now\":1000,"
+		  "\"header\":{\"agent\":\"other\",\"name\":\"Other\"},"
+		  "\"columns\":[]}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	FakeDaemon *other = fake_start(THERE, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+
+	fixture_start(&f, NULL);
+	f.fake->answers = HERE;
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_show_page(f.window, CLAWT_PAGE_TASKS);
+	draw_board(&f);
+	settle(300);
+	g_assert_true(page_says(GTK_WIDGET(f.window), "BoardOfScout"));
+
+	switch_connection(f.window, second);
+	settle(100);
+	arrived(&f);
+	g_assert_false(page_says(GTK_WIDGET(f.window), "BoardOfScout"));
+	g_assert_false(page_says(GTK_WIDGET(f.window), "Scouts task"));
+	draw_board(&f);
+	settle(300);
+	g_assert_cmpuint(count_sent_with(other, "task.board", "agent", "scout"),
+	                 ==, 0);
+	g_assert_cmpuint(count_sent_with(other, "task.board", "agent", "other"),
+	                 >, 0);
+	leave(&f, other);
+}
+
+/* An agent made since the board was drawn is one it can be asked for. */
+static void
+test_a_reload_fills_the_filters_again(void)
+{
+	Fixture f;
+	guint asked;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	clawt_gtk_show_page(f.window, CLAWT_PAGE_TASKS);
+	draw_board(&f);
+	settle(200);
+	asked = count_sent(f.fake, "team.list");
+	draw_board(&f);
+	g_assert_cmpuint(count_sent(f.fake, "team.list"), ==, asked);
+	clawt_gtk_board_on_reload(f.window);
+	draw_board(&f);
+	g_assert_cmpuint(count_sent(f.fake, "team.list"), >, asked);
+	fixture_stop(&f);
+}
+
+/*
+ * The profile was changed elsewhere since it was read.  Nothing is
+ * written over that; it is said, the text stays, and a second press is a
+ * decision to replace it.
+ */
+static void
+test_an_older_profile_is_not_written_over_a_newer(void)
+{
+	static const FakeAnswer READ[] = {
+		FLEET_ANSWERS,
+		{ "operator.get", "{\"text\":\"one\",\"enabled\":true,"
+		  "\"learned\":[]}", 0 },
+		{ "operator.set", "{}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	static const FakeAnswer NEWER[] = {
+		FLEET_ANSWERS,
+		{ "operator.get", "{\"text\":\"two, from elsewhere\","
+		  "\"enabled\":true,\"learned\":[]}", 0 },
+		{ "operator.set", "{}", 0 },
+		{ NULL, NULL, 0 }
+	};
+	Fixture f;
+	g_autofree gchar *kept = NULL;
+	g_autoptr(JsonNode) first = NULL;
+	g_autoptr(JsonNode) second = NULL;
+	GtkWidget *save;
+
+	fixture_start(&f, NULL);
+	f.fake->answers = READ;
+	clawt_gtk_refresh_operator(f.window);
+	gtk_text_buffer_set_text(gtk_text_view_get_buffer(
+		GTK_TEXT_VIEW(f.window->operator_view)), "one, edited", -1);
+
+	/* looked at again meanwhile: the edit stays, and so does its base */
+	f.fake->answers = NEWER;
+	clawt_gtk_refresh_operator(f.window);
+	f.fake->refuse_kind = "operator.set";
+	f.fake->refuse_code = CLAWT_ERROR_CONFIG_CONFLICT;
+	save = find(GTK_WIDGET(f.window), GTK_TYPE_BUTTON, "Save profile");
+	g_assert_nonnull(save);
+	g_signal_emit_by_name(save, "clicked");
+	first = fake_last(f.fake, "operator.set");
+	g_assert_nonnull(first);
+	g_assert_cmpstr(sent(first, "text"), ==, "one, edited");
+	g_assert_cmpstr(sent(first, "base"), ==, "one");
+	g_assert_cmpstr(f.window->last_toast, ==, CLAWT_OPERATOR_CONFLICT);
+	kept = profile_text(&f);
+	g_assert_cmpstr(kept, ==, "one, edited");
+
+	f.fake->refuse_kind = NULL;
+	g_signal_emit_by_name(save, "clicked");
+	second = fake_last(f.fake, "operator.set");
+	g_assert_cmpstr(sent(second, "text"), ==, "one, edited");
+	g_assert_cmpstr(sent(second, "base"), ==, "two, from elsewhere");
+	fixture_stop(&f);
+}
+
+/* A picture pasted for Scout is not Rover's when it has been read. */
+static void
+test_a_pasted_picture_is_its_agents(void)
+{
+	static const guchar PIXEL[4] = { 0, 0, 0, 255 };
+	Fixture f;
+	g_autoptr(GBytes) pixels = g_bytes_new_static(PIXEL, 4);
+	g_autoptr(GdkTexture) picture = gdk_memory_texture_new(
+		1, 1, GDK_MEMORY_R8G8B8A8, pixels, 4);
+	GdkClipboard *clipboard;
+
+	fixture_start(&f, NULL);
+	clawt_gtk_select_agent(f.window, "scout");
+	clipboard = gtk_widget_get_clipboard(GTK_WIDGET(f.window));
+	gdk_clipboard_set_texture(clipboard, picture);
+	gdk_clipboard_read_texture_async(clipboard, NULL, on_texture_pasted,
+	                                 file_job_new(f.window));
+	clawt_gtk_select_agent(f.window, "rover");
+	settle(300);
+	g_assert_cmpuint(f.window->pending->len, ==, 0);
+
+	/* and it is there when nothing moved */
+	gdk_clipboard_read_texture_async(clipboard, NULL, on_texture_pasted,
+	                                 file_job_new(f.window));
+	settle(300);
+	g_assert_cmpuint(f.window->pending->len, ==, 1);
+	fixture_stop(&f);
+}
+
+/*
+ * A form that was open on one daemon is closed with it, and one about
+ * this machine is not.
+ */
+static void
+test_a_form_goes_with_its_daemon(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ANSWERS, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	AdwDialog *form = g_object_ref_sink(adw_dialog_new());
+	AdwDialog *ours = g_object_ref_sink(adw_dialog_new());
+
+	fixture_start(&f, NULL);
+	clawt_gtk_dialog_outlives_daemon(ours);
+	clawt_gtk_present_dialog(ours, GTK_WIDGET(f.window));
+	clawt_gtk_present_dialog(form, GTK_WIDGET(f.window));
+	settle(50);
+	switch_connection(f.window, second);
+	settle(400);
+	arrived(&f);
+	g_assert_null(gtk_widget_get_root(GTK_WIDGET(form)));
+	g_assert_nonnull(gtk_widget_get_root(GTK_WIDGET(ours)));
+	g_assert_nonnull(strstr(f.window->last_toast, "not saved"));
+	/* libadwaita keeps a window that is destroyed under an open dialog */
+	clawt_gtk_close_dialog(ours);
+	settle(400);
+	g_object_unref(form);
+	g_object_unref(ours);
+	leave(&f, other);
+}
+
+static void
+hold_again(Fixture *f)
+{
+	/* the answer to the first was sent; this one never gets any */
+	g_source_remove(f->timer);
+	f->timer = g_timeout_add_seconds(3600, on_held, f);
+	switch_connection(f->window, elsewhere);
+	clawt_window_request_quiet(f->window, "task.board", NULL);
+}
+
+/* A daemon that has stopped answering does not keep the window. */
+static void
+test_a_silent_daemon_can_be_left(void)
+{
+	Fixture f;
+	FakeDaemon *other = fake_start(ANSWERS, NULL);
+	g_autoptr(ClawtConnection) second =
+		clawt_connection_new_local("second", other->path);
+	gint64 began;
+
+	fixture_start(&f, "task.board");
+	elsewhere = second;
+	f.step = hold_again;
+	began = g_get_monotonic_time();
+	clawt_window_request_quiet(f.window, "task.board", NULL);
+	settle(100);
+	g_assert_cmpint(g_get_monotonic_time() - began, <,
+	                20 * G_TIME_SPAN_SECOND);
+	arrived(&f);
+	leave(&f, other);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2304,6 +3216,46 @@ main(int argc, char **argv)
 	                test_one_fleets_operator_is_not_anothers);
 	g_test_add_func("/gtk/lifetimes/no-page-is-left-of-the-last-fleet",
 	                test_no_page_is_left_of_the_last_fleet);
+	g_test_add_func("/gtk/lifetimes/a-session-chosen-is-its-agents",
+	                test_a_session_chosen_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-new-session-is-its-agents",
+	                test_a_new_session_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-session-form-is-its-agents",
+	                test_a_session_form_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-session-change-is-its-agents",
+	                test_a_session_change_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-fork-is-its-agents",
+	                test_a_fork_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-skill-command-is-its-agents",
+	                test_a_skill_command_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-command-runs-where-it-was-typed",
+	                test_a_command_runs_where_it_was_typed);
+	g_test_add_func("/gtk/lifetimes/a-screen-stays-on-its-daemon",
+	                test_a_screen_stays_on_its_daemon);
+	g_test_add_func("/gtk/lifetimes/rules-stay-with-their-fleet",
+	                test_rules_stay_with_their_fleet);
+	g_test_add_func("/gtk/lifetimes/the-rule-pressed-is-the-rule-removed",
+	                test_the_rule_pressed_is_the_rule_removed);
+	g_test_add_func("/gtk/lifetimes/a-switch-flipped-twice-ends-as-it-stands",
+	                test_a_switch_flipped_twice_ends_as_it_stands);
+	g_test_add_func("/gtk/lifetimes/a-value-put-back-after-a-redraw",
+	                test_a_value_put_back_after_a_redraw);
+	g_test_add_func("/gtk/lifetimes/a-model-put-back-after-a-redraw",
+	                test_a_model_put_back_after_a_redraw);
+	g_test_add_func("/gtk/lifetimes/a-reload-keeps-the-place-on-the-page",
+	                test_a_reload_keeps_the_place_on_the_page);
+	g_test_add_func("/gtk/lifetimes/a-board-is-one-fleets",
+	                test_a_board_is_one_fleets);
+	g_test_add_func("/gtk/lifetimes/a-reload-fills-the-filters-again",
+	                test_a_reload_fills_the_filters_again);
+	g_test_add_func("/gtk/lifetimes/an-older-profile-is-not-written-over-a-newer",
+	                test_an_older_profile_is_not_written_over_a_newer);
+	g_test_add_func("/gtk/lifetimes/a-pasted-picture-is-its-agents",
+	                test_a_pasted_picture_is_its_agents);
+	g_test_add_func("/gtk/lifetimes/a-form-goes-with-its-daemon",
+	                test_a_form_goes_with_its_daemon);
+	g_test_add_func("/gtk/lifetimes/a-silent-daemon-can-be-left",
+	                test_a_silent_daemon_can_be_left);
 	status = g_test_run();
 	clawt_test_remove_tree(home);
 

@@ -41,6 +41,8 @@ typedef struct {
 	GOutputStream     *out;
 	const FakeAnswer  *answers;     /* terminated by a NULL kind */
 	const gchar       *hold_kind;   /* answered by the test, or never */
+	const gchar       *refuse_kind; /* refused with refuse_code */
+	gint               refuse_code;
 	JsonNode          *held;
 	gint64             history_most;    /* a longer room.history is refused
 	                                     * as over the frame limit; 0: any */
@@ -95,6 +97,14 @@ fake_answer(FakeDaemon *fake, JsonNode *request)
 		g_clear_pointer(&fake->held, json_node_unref);
 		fake->held = json_node_ref(request);
 		g_mutex_unlock(&fake->lock);
+		return;
+	}
+
+	if (fake->refuse_kind != NULL &&
+	    g_strcmp0(kind, fake->refuse_kind) == 0) {
+		reply = clawt_ipc_error_new(request, fake->refuse_code,
+		                            "the fake daemon refuses that");
+		fake_send(fake, reply);
 		return;
 	}
 

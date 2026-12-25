@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+#
+# test-gtk-selection.sh - The GTK client acts on what was chosen, not on
+# what is chosen by the time the daemon answers
+#
+# Copyright (C) 2026
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This file is part of clawtilla.
+#
+# The client passes tools/clawt-gtk-selection.sh, and the check itself is
+# shown to fail: a check nobody has seen fail is one that says OK.
+#
+# Hermetic: reads sources, runs nothing.
+
+set -euo pipefail
+
+root="$(CDPATH='' cd "$(dirname "${0}")/.." && pwd)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/clawt-gtk-selection-XXXXXX")"
+trap 'rm -rf "${work}"' EXIT
+
+# check <name> <pass|fail> <body>: one handler, judged.  ask() waits.
+check () {
+    local name="${1}"
+    local want="${2}"
+    local got="pass"
+
+    printf '%s\n' \
+        'static JsonNode *' 'ask(ClawtWindow *self)' '{' \
+        '    return clawt_window_request(self, "x", NULL);' '}' '' \
+        'static void' 'handler(ClawtWindow *self, const gchar *agent)' '{' \
+        "${3}" '}' > "${work}/${name}.c"
+    bash "${root}/tools/clawt-gtk-selection.sh" "${work}/${name}.c" \
+        > "${work}/${name}.log" 2>&1 || got="fail"
+
+    if [[ "${got}" != "${want}" ]]
+    then
+        echo "gtk-selection test: ${name}: expected ${want}, got ${got}" >&2
+        cat "${work}/${name}.log" >&2
+        exit 1
+    fi
+}
+
+check after-a-request fail '    clawt_window_request(self, "x", NULL);
+    act(self->selected_agent);'
+check after-a-helper fail '    ask(self);
+    act(self->selected_session_sid);'
+check in-a-branch fail '    if (agent != NULL) {
+        ask(self);
+    }
+    act(self->selected_room);'
+check written-after fail '    ask(self);
+    self->selected_session_name = g_strdup("x");'
+check two-waits fail '    ask(self);
+    if (g_strcmp0(self->selected_agent, agent) != 0)
+        return;
+    ask(self);
+    act(self->selected_agent);'
+check unexplained fail '    ask(self);
+    /* selection-now: */
+    act(self->selected_agent);'
+
+check in-the-request pass '    ask_with(clawt_window_request(self, "x", self->selected_agent));'
+check compared pass '    ask(self);
+    if (g_strcmp0(self->selected_agent, agent) != 0)
+        return;
+    act(self->selected_agent);'
+check place pass '    ask(self);
+    if (!clawt_gtk_place_holds(place, self))
+        return;
+    act(self->selected_agent);'
+check left-the-branch pass '    if (agent == NULL) {
+        ask(self);
+        return;
+    }
+    act(self->selected_agent);'
+check other-arm pass '    if (agent != NULL)
+        ask(self);
+    else if (self->selected_agent != NULL)
+        ask(self);'
+check only-words pass '    ask(self);
+    /* self->selected_agent is not read */
+    say("self->selected_agent");'
+check explained pass '    ask(self);
+    /* selection-now: the page shows whoever is chosen */
+    act(self->selected_agent);'
+
+# a dialog was open for as long as somebody liked
+printf '%s\n' 'static void' \
+    'on_answered(AdwAlertDialog *dialog, const gchar *answer, gpointer data)' \
+    '{' '    ClawtWindow *self = data;' '    act(self->selected_agent);' '}' \
+    > "${work}/dialog.c"
+
+if bash "${root}/tools/clawt-gtk-selection.sh" "${work}/dialog.c" \
+    > "${work}/dialog.log" 2>&1
+then
+    echo "gtk-selection test: a dialog's answer may read the selection" >&2
+    exit 1
+fi
+
+cd "${root}"
+bash tools/clawt-gtk-selection.sh
+
+echo "gtk-selection test: OK"

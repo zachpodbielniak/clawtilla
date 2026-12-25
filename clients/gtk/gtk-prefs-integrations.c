@@ -803,7 +803,7 @@ on_matrix_begun(GObject *source, GAsyncResult *result, gpointer user_data)
     if (sign_in == NULL)
         return;
 
-    if (reply == NULL || call->window->client == NULL) {
+    if (reply == NULL || call->window->client != CLAWT_CLIENT(source)) {
         matrix_sign_in_release(sign_in);
         return;
     }
@@ -1011,6 +1011,9 @@ on_matrix_flows(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
 
     editor->matrix_busy = FALSE;
+
+    if (call->window->client != CLAWT_CLIENT(source))
+        return;
 
     if (reply != NULL) {
         root = clawt_payload_of(reply);
@@ -1409,6 +1412,8 @@ build_type_rows(IntegrationDialog *dialog, GtkWidget *group,
         switch (field->kind) {
         case CLAWT_FIELD_BOOLEAN:
             row = adw_switch_row_new();
+            adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row),
+                                               FALSE);
             adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                           field->label);
             /* An unset flag is drawn at the schema's default. */

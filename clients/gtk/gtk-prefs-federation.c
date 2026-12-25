@@ -659,6 +659,7 @@ clawt_gtk_refresh_settings_federation(ClawtWindow *self)
 
         if (!enabled) {
             GtkWidget *row = adw_action_row_new();
+            adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
             adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), "Federation is off");
             adw_action_row_set_subtitle(ADW_ACTION_ROW(row), clawt_json_string(
                 s, "hint", "Set federation.enabled: true and restart the daemon."));
@@ -740,12 +741,13 @@ clawt_gtk_federation_on_event(ClawtWindow *self, ClawtEvent *event)
 /* ---- rules (0.72.0) ---------------------------------------------------- */
 
 /*
- * Takes @drop out of the rules or puts @added in, on the list the daemon
+ * Takes @drop, the @occurrence'th that reads so, out of the rules or puts @added in, on the list the daemon
  * holds now; it checks each before it saves any.  The page is drawn again
  * when @drop turned out to be gone, since that is what it shows wrong.
  */
 static void
-change_rules(ClawtWindow *self, const gchar *drop, const gchar *added)
+change_rules(ClawtWindow *self, const gchar *drop, guint occurrence,
+             const gchar *added)
 {
     g_autoptr(JsonNode) now = clawt_window_request(self, "federation.rules", NULL);
     g_autoptr(JsonNode) reply = NULL;
@@ -756,7 +758,7 @@ change_rules(ClawtWindow *self, const gchar *drop, const gchar *added)
     if (now == NULL)
         return;
 
-    change = clawt_fed_rules_change(now, drop, added, &error);
+    change = clawt_fed_rules_change(now, drop, occurrence, added, &error);
     if (change == NULL) {
         clawt_window_toast(self, error->message);
         clawt_gtk_refresh_settings_federation(self);
@@ -774,7 +776,9 @@ on_rule_remove(GtkButton *button, gpointer user_data)
     /* copied: a refresh inside the request destroys the button */
     g_autofree gchar *rule = g_strdup(g_object_get_data(G_OBJECT(button), "clawt-rule"));
 
-    change_rules(user_data, rule, NULL);
+    change_rules(user_data, rule,
+                 GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "clawt-occurrence")),
+                 NULL);
 }
 
 static void
@@ -783,7 +787,7 @@ on_rule_add(AdwEntryRow *row, gpointer user_data)
     g_autofree gchar *text = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(row))));
 
     if (*text != '\0')
-        change_rules(user_data, NULL, text);
+        change_rules(user_data, NULL, 0, text);
 }
 
 static void
@@ -809,6 +813,8 @@ fill_rules(ClawtWindow *self)
         gtk_widget_set_tooltip_text(remove, "Remove this rule");
         /* by its text: its place may be another rule's by the time it is pressed */
         g_object_set_data_full(G_OBJECT(remove), "clawt-rule", g_strdup(rule), g_free);
+        g_object_set_data(G_OBJECT(remove), "clawt-occurrence",
+                          GUINT_TO_POINTER(clawt_fed_rules_occurrence(rules, i)));
         g_signal_connect(remove, "clicked", G_CALLBACK(on_rule_remove), self);
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), remove);
         gtk_widget_add_css_class(row, "clawt-fed-rule");

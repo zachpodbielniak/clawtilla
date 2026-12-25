@@ -80,6 +80,11 @@ subject_of(JsonObject *payload)
 static JsonNode *
 answer_for(JsonNode *request, const gchar *json)
 {
+    /* changed by somebody else since */
+    if (json != NULL && json[0] == '?')
+        return clawt_ipc_error_new(request, CLAWT_ERROR_CONFIG_CONFLICT,
+                                   json + 1);
+
     if (json != NULL && json[0] == '!')
         return clawt_ipc_error_new(request, CLAWT_ERROR_INVALID_ARGUMENT,
                                    json + 1);
@@ -966,6 +971,40 @@ test_a_rule_is_added_to_the_rules_there_are(void)
     g_assert_null(rules_written());
 }
 
+/* Skips the first *@data of the Remove buttons. */
+static gboolean
+is_nth_remove(LrgWidget *widget, gconstpointer data)
+{
+    return is_button(widget, "Remove") && (*(guint *)data)-- == 0;
+}
+
+/* The second of two rules that read alike, removed from its own row. */
+static void
+test_the_rule_pressed_is_the_rule_removed(void)
+{
+    LrgWidget *third;
+    JsonArray *sent;
+    guint skip = 2;
+
+    set_up();
+    answers("federation.status", "{\"enabled\":true,\"fleets\":[]}");
+    answers("federation.rules",
+            "{\"rules\":[\"*: message=deny\",\"fleet:lab: message=allow\","
+            "\"*: message=deny\"]}");
+    open_settings("federation");
+    third = find_in(front(), is_nth_remove, &skip);
+    g_assert_nonnull(third);
+    g_signal_emit_by_name(third, "clicked");
+    settle();
+    sent = rules_written();
+    g_assert_nonnull(sent);
+    g_assert_cmpuint(json_array_get_length(sent), ==, 2);
+    g_assert_cmpstr(json_array_get_string_element(sent, 0), ==,
+                    "*: message=deny");
+    g_assert_cmpstr(json_array_get_string_element(sent, 1), ==,
+                    "fleet:lab: message=allow");
+}
+
 /* A create form stays up until it is answered, and is one request. */
 static void
 test_a_project_is_created_once(void)
@@ -1569,6 +1608,70 @@ test_no_button_is_left_from_the_last_agent(void)
     release("turn.rescue", "{\"offers\":[]}");
 }
 
+static gboolean
+is_scroller(LrgWidget *widget, gconstpointer data)
+{
+    gfloat most = 0.0f;
+
+    if (!LRG_IS_SCROLL_BOX(widget))
+        return FALSE;
+
+    lrg_scroll_box_get_max_scroll(LRG_SCROLL_BOX(widget), NULL, &most);
+
+    return most > *(const gfloat *)data;
+}
+
+/* As the client's own loop does it: a layout for every turn of it. */
+static void
+lay_out_for(guint ms)
+{
+    gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < end) {
+        g_main_context_iteration(NULL, FALSE);
+        lrg_widget_layout(LRG_WIDGET(app->canvas));
+        g_usleep(1000);
+    }
+}
+
+/*
+ * The Agent page drawn again by a reload, with its lists still to come:
+ * whoever was reading it is where they were, at the end of it too.
+ */
+static void
+test_a_reload_keeps_the_place_on_the_page(void)
+{
+    LrgWidget *scroller;
+    gfloat tall = 600.0f;
+    gfloat most = 0.0f;
+    guint i;
+
+    set_up();
+    answers("agent.show ann", ANN);
+    clawt_lrg_show_page(app, CLAWT_PAGE_AGENT);
+    lay_out_for(200);
+    scroller = find_in(front(), is_scroller, &tall);
+    g_assert_nonnull(scroller);
+    lrg_scroll_box_get_max_scroll(LRG_SCROLL_BOX(scroller), NULL, &most);
+
+    for (i = 0; i < 2; i++) {
+        gfloat place = i == 0 ? 400.0f : most;
+        guint shown = times_asked("agent.show");
+
+        lrg_scroll_box_set_scroll_y(LRG_SCROLL_BOX(scroller), place);
+        lay_out_for(50);
+        hold("integration.list");
+        publish(clawt_event_new("daemon.reloaded", NULL));
+        lay_out_for(600);
+        release("integration.list", "{\"integrations\":[]}");
+        lay_out_for(100);
+        g_assert_cmpuint(times_asked("agent.show"), >, shown);
+        g_assert_cmpfloat_with_epsilon(
+            lrg_scroll_box_get_scroll_y(LRG_SCROLL_BOX(scroller)), place,
+            2.0f);
+    }
+}
+
 /* "Reset?" about one agent, answered with another selected. */
 static void
 test_a_confirmed_reset_is_of_the_agent_asked_about(void)
@@ -1760,6 +1863,51 @@ test_the_operator_of_one_fleet_is_not_saved_to_another(void)
             "{\"text\":\"the second fleet's\",\"enabled\":true}");
     text = clawt_lrg_editor_text(find_in(front(), is_editor, NULL));
     g_assert_cmpstr(text, ==, "the second fleet's");
+}
+
+/*
+ * The profile was changed elsewhere since it was read.  Nothing is
+ * written over that; it is said, the text stays, and a second press is a
+ * decision to replace it.
+ */
+static void
+test_an_older_profile_is_not_written_over_a_newer(void)
+{
+    g_autofree gchar *kept = NULL;
+    LrgWidget *editor;
+
+    set_up();
+    answers("operator.get", "{\"text\":\"one\",\"enabled\":true}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_MEMORY);
+    settle();
+    editor = find_in(front(), is_editor, NULL);
+    lrg_text_editor_set_text(LRG_TEXT_EDITOR(editor), "one, edited");
+
+    /* looked at again meanwhile: the edit stays, and so does its base */
+    answers("operator.get",
+            "{\"text\":\"two, from elsewhere\",\"enabled\":true}");
+    clawt_lrg_show_page(app, CLAWT_PAGE_CHAT);
+    settle();
+    clawt_lrg_show_page(app, CLAWT_PAGE_MEMORY);
+    settle();
+    answers("operator.set", "?changed");
+    press(front(), "Save profile");
+    settle();
+    g_assert_cmpstr(clawt_ipc_payload_string(last_asked("operator.set"),
+                                             "text"), ==, "one, edited");
+    g_assert_cmpstr(clawt_ipc_payload_string(last_asked("operator.set"),
+                                             "base"), ==, "one");
+    kept = clawt_lrg_editor_text(editor);
+    g_assert_cmpstr(kept, ==, "one, edited");
+
+    answers("operator.set", "{}");
+    press(front(), "Save profile");
+    settle();
+    g_assert_cmpstr(clawt_ipc_payload_string(last_asked("operator.set"),
+                                             "text"), ==, "one, edited");
+    g_assert_cmpstr(clawt_ipc_payload_string(last_asked("operator.set"),
+                                             "base"), ==,
+                    "two, from elsewhere");
 }
 
 /* Stopping the idle ones stops the ones the dialog counted. */
@@ -2141,6 +2289,12 @@ main(int argc, char *argv[])
                     test_the_earlier_log_stays_open);
     g_test_add_func("/lrgui/replies/the-screen-page-says-why",
                     test_the_screen_page_says_why);
+    g_test_add_func("/lrgui/replies/a-reload-keeps-the-place-on-the-page",
+                    test_a_reload_keeps_the_place_on_the_page);
+    g_test_add_func("/lrgui/replies/the-rule-pressed-is-the-rule-removed",
+                    test_the_rule_pressed_is_the_rule_removed);
+    g_test_add_func("/lrgui/replies/an-older-profile-is-not-written",
+                    test_an_older_profile_is_not_written_over_a_newer);
     g_test_add_func("/lrgui/replies/two-secrets-ticked-at-once",
                     test_two_secrets_ticked_at_once);
     g_test_add_func("/lrgui/replies/the-routine-builder-hears-every-control",

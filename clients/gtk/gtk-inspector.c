@@ -1568,15 +1568,50 @@ settle_rows(InspectorPage *page, GHashTable *shown, const gchar *except)
  */
 typedef struct {
     ClawtWindow   *window;
-    ClawtClient   *client;      /* the daemon the page came from */
     InspectorPage *page;
     gboolean       restart;     /* a write needs the agent restarted */
 } Save;
+
+/*
+ * The page of the same agent that is on screen now, when an event drew it
+ * again during the save.  It learns what the save writes as the save's own
+ * page does: left believing the old value, it took putting that value back
+ * for no change at all and never sent it.
+ *
+ * Returns: (transfer none) (nullable): %NULL while it is the save's own
+ */
+static InspectorPage *
+save_redrawn(Save *save)
+{
+    InspectorPage *now = save->window->inspector_page;
+
+    return now != NULL && now != save->page &&
+           g_strcmp0(now->agent, save->page->agent) == 0 ? now : NULL;
+}
+
+/* @page's agent holds @value now. */
+static void
+page_note_saved(InspectorPage *page, const gchar *key, const gchar *value)
+{
+    g_hash_table_insert(page->saved, g_strdup(key), g_strdup(value));
+
+    if (strcmp(key, "model.provider") == 0)
+        keep_text(&page->provider, value);
+    else if (strcmp(key, "model.account") == 0)
+        keep_text(&page->account, value);
+    else if (strcmp(key, "model.model") == 0)
+        keep_text(&page->model, value);
+    else if (strcmp(key, "model.fallbacks") == 0)
+        keep_text(&page->fallbacks, value);
+}
 
 static void
 forget_machine(InspectorPage *page, GPtrArray *settings)
 {
     guint i;
+
+    if (page == NULL)
+        return;
 
     for (i = 0; i < settings->len; i++) {
         Setting *setting = g_ptr_array_index(settings, i);
@@ -1591,31 +1626,19 @@ forget_machine(InspectorPage *page, GPtrArray *settings)
 static gboolean
 save_send(Save *save, const gchar *key, const gchar *value)
 {
-    InspectorPage *page = save->page;
+    InspectorPage *redrawn;
     gboolean restart = FALSE;
 
-    /*
-     * An agent id means nothing without its daemon: after a switch, the
-     * same id is somebody else's agent.
-     */
-    if (save->window->client != save->client)
-        return FALSE;
-
-    if (!clawt_gtk_apply_setting_for(save->window, page->agent, key, value,
-                                     &restart))
+    if (!clawt_gtk_apply_setting_for(save->window, save->page->agent, key,
+                                     value, &restart))
         return FALSE;
 
     save->restart |= restart;
-    g_hash_table_insert(page->saved, g_strdup(key), g_strdup(value));
+    page_note_saved(save->page, key, value);
+    redrawn = save_redrawn(save);
 
-    if (strcmp(key, "model.provider") == 0)
-        keep_text(&page->provider, value);
-    else if (strcmp(key, "model.account") == 0)
-        keep_text(&page->account, value);
-    else if (strcmp(key, "model.model") == 0)
-        keep_text(&page->model, value);
-    else if (strcmp(key, "model.fallbacks") == 0)
-        keep_text(&page->fallbacks, value);
+    if (redrawn != NULL)
+        page_note_saved(redrawn, key, value);
 
     return TRUE;
 }
@@ -1656,8 +1679,10 @@ save_stage(Save *save, GPtrArray *settings, SettingStage stage)
          * so taking it off writes them (page_note_drawn()).
          */
         if (strcmp(setting->key, "computer.use") == 0 &&
-            *setting->value != '\0')
+            *setting->value != '\0') {
             forget_machine(save->page, settings);
+            forget_machine(save_redrawn(save), settings);
+        }
     }
 
     return ok;
@@ -1732,10 +1757,6 @@ restore_fallbacks(Save *save, const gchar *fallbacks, const gchar *provider,
 
     keep = clawt_model_fallback_restore_plan(fallbacks, provider, account,
                                              model, FALSE);
-
-    /* gone to another daemon; on_save_agent() says so */
-    if (save->window->client != save->client)
-        return;
 
     if (save_model_plan(save, keep)) {
         clawt_window_toast(save->window,
@@ -1899,8 +1920,8 @@ on_save_agent(GtkButton *button, gpointer user_data)
     g_autoptr(GHashTable) shown = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, g_free);
     g_autofree gchar *fallbacks = NULL;
-    g_autoptr(ClawtClient) held_client = NULL;
-    Save save = { NULL, NULL, NULL, FALSE };
+    Save save = { NULL, NULL, FALSE };
+    InspectorPage *redrawn;
     gboolean confine_changes;
     gboolean confine_saved;
     gboolean ok = TRUE;
@@ -1928,9 +1949,7 @@ on_save_agent(GtkButton *button, gpointer user_data)
     page = page_ref(self->inspector_page);
     settings = collect_settings(self);
     order_memory_settings(page, settings);
-    held_client = g_object_ref(self->client);
     save.window = self;
-    save.client = held_client;
     save.page = page;
     confine_changes = page_differs(
         page, "computer.confine_tools",
@@ -1952,26 +1971,33 @@ on_save_agent(GtkButton *button, gpointer user_data)
         !page_differs(page, "computer.confine_tools",
                       setting_value(settings, "computer.confine_tools"));
 
-    if (self->client != held_client) {
-        g_autofree gchar *text = g_strdup_printf(
-            "The daemon was changed during the save, so not everything was "
-            "saved on %s.", page->agent);
+    /*
+     * A page being drawn over this one may be from before the last write,
+     * and says so of the wrong values: it is drawn once more.
+     */
+    if (self->refreshing[CLAWT_REFRESH_SELECTED])
+        self->refresh_again[CLAWT_REFRESH_SELECTED] = TRUE;
 
-        clawt_window_toast(self, text);
+    if (!ok) {
+        /* cut short by somebody going to another daemon in the middle */
+        if (self->switch_client != NULL) {
+            g_autofree gchar *text = g_strdup_printf(
+                "The daemon was changed during the save, so not everything "
+                "was saved on %s.", page->agent);
+
+            clawt_window_toast(self, text);
+        }
         return;
     }
-
-    if (!ok)
-        return;
 
     /*
      * Saved, so these are no longer edits.  Not the fields for a folder to
      * share: those have a button of their own, and are still unsent.
      */
     settle_rows(page, shown, SHARED_FOLDERS_TITLE);
-    if (self->inspector_page != NULL && self->inspector_page != page &&
-        g_strcmp0(self->inspector_page->agent, page->agent) == 0)
-        settle_rows(self->inspector_page, shown, SHARED_FOLDERS_TITLE);
+    redrawn = save_redrawn(&save);
+    if (redrawn != NULL)
+        settle_rows(redrawn, shown, SHARED_FOLDERS_TITLE);
 
     /*
      * Said plainly, because most of these only take effect on the next
@@ -3489,6 +3515,10 @@ static void on_agent_integration_toggled(GObject *row, GParamSpec *spec,
 static void
 integration_switch_back(ClawtWindow *self, GObject *row, gboolean wanted)
 {
+    /* the page was drawn again: its new row was drawn from the daemon */
+    if (gtk_widget_get_root(GTK_WIDGET(row)) == NULL)
+        return;
+
     g_signal_handlers_block_by_func(row, on_agent_integration_toggled, self);
     adw_switch_row_set_active(ADW_SWITCH_ROW(row), !wanted);
     g_signal_handlers_unblock_by_func(row, on_agent_integration_toggled,
@@ -3506,11 +3536,12 @@ integration_switch_back(ClawtWindow *self, GObject *row, gboolean wanted)
  * Whose list it is comes from the row.  Read off the selection after the
  * first request, a click followed by a click on another agent switched
  * the integration for that one (VENTURE #1034).
+ *
+ * Returns: whether the daemon took it
  */
-static void
+static gboolean
 switch_agent_integration(ClawtWindow *self, GObject *row)
 {
-    g_autoptr(ClawtClient) client = NULL;
     const gchar *name = g_object_get_data(row, "integration");
     const gchar *agent = g_object_get_data(row, "agent-id");
     g_autoptr(JsonNode) list = NULL;
@@ -3522,16 +3553,15 @@ switch_agent_integration(ClawtWindow *self, GObject *row)
     guint i;
 
     if (agent == NULL || name == NULL || self->client == NULL)
-        return;
+        return FALSE;
 
-    client = g_object_ref(self->client);
     list = clawt_window_request(self, "integration.list", NULL);
     integration = clawt_gtk_find_integration(list, name);
 
-    /* another daemon's integrations by now, or none of this name */
-    if (integration == NULL || self->client != client) {
+    /* none of this name any more */
+    if (integration == NULL) {
         integration_switch_back(self, row, wanted);
-        return;
+        return FALSE;
     }
 
     /*
@@ -3546,7 +3576,7 @@ switch_agent_integration(ClawtWindow *self, GObject *row)
         clawt_window_toast(self,
                            "That one is set to every agent. Change its "
                            "scope in Settings to pick agents.");
-        return;
+        return FALSE;
     }
 
     agents = json_object_get_array_member(integration, "agents");
@@ -3577,33 +3607,71 @@ switch_agent_integration(ClawtWindow *self, GObject *row)
 
     if (reply == NULL) {
         integration_switch_back(self, row, wanted);
-        return;
+        return FALSE;
     }
 
-    clawt_gtk_refresh_selected(self);
+    return TRUE;
 }
 
-typedef struct {
-    ClawtWindow *window;
-    GObject     *row;
-} IntegrationSwitch;
-
-static void
-integration_switch_free(gpointer data)
+/*
+ * The rows whose switches have been flipped and not sent, oldest first.
+ *
+ * One job at a time.  Each reads the integration's list of agents and
+ * writes it back whole, waiting for the daemon in between: a second flip
+ * started inside the first one's wait was answered first, and the first
+ * then wrote its older choice over it.
+ */
+static GPtrArray *
+integration_queue(ClawtWindow *self)
 {
-    IntegrationSwitch *job = data;
+    GPtrArray *queue = g_object_get_data(G_OBJECT(self),
+                                         "clawt-integration-switches");
 
-    g_object_unref(job->window);
-    g_object_unref(job->row);
-    g_free(job);
+    if (queue == NULL) {
+        queue = g_ptr_array_new_with_free_func(g_object_unref);
+        g_object_set_data_full(G_OBJECT(self), "clawt-integration-switches",
+                               queue, (GDestroyNotify)g_ptr_array_unref);
+    }
+
+    return queue;
+}
+
+/* The same integration of the same agent, on whichever drawing of it. */
+static gboolean
+same_integration_row(gconstpointer one, gconstpointer other)
+{
+    GObject *a = (GObject *)one;
+    GObject *b = (GObject *)other;
+
+    return g_strcmp0(g_object_get_data(a, "integration"),
+                     g_object_get_data(b, "integration")) == 0 &&
+           g_strcmp0(g_object_get_data(a, "agent-id"),
+                     g_object_get_data(b, "agent-id")) == 0;
 }
 
 static gboolean
 on_integration_switch_idle(gpointer user_data)
 {
-    IntegrationSwitch *job = user_data;
+    ClawtWindow *self = user_data;
+    GPtrArray *queue = integration_queue(self);
+    gboolean changed = FALSE;
 
-    switch_agent_integration(job->window, job->row);
+    if (self->integration_switching)
+        return G_SOURCE_REMOVE;
+
+    self->integration_switching = TRUE;
+
+    /* a flip made while one of these waits joins the end */
+    while (queue->len > 0) {
+        g_autoptr(GObject) row = g_ptr_array_steal_index(queue, 0);
+
+        changed |= switch_agent_integration(self, row);
+    }
+
+    self->integration_switching = FALSE;
+
+    if (changed)
+        clawt_gtk_refresh_selected(self);
 
     return G_SOURCE_REMOVE;
 }
@@ -3613,19 +3681,27 @@ on_integration_switch_idle(gpointer user_data)
  * waits for the daemon, draws the page again and may put the switch back.
  * Done there, the first took the switch away while GTK was still setting
  * it, and the second went round for ever.
+ *
+ * The switch is read when its turn comes, so one flipped again before
+ * then is sent once, as it stands.
  */
 static void
 on_agent_integration_toggled(GObject *row, GParamSpec *spec,
                              gpointer user_data)
 {
-    IntegrationSwitch *job = g_new0(IntegrationSwitch, 1);
+    ClawtWindow *self = CLAWT_WINDOW(user_data);
+    GPtrArray *queue = integration_queue(self);
+    guint at;
 
     (void)spec;
 
-    job->window = g_object_ref(CLAWT_WINDOW(user_data));
-    job->row = g_object_ref(row);
-    g_idle_add_full(G_PRIORITY_DEFAULT, on_integration_switch_idle, job,
-                    integration_switch_free);
+    if (g_ptr_array_find_with_equal_func(queue, row, same_integration_row,
+                                         &at))
+        g_ptr_array_remove_index(queue, at);
+
+    g_ptr_array_add(queue, g_object_ref(row));
+    g_idle_add_full(G_PRIORITY_DEFAULT, on_integration_switch_idle,
+                    g_object_ref(self), g_object_unref);
 }
 
 static void
@@ -4121,6 +4197,13 @@ on_avatar_file_chosen(GObject *source, GAsyncResult *result, gpointer user_data)
         return;
     }
 
+    if (g_object_get_data(source, "client") != self->client) {
+        clawt_window_toast(self, "That agent is on another daemon, so its "
+                                 "picture was not changed.");
+        g_object_unref(self);
+        return;
+    }
+
     if (agent_id != NULL) {
         g_autofree gchar *contents = NULL;
         g_autoptr(GError) read_error = NULL;
@@ -4161,6 +4244,9 @@ on_avatar_choose_clicked(GtkButton *button, gpointer user_data)
     gtk_file_dialog_set_title(dialog, "Choose a profile picture");
     g_object_set_data_full(G_OBJECT(dialog), "agent-id",
                            g_strdup(agent), g_free);
+    if (self->client != NULL)
+        g_object_set_data_full(G_OBJECT(dialog), "client",
+                               g_object_ref(self->client), g_object_unref);
 
     gtk_file_dialog_open(dialog, GTK_WINDOW(self), NULL,
                          on_avatar_file_chosen, g_object_ref(self));
@@ -4171,6 +4257,7 @@ on_avatar_choose_clicked(GtkButton *button, gpointer user_data)
  * clobber each other's agent id. */
 typedef struct {
     ClawtWindow *window;
+    ClawtClient *client;    /* the daemon @agent_id is on */
     gchar       *agent_id;
 } AvatarPaste;
 
@@ -4178,6 +4265,7 @@ static void
 avatar_paste_free(AvatarPaste *paste)
 {
     g_object_unref(paste->window);
+    g_clear_object(&paste->client);
     g_free(paste->agent_id);
     g_free(paste);
 }
@@ -4193,7 +4281,11 @@ on_avatar_texture_pasted(GObject *source, GAsyncResult *result, gpointer user_da
     texture = gdk_clipboard_read_texture_finish(GDK_CLIPBOARD(source), result,
                                                 &error);
 
-    if (texture != NULL) {
+    if (paste->window->client != paste->client) {
+        clawt_window_toast(paste->window,
+                           "That agent is on another daemon, so its picture "
+                           "was not changed.");
+    } else if (texture != NULL) {
         /*
          * PNG, because a pasted screenshot is a texture with no file
          * behind it, and clawt_avatar_sniff_mime_type() reads png, jpeg
@@ -4232,6 +4324,7 @@ on_avatar_paste_clicked(GtkButton *button, gpointer user_data)
     paste = g_new0(AvatarPaste, 1);
     paste->window = g_object_ref(self);
     paste->agent_id = g_strdup(agent);
+    g_set_object(&paste->client, self->client);
 
     gdk_clipboard_read_texture_async(clipboard, NULL, on_avatar_texture_pasted,
                                      paste);
@@ -4471,6 +4564,51 @@ clawt_gtk_inspector_forget(ClawtWindow *self)
 {
     inspector_empty(self);
     g_clear_pointer(&self->inspector_edits, edits_free);
+
+    /* a switch still waiting to be sent was for the last daemon's agent */
+    g_ptr_array_set_size(integration_queue(self), 0);
+}
+
+/*
+ * The page of the agent on screen is drawn again for every change to the
+ * fleet, by anybody.  Emptying it takes the scroller to the top, and the
+ * focus its rows had goes to one further up, which the scroller follows:
+ * either way somebody reading the bottom of the page lost their place each
+ * time the configuration was read again.  So the page keeps its height
+ * while it is being drawn, and the scroller stops following the focus.
+ * Another agent's page starts at its top.
+ */
+static void
+hold_scroll(ClawtWindow *self, gboolean same_agent)
+{
+    GtkWidget *view = gtk_widget_get_ancestor(GTK_WIDGET(self->inspector),
+                                              GTK_TYPE_VIEWPORT);
+
+    if (view == NULL)
+        return;
+
+    if (!same_agent) {
+        gtk_adjustment_set_value(
+            gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view)), 0.0);
+        return;
+    }
+
+    gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(view), FALSE);
+    gtk_widget_set_size_request(GTK_WIDGET(self->inspector), -1,
+                                gtk_widget_get_height(
+                                    GTK_WIDGET(self->inspector)));
+}
+
+static void
+release_scroll(ClawtWindow *self)
+{
+    GtkWidget *view = gtk_widget_get_ancestor(GTK_WIDGET(self->inspector),
+                                              GTK_TYPE_VIEWPORT);
+
+    gtk_widget_set_size_request(GTK_WIDGET(self->inspector), -1, -1);
+
+    if (view != NULL)
+        gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(view), TRUE);
 }
 
 void
@@ -4493,6 +4631,8 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
     g_autoptr(InspectorPage) page =
         page_new(clawt_json_string(agent, "id", NULL));
 
+    hold_scroll(self, g_strcmp0(page->agent,
+                                clawt_gtk_inspector_agent(self)) == 0);
     keep_edits(self, page->agent);
 
     /* the old page's rows go below; a save still running holds its own */
@@ -5428,7 +5568,9 @@ clawt_gtk_build_inspector(ClawtWindow *self, JsonObject *agent, JsonObject *payl
 
     g_clear_pointer(&self->inspector_edits, edits_free);
 
-    /* The agent or the daemon went while this was being drawn. */
+    release_scroll(self);
+
+    /* The agent went while this was being drawn. */
     if (self->inspector_page != page)
         inspector_empty(self);
 }

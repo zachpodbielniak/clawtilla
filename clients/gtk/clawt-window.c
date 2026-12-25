@@ -898,6 +898,7 @@ refresh_selected_once(ClawtWindow *self)
      * button on it live, after a room was opened or the daemon changed.
      */
     if (asked == NULL) {
+        clawt_gtk_computer_forget(self);
         clawt_gtk_inspector_forget(self);
         clawt_gtk_mailbox_forget(self);
         return;
@@ -914,6 +915,14 @@ refresh_selected_once(ClawtWindow *self)
     agent = json_object_get_object_member(clawt_payload_of(reply), "agent");
 
     clawt_gtk_build_inspector(self, agent, clawt_payload_of(reply));
+
+    /*
+     * Drawing the page asks for things too, and the rest of @reply is the
+     * asked agent's: drawn for whoever is chosen by then, it put one
+     * agent's computer under another's name.
+     */
+    if (g_strcmp0(self->selected_agent, asked) != 0)
+        return;
     clawt_gtk_refresh_computer(self, agent);
     clawt_gtk_refresh_mailbox(self);
     clawt_gtk_refresh_tasks(self);
@@ -1429,7 +1438,9 @@ on_notices_reply(GObject *source, GAsyncResult *result, gpointer user_data)
      * taken its tables and widgets.
      */
     if (reply == NULL || clawt_ipc_frame_is_error(reply) ||
-        self->muted == NULL) {
+        self->muted == NULL ||
+        /* nor for one that has gone to another daemon */
+        (gpointer)self->client != (gpointer)source) {
         g_object_unref(self);
         return;
     }
@@ -3186,6 +3197,8 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
              * typing indicator too, but the message overtakes it often
              * enough that relying on the indicator alone leaves a
              * spinner running under an answer that has already arrived.
+             *
+             * selection-now: in_place above says it is the same one.
              */
             if (self->selected_room != NULL &&
                 clawt_chat_reply_ends_wait(from, self->selected_agent)) {
@@ -5901,6 +5914,8 @@ reload_after_reload(gpointer user_data)
     if (self->client == NULL)
         return G_SOURCE_REMOVE;
 
+    clawt_gtk_board_on_reload(self);
+    clawt_gtk_schedule_on_reload(self);
     read_the_fleet(self);
 
     if (self->client != NULL)
@@ -6143,6 +6158,10 @@ forget_daemon_state(ClawtWindow *self)
     clawt_gtk_inspector_forget(self);
     clawt_gtk_mailbox_forget(self);
     clawt_gtk_operator_forget(self);
+    clawt_gtk_board_forget(self);
+    clawt_gtk_schedule_forget(self);
+    clawt_gtk_rehearsals_forget(self);
+    clawt_gtk_verify_prompts_forget(self);
     clawt_gtk_skill_commands_forget(self);
     g_clear_pointer(&self->steps_agent, g_free);
     if (self->skill_box != NULL)
@@ -6246,22 +6265,236 @@ clawt_gtk_client_release(GtkApplication *app, ClawtClient *client)
     clawt_client_disconnect(client);
 }
 
+/* How long a request in flight may hold up a change of daemon. */
+#define SWITCH_PATIENCE_MS (3000)
+
+/* Windows whose change of daemon waits for the end of a request. */
+static GPtrArray *switching = NULL;
+
+/* The daemon somebody chose and then changed their mind about. */
+static void
+forget_pending_switch(ClawtWindow *self)
+{
+    g_clear_handle_id(&self->switch_timer, g_source_remove);
+    g_clear_pointer(&self->switch_connection, clawt_connection_free);
+
+    if (self->switch_client != NULL)
+        clawt_client_disconnect(self->switch_client);
+
+    g_clear_object(&self->switch_client);
+}
+
+/*
+ * The old daemon has had its time.  Letting its connection go ends every
+ * wait on it, and the end of the last one makes the switch.
+ */
+static gboolean
+on_switch_overdue(gpointer user_data)
+{
+    ClawtWindow *self = user_data;
+
+    self->switch_timer = 0;
+
+    if (self->client != NULL && self->switch_client != NULL)
+        clawt_client_disconnect(self->client);
+
+    return G_SOURCE_REMOVE;
+}
+
+void
+clawt_gtk_dialog_outlives_daemon(AdwDialog *dialog)
+{
+    g_object_set_data(G_OBJECT(dialog), "clawt-outlives-daemon",
+                      GINT_TO_POINTER(TRUE));
+}
+
+/*
+ * Every dialog open on the daemon being left.  A task, a team or a device
+ * somebody was editing there has no meaning on the next one, where Save
+ * wrote it to whatever has the same name.
+ *
+ * Returns: whether any was open
+ */
+static gboolean
+close_daemon_dialogs(ClawtWindow *self)
+{
+    g_autoptr(GListModel) dialogs = adw_application_window_get_dialogs(
+        ADW_APPLICATION_WINDOW(self));
+    g_autoptr(GPtrArray) open = g_ptr_array_new_with_free_func(g_object_unref);
+    guint i;
+
+    /* taken out of the model first: closing one changes it */
+    for (i = 0; i < g_list_model_get_n_items(dialogs); i++) {
+        g_autoptr(AdwDialog) dialog = g_list_model_get_item(dialogs, i);
+
+        if (g_object_get_data(G_OBJECT(dialog), "clawt-outlives-daemon") ==
+            NULL)
+            g_ptr_array_add(open, g_steal_pointer(&dialog));
+    }
+
+    for (i = 0; i < open->len; i++)
+        adw_dialog_force_close(g_ptr_array_index(open, i));
+
+    return open->len > 0;
+}
+
+/*
+ * Leaves this window's daemon for @client's.  Only ever with nothing
+ * waiting: see switch_connection().
+ */
+static void
+finish_switch(ClawtWindow *self, ClawtConnection *connection,
+              ClawtClient *client)
+{
+    g_autoptr(ClawtClient) old = NULL;
+    gboolean closed_some;
+
+    /* under the old connection's name, while it is still the active one */
+    stash_draft(self);
+
+    /*
+     * And what the old daemon is doing for this window ends there, while
+     * it can still be told.
+     */
+    closed_some = close_daemon_dialogs(self);
+    clawt_gtk_computer_forget(self);
+
+    old = self->client;
+    if (old != NULL)
+        g_signal_handlers_disconnect_by_data(old, self);
+
+    self->client = g_object_ref(client);
+
+    /*
+     * Everything that names the daemon changes together, before the
+     * first request below lets anything else run: a draft kept, or a
+     * message sent, in between would be filed under the wrong one.
+     */
+    if (self->active_connection != NULL)
+        clawt_connection_free(self->active_connection);
+
+    self->active_connection = clawt_connection_copy(connection);
+    publish_connection(self);
+    if (old != NULL)
+        clawt_gtk_client_release(
+            gtk_window_get_application(GTK_WINDOW(self)), old);
+    forget_daemon_state(self);
+
+    /* chosen now, by the person: no longer the memory's choice */
+    self->connection_remembered = FALSE;
+
+    /*
+     * Remembered for the next start, by name -- only now it has
+     * connected: a switch that failed is not where anybody wants the
+     * next launch to land.  A failure to write is a line on stderr, not a
+     * toast; the switch itself worked.
+     */
+    {
+        g_autoptr(GError) remember_error = NULL;
+
+        if (!clawt_connection_last_save(NULL, connection, &remember_error))
+            g_warning("could not remember the connection: %s",
+                      remember_error->message);
+    }
+
+    /* Connected already, before watch_the_connection() could hear it. */
+    self->connected_once = clawt_client_is_connected(self->client);
+
+    g_signal_connect(self->client, "event", G_CALLBACK(on_daemon_event),
+                     self);
+    watch_the_connection(self);
+
+    /* Leases belong to the connection: the old daemon ended them. */
+    clawt_gtk_view_attach(self);
+
+    /*
+     * From 0, not from the cursor the previous daemon had reached.  A
+     * cursor is a position in one daemon's event stream and means
+     * nothing in another's; asking a fresh daemon to resume from it
+     * either replays the wrong events or reports it cannot resume.
+     */
+    clawt_gtk_wait_begin();
+    clawt_client_subscribe(self->client, 0, NULL, NULL);
+    clawt_gtk_wait_end();
+
+    update_connection_label(self);
+    rebuild_connection_menu(self);
+
+    /*
+     * The version belongs to the daemon, not to the window, so it is
+     * asked again here.  A banner kept from the machine somebody just
+     * switched away from is worse than no banner.
+     */
+    note_daemon_version(self);
+    read_the_fleet(self);
+
+    /* the page on screen is otherwise read only when it is opened */
+    on_page_shown(self);
+
+    {
+        g_autofree gchar *where = clawt_connection_describe(connection);
+        g_autofree gchar *message = g_strdup_printf(
+            "Connected to %s (%s).%s", clawt_connection_get_name(connection),
+            where, closed_some
+                ? " What was open belonged to the other daemon, so it was "
+                  "closed and not saved." : "");
+
+        clawt_window_toast(self, message);
+    }
+}
+
+/* The switches that waited for a request to end.  Called with none running. */
+static void
+finish_pending_switches(void)
+{
+    g_autoptr(GPtrArray) held = g_steal_pointer(&switching);
+    guint i;
+
+    for (i = 0; held != NULL && i < held->len; i++) {
+        ClawtWindow *self = g_ptr_array_index(held, i);
+        g_autoptr(ClawtConnection) connection =
+            g_steal_pointer(&self->switch_connection);
+        g_autoptr(ClawtClient) client = g_steal_pointer(&self->switch_client);
+
+        g_clear_handle_id(&self->switch_timer, g_source_remove);
+
+        /* closed, or sent back to where it was, meanwhile */
+        if (client != NULL && !self->closing)
+            finish_switch(self, connection, client);
+        else if (client != NULL)
+            clawt_client_disconnect(client);
+    }
+}
+
+/*
+ * Goes to another daemon -- at once, or as soon as nothing is waiting for
+ * an answer from this one.
+ *
+ * Every request here runs the main loop, so a daemon chosen during one was
+ * put under the function that was waiting: what it wrote next went to the
+ * new fleet, under names read from the old one.  Checking the client after
+ * each of several hundred waits would leave the next one unchecked, so the
+ * window's client does not change inside a wait at all.
+ */
 static void
 switch_connection(ClawtWindow *self, ClawtConnection *connection)
 {
     g_autoptr(ClawtClient) client = NULL;
-    g_autoptr(ClawtClient) old = NULL;
-    ClawtClient *current;
     g_autoptr(GError) error = NULL;
 
     g_return_if_fail(connection != NULL);
 
-    /* Already there.  Reconnecting would be a visible no-op. */
+    /*
+     * Already there.  Reconnecting would be a visible no-op, and a switch
+     * still waiting for its turn is one somebody has thought better of.
+     */
     if (self->active_connection != NULL &&
         g_strcmp0(clawt_connection_get_name(self->active_connection),
                   clawt_connection_get_name(connection)) == 0 &&
-        clawt_client_is_connected(self->client))
+        clawt_client_is_connected(self->client)) {
+        forget_pending_switch(self);
         return;
+    }
 
     client = clawt_connection_create_client(connection);
 
@@ -6284,96 +6517,28 @@ switch_connection(ClawtWindow *self, ClawtConnection *connection)
 
     clawt_client_set_auto_reconnect(client, TRUE);
 
-    /* under the old connection's name, while it is still the active one */
-    stash_draft(self);
+    /* the last one chosen is the one that counts */
+    forget_pending_switch(self);
 
-    old = self->client;
-    if (old != NULL)
-        g_signal_handlers_disconnect_by_data(old, self);
-
-    self->client = g_object_ref(client);
-    current = self->client;
-
-    /*
-     * Everything that names the daemon changes together, before the
-     * first request below lets anything else run: a draft kept, or a
-     * message sent, in between would be filed under the wrong one.
-     */
-    if (self->active_connection != NULL)
-        clawt_connection_free(self->active_connection);
-
-    self->active_connection = clawt_connection_copy(connection);
-    publish_connection(self);
-    if (old != NULL)
-        clawt_gtk_client_release(
-            gtk_window_get_application(GTK_WINDOW(self)), old);
-    forget_daemon_state(self);
-
-    /* chosen now, by the person: no longer the memory's choice */
-    self->connection_remembered = FALSE;
-
-    /*
-     * Remembered for the next start, by name -- only now it has
-     * connected: a switch that failed above is not where anybody wants
-     * the next launch to land.  A failure to write is a line on stderr,
-     * not a toast; the switch itself worked.
-     */
-    {
-        g_autoptr(GError) remember_error = NULL;
-
-        if (!clawt_connection_last_save(NULL, connection, &remember_error))
-            g_warning("could not remember the connection: %s",
-                      remember_error->message);
+    if (!clawt_gtk_is_waiting()) {
+        finish_switch(self, connection, client);
+        return;
     }
 
-    /* Connected above, before watch_the_connection() could hear it. */
-    self->connected_once = clawt_client_is_connected(self->client);
+    self->switch_connection = clawt_connection_copy(connection);
+    self->switch_client = g_steal_pointer(&client);
+    self->switch_timer = g_timeout_add(SWITCH_PATIENCE_MS, on_switch_overdue,
+                                       self);
 
-    g_signal_connect(self->client, "event", G_CALLBACK(on_daemon_event),
-                     self);
-    watch_the_connection(self);
-
-    /* Leases belong to the connection: the old daemon ended them. */
-    clawt_gtk_view_attach(self);
-
-    /*
-     * From 0, not from the cursor the previous daemon had reached.  A
-     * cursor is a position in one daemon's event stream and means
-     * nothing in another's; asking a fresh daemon to resume from it
-     * either replays the wrong events or reports it cannot resume.
-     */
-    clawt_gtk_wait_begin();
-    clawt_client_subscribe(self->client, 0, NULL, NULL);
-    clawt_gtk_wait_end();
-
-    /* switched again inside the wait: that one has done all of this */
-    if (self->client != current)
-        return;
-
-    update_connection_label(self);
-    rebuild_connection_menu(self);
-
-    /*
-     * The version belongs to the daemon, not to the window, so it is
-     * asked again here.  A banner kept from the machine somebody just
-     * switched away from is worse than no banner.
-     */
-    note_daemon_version(self);
-    read_the_fleet(self);
-
-    /* the page on screen is otherwise read only when it is opened */
-    if (self->client == current)
-        on_page_shown(self);
-
-    /* switched again, or closed, inside one of those waits */
-    if (self->client != current)
-        return;
+    if (switching == NULL)
+        switching = g_ptr_array_new_with_free_func(g_object_unref);
+    if (!g_ptr_array_find(switching, self, NULL))
+        g_ptr_array_add(switching, g_object_ref(self));
 
     {
-        g_autofree gchar *where = clawt_connection_describe(connection);
-        g_autofree gchar *message =
-            g_strdup_printf("Connected to %s (%s).",
-                            clawt_connection_get_name(connection), where);
+        g_autofree gchar *message = g_strdup_printf(
+            "Going to %s once this daemon has answered.",
+            clawt_connection_get_name(connection));
 
         clawt_window_toast(self, message);
     }
@@ -7305,6 +7470,8 @@ on_manage_connections(GtkButton *button, gpointer user_data)
         adw_dialog_set_child(window, toolbar);
     }
 
+    /* which daemons there are is this machine's own list */
+    clawt_gtk_dialog_outlives_daemon(window);
     clawt_gtk_present_dialog(window, GTK_WIDGET(self));
 }
 
@@ -9018,6 +9185,7 @@ clawt_window_dispose(GObject *object)
      * nobody decremented never reaches zero.
      */
     clawt_gtk_stop_watching_screen(self);
+    forget_pending_switch(self);
 
     clawt_gtk_view_detach(self);
 
@@ -9157,7 +9325,10 @@ clawt_window_finalize(GObject *object)
     G_OBJECT_CLASS(clawt_window_parent_class)->finalize(object);
 }
 
-/* Windows and dialogs closed inside a wait, held until it is over. */
+/*
+ * Windows and dialogs closed inside a wait, held until it is over.  A
+ * change of daemon waits for the same moment (finish_pending_switches()).
+ */
 static GPtrArray *closing = NULL;
 static guint      closing_idle = 0;
 
@@ -9175,6 +9346,7 @@ release_closing(gpointer user_data)
         return G_SOURCE_REMOVE;
 
     held = g_steal_pointer(&closing);
+    finish_pending_switches();
 
     /* A dialog is already closed; dropping the reference finishes it. */
     for (i = 0; held != NULL && i < held->len; i++)
@@ -9188,7 +9360,7 @@ void
 clawt_window_close_waiting(void)
 {
     /* From an idle: whoever waited still has code to run. */
-    if (closing != NULL && closing_idle == 0)
+    if ((closing != NULL || switching != NULL) && closing_idle == 0)
         closing_idle = g_idle_add(release_closing, NULL);
 }
 

@@ -2528,6 +2528,8 @@ refresh_agents_once(ClawtWindow *self)
      * an event this client missed cannot leave a pill wrong until the
      * next reconnect.  A daemon that holds no marks leaves the table to
      * the live count, as before.
+     *
+     * selection-now: the room on screen now is the one that is read.
      */
     clawt_unread_seed(self->unread, rooms, self->sidebar_rooms,
                       self->selected_room);

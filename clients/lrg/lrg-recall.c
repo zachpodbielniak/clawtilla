@@ -379,15 +379,23 @@ on_operator(ClawtLrgApp *app, JsonNode *reply, const GError *error,
      * The page re-reads whenever it is shown; what somebody typed and
      * has not saved is theirs, and a re-read that replaced it would lose
      * an edit to a tab switch.  Only an unchanged editor follows the
-     * daemon.
+     * daemon -- and what it was typed over stays noted, because a save
+     * says what it began from: naming a newer version nobody here has
+     * seen had the daemon write over it.
      */
-    if (state.operator_loaded == NULL ||
-        g_strcmp0(current, state.operator_loaded) == 0)
-        lrg_text_editor_set_text(LRG_TEXT_EDITOR(state.operator_view),
-                                 text != NULL ? text : "");
+    if (text == NULL)
+        text = "";
 
-    g_free(state.operator_loaded);
-    state.operator_loaded = g_strdup(text != NULL ? text : "");
+    if (state.operator_loaded == NULL ||
+        g_strcmp0(current, state.operator_loaded) == 0 ||
+        g_strcmp0(current, text) == 0) {
+        if (g_strcmp0(current, text) != 0)
+            lrg_text_editor_set_text(LRG_TEXT_EDITOR(state.operator_view),
+                                     text);
+
+        g_free(state.operator_loaded);
+        state.operator_loaded = g_strdup(text);
+    }
     lrg_widget_set_enabled(state.operator_save, TRUE);
 
     lrg_label_set_text(LRG_LABEL(state.operator_path),
@@ -444,6 +452,28 @@ operator_save_free(gpointer data)
     g_free(save);
 }
 
+/*
+ * The daemon had a newer version than the one that was edited.  It is what
+ * the next save begins from, now that the person has been told: a second
+ * press replaces it, and is their decision.
+ */
+static void
+on_operator_conflict(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+                     gpointer user_data)
+{
+    const gchar *text;
+
+    (void)error;
+
+    if (reply == NULL || GPOINTER_TO_UINT(user_data) != app->fleet)
+        return;
+
+    text = clawt_ipc_payload_string(clawt_ipc_reply_object(reply), "text");
+    g_free(state.operator_loaded);
+    state.operator_loaded = g_strdup(text != NULL ? text : "");
+    clawt_lrg_toast(app, CLAWT_OPERATOR_CONFLICT);
+}
+
 static void
 on_operator_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
                   gpointer user_data)
@@ -451,8 +481,21 @@ on_operator_saved(ClawtLrgApp *app, JsonNode *reply, const GError *error,
     OperatorSave *save = user_data;
     g_autofree gchar *refused = NULL;
 
-    if (reply == NULL || save->fleet != app->fleet)
+    if (save->fleet != app->fleet)
         return;
+
+    if (g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_CONFIG_CONFLICT)) {
+        clawt_lrg_request(app, "operator.get", NULL, CLAWT_LRG_REQUEST_NONE,
+                          on_operator_conflict, GUINT_TO_POINTER(app->fleet),
+                          NULL);
+        return;
+    }
+
+    if (reply == NULL) {
+        clawt_lrg_toast(app, error != NULL ? error->message
+                                           : "The profile was not saved.");
+        return;
+    }
 
     /*
      * The saved text is now what the daemon has, so the next re-read may
@@ -487,8 +530,9 @@ on_operator_save(LrgButton *button, gpointer user_data)
     save->text = clawt_lrg_editor_text(state.operator_view);
     save->fleet = app->fleet;
     clawt_lrg_request(app, "operator.set",
-                      clawt_ipc_payload_new("text", save->text, NULL),
-                      CLAWT_LRG_REQUEST_NONE, on_operator_saved, save,
+                      clawt_ipc_payload_new("text", save->text, "base",
+                                            state.operator_loaded, NULL),
+                      CLAWT_LRG_QUIET, on_operator_saved, save,
                       operator_save_free);
 }
 

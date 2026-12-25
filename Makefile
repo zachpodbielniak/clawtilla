@@ -1447,6 +1447,7 @@ config-files: $(GENCONFIG_BIN)
 .PHONY: docs-check  ## Fail on undocumented public API or stale doc references
 .PHONY: adw-row-cast  ## Fail on a libadwaita row cast that does nothing
 .PHONY: gtk-markup  ## Fail on GTK text that would be read as markup
+.PHONY: gtk-selection  ## Fail on a GTK handler that reads the selection after a wait
 .PHONY: parity  ## Fail when the GTK and web clients have drifted apart
 .PHONY: web-smoke  ## Ask a running clawtilla-web for every page it serves
 
@@ -1489,6 +1490,14 @@ adw-row-cast:
 gtk-markup:
 	@bash $(TOOLSDIR)/clawt-gtk-markup.sh
 
+#
+# The agent, room or session on screen, read once the main loop has run
+# inside a request: the handler then acts on whatever was chosen meanwhile.
+# tests/test-gtk-selection.sh shows it failing (VENTURE #1035).
+#
+gtk-selection:
+	@bash $(TOOLSDIR)/clawt-gtk-selection.sh
+
 # The VENTURE answers the task mirror reads, as VENTURE records them
 # (its tests/fixtures/api-contract/) against our copy in
 # tests/fixtures/venture/.  Optional: needs a VENTURE checkout beside
@@ -1510,6 +1519,7 @@ docs-check: $(GENCONFIG_BIN)
 	@bash $(TOOLSDIR)/clawt-client-parity.sh
 	@bash $(TOOLSDIR)/clawt-adw-row-cast.sh
 	@bash $(TOOLSDIR)/clawt-gtk-markup.sh
+	@bash $(TOOLSDIR)/clawt-gtk-selection.sh
 
 # ============================================================
 # pkg-config

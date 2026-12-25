@@ -787,27 +787,58 @@ test_one_rule_changes(void)
     g_autofree gchar *text = NULL;
 
     /* drawn as the first row, and the second by the time it was pressed */
-    less = clawt_fed_rules_change(now, "a: reach=all", NULL, &error);
+    less = clawt_fed_rules_change(now, "a: reach=all", 0, NULL, &error);
     g_assert_no_error(error);
     text = json_to_string(less, FALSE);
     g_assert_cmpstr(text, ==, "{\"rules\":[\"new: reach=none\",\"b: reach=listed\"]}");
 
-    more = clawt_fed_rules_change(now, NULL, "c: reach=all", &error);
+    more = clawt_fed_rules_change(now, NULL, 0, "c: reach=all", &error);
     g_assert_no_error(error);
     g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
                          json_node_get_object(more), "rules")), ==, 4);
 
-    g_assert_null(clawt_fed_rules_change(now, "gone: reach=all", NULL, &error));
+    g_assert_null(clawt_fed_rules_change(now, "gone: reach=all", 0, NULL, &error));
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
     g_clear_error(&error);
 
     /* no list is not an empty one */
-    g_assert_null(clawt_fed_rules_change(NULL, NULL, "c: reach=all", &error));
+    g_assert_null(clawt_fed_rules_change(NULL, NULL, 0, "c: reach=all", &error));
     g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
     g_clear_error(&error);
-    g_assert_null(clawt_fed_rules_change(empty, NULL, "c: reach=all", NULL));
+    g_assert_null(clawt_fed_rules_change(empty, NULL, 0, "c: reach=all", NULL));
 
-    first = clawt_fed_rules_change(none, NULL, "c: reach=all", &error);
+    /*
+     * Two that read alike are told apart: the last one to match has the
+     * final word, so which of them goes changes what is decided.
+     */
+    {
+        g_autoptr(JsonNode) twice = json_from_string(
+            "{\"rules\":[\"a: x=1\",\"b: x=2\",\"a: x=1\"]}", NULL);
+        JsonArray *drawn = json_object_get_array_member(json_node_get_object(twice), "rules");
+        g_autoptr(JsonNode) front = NULL;
+        g_autoptr(JsonNode) back = NULL;
+        g_autofree gchar *kept_back = NULL;
+        g_autofree gchar *kept_front = NULL;
+
+        g_assert_cmpuint(clawt_fed_rules_occurrence(drawn, 0), ==, 0);
+        g_assert_cmpuint(clawt_fed_rules_occurrence(drawn, 1), ==, 0);
+        g_assert_cmpuint(clawt_fed_rules_occurrence(drawn, 2), ==, 1);
+        front = clawt_fed_rules_change(twice, "a: x=1", 0, NULL, &error);
+        g_assert_no_error(error);
+        kept_back = json_to_string(front, FALSE);
+        g_assert_cmpstr(kept_back, ==, "{\"rules\":[\"b: x=2\",\"a: x=1\"]}");
+        back = clawt_fed_rules_change(twice, "a: x=1", 1, NULL, &error);
+        g_assert_no_error(error);
+        kept_front = json_to_string(back, FALSE);
+        g_assert_cmpstr(kept_front, ==, "{\"rules\":[\"a: x=1\",\"b: x=2\"]}");
+
+        /* one of them has gone since: which is left cannot be told */
+        g_assert_null(clawt_fed_rules_change(twice, "a: x=1", 2, NULL, &error));
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND);
+        g_clear_error(&error);
+    }
+
+    first = clawt_fed_rules_change(none, NULL, 0, "c: reach=all", &error);
     g_assert_no_error(error);
     g_assert_nonnull(first);
 }
