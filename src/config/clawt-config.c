@@ -11731,12 +11731,16 @@ clawt_config_set_project_value(ClawtConfig  *self,
     /*
      * A relative one would be read against the daemon's own directory,
      * which is nobody's repository: the project then matched no task and
-     * its brief, reviewer and budget applied to none, in silence.
+     * its brief, reviewer and budget applied to none, in silence.  One
+     * below the home directory is stored as it was given: whoever reads
+     * it expands it, as they do one written by hand.
      */
-    if (g_strcmp0(key, "directory") == 0 && !g_path_is_absolute(value)) {
+    if (g_strcmp0(key, "directory") == 0 && !g_path_is_absolute(value) &&
+        g_strcmp0(value, "~") != 0 && !g_str_has_prefix(value, "~/")) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
                     "'%s' is not a full path: a project's directory starts "
-                    "with / (it is a path on the daemon's machine)", value);
+                    "with / or ~/ (it is a path on the daemon's machine)",
+                    value);
         return FALSE;
     }
 

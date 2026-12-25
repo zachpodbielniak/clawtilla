@@ -576,6 +576,9 @@ test_an_unknown_name_is_refused(void)
 		{ "project.set",
 		  "{\"project\":\"site\",\"key\":\"directory\","
 		  "\"value\":\".\"}", "not a full path" },
+		{ "project.set",
+		  "{\"project\":\"site\",\"key\":\"directory\","
+		  "\"value\":\"~other/repo\"}", "not a full path" },
 		{ "project.create",
 		  "{\"project\":\"new\",\"directory\":\"src/new\"}",
 		  "not a full path" },
@@ -657,6 +660,26 @@ test_an_unknown_name_is_refused(void)
 
 	for (i = 0; i < G_N_ELEMENTS(fine); i++)
 		assert_done(&fixture, fine[i].kind, fine[i].payload);
+
+	/* below the home directory: stored as given, and read as the path */
+	{
+		ClawtConfig *config;
+		ClawtProjectSpec *project;
+		g_autofree gchar *path = g_build_filename(g_get_home_dir(), "repo",
+		                                          NULL);
+		g_autofree gchar *text = NULL;
+
+		assert_done(&fixture, "project.set",
+		            "{\"project\":\"site\",\"key\":\"directory\","
+		            "\"value\":\"~/repo\"}");
+		config = clawt_daemon_get_config(fixture.daemon);
+		project = clawt_config_get_project(config, "site");
+		g_assert_cmpstr(project->directory, ==,
+		                path);
+		g_assert_true(g_file_get_contents(fixture.config_path, &text, NULL,
+		                                  NULL));
+		g_assert_nonnull(strstr(text, "~/repo"));
+	}
 
 	fixture_teardown(&fixture);
 }
