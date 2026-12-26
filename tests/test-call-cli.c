@@ -18,19 +18,56 @@ typedef struct {
 	gchar       *out;
 	gchar       *complaint;
 	gint         status;
+	guint        open;      /* of its exit and two pipes, those still to end */
 	gboolean     done;
 } Run;
 
+/* Nothing more is coming: the program is over and both pipes are empty. */
 static void
-on_run(GObject *source, GAsyncResult *result, gpointer user_data)
+run_part_over(Run *run)
+{
+	if (--run->open == 0)
+		run->done = TRUE;
+}
+
+static void
+on_program_over(GObject *source, GAsyncResult *result, gpointer user_data)
 {
 	Run *run = user_data;
 
-	g_assert_true(g_subprocess_communicate_utf8_finish(
-		G_SUBPROCESS(source), result, &run->out, &run->complaint, NULL));
+	g_assert_true(g_subprocess_wait_finish(G_SUBPROCESS(source), result,
+	                                       NULL));
 	run->status = g_subprocess_get_if_exited(G_SUBPROCESS(source))
 		? g_subprocess_get_exit_status(G_SUBPROCESS(source)) : -1;
-	run->done = TRUE;
+	run_part_over(run);
+}
+
+/*
+ * What it prints is kept as it comes, so a test can wait for a line while
+ * the program is still running.
+ */
+static void
+on_printed(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	Run *run = user_data;
+	GInputStream *pipe = G_INPUT_STREAM(source);
+	gchar **kept = pipe == g_subprocess_get_stdout_pipe(run->process)
+		? &run->out : &run->complaint;
+	g_autoptr(GBytes) piece = g_input_stream_read_bytes_finish(pipe, result,
+	                                                           NULL);
+	g_autofree gchar *before = *kept;
+	g_autofree gchar *more = NULL;
+	gsize size = 0;
+	const gchar *data = piece != NULL ? g_bytes_get_data(piece, &size) : NULL;
+
+	more = g_strndup(data != NULL ? data : "", size);
+	*kept = g_strconcat(before != NULL ? before : "", more, NULL);
+	if (size == 0) {
+		run_part_over(run);
+		return;
+	}
+	g_input_stream_read_bytes_async(pipe, 4096, G_PRIORITY_DEFAULT, NULL,
+	                                on_printed, run);
 }
 
 static void
@@ -69,8 +106,14 @@ begin(TestDaemon *test, Run *run, const gchar *const *words)
 		G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
 		&error);
 	g_assert_no_error(error);
-	g_subprocess_communicate_utf8_async(run->process, NULL, NULL, on_run,
-	                                    run);
+	run->open = 3;
+	g_subprocess_wait_async(run->process, NULL, on_program_over, run);
+	g_input_stream_read_bytes_async(g_subprocess_get_stdout_pipe(run->process),
+	                                4096, G_PRIORITY_DEFAULT, NULL, on_printed,
+	                                run);
+	g_input_stream_read_bytes_async(g_subprocess_get_stderr_pipe(run->process),
+	                                4096, G_PRIORITY_DEFAULT, NULL, on_printed,
+	                                run);
 }
 
 #define RUN(test, run, ...) G_STMT_START { \
@@ -78,6 +121,16 @@ begin(TestDaemon *test, Run *run, const gchar *const *words)
 	begin(test, run, words); \
 	clawt_test_call_wait((run)->done); \
 } G_STMT_END
+
+#define says(text, piece) \
+	(strstr((text) != NULL ? (text) : "", piece) != NULL)
+
+/*
+ * A call is on in the daemon before this end's microphone is open, and one
+ * ended in between never connected, which the program reports as a failure.
+ */
+#define wait_connected(run) \
+	clawt_test_call_wait(says((run)->out, "Connected."))
 
 #define assert_says(text, piece) \
 	g_assert_nonnull(strstr((text) != NULL ? (text) : "", piece))
@@ -112,6 +165,7 @@ test_a_call(void)
 	clawt_test_call_wait(test.helper != NULL);
 	test_helper_says(&test, "{\"kind\":\"ready\"}");
 	clawt_test_call_wait(test_event(&test, "call.changed", "state", "live"));
+	wait_connected(&run);
 
 	/* What each said is written, once it has been said. */
 	test_helper_says(&test, "{\"kind\":\"caption\",\"who\":\"caller\","
@@ -148,6 +202,7 @@ test_a_call(void)
 	clawt_test_call_wait(test_event(&test, "call.changed", "state", "starting"));
 	test_helper_says(&test, "{\"kind\":\"ready\"}");
 	clawt_test_call_wait(test_event(&test, "call.changed", "state", "live"));
+	wait_connected(&run);
 	g_subprocess_send_signal(run.process, SIGINT);
 	clawt_test_call_wait(run.done);
 	assert_says(run.out, "you hung up");
@@ -220,6 +275,7 @@ test_answer(void)
 	assert_says(told, "They answered");
 	test_helper_says(&test, "{\"kind\":\"ready\"}");
 	clawt_test_call_wait(test_event(&test, "call.changed", "state", "live"));
+	wait_connected(&run);
 	clawt_test_call_settle(100);
 	RUN(&test, &other, "hangup");
 	clawt_test_call_wait(run.done);
