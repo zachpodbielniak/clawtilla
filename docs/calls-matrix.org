@@ -1,0 +1,358 @@
+#+title: Calls over Matrix
+#+description: What a Matrix server needs before an agent can be called from lattice or Element: LiveKit, the token service, the homeserver, the check, device verification and what was tested
+#+authors: Zach Podbielniak
+#+categories: clawtilla calls matrix
+#+created: 2026-12-26T00:00:00-05:00
+#+updated: 2026-12-26T00:00:00-05:00
+#+version: 0.109.0
+
+* Calls over Matrix
+
+An agent that is on Matrix can be called there, by voice or video, from any client that makes calls as Element does (MatrixRTC with LiveKit): lattice, Element Web and Desktop, Element X (VENTURE #1050, since 0.109.0). It hears you, answers out loud, shows its face in a video call, and can share its screen. The call itself, how it answers, what it costs and what is kept, is the one in [[file:calls.org][calls.org]]. This page is about the Matrix side.
+
+#+begin_example
+lattice, Element ──ring──▶ homeserver ──▶ the agent's libreclaw
+       │                                        │ decrypts, encrypts
+       └──── encrypted sound and pictures ──▶ LiveKit ◀──┘
+                                                │ a private socket, on this machine
+                                                ▼
+                               clawtillad ──▶ clawtilla-call   hears, speaks
+#+end_example
+
+A homeserver cannot carry a call by itself. It takes two more programs:
+
+- *LiveKit* passes the sound and the pictures between the people in a call. It sees them encrypted and cannot open them.
+- *lk-jwt-service* gives a person who may be in a room a pass to that room's call on LiveKit.
+
+*** In short
+
+1. [[*What the server needs][Set up LiveKit and lk-jwt-service]], and have the homeserver say where they are.
+2. Set up what hears and what speaks: [[file:calls.org::*Choosing what hears and what speaks][calls.org]].
+3. The agent's Matrix integration has to say =backend: matrix-glib= (new ones do) and the agent =runtime.type: process= and =runtime.network: open=.
+4. =clawtilla call check --matrix= until it says =ready=.
+5. [[*Verify the agent's device][Verify each other's devices]], once. *Until then a call connects and is silent.*
+6. Open the direct chat with the agent and press the telephone.
+
+** What the server needs
+
+What follows is for a homeserver on ~matrix.example.com~, with everything on one machine and Caddy in front. LiveKit and its token service get a name of their own, =matrix-rtc.example.com=.
+
+There are two ways to run lk-jwt-service. Take the first unless your homeserver is not Synapse:
+
+| | Homeserver | lk-jwt-service |
+|---+------------+----------------|
+| [[*Synapse][Synapse]] | Synapse 1.167.0 or newer | 0.11.0 or newer, registered as an application service |
+| [[*Another homeserver][Another homeserver]] | tuwunel, an older Synapse, others | 0.10.1, the last that runs on its own |
+
+*** LiveKit
+
+=~/.config/matrix-calls/livekit.yaml=, readable by you alone. Make the secret with =openssl rand -hex 32=; the same one goes to the token service.
+
+#+begin_src yaml
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50100
+  port_range_end: 50200
+  use_external_ip: true
+keys:
+  lk-jwt-service: THE_LIVEKIT_SECRET
+room:
+  auto_create: false
+webhook:
+  api_key: lk-jwt-service
+  urls:
+    - http://127.0.0.1:8080/sfu_webhook
+#+end_src
+
+- =use_external_ip: true= has LiveKit ask a STUN server what its public address is, for callers on the internet. On a tailnet or a home network, use =use_external_ip: false= and =node_ip: 100.64.0.10=, the address the callers reach.
+- =auto_create: false= leaves making a call's room to the token service, so nobody else can use your LiveKit.
+
+=~/.config/containers/systemd/livekit.container=:
+
+#+begin_src conf
+[Unit]
+Description=LiveKit, for Matrix calls
+After=network-online.target
+
+[Container]
+Image=docker.io/livekit/livekit-server:v1.13.11
+Exec=--config /etc/livekit.yaml
+Volume=%h/.config/matrix-calls/livekit.yaml:/etc/livekit.yaml:ro,Z
+Network=host
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+#+end_src
+
+It is on the host's network because it tells callers which address and port to send sound to, and those have to be its own.
+
+*** The token service
+
+=~/.config/containers/systemd/lk-jwt-service.container=. The image's version is the one from the table above:
+
+#+begin_src conf
+[Unit]
+Description=Passes for Matrix calls
+After=livekit.service
+
+[Container]
+Image=ghcr.io/element-hq/lk-jwt-service:0.11.0
+EnvironmentFile=%h/.config/matrix-calls/lk-jwt-service.env
+Network=host
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
+#+end_src
+
+Its settings are in =~/.config/matrix-calls/lk-jwt-service.env=, readable by you alone; which ones depends on the homeserver, below.
+
+Then, for both: =systemctl --user daemon-reload=, =systemctl --user start livekit lk-jwt-service=, and =loginctl enable-linger= so that they run while you are logged out.
+
+*** Synapse
+
+=~/.config/matrix-calls/lk-jwt-service.env=. Make the two tokens with =openssl rand -hex 32= each:
+
+#+begin_src conf
+LIVEKIT_URL=wss://matrix-rtc.example.com
+LIVEKIT_KEY=lk-jwt-service
+LIVEKIT_SECRET=THE_LIVEKIT_SECRET
+LIVEKIT_JWT_BIND=127.0.0.1:8080
+LIVEKIT_HS_SERVER_NAME=example.com
+LIVEKIT_AS_TOKEN=THE_FIRST_TOKEN
+LIVEKIT_HS_TOKEN=THE_SECOND_TOKEN
+#+end_src
+
+=LIVEKIT_HS_SERVER_NAME= is what your user ids end in, which may not be the name of the machine.
+
+Tell Synapse about it, in a file it can read, =lk-jwt-service.yaml=:
+
+#+begin_src yaml
+id: lk-jwt-service
+url: null
+as_token: THE_FIRST_TOKEN
+hs_token: THE_SECOND_TOKEN
+sender_localpart: _lk_jwt_service
+namespaces:
+  users:
+    - exclusive: false
+      regex: ".*"
+io.element.msc4502.scopes:
+  - "urn:matrix:client:io.element.msc4502:rooms:is_joined"
+io.element.msc4512.proxy_prefix: rtc/livekit
+io.element.msc4512.proxy_url: http://127.0.0.1:8080
+#+end_src
+
+And in ~homeserver.yaml~:
+
+#+begin_src yaml
+app_service_config_files:
+  - /data/lk-jwt-service.yaml
+max_event_delay_duration: 24h
+experimental_features:
+  msc4143_enabled: true
+  msc4502_enabled: true
+  msc4512_enabled: true
+matrix_rtc:
+  advertise_msc4195_stable: true
+  transports:
+    - type: livekit
+      livekit_service_url: https://matrix-rtc.example.com/livekit/jwt
+    - type: m.livekit
+      url: wss://matrix-rtc.example.com
+#+end_src
+
+*Both transports have to be there.* ~m.livekit~ is the new way, for clients that ask the homeserver for their pass. Agents, lattice and today's Element ask lk-jwt-service, which is the =livekit= one. A client takes the first place that names any, so a server that lists only ~m.livekit~ here cannot be mended in =.well-known=.
+
+=max_event_delay_duration= lets a client that loses its connection be taken out of the call by the server. Without it, somebody who dropped out stays on the screen for hours.
+
+*** Another homeserver
+
+=~/.config/matrix-calls/lk-jwt-service.env=, with the image =ghcr.io/element-hq/lk-jwt-service:0.10.1=:
+
+#+begin_src conf
+LIVEKIT_URL=wss://matrix-rtc.example.com
+LIVEKIT_KEY=lk-jwt-service
+LIVEKIT_SECRET=THE_LIVEKIT_SECRET
+LIVEKIT_JWT_BIND=127.0.0.1:8080
+LIVEKIT_FULL_ACCESS_HOMESERVERS=example.com
+#+end_src
+
+It asks your homeserver who somebody is over federation, so =https://example.com= has to answer for federation from this machine. In this mode it cannot ask whether they are in the room; its own log says so. Only people on =LIVEKIT_FULL_ACCESS_HOMESERVERS= can start a call. Element calls this mode deprecated.
+
+For tuwunel, in ~tuwunel.toml~:
+
+#+begin_src toml
+[global.well_known]
+client = "https://matrix.example.com"
+
+[[global.well_known.rtc_transports]]
+type = "livekit"
+livekit_service_url = "https://matrix-rtc.example.com/livekit/jwt"
+#+end_src
+
+For any other, serve this at =https://example.com/.well-known/matrix/client=, beside what is in it already:
+
+#+begin_src json
+{
+  "m.homeserver": {"base_url": "https://matrix.example.com"},
+  "org.matrix.msc4143.rtc_foci": [
+    {"type": "livekit", "livekit_service_url": "https://matrix-rtc.example.com/livekit/jwt"}
+  ]
+}
+#+end_src
+
+An agent reads that file at the address its integration has as =homeserver=, so serve it there too when the two names differ.
+
+*** The names, and the ports
+
+In the =Caddyfile=, which gets the certificate by itself:
+
+#+begin_src conf
+matrix-rtc.example.com {
+	handle_path /livekit/jwt/* {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		reverse_proxy 127.0.0.1:7880
+	}
+}
+#+end_src
+
+| Port | Open it to | For |
+|------+------------+-----|
+| 443/tcp | the callers | Caddy: both programs are behind it |
+| 7881/tcp | the callers | sound and pictures, where UDP does not get through |
+| 50100-50200/udp | the callers | sound and pictures |
+| 7880/tcp, 8080/tcp | nobody | Caddy reaches them on this machine |
+
+The machine the agent runs on needs to reach the same ports: its libreclaw is a caller like any other. That is why it needs =runtime.network: open=.
+
+** Is it ready?
+
+#+begin_src sh
+clawtilla call check --matrix         # every agent on Matrix
+clawtilla call check --matrix chief   # one
+#+end_src
+
+It asks the homeserver as the agent would, with the agent's own login, and then the token service. Nobody is rung. Exit status 1 when something is missing.
+
+#+begin_example
+chief: ready; calls go through https://matrix-rtc.example.com/livekit/jwt
+
+A call is silent until you and the agent have verified each other's devices:
+  clawtilla matrix verify AGENT @you:SERVER
+#+end_example
+
+| It says | Do |
+|---------+----|
+| calls are off for the agent, or ~calls.matrix~ is | ~clawtilla agent set chief calls.matrix true~ |
+| =only runtime.network: open= ... | a gated agent has no way out for sound. =clawtilla agent set chief runtime.network open=, or call it from a clawtilla client |
+| =set runtime.type to process first= | an embedded agent has no process to hold a call |
+| it is on the older Matrix backend | =clawtilla integration set NAME backend=matrix-glib= and restart the agent |
+| it is not running | =clawtilla agent start chief= |
+| =the homeserver names no call server= | [[*What the server needs][the homeserver does not say where calls are held]] |
+| =names only an m.livekit call server= | add the =livekit= transport beside it, in the place the message names |
+| =which does not answer= | lk-jwt-service is not running, or Caddy does not reach it |
+| =answers 404 to /healthz= | something answers there and it is not lk-jwt-service: look at =handle_path= |
+| =that has to be https= | a pass goes there; plain http is taken on this machine only |
+| =each caller's own machine= | the homeserver says =127.0.0.1= or =localhost= to people who are elsewhere |
+
+It does not try LiveKit itself, nor the UDP ports: only a call does.
+
+** Verify the agent's device
+
+A call in an encrypted room has keys of its own, and an agent gives them to verified devices only. So does lattice. Until you have verified each other *the call connects, you see each other, and neither hears anything*. After 4 seconds the agent says so in the chat, and =clawtilla call status= has the same sentence:
+
+#+begin_example
+01marvkh861cwyp4r5ek  chief            live  0:12
+          with Ada, over Matrix
+          Ada's device QXRTVWYZAB is not verified with this agent, so neither side can hear the other. Verify it, and the call goes on.
+#+end_example
+
+You need to do this once for each device you call from. Start it from clawtilla, with the client you call from open:
+
+#+begin_src sh
+clawtilla matrix verify chief @you:example.com            # any of your devices
+clawtilla matrix verify chief @you:example.com QXRTVWYZAB # that one
+#+end_src
+
+1. The request arrives in your chat with the agent. *lattice*: press Verify in the toast, then Accept. *Element*: press "Verify" (on a phone "Start verification") on the message in the chat.
+2. Seven emoji appear in both places. Compare them, in order.
+3. When every one is the same: "They match" in your client, and =y= in the terminal. The desktop and web clients show the same prompt with buttons.
+
+A call that is on comes alive by itself a few seconds later. With cross-signing set up for the agent (=clawtilla matrix bootstrap chief=) and for you, one verification covers the devices each of you adds later. How it works: [[file:integrations.org::*Matrix][integrations.org]].
+
+=encryption_share: all= on the integration ([[file:integrations.org][integrations.org]]) gives the keys to unverified devices too. Then a homeserver that adds a device to your account can listen to your calls. Verify instead.
+
+** Who can call, and who is heard
+
+- *In a direct chat* the agent answers a ring from anybody it would answer a message from, there and nobody else.
+- *In a group* it answers only a ring that names it, and then speaks only when it is called by name. Ordinary Element rings the whole room, which is not enough; name the agent in the call's notification, or call it in its direct chat.
+- *Everybody else in the call is not passed on.* The sound of somebody the agent does not answer is dropped in its libreclaw, before anything writes it down, whether their device is verified or not.
+- *Never another agent.* A ring from one of the fleet's own Matrix accounts (=bot_users=) is ignored: two agents on the telephone have nobody to end it.
+- *One call at a time* for each agent. A second ring is declined, with a line in the chat that says why.
+- *Afterwards* it writes in the same chat, in a sentence or two, what was agreed and what it will do.
+- *It hangs up* 10 seconds after the last person it listens to has gone, and at =calls.max_minutes=.
+
+*In a group room, being in a call takes a permission.* It is a state event, which by default only moderators can send. Element sets this when it makes a room with calls. In any other, a moderator turns on Settings → Voice & Video, or lowers "Join Element Call calls" under Roles & Permissions, or the call ends with =M_FORBIDDEN ... org.matrix.msc3401.call.member=.
+
+=agents.calls.matrix: false= keeps an agent off Matrix calls and leaves its clawtilla ones.
+
+** Its face and its screen
+
+In a video call it sends its face as its camera, 640 by 360, with a mouth that moves as it speaks; an agent with a picture of its own shows that, with a ring. In a voice call it sends sound alone.
+
+Ask to see its screen and it shares it, as anybody shares a screen in Element: the agent has the tool =clawtilla_call_show= for that, and takes it off again with the same. It needs a virtual display ([[file:computers.org][computers.org]]). Everybody in the call sees it, also people it does not listen to.
+
+Your camera and your screen reach it as stills, as in the desktop client, once you turn them on.
+
+** Troubleshooting
+
+Begin with =clawtilla call check --matrix= and =clawtilla call check=, the second for the speech.
+
+| What you see | Why | What to do |
+|--------------+-----+------------|
+| It rings and rings | the agent does not run, calls are off, or it is a group and the ring did not name it | =clawtilla call check --matrix chief= |
+| It is declined at once | it is on another call, or speech is not set up | the line it wrote in the chat says which |
+| Connected and silent, both ways | the devices are not verified | [[*Verify the agent's device][verify]]; =clawtilla call status= names the device |
+| Connected, verified and silent | sound does not get through: the UDP ports, or LiveKit gives an address you cannot reach | open the ports; =use_external_ip= or =node_ip= |
+| Works at home and not outside | LiveKit gives its address in your network | =use_external_ip: true=, and the ports forwarded by the router |
+| "The homeserver advertises no usable MatrixRTC transport" | it names none, or only ~m.livekit~ | the =livekit= transport |
+| =HTTP 401= when it joins | lk-jwt-service could not ask the homeserver who that is. Its log has =OpenIDUserInfo= | federation, from its machine to your server name |
+| =M_FORBIDDEN= naming ~call.member~ | in this room only moderators may be in calls | the permission, above |
+| It says that it cannot see your screen | its model takes no pictures | =agents.calls.model= with one that does |
+| It ends by itself after a while | =calls.max_minutes= | set it, =config reload= |
+
+The logs: =journalctl --user -u livekit -u lk-jwt-service=, and the daemon's lines that begin =call:=.
+
+** What was tested
+
+=tests/test-call-matrix-integration.sh= sets all of this up in podman on 127.0.0.1, calls an agent and checks what a person would notice: silence that is explained, then speech both ways, the face, and somebody the agent does not answer talking into the call and not being written down. It needs =CLAWT_TEST_INTEGRATION=1= and nothing paid for:
+
+#+begin_src sh
+CLAWT_TEST_INTEGRATION=1 bash tests/test-call-matrix-integration.sh
+CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_STACK=synapse bash tests/test-call-matrix-integration.sh
+CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_LIVE_SABOTAGE=no-verify bash tests/test-call-matrix-integration.sh    # must FAIL
+CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_LIVE_SABOTAGE=no-stranger bash tests/test-call-matrix-integration.sh  # must FAIL
+#+end_src
+
+| On 2026-12-26 | |
+|---------------+---|
+| Synapse 1.167.0, lk-jwt-service 0.11.0, LiveKit 1.13.11 | passed |
+| tuwunel 2.1.1, lk-jwt-service 0.10.1, LiveKit 1.13.11 | passed |
+| called from matrix-glib v0.24.1, which the agent uses | passed |
+| called from matrix-glib v0.14.0, which lattice v0.40.2 uses | passed |
+| Element Call v0.30.1 | not with an agent. matrix-glib held encrypted calls with it both ways on 2026-12-08 (its =docs/rtc/index.org=) |
+| Element X | not tested |
+| over the internet, behind a router | not tested |
+
+** How it works inside
+
+The agent's own libreclaw is in the call, because it has the agent's encryption keys. It knows nothing about speech: it hands decrypted sound to the daemon on a socket of its own, a connection for each call with a token that works once, and the daemon passes it to =clawtilla-call= as it would a desktop client's. =clawtillad= links no Matrix library. The frames are in libreclaw's =docs/bridge.org= ("Calls"), the rules for whose ring counts in its =docs/matrix-glib-channel.org= ("Calls"), and the daemon's half in =src/core/daemon-call-matrix.c=.

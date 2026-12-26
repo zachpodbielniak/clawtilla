@@ -170,6 +170,7 @@ All under [[file:docs/][docs/]], in org-mode:
 | [[file:docs/ipc-protocol.org][ipc-protocol.org]] | the client wire format |
 | [[file:docs/clients.org][clients.org]] | CLI, GTK, web, and embedding =libclawt= |
 | [[file:docs/calls.org][calls.org]] | talking to an agent out loud: speech services, local models, privacy |
+| [[file:docs/calls-matrix.org][calls-matrix.org]] | calling an agent from lattice or Element: LiveKit, the homeserver, verification |
 | [[file:docs/web-client.org][web-client.org]] | the web client, where it listens, and client parity |
 | [[file:docs/lrg-client.org][lrg-client.org]] | the libregnum client: building it, its look and settings, its architecture |
 | [[file:docs/security.org][security.org]] | threat model, secrets, confinement |

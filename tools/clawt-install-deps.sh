@@ -62,9 +62,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.'
 # Their Fedora names were checked with `dnf repoquery --whatprovides
 # pkgconfig(...)` on Fedora 44 on 2026-12-18; the Debian and Arch names
 # are the ones orm-glib's and libreclaw's own build messages give.  The
-# gstreamer-*, mysqlclient and libmariadb rows are probes only: matrix-glib
-# probes MatrixRTC and orm-glib its MySQL backend, and libreclaw builds
-# both without (RTC=0, ENABLE_MYSQL=0).
+# gstreamer-base, -rtp, -sdp and -webrtc rows are its calls (MatrixRTC,
+# since libreclaw 0.50.0); nicesrc is what they need to run.  mysqlclient
+# and libmariadb are probes only: orm-glib probes its MySQL backend, and
+# libreclaw builds it without (ENABLE_MYSQL=0).
 readonly PACKAGE_TABLE='
 gcc,toolchain,gcc make pkgconf-pkg-config git,build-essential pkg-config git,base-devel git
 cargo,toolchain,rust cargo,rustc cargo,rust
@@ -90,10 +91,11 @@ gudev-1.0,build,libgudev-devel,libgudev-1.0-dev,libgudev
 sqlcipher,build,sqlcipher-devel,libsqlcipher-dev,sqlcipher
 libsecret-1,build,libsecret-devel,libsecret-1-dev,libsecret
 libcrypto,build,openssl-devel,libssl-dev,openssl
-gstreamer-base-1.0,probe,gstreamer1-devel,libgstreamer1.0-dev,gstreamer
-gstreamer-rtp-1.0,probe,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
-gstreamer-sdp-1.0,probe,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
-gstreamer-webrtc-1.0,probe,gstreamer1-plugins-bad-free-devel,libgstreamer-plugins-bad1.0-dev,gst-plugins-bad-libs
+gstreamer-base-1.0,build,gstreamer1-devel,libgstreamer1.0-dev,gstreamer
+gstreamer-audio-1.0,build,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
+gstreamer-rtp-1.0,build,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
+gstreamer-sdp-1.0,build,gstreamer1-plugins-base-devel,libgstreamer-plugins-base1.0-dev,gst-plugins-base-libs
+gstreamer-webrtc-1.0,build,gstreamer1-plugins-bad-free-devel,libgstreamer-plugins-bad1.0-dev,gst-plugins-bad-libs
 mysqlclient,probe,mysql-devel,default-libmysqlclient-dev,mariadb-libs
 libmariadb,probe,mariadb-connector-c-devel,libmariadb-dev,mariadb-libs
 libvirt,build,libvirt-devel,libvirt-dev,libvirt
@@ -127,6 +129,7 @@ Xvfb,runtime,xorg-x11-server-Xvfb,xvfb,xorg-server-xvfb
 apprise,runtime,apprise,apprise,apprise
 pngenc,runtime,gstreamer1-plugins-good,gstreamer1.0-plugins-good,gst-plugins-good
 webrtcdsp,runtime,gstreamer1-plugins-bad-free,gstreamer1.0-plugins-bad,gst-plugins-bad
+nicesrc,runtime,libnice-gstreamer1,gstreamer1.0-nice,libnice
 '
 
 usage () {

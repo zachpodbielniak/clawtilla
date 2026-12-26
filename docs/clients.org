@@ -151,7 +151,7 @@ typed, dashes and all.
 | ~image~ | container images clawtilla suggests, and your own |
 | ~image vm list/catalog/get/rm/cancel~ | disk images for VM agents |
 | ~view status/off/relay~ | remote view: which conversations have it on, the kill switch, and the agent's relay ([[file:remote-view.org][remote-view.org]]) |
-| ~call <agent>~, ~call check/status/hangup/models~ | talk to an agent out loud from the terminal, and set up what hears and speaks ([[file:calls.org][calls.org]]) |
+| ~call <agent>~, ~call check/status/hangup/models~ | talk to an agent out loud from the terminal, and set up what hears and speaks ([[file:calls.org][calls.org]]); ~call check --matrix~ says what calls over Matrix lack ([[file:calls-matrix.org][calls-matrix.org]]) |
 | ~connector catalog/list/add/connect/discover/key/refresh/revoke/rm~ | accounts clawtilla holds the credential for; ~add --url~ alone is any remote MCP server |
 | ~broker status/start/stop/restart/logs/key~ | the integration broker clawtilla runs in podman, and each gateway server's key |
 | ~plugin list~ | |

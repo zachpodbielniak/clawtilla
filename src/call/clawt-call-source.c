@@ -30,6 +30,9 @@
 #define PORTAL_SCREENCAST "org.freedesktop.portal.ScreenCast"
 #define PORTAL_SESSION    "org.freedesktop.portal.Session"
 
+/* The longest a session's end is waited for. */
+#define CLOSE_MS 5000
+
 /* The portal's bits: a monitor or a window, and the pointer drawn in. */
 #define SOURCES_ANY       (1u | 2u)
 #define CURSOR_EMBEDDED   (2u)
@@ -85,14 +88,45 @@ typedef struct {
 	gchar           *session;
 } Opening;
 
+typedef struct {
+	GDBusConnection *bus;
+	gchar           *session;
+} Closing;
+
+static gpointer
+session_close_run(gpointer data)
+{
+	Closing *closing = data;
+	g_autoptr(GVariant) answer = NULL;
+
+	answer = g_dbus_connection_call_sync(closing->bus, PORTAL_BUS,
+		closing->session, PORTAL_SESSION, "Close", NULL, NULL,
+		G_DBUS_CALL_FLAGS_NONE, CLOSE_MS, NULL, NULL);
+	g_object_unref(closing->bus);
+	g_free(closing->session);
+	g_free(closing);
+	return NULL;
+}
+
+/*
+ * The desktop's sharing sign goes out.  Nobody waits here, and the
+ * connection is kept until it is answered: one dropped with the answer
+ * unread is an error to the bus, which then throws away what was sent.
+ */
 static void
 session_close(GDBusConnection *bus, const gchar *session)
 {
-	/* No answer is waited for: the desktop's sharing sign goes out. */
-	g_dbus_connection_call(bus, PORTAL_BUS, session, PORTAL_SESSION, "Close",
-	                       NULL, NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL,
-	                       NULL);
-	g_dbus_connection_flush(bus, NULL, NULL, NULL);
+	Closing *closing = g_new0(Closing, 1);
+	GThread *thread;
+
+	closing->bus = g_object_ref(bus);
+	closing->session = g_strdup(session);
+	thread = g_thread_try_new("call-source-end", session_close_run, closing,
+	                          NULL);
+	if (thread != NULL)
+		g_thread_unref(thread);
+	else
+		session_close_run(closing);
 }
 
 static void
@@ -428,14 +462,15 @@ weak_ref_to(ClawtCallSource *self)
 static void
 on_opened(GObject *object, GAsyncResult *result, gpointer user_data)
 {
-	ClawtCallSource *self = CLAWT_CALL_SOURCE(object);
 	g_autoptr(GTask) task = user_data;
+	ClawtCallSource *self = g_task_get_source_object(task);
 	Opening *opening = g_task_get_task_data(G_TASK(result));
 	GstAppSinkCallbacks callbacks = { NULL };
 	g_autoptr(GstElement) sink = NULL;
 	g_autoptr(GstBus) bus = NULL;
 	GError *error = NULL;
 
+	(void)object;
 	if (!g_task_propagate_boolean(G_TASK(result), &error) || self->stopped) {
 		/* The picker's Cancel is an answer, and no failure. */
 		if (self->stopped ||
@@ -510,7 +545,11 @@ clawt_call_source_start_async(ClawtCallSource *self,
 		                      g_object_ref(self->cancel), g_object_unref);
 	g_main_context_push_thread_default(self->context);
 	task = g_task_new(self, cancellable, callback, user_data);
-	worker = g_task_new(self, self->cancel, on_opened, g_object_ref(task));
+	/*
+	 * With no source object: the worker's thread lets go of its task after
+	 * this one has its answer, and would take the last reference to us.
+	 */
+	worker = g_task_new(NULL, self->cancel, on_opened, g_object_ref(task));
 	g_task_set_task_data(worker, opening, opening_free);
 	g_task_run_in_thread(worker, open_on_worker);
 	g_main_context_pop_thread_default(self->context);

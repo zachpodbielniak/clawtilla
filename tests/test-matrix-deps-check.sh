@@ -13,7 +13,8 @@
 #     (a key with no row would print "no row" where a package belongs);
 #   - with nothing on PATH and a pkg-config that knows nothing, it fails
 #     and names rust cargo, sqlcipher-devel, libsecret-devel,
-#     openssl-devel and `make MATRIX_GLIB=0`;
+#     openssl-devel, gstreamer1-plugins-bad-free-devel and
+#     `make MATRIX_GLIB=0`;
 #   - with all of it present it passes and prints nothing;
 #   - the Makefile's deps target runs it, and only when MATRIX_GLIB=1,
 #     which a plain make is.
@@ -60,7 +61,8 @@ then
 fi
 
 for want in 'rust cargo' 'cargo (command)' 'rustc (command)' \
-            sqlcipher-devel libsecret-devel openssl-devel 'make MATRIX_GLIB=0'
+            sqlcipher-devel libsecret-devel openssl-devel \
+            gstreamer1-plugins-bad-free-devel 'make MATRIX_GLIB=0'
 do
 	grep -qF -- "${want}" "${work}/empty.err" ||
 		fail "the refusal does not name '${want}': $(cat "${work}/empty.err")"

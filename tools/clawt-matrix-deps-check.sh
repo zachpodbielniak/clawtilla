@@ -47,6 +47,9 @@ command:rustc:cargo
 module:sqlcipher:sqlcipher
 module:libsecret-1:libsecret-1
 module:libcrypto:libcrypto
+module:gstreamer-rtp-1.0:gstreamer-rtp-1.0
+module:gstreamer-sdp-1.0:gstreamer-sdp-1.0
+module:gstreamer-webrtc-1.0:gstreamer-webrtc-1.0
 '
 
 usage () {
@@ -55,7 +58,8 @@ Usage: clawt-matrix-deps-check.sh [OPTION]...
 
 Check that this machine can build libreclaw's encrypted Matrix channel
 (MATRIX_GLIB=1, the default since clawtilla 0.94.0): cargo and rustc on
-PATH, and the sqlcipher, libsecret-1 and libcrypto pkg-config modules.
+PATH, and the sqlcipher, libsecret-1 and libcrypto pkg-config modules,
+with gstreamer-rtp-1.0, -sdp-1.0 and -webrtc-1.0 for calls over Matrix.
 Names the package for each missing one and the MATRIX_GLIB=0 opt-out.
 `make deps` runs it before building anything.
 

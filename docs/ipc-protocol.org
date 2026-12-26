@@ -1310,13 +1310,15 @@ Talking to an agent out loud ([[file:calls.org][calls.org]]). A client asks for 
 | ~call.mute~ | the same | ~call~ or nothing, ~on~ (a JSON boolean; true when left out) | ~{}~ |
 | ~call.status~ | any client | | ~enabled~ (a JSON boolean), ~calls~ (array of calls) |
 | ~call.check~ | any client | ~agent~ or nothing | ~speak~ and ~hear~, each ~{ok, ms, text, error, leaves}~ |
+| ~call.check~ (since 0.109.0) | any client | ~matrix~ (the JSON boolean true), and ~agent~ or nothing | ~agents~: for each agent on Matrix ~agent~, ~problems~ (sentences for a person; empty when it can be called) and, when known, ~homeserver~ and ~service~ (where its calls go) |
 
-A call is ~call~ (its id), ~agent~, ~room~, ~sid~ (since 0.108.0) and ~session~ (the room, id and name of the session it is held in), ~state~ (=starting=, =live=, =ended=), ~activity~ (=listening=, =thinking=, =speaking=), ~muted~ (a JSON boolean), ~started_at~ (integer, microseconds; 0 before it is live) and, when there is one, ~trouble~ (something failed and the call goes on), ~reason~ (why it ended) and ~leaves~ (the machines its sound is sent to, separated by commas; missing when it stays on the daemon's).
+A call is ~call~ (its id), ~agent~, ~room~, ~sid~ (since 0.108.0) and ~session~ (the room, id and name of the session it is held in), ~state~ (=starting=, =live=, =ended=), ~activity~ (=listening=, =thinking=, =speaking=), ~muted~ (a JSON boolean), ~started_at~ (integer, microseconds; 0 before it is live) and, when there is one, ~trouble~ (something failed and the call goes on), ~reason~ (why it ended) and ~leaves~ (the machines its sound is sent to, separated by commas; missing when it stays on the daemon's). One that somebody else made has ~with~ (their name, in their own words) and ~over~ (=Matrix=) as well, since 0.109.0.
 
 - ~call.start~ is refused when calls are off for the fleet or the agent (~permission_denied~), when the agent is not running (~agent_state~), when what hears or speaks is not set up (the message names the key), and when this connection is on a call (~already_exists~).
 - The token opens one media connection, once, within 20 seconds. It is in that reply and nowhere else. A wrong one, a used one and a call that does not exist get the same words, and the connection is closed.
 - The media connection sends no ~hello~: the token is its authority. A client that dials over TLS dials this one over TLS too.
-- ~call.check~ is deferred and can take 100 seconds: a local model has to load.
+- ~call.check~ is deferred and can take 100 seconds: a local model has to load. With ~matrix~ it asks homeservers, 15 seconds each at most.
+- A call over Matrix is begun by a ring there, and no client is on it: ~call.transcript~ goes to nobody, and the owner ends it with ~call.hangup~ by its id.
 - A call ends with the connection that started it.
 
 Events: ~call.changed~ (subject the agent) carries the members of a call as strings, with ~reason~ when it ended. Every client gets it when ~state~, ~muted~ or ~trouble~ changes; one that says only that ~activity~ changed goes to the caller's connection alone. ~call.transcript~ goes to the caller's connection alone: ~call~, ~agent~, ~room~, ~who~ (=caller= or =agent=), ~text~, and ~final~ ("true" / "false": the words so far of a sentence still being said).
@@ -1335,7 +1337,7 @@ kind (1 byte) | 0 0 0 | length (4 bytes, big endian) | payload
 | 2 =SOUND= | either | number (4 bytes), samples a second (4 bytes), then 16-bit little-endian mono samples |
 | 3 =PLAYED= | helper | number (4 bytes): the last piece that has come out of the speaker |
 | 4 =FLUSH= | client | empty: drop what has not been played |
-| 5 =PICTURE= | helper | where from (1 byte: 1 the camera, 2 the screen) and three zero bytes, then a JPEG; with none, that source is off |
+| 5 =PICTURE= | either | where from (1 byte: 1 the caller's camera, 2 the caller's screen; to whoever carries a Matrix call, 3 the agent's face, 4 the agent's screen) and three zero bytes, then a JPEG; with none, that source is off |
 | 6 =BYE= | either | JSON ~{"reason": "..."}~; the sender closes after it |
 
 - Numbers are big endian and go up by one for each piece, apart in each direction.
@@ -1343,7 +1345,7 @@ kind (1 byte) | 0 0 0 | length (4 bytes, big endian) | payload
 - A picture is at most 2 MiB; anything else at most 64 KiB. A frame that is longer, out of place or malformed ends the call.
 - Send =PLAYED= when a piece has been *heard*, not when it arrived: it is how the agent is told where it was cut off, and the call is ended when nothing is played for a long time.
 - A piece dropped for =FLUSH= is not answered.
-- Kind 7 is the daemon's and its helper's own ([[file:calls.org][calls.org]], "How it works inside").
+- Kind 7 is a note, JSON, and not a client's: the daemon's and its helper's own ([[file:calls.org][calls.org]], "How it works inside"), and what an agent's libreclaw says of a Matrix call: ~{"speaker": NAME}~ before somebody else is heard, ~{"people": [NAME, ...]}~ when who is there changes.
 
 *** msg.* and room.*
 
