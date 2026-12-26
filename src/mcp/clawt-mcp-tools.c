@@ -74,6 +74,7 @@ typedef enum {
     NEEDS_INBOX,
     NEEDS_MATRIX,
     NEEDS_CALL,
+    NEEDS_CALL_USER,
     NEEDS_NEVER
 } ToolRequirement;
 
@@ -136,6 +137,24 @@ static const ClawtParamInfo call_show_params[] = {
     { "show", "boolean",
       "true to show your screen, which is what it is without this; false "
       "to take it off the call.", FALSE },
+    { "turn_room", "string",
+      "Which of your conversations this call is part of, from the "
+      "[clawtilla] line on the message you are handling. Only needed "
+      "when you are working in more than one at once.", FALSE }
+};
+
+static const ClawtParamInfo call_user_params[] = {
+    { "reason", "string",
+      "Why you are calling, in one short sentence. They read it before "
+      "they answer, and it is the message they get when they do not.",
+      TRUE },
+    { "say", "string",
+      "Your first words when they answer, as you would say them aloud. "
+      "Without it, the reason is said.", FALSE },
+    { "notes", "string",
+      "What you have to know on the call. A call is a conversation of its "
+      "own that starts with your recent chat with them and this, and with "
+      "nothing else of what you are doing now.", FALSE },
     { "turn_room", "string",
       "Which of your conversations this call is part of, from the "
       "[clawtilla] line on the message you are handling. Only needed "
@@ -2544,6 +2563,17 @@ static const ToolDefinition tools[] = {
          "-- your virtual display -- or take it off again. Only when they "
          "ask to see it, or agree to.",
          NEEDS_CALL, call_show_params, CLAWT_ACTION_EXTERNAL),
+
+    TOOL("clawtilla_call_user",
+         "Ring your human operator and talk to them out loud. For what "
+         "cannot wait for them to read it: something is on fire, or work "
+         "they need soon is stuck on an answer only they have. Otherwise "
+         "write with clawtilla_message_user. It rings until they answer or "
+         "for about a minute, and tells you which. A call they do not take "
+         "is written into their chat for you, so do not write it again. It "
+         "is refused in their quiet hours and when you ring too often, and "
+         "during a turn another agent started.",
+         NEEDS_CALL_USER, call_user_params, CLAWT_ACTION_EXTERNAL),
 
     TOOL("clawtilla_grok_dispatch",
          "Hand a piece of work to one of the Grok bots listed in your "
@@ -5941,6 +5971,12 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
     case NEEDS_CALL:
         if (self->call.available == NULL ||
             !self->call.available(agent_id, self->call_data))
+            return FALSE;
+        break;
+
+    case NEEDS_CALL_USER:
+        if (self->call.may_ring == NULL ||
+            !self->call.may_ring(agent_id, self->call_data))
             return FALSE;
         break;
 
@@ -14546,6 +14582,50 @@ attachment_store_for(ClawtMcpTools *self, const gchar *agent_id,
                                          CLAWT_ATTACHMENT_MAX_BYTES, error);
 }
 
+/*
+ * A turn a peer started is answered back to that peer.
+ *
+ * The operator's conversation is theirs, and work handed down a
+ * chain has to come back up the same one: a chief of staff that
+ * delegated to a lead, which delegated to a member, gets three
+ * separate reports in its operator's chat and no answer to the thing
+ * it asked. The description used to *encourage* this -- "if they
+ * asked you to find something out and a peer has now told you,
+ * report it with this" -- which is right for the agent the operator
+ * spoke to and wrong for everyone below it.
+ *
+ * Refused rather than redirected. A redirect would deliver a message
+ * written for the operator to somebody else, addressed to the wrong
+ * reader; the refusal names who is waiting so the next attempt is
+ * written for them. A correlated peer answer restores the original
+ * requester's origin during delivery: it is an answer to their work,
+ * not a new assignment from the peer supplying the answer.
+ */
+static gchar *
+peer_waiting(ClawtMcpTools *self, const gchar *agent_id,
+             const gchar *turn_room)
+{
+    ClawtAgent *me = (self->agents != NULL)
+                     ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+    const gchar *asked_by = (me != NULL)
+                            ? clawt_agent_get_turn_origin_in(
+                                  me, state_room(me, turn_room))
+                            : NULL;
+
+    if (asked_by == NULL ||
+        clawt_agent_manager_get(self->agents, asked_by) == NULL)
+        return NULL;
+
+    return g_strdup_printf(
+        "'%s' asked you this, not your operator -- so the answer "
+        "goes back to '%s', who is waiting for it and who will "
+        "pass it on. Reply to their message, or use "
+        "clawtilla_message_agent with agent_id '%s'. Your operator "
+        "sees that conversation without it arriving in the middle "
+        "of theirs.",
+        asked_by, asked_by, asked_by);
+}
+
 static gchar *
 tool_message_user(ClawtMcpTools *self, const gchar *agent_id,
                   const gchar *turn_room,
@@ -14566,45 +14646,12 @@ tool_message_user(ClawtMcpTools *self, const gchar *agent_id,
         return g_strdup("There is no way to reach your operator from here.");
     }
 
-    /*
-     * A turn a peer started is answered back to that peer.
-     *
-     * The operator's conversation is theirs, and work handed down a
-     * chain has to come back up the same one: a chief of staff that
-     * delegated to a lead, which delegated to a member, gets three
-     * separate reports in its operator's chat and no answer to the thing
-     * it asked. The description used to *encourage* this -- "if they
-     * asked you to find something out and a peer has now told you,
-     * report it with this" -- which is right for the agent the operator
-     * spoke to and wrong for everyone below it.
-     *
-     * Refused rather than redirected. A redirect would deliver a message
-     * written for the operator to somebody else, addressed to the wrong
-     * reader; the refusal names who is waiting so the next attempt is
-     * written for them. A correlated peer answer restores the original
-     * requester's origin during delivery: it is an answer to their work,
-     * not a new assignment from the peer supplying the answer.
-     */
     {
-        ClawtAgent *me = (self->agents != NULL)
-                         ? clawt_agent_manager_get(self->agents, agent_id)
-                         : NULL;
-        const gchar *asked_by = (me != NULL)
-                                ? clawt_agent_get_turn_origin_in(
-                                      me, state_room(me, turn_room))
-                                : NULL;
+        gchar *waiting = peer_waiting(self, agent_id, turn_room);
 
-        if (asked_by != NULL && self->agents != NULL &&
-            clawt_agent_manager_get(self->agents, asked_by) != NULL) {
+        if (waiting != NULL) {
             *is_error = TRUE;
-            return g_strdup_printf(
-                "'%s' asked you this, not your operator -- so the answer "
-                "goes back to '%s', who is waiting for it and who will "
-                "pass it on. Reply to their message, or use "
-                "clawtilla_message_agent with agent_id '%s'. Your operator "
-                "sees that conversation without it arriving in the middle "
-                "of theirs.",
-                asked_by, asked_by, asked_by);
+            return waiting;
         }
     }
 
@@ -16826,6 +16873,7 @@ clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
         g_strcmp0(tool_name, "clawtilla_grok_jobs") != 0 &&
         g_strcmp0(tool_name, "clawtilla_recall") != 0 &&
         g_strcmp0(tool_name, "clawtilla_call_look") != 0 &&
+        g_strcmp0(tool_name, "clawtilla_call_user") != 0 &&
         g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
         g_strcmp0(tool_name, "clawtilla_why") != 0 &&
         g_strcmp0(tool_name, "clawtilla_fleet_cost") != 0 &&
@@ -19944,6 +19992,28 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
     }
 
+    /* Somebody has to answer the telephone, or not. */
+    if (g_strcmp0(tool, "clawtilla_call_user") == 0) {
+        MediaAsync *ring = g_new0(MediaAsync, 1);
+        g_autofree gchar *peer = NULL;
+
+        ring->outer = outer;
+        ring->request_id = request_id != NULL ? json_node_ref(request_id)
+                                              : NULL;
+        peer = peer_waiting(self, agent_id,
+                            call_room(self, agent_id, room_id, arguments));
+        if (self->call.ring == NULL)
+            on_media_answered("There are no calls here.", NULL, TRUE, ring);
+        else if (peer != NULL)
+            on_media_answered(peer, NULL, TRUE, ring);
+        else
+            self->call.ring(agent_id, argument_string(arguments, "reason"),
+                            argument_string(arguments, "say"),
+                            argument_string(arguments, "notes"),
+                            on_media_answered, ring, self->call_data);
+        return;
+    }
+
     if (g_strcmp0(tool, "clawtilla_grok_dispatch") == 0) {
         grok_call_start(self, agent_id, room_id, arguments, request_id,
                         outer);
@@ -20756,6 +20826,11 @@ tools_call_run(ClawtMcpTools *self,
     else if (g_strcmp0(tool_name, "clawtilla_call_look") == 0) {
         /* The same: the picture comes from another program. */
         text = g_strdup("clawtilla_call_look is not available to you here.");
+        is_error = TRUE;
+    }
+    else if (g_strcmp0(tool_name, "clawtilla_call_user") == 0) {
+        /* And this one waits for a person. */
+        text = g_strdup("clawtilla_call_user is not available to you here.");
         is_error = TRUE;
     }
     else if (tool_name != NULL && g_str_has_prefix(tool_name, "clawtilla_matrix_")) {

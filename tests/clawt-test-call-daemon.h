@@ -46,6 +46,7 @@ typedef struct {
 	GPtrArray       *events;     /* ClawtEvent: call.* and session.* */
 
 	gboolean         by_hand;    /* the test is the helper */
+	gboolean         warns;      /* its config is one that is warned about */
 	ClawtCallEngine *engine;
 	ClawtCallLine   *helper;
 	GIOStream       *helper_media;
@@ -381,6 +382,7 @@ test_daemon_start(TestDaemon *test, const gchar *extra)
 {
 	g_autofree gchar *yaml = NULL;
 	g_autoptr(GError) error = NULL;
+	GLogLevelFlags fatal = 0;
 
 	test->dir = g_dir_make_tmp("clawt-callsd-XXXXXX", NULL);
 	test->config_path = g_build_filename(test->dir, "config.yaml", NULL);
@@ -404,7 +406,15 @@ test_daemon_start(TestDaemon *test, const gchar *extra)
 	g_assert_true(g_file_set_contents(test->config_path, yaml, -1, NULL));
 	test->daemon = clawt_daemon_new(test->config_path,
 	                                g_main_context_default());
+	/* A daemon that starts says what is wrong with its file, aloud. */
+	if (test->warns)
+		fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
 	clawt_daemon_start(test->daemon, &error);
+	if (test->warns) {
+		g_log_set_always_fatal(fatal);
+		g_assert_cmpuint(clawt_config_get_warnings(
+			clawt_daemon_get_config(test->daemon))->len, >, 0);
+	}
 	g_assert_no_error(error);
 	clawt_daemon_calls_set_start_func(test->daemon, test_start_helper, test);
 	test->client = test_connect(test);

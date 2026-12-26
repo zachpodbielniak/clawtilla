@@ -68,7 +68,9 @@ struct _ClawtGtkCall {
     GtkWidget       *show[3];       /* by ClawtCallPicture */
     GtkWidget       *preview[3];
     GtkWidget       *watch;
-    GtkWidget       *others;        /* calls held somewhere else */
+    GtkWidget       *others;        /* who is calling, and calls held
+                                     * somewhere else */
+    gchar           *rang;          /* the ring that was last heard */
 
     /* one call */
     guint            serial;        /* which: an answer to an older is late */
@@ -704,19 +706,23 @@ on_answered(GObject *source, GAsyncResult *result, gpointer user_data)
                              clawt_json_string(payload, "token", ""));
 }
 
+/* Calls @who; or, with @ring, takes the call that they are making. */
 static void
-on_call_clicked(GtkButton *button, gpointer user_data)
+call_open(ClawtGtkCall *call, const gchar *who, const gchar *ring)
 {
-    ClawtGtkCall *call = user_data;
     g_autoptr(ClawtWindow) window = g_object_ref(call->window);
-    g_autofree gchar *agent = g_strdup(window->selected_agent);
-    g_autofree gchar *color = g_strdup(window->selected_color);
+    g_autofree gchar *agent = g_strdup(who);
+    g_autofree gchar *color = NULL;
     g_autofree gchar *title = NULL;
-    gboolean has_picture = window->selected_has_avatar;
+    /* Of one that is not chosen it is not known: asking says. */
+    gboolean has_picture = TRUE;
 
-    (void)button;
     if (call->on || agent == NULL || window->client == NULL)
         return;
+    if (g_strcmp0(agent, window->selected_agent) == 0) {
+        color = g_strdup(window->selected_color);
+        has_picture = window->selected_has_avatar;
+    }
 
     call->on = TRUE;
     call->serial++;
@@ -740,9 +746,16 @@ on_call_clicked(GtkButton *button, gpointer user_data)
     call->clock = g_timeout_add_seconds(1, on_clock, call);
     gtk_revealer_set_reveal_child(GTK_REVEALER(call->card), TRUE);
     clawt_gtk_call_sync(window);
-    clawt_client_request_async(call->client, "call.start",
-                               clawt_build_payload("agent", agent, NULL),
-                               NULL, on_answered, call_ask_new(call, NULL));
+    if (ring != NULL)
+        clawt_client_request_async(call->client, "call.answer",
+                                   clawt_build_payload("ring", ring, NULL),
+                                   NULL, on_answered,
+                                   call_ask_new(call, NULL));
+    else
+        clawt_client_request_async(call->client, "call.start",
+                                   clawt_build_payload("agent", agent, NULL),
+                                   NULL, on_answered,
+                                   call_ask_new(call, NULL));
 
     /*
      * Last, because a picture that is not here yet is waited for, and the
@@ -762,6 +775,15 @@ on_call_clicked(GtkButton *button, gpointer user_data)
         }
         g_object_unref(face);
     }
+}
+
+static void
+on_call_clicked(GtkButton *button, gpointer user_data)
+{
+    ClawtGtkCall *call = user_data;
+
+    (void)button;
+    call_open(call, call->window->selected_agent, NULL);
 }
 
 static void
@@ -865,14 +887,96 @@ other_button(ClawtGtkCall *call, JsonObject *one, const gchar *label,
     return button;
 }
 
+/* ── An agent that is calling ── */
+
 static void
-others_draw(ClawtGtkCall *call, JsonArray *calls)
+on_ring_answer(GtkButton *button, gpointer user_data)
+{
+    /* Copied: the card it is on goes with the ring. */
+    g_autofree gchar *agent = g_strdup(
+        g_object_get_data(G_OBJECT(button), "clawt-agent"));
+    g_autofree gchar *ring = g_strdup(
+        g_object_get_data(G_OBJECT(button), "clawt-ring"));
+
+    call_open(user_data, agent, ring);
+}
+
+static void
+on_ring_decline(GtkButton *button, gpointer user_data)
+{
+    ClawtGtkCall *call = user_data;
+    const gchar *ring = g_object_get_data(G_OBJECT(button), "clawt-ring");
+
+    clawt_client_request_async(call->window->client, "call.decline",
+                               clawt_build_payload("ring", ring, NULL), NULL,
+                               on_other_hung_up, call_ask_new(call, NULL));
+}
+
+static void
+ring_draw(ClawtGtkCall *call, JsonObject *ring)
+{
+    g_autofree gchar *title = NULL;
+    const gchar *agent = clawt_json_string(ring, "agent", "");
+    const gchar *id = clawt_json_string(ring, "ring", "");
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget *words = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *label;
+    GtkWidget *answer;
+    GtkWidget *decline;
+
+    title = g_strdup_printf("%s is calling you", agent);
+    label = gtk_label_new(title);
+    gtk_widget_add_css_class(label, "heading");
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_box_append(GTK_BOX(words), label);
+    label = gtk_label_new(clawt_json_string(ring, "reason", ""));
+    gtk_widget_set_name(label, "clawt-ring-reason");
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+    gtk_box_append(GTK_BOX(words), label);
+    gtk_widget_set_hexpand(words, TRUE);
+
+    answer = other_button(call, ring, "Answer", "clawt-ring-answer",
+                          G_CALLBACK(on_ring_answer));
+    gtk_widget_add_css_class(answer, "suggested-action");
+    /* One microphone, one call. */
+    gtk_widget_set_sensitive(answer, !call->on);
+    decline = other_button(call, ring, "Decline", "clawt-ring-decline",
+                           G_CALLBACK(on_ring_decline));
+    gtk_widget_add_css_class(decline, "destructive-action");
+    g_object_set_data_full(G_OBJECT(answer), "clawt-ring", g_strdup(id),
+                           g_free);
+    g_object_set_data_full(G_OBJECT(decline), "clawt-ring", g_strdup(id),
+                           g_free);
+
+    gtk_widget_set_name(card, "clawt-ring");
+    gtk_widget_add_css_class(card, "card");
+    gtk_widget_add_css_class(card, "clawt-call");
+    gtk_box_append(GTK_BOX(card), words);
+    gtk_box_append(GTK_BOX(card), decline);
+    gtk_box_append(GTK_BOX(card), answer);
+    gtk_box_append(GTK_BOX(call->others), card);
+
+    /* Heard once for each ring, by whoever is looking elsewhere. */
+    if (g_strcmp0(call->rang, id) != 0) {
+        g_free(call->rang);
+        call->rang = g_strdup(id);
+        gdk_display_beep(gtk_widget_get_display(call->others));
+    }
+}
+
+static void
+others_draw(ClawtGtkCall *call, JsonArray *rings, JsonArray *calls)
 {
     GtkWidget *child;
     guint i;
 
     while ((child = gtk_widget_get_first_child(call->others)) != NULL)
         gtk_box_remove(GTK_BOX(call->others), child);
+    for (i = 0; rings != NULL && i < json_array_get_length(rings); i++)
+        ring_draw(call, json_array_get_object_element(rings, i));
     for (i = 0; calls != NULL && i < json_array_get_length(calls); i++) {
         JsonObject *one = json_array_get_object_element(calls, i);
         g_autofree gchar *text = clawt_call_status_line(one);
@@ -916,6 +1020,8 @@ on_others(GObject *source, GAsyncResult *result, gpointer user_data)
         window->client != CLAWT_CLIENT(source))
         return;
     others_draw(window->call,
+                root != NULL && json_object_has_member(root, "ringing")
+                ? json_object_get_array_member(root, "ringing") : NULL,
                 root != NULL && json_object_has_member(root, "calls")
                 ? json_object_get_array_member(root, "calls") : NULL);
 }
@@ -995,6 +1101,8 @@ void
 clawt_gtk_call_free(ClawtWindow *self)
 {
     clawt_gtk_call_leave(self);
+    if (self->call != NULL)
+        g_free(self->call->rang);
     g_clear_pointer(&self->call, g_free);
 }
 

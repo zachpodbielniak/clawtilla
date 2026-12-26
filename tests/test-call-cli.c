@@ -11,6 +11,7 @@
  */
 
 #include "clawt-test-call-daemon.h"
+#include "core/daemon-call.h"
 
 typedef struct {
 	GSubprocess *process;
@@ -156,6 +157,80 @@ test_a_call(void)
 	test_daemon_stop(&test);
 }
 
+/* What clawtilla_call_user was told. */
+static void
+on_ring_told(const gchar *text, GBytes *image, gboolean is_error,
+             gpointer user_data)
+{
+	gchar **told = user_data;
+
+	(void)image;
+	(void)is_error;
+	g_free(*told);
+	*told = g_strdup(text);
+}
+
+/* chief calls the operator. */
+static void
+chief_rings(ClawtDaemon *daemon, gchar **told)
+{
+	g_clear_pointer(told, g_free);
+	clawt_daemon_rings_ring("chief", "the shed is on fire", NULL, NULL,
+	                        on_ring_told, told, daemon);
+}
+
+/* An agent calls: it is listed, turned down, and the next is taken. */
+static void
+test_answer(void)
+{
+	static const gchar *talk[] = {
+		"answer", "--echo", "--input",
+		"audiotestsrc is-live=true wave=silence", "--output",
+		"fakesink sync=true", NULL
+	};
+	TestDaemon test = { 0 };
+	g_autofree gchar *told = NULL;
+	Run run = { 0 };
+	Run other = { 0 };
+
+	test.by_hand = TRUE;
+	test_daemon_start(&test, "calls:\n  summary: false\n" TEST_CALLS_SPEECH
+	                  "agents:\n  - id: chief\n    calls:\n"
+	                  "      may_call_me: true\n");
+	test_agent_open(&test, &test.chief, "chief", TEST_ALL_FEATURES);
+	RUN(&test, &other, "answer");
+	g_assert_cmpint(other.status, ==, EXIT_FAILURE);
+	assert_says(other.complaint, "nobody is calling you");
+
+	chief_rings(test.daemon, &told);
+	RUN(&test, &other, "status");
+	assert_says(other.out, "chief is calling you: the shed is on fire");
+	assert_says(other.out, "clawtilla call answer");
+	RUN(&test, &other, "decline");
+	g_assert_cmpint(other.status, ==, EXIT_SUCCESS);
+	assert_says(other.out, "Declined.");
+	assert_says(told, "They declined");
+	RUN(&test, &other, "decline", "r9");
+	g_assert_cmpint(other.status, ==, EXIT_FAILURE);
+	assert_says(other.complaint, "not ringing any more");
+
+	chief_rings(test.daemon, &told);
+	begin(&test, &run, talk);
+	clawt_test_call_wait(test.helper != NULL);
+	assert_says(told, "They answered");
+	test_helper_says(&test, "{\"kind\":\"ready\"}");
+	clawt_test_call_wait(test_event(&test, "call.changed", "state", "live"));
+	clawt_test_call_settle(100);
+	RUN(&test, &other, "hangup");
+	clawt_test_call_wait(run.done);
+	g_assert_cmpint(run.status, ==, EXIT_SUCCESS);
+	assert_says(run.out, "Answering chief...");
+	assert_says(run.out, "Connected.");
+	run_clear(&run);
+	run_clear(&other);
+	test_daemon_stop(&test);
+}
+
 /* What is missing is named, by the key that would mend it. */
 static void
 test_check(void)
@@ -173,6 +248,25 @@ test_check(void)
 	RUN(&test, &run, "check", "nobody");
 	g_assert_cmpint(run.status, ==, EXIT_FAILURE);
 	assert_says(run.complaint, "no such agent");
+	run_clear(&run);
+	test_daemon_stop(&test);
+
+	/* The voice model is tried for the agent that has one, and alone. */
+	test_daemon_start(&test, "calls:\n  realtime:\n    service: openai\n"
+	                  "    url: \"http://127.0.0.1:9/v1\"\n"
+	                  "agents:\n  - id: chief\n    calls:\n"
+	                  "      mode: realtime\n  - id: kudu\n");
+	RUN(&test, &run, "check", "chief");
+	g_assert_cmpint(run.status, ==, EXIT_FAILURE);
+	assert_says(run.out, "Talking   no: ");
+	assert_says(run.out, "calls.realtime.url");
+	g_assert_null(strstr(run.out, "Hearing"));
+	RUN(&test, &run, "check", "kudu");
+	g_assert_null(strstr(run.out, "Talking"));
+	assert_says(run.out, "Hearing   no: ");
+	RUN(&test, &run, "check");
+	assert_says(run.out, "Talking   no: ");
+	g_assert_null(strstr(run.out, "Hearing"));
 	run_clear(&run);
 	test_daemon_stop(&test);
 
@@ -235,6 +329,7 @@ main(gint argc, gchar **argv)
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/call-cli/a-call", test_a_call);
+	g_test_add_func("/call-cli/answer", test_answer);
 	g_test_add_func("/call-cli/check", test_check);
 	g_test_add_func("/call-cli/words", test_words);
 	return g_test_run();

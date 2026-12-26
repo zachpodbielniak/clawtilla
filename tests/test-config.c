@@ -400,6 +400,56 @@ test_malformed_yaml_is_an_error(void)
 }
 
 /* An empty file is a working daemon on defaults, not a failure. */
+/* How many warnings about calls @text loads with, and that @want is one. */
+static guint
+call_warnings(const gchar *text, const gchar *want)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtConfig) config = clawt_config_load_from_string(text,
+	                                                              &error);
+	GPtrArray *warnings;
+	gboolean found = want == NULL;
+	guint about = 0;
+	guint i;
+
+	g_assert_no_error(error);
+	warnings = clawt_config_get_warnings(config);
+	for (i = 0; i < warnings->len; i++) {
+		const gchar *said = g_ptr_array_index(warnings, i);
+
+		about += strstr(said, "calls.") != NULL;
+		found = found || strstr(said, want) != NULL;
+	}
+	g_assert_true(found);
+	return about;
+}
+
+/* What keeps a call from working is said at load; what works is not. */
+static void
+test_calls_warn(void)
+{
+	g_assert_cmpuint(call_warnings("calls:\n  quiet_hours: at night\n",
+		"no agent may ring you"), ==, 1);
+	g_assert_cmpuint(call_warnings("calls:\n  matrix_user: you\n",
+		"no Matrix id"), ==, 1);
+	g_assert_cmpuint(call_warnings("agents:\n  - id: chief\n"
+		"    calls:\n      mode: realtime\n  - id: kudu\n",
+		"agent 'chief': calls.mode is realtime"), ==, 1);
+	/* The examples of docs/calls.org and docs/calls-matrix.org. */
+	g_assert_cmpuint(call_warnings("calls:\n"
+		"  quiet_hours: \"22:00-08:00\"\n"
+		"  matrix_user: \"@you:example.org\"\n"
+		"  realtime:\n"
+		"    service: xai\n"
+		"    key: { file: ~/.secrets/xai }\n"
+		"    voice: ara\n"
+		"    cost_micros_per_minute: 50000\n"
+		"agents:\n"
+		"  - id: chief\n"
+		"    calls:\n"
+		"      mode: realtime\n", NULL), ==, 0);
+}
+
 static void
 test_empty_config_is_valid(void)
 {
@@ -4297,6 +4347,7 @@ main(int argc, char *argv[])
                     test_selinux_shared_folder_nested_and_random);
 
     g_test_add_func("/config/reads-configured", test_reads_configured_values);
+    g_test_add_func("/config/calls-warn", test_calls_warn);
     g_test_add_func("/config/agent-enum-typo-warns",
                     test_agent_enum_typo_warns);
     g_test_add_func("/config/teams/none-by-default",

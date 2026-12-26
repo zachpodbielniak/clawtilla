@@ -63,12 +63,13 @@ static const gchar *const notify_priority_labels[] = {
 };
 
 static const gchar *const notify_events[] = {
-    "question", "error", "done", "routine", "update", "budget", NULL
+    "question", "error", "call", "done", "routine", "update", "budget", NULL
 };
 
 static const gchar *const notify_event_labels[] = {
     "An agent is blocked on you",
     "An agent broke",
+    "An agent is calling you",
     "A task finished",
     "A routine failed to run",
     "A newer clawtilla exists",

@@ -2859,20 +2859,22 @@ static const ClawtSchemaEntry schema[] = {
   "on every device you read Matrix on.", "0.2.0" },
 
 { "integrations.events", CLAWT_SCHEMA_STRING_LIST, CLAWT_SCHEMA_FLAG_NONE,
-  "question,error", NULL,
+  "question,error,call", NULL,
   "notify: what is worth interrupting you for.\n"
   "\n"
   "`question` -- an agent said something to you and is waiting.\n"
   "`done` -- a task finished.\n"
   "`error` -- an agent stopped in a way nobody asked for.\n"
+  "`call` -- an agent is ringing you (`agents.calls.may_call_me`, off\n"
+  "until you allow it).\n"
   "`routine` -- a scheduled run failed.\n"
   "`update` -- a newer clawtilla exists.\n"
   "`budget` -- a daily spending cap refused work\n"
   "(`orchestration.daily_fleet_budget_micros`, or an agent's\n"
   "`orchestration.daily_agent_budget_micros`).\n"
   "\n"
-  "The default is question and error, which is the whole rule: blocked\n"
-  "on you, or broken. A notifier that fires on every turn is one people\n"
+  "The default is question, error and call, which is the whole rule:\n"
+  "blocked on you, broken, or ringing you. A notifier that fires on every turn is one people\n"
   "turn off, and then it is not there for the two that mattered.", "0.2.0" },
 
 { "integrations.priority", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE,
@@ -4251,6 +4253,46 @@ static const ClawtSchemaEntry schema[] = {
   "What the service charges to say a thousand characters, in millionths of\n"
   "a dollar. As calls.hear.cost_micros_per_minute.", "0.107.0" },
 
+{ "calls.realtime", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "A voice model that talks to the caller itself, for the agents whose\n"
+  "calls.mode is realtime. It answers at once, and asks the agent for\n"
+  "anything that has to be known or done; calls.hear and calls.speak are\n"
+  "not used on such a call.", "0.110.0" },
+
+{ "calls.realtime.service", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "none", clawt_call_realtime_service_get_type,
+  "xai: xAI's Grok Voice. openai: OpenAI's Realtime API, or a server of\n"
+  "your own that speaks it (calls.realtime.url). none: agents answer their\n"
+  "calls themselves.\n"
+  "\n"
+  "All sound of the call is sent there, and so are the agent's name,\n"
+  "description and SOUL.org, the last messages of your chat with it\n"
+  "(calls.context_messages) and its answers on the call. A client says\n"
+  "where to during the call. Your camera and screen are not sent there.",
+  "0.110.0" },
+
+{ "calls.realtime.url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The service's ws:// or wss:// address. Empty for the usual one.",
+  "0.110.0" },
+
+{ "calls.realtime.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The voice model to ask for. Empty for grok-voice-latest or\n"
+  "gpt-realtime-2.1.", "0.110.0" },
+
+{ "calls.realtime.voice", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The voice, as the service names it. An agent can have one of its own\n"
+  "(calls.voice on the agent). Empty for the service's usual one.",
+  "0.110.0" },
+
+{ "calls.realtime.key", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The service's API key. Only the program that carries the call is given\n"
+  "it; an agent never is.", "0.110.0" },
+
+{ "calls.realtime.cost_micros_per_minute", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "0", NULL,
+  "What the service charges for a minute of a call, in millionths of a\n"
+  "dollar. Added to the agent's spending when the call ends, instead of\n"
+  "what calls.hear and calls.speak cost.", "0.110.0" },
+
 { "calls.models_dir", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Where local speech models are kept. Empty for speech-models in\n"
   "daemon.state_dir.", "0.107.0" },
@@ -4286,6 +4328,27 @@ static const ClawtSchemaEntry schema[] = {
   "hang up, which is one more turn, and is told it with your next message\n"
   "there. Everything said is kept in the call's own session either way.",
   "0.107.0" },
+
+{ "calls.ring_seconds", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "45", NULL,
+  "How long an agent that calls you rings before it gives up and leaves a\n"
+  "message (10 to 120). A Matrix client stops ringing after 45 whatever\n"
+  "this says. Which agents may call you is calls.may_call_me on each.",
+  "0.110.0" },
+
+{ "calls.rings_per_hour", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "3", NULL,
+  "How often one agent may ring you in an hour, answered or not. 0 for no\n"
+  "limit.", "0.110.0" },
+
+{ "calls.quiet_hours", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "When no agent may ring you, such as 22:00-08:00, by the daemon's clock.\n"
+  "An agent that tries is told, and can write instead. Empty for never;\n"
+  "one that cannot be read stops every ring.", "0.110.0" },
+
+{ "calls.matrix_user", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Your own Matrix id, @you:example.org. An agent that calls you then rings\n"
+  "you there as well, in its direct chat with you, and whoever answers as\n"
+  "that user is taken for you. Empty and only clawtilla's clients ring.\n"
+  "See docs/calls-matrix.org.", "0.110.0" },
 
 { "federation", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Federation: this fleet linked with other clawtilla fleets -- yours on\n"
@@ -7075,9 +7138,19 @@ static const ClawtSchemaEntry schema[] = {
   "UDP to addresses the call names, which the gate does not carry.\n"
   "See docs/calls-matrix.org.", "0.109.0" },
 
+{ "agents.calls.mode", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_PACK_OK,
+  "agent", clawt_call_mode_get_type,
+  "Who answers when it is called. agent: it does, and everything you say\n"
+  "is a turn of its own; a faster model for that is calls.model. realtime:\n"
+  "the voice model in calls.realtime speaks for it, answers at once, and\n"
+  "asks it for what has to be known or done. That model can only ask the\n"
+  "agent, see how far it is, and hang up. A Matrix call with several\n"
+  "people on it is always the agent's own.", "0.110.0" },
+
 { "agents.calls.voice", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
-  "Its own voice, as calls.speak.service names it. Empty for the one in\n"
-  "calls.speak.voice.", "0.107.0" },
+  "Its own voice, as the service that speaks names it: calls.speak, or\n"
+  "calls.realtime when calls.mode is realtime. Empty for the voice there.",
+  "0.107.0" },
 
 { "agents.calls.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "The model it answers with on a call, one its provider has. A faster one\n"
@@ -7086,6 +7159,12 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.calls.effort", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Its reasoning effort on a call: low, medium, high, xhigh or max. Empty\n"
   "for the one it always uses.", "0.107.0" },
+
+{ "agents.calls.may_call_me", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_DANGEROUS, "false", NULL,
+  "Whether it may ring you by itself (clawtilla_call_user), within\n"
+  "calls.quiet_hours and calls.rings_per_hour. It has to say why, you see\n"
+  "that before you answer, and a call you do not take becomes a message.",
+  "0.110.0" },
 
 { "agents.env", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Environment variables for this agent's process.\n"

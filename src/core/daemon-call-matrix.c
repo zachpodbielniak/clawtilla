@@ -51,6 +51,9 @@ typedef struct {
 	gchar       *call;       /* once it is taken up */
 	gchar       *seed;       /* the envelope id of a history asked for */
 	gboolean     left;       /* the agent is not in it any more */
+	gboolean     placed;     /* the agent made it: @call is the ring's id */
+	gboolean     answered;   /* they took it over Matrix */
+	gboolean     taken;      /* and there is a call of ours with them */
 } Leg;
 
 struct _ClawtDaemonLegs {
@@ -185,6 +188,85 @@ ask_history(Leg *leg)
 		          error->message);
 }
 
+/*
+ * The leg goes, and the agent leaves the call it stands for.  @leg is found
+ * again by number: a link that breaks on the word takes its legs along.
+ */
+static void
+drop_placed(ClawtDaemon *self, guint64 number, const gchar *reason)
+{
+	Leg *leg = find_leg(self, number);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *agent = NULL;
+	JsonObject *payload;
+
+	if (leg == NULL)
+		return;
+	if (!leg->left) {
+		agent = g_strdup(leg->agent);
+		payload = json_object_new();
+		json_object_set_string_member(payload, "call", leg->call);
+		json_object_set_string_member(payload, "reason", reason);
+		leg->left = TRUE;
+		if (!tell(self, agent, "leave", payload, &error))
+			g_message("call: %s was not told to stop ringing: %s", agent,
+			          error->message);
+		leg = find_leg(self, number);
+	}
+	if (leg != NULL)
+		g_ptr_array_remove(self->legs->legs, leg);
+}
+
+/* The operator answered over Matrix what the agent placed. */
+static void
+take_placed(Leg *leg)
+{
+	ClawtDaemon *self = leg->daemon;
+	g_autofree gchar *sender = g_strconcat("matrix:", leg->sender, NULL);
+	g_autofree gchar *id = g_strdup(leg->call);
+	/* calls.matrix_user says that this is the operator. */
+	ClawtCallGuest guest = { sender, leg->name, "Matrix", FALSE, TRUE,
+	                         FALSE };
+	ClawtCallPlaced placed;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtCall) call = NULL;
+	guint64 number = leg->number;
+	JsonObject *payload;
+
+	/* Somebody was quicker at a client of ours. */
+	if (!clawt_daemon_rings_placed(self, id, &placed)) {
+		drop_placed(self, number, "it was answered elsewhere");
+		return;
+	}
+	call = clawt_daemon_calls_open(self, leg->agent, &guest, &placed,
+	                               &error);
+	if (call == NULL) {
+		drop_placed(self, number, error->message);
+		clawt_daemon_rings_failed(self, id, error->message);
+		return;
+	}
+	g_object_ref(call);
+	leg = find_leg(self, number);
+	if (leg == NULL) {
+		clawt_call_end(call, "the agent is not running any more");
+		return;
+	}
+	leg->taken = TRUE;
+	payload = json_object_new();
+	json_object_set_string_member(payload, "call", id);
+	json_object_set_string_member(payload, "token",
+	                              clawt_call_get_token(call));
+	if (!tell(self, leg->agent, "join", payload, &error)) {
+		leg = find_leg(self, number);
+		if (leg != NULL)
+			leg->left = TRUE;
+		clawt_call_end(call, error->message);
+		clawt_daemon_rings_failed(self, id, error->message);
+		return;
+	}
+	clawt_daemon_rings_answered(self, id, "over Matrix");
+}
+
 static void
 take_up(Leg *leg)
 {
@@ -204,7 +286,7 @@ take_up(Leg *leg)
 		g_ptr_array_remove(self->legs->legs, leg);
 		return;
 	}
-	call = clawt_daemon_calls_open(self, leg->agent, &guest, &error);
+	call = clawt_daemon_calls_open(self, leg->agent, &guest, NULL, &error);
 	if (call == NULL) {
 		refuse(leg, error);
 		return;
@@ -256,7 +338,9 @@ on_key(ClawtDaemon *self, gboolean stopped, gpointer data)
 		return;
 	}
 	g_free(asking);
-	if (leg != NULL)
+	if (leg != NULL && leg->placed)
+		take_placed(leg);
+	else if (leg != NULL)
 		take_up(leg);
 }
 
@@ -370,6 +454,41 @@ take_ring(ClawtDaemon *self, const gchar *agent, JsonObject *payload)
 
 /* ── What the agent says of a call ───────────────────────────────── */
 
+/* A call the agent placed, before there is anybody on it. */
+static void
+take_placed_state(ClawtDaemon *self, Leg *leg, const gchar *state,
+                  const gchar *reason)
+{
+	g_autofree gchar *id = g_strdup(leg->call);
+	Asking *asking;
+
+	if (g_str_equal(state, "answered")) {
+		if (leg->answered)
+			return;
+		leg->answered = TRUE;
+		if (!clawt_daemon_rings_hold(self, id)) {
+			drop_placed(self, leg->number, "it was answered elsewhere");
+			return;
+		}
+		asking = g_new0(Asking, 1);
+		asking->leg = leg->number;
+		on_key(self, FALSE, asking);
+	} else if (g_str_equal(state, "left")) {
+		gboolean answered = leg->answered;
+		/* libreclaw's words for it: `@you:server declined the call`. */
+		gboolean declined = g_str_has_suffix(reason, " declined the call");
+
+		g_message("call: %s stopped ringing over Matrix: %s", leg->agent,
+		          reason);
+		g_ptr_array_remove(self->legs->legs, leg);
+		if (declined)
+			clawt_daemon_rings_declined(self, id);
+		else if (answered)
+			clawt_daemon_rings_failed(self, id, reason);
+		/* Else it still rings here, for as long as it does. */
+	}
+}
+
 static void
 take_state(ClawtDaemon *self, const gchar *agent, JsonObject *payload)
 {
@@ -381,6 +500,10 @@ take_state(ClawtDaemon *self, const gchar *agent, JsonObject *payload)
 	/* An agent speaks of its own calls only. */
 	if (leg == NULL || g_strcmp0(leg->agent, agent) != 0)
 		return;
+	if (leg->placed && !leg->taken) {
+		take_placed_state(self, leg, state, reason);
+		return;
+	}
 	call = clawt_daemon_calls_find(self, leg->call);
 	if (g_str_equal(state, "trouble")) {
 		if (call != NULL)
@@ -448,6 +571,64 @@ on_history(ClawtLinkServer *server, const gchar *agent, const gchar *envelope,
 	clawt_daemon_calls_seed(self, leg->call, lines);
 }
 
+/* ── A call the agent makes ──────────────────────────────────────── */
+
+gboolean
+clawt_daemon_calls_matrix_place(ClawtDaemon *self, const gchar *agent,
+                                const gchar *id, const gchar *user,
+                                GError **error)
+{
+	ClawtLink *link = self->link_server != NULL
+		? clawt_link_server_get_link(self->link_server, agent) : NULL;
+	JsonObject *payload;
+	Leg *leg;
+	guint64 number;
+
+	if (self->legs == NULL || link == NULL) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_AGENT_STATE,
+		                    "the agent is not running");
+		return FALSE;
+	}
+	if (!is_user_id(user)) {
+		g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+		                    "calls.matrix_user is not a Matrix id such as "
+		                    "@you:example.org");
+		return FALSE;
+	}
+	if (!may_over_matrix(self, agent, error))
+		return FALSE;
+
+	leg = g_new0(Leg, 1);
+	leg->daemon = self;
+	leg->number = number = ++self->legs->made;
+	leg->agent = g_strdup(agent);
+	leg->sender = g_strdup(user);
+	leg->name = g_strdup(user);
+	leg->call = g_strdup(id);
+	leg->placed = TRUE;
+	g_ptr_array_add(self->legs->legs, leg);
+	payload = json_object_new();
+	json_object_set_string_member(payload, "call", id);
+	json_object_set_string_member(payload, "user", user);
+	json_object_set_boolean_member(payload, "video", FALSE);
+	if (tell(self, agent, "place", payload, error))
+		return TRUE;
+	leg = find_leg(self, number);
+	if (leg != NULL)
+		g_ptr_array_remove(self->legs->legs, leg);
+	return FALSE;
+}
+
+void
+clawt_daemon_calls_matrix_unplace(ClawtDaemon *self, const gchar *id,
+                                  const gchar *reason)
+{
+	Leg *leg = find_call(self, id);
+
+	if (leg != NULL && leg->placed && !leg->taken)
+		drop_placed(self, leg->number, reason);
+}
+
 /* ── The end ─────────────────────────────────────────────────────── */
 
 void
@@ -487,7 +668,9 @@ clawt_daemon_calls_matrix_closed(ClawtDaemon *self, const gchar *id,
 		return;
 	link = self->link_server != NULL
 		? clawt_link_server_get_link(self->link_server, leg->agent) : NULL;
+	/* Which room the agent rang in is not known; their chat has it all. */
 	if (written != NULL && *written != '\0' && link != NULL &&
+	    leg->room != NULL &&
 	    clawt_link_get_can_inject(link)) {
 		g_autoptr(GError) error = NULL;
 		g_autofree gchar *escaped = clawt_preamble_escape_all(written);
@@ -521,7 +704,7 @@ clawt_daemon_calls_matrix_agent_gone(ClawtDaemon *self, const gchar *agent)
 			continue;
 		/* A call that is on is ended by daemon-call.c, and closed. */
 		leg->left = TRUE;
-		if (leg->call == NULL)
+		if (leg->call == NULL || (leg->placed && !leg->taken))
 			g_ptr_array_remove_index(self->legs->legs, i - 1);
 	}
 }

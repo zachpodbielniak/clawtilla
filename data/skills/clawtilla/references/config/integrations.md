@@ -512,7 +512,7 @@ on every device you read Matrix on.
 ### `integrations.events`
 
 - Type: list of strings
-- Default: `question,error`
+- Default: `question,error,call`
 - Since: 0.2.0
 
 notify: what is worth interrupting you for.
@@ -520,14 +520,16 @@ notify: what is worth interrupting you for.
 `question` -- an agent said something to you and is waiting.
 `done` -- a task finished.
 `error` -- an agent stopped in a way nobody asked for.
+`call` -- an agent is ringing you (`agents.calls.may_call_me`, off
+until you allow it).
 `routine` -- a scheduled run failed.
 `update` -- a newer clawtilla exists.
 `budget` -- a daily spending cap refused work
 (`orchestration.daily_fleet_budget_micros`, or an agent's
 `orchestration.daily_agent_budget_micros`).
 
-The default is question and error, which is the whole rule: blocked
-on you, or broken. A notifier that fires on every turn is one people
+The default is question, error and call, which is the whole rule:
+blocked on you, broken, or ringing you. A notifier that fires on every turn is one people
 turn off, and then it is not there for the two that mattered.
 
 ### `integrations.priority`

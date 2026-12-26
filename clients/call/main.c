@@ -128,19 +128,54 @@ run_call(gint notes_fd, gint media_fd)
 	return EXIT_SUCCESS;
 }
 
+typedef struct {
+	JsonObject *report;
+	guint       waiting;
+} Checks;
+
+/* The last to come back says it all. */
+static void
+one_checked(Checks *checks)
+{
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *text = NULL;
+
+	if (--checks->waiting > 0)
+		return;
+	node = json_node_init_object(json_node_alloc(), checks->report);
+	text = json_to_string(node, FALSE);
+	g_print("%s\n", text);
+	g_main_loop_quit(loop);
+}
+
 static void
 on_checked(GObject *source, GAsyncResult *result, gpointer user_data)
 {
+	static const gchar * const halves[] = { "hear", "speak" };
 	g_autoptr(JsonObject) report = clawt_call_check_finish(result);
-	g_autoptr(JsonNode) node = json_node_init_object(json_node_alloc(),
-	                                                 report);
-	g_autofree gchar *text = json_to_string(node, FALSE);
+	Checks *checks = user_data;
+	guint i;
 
 	(void)source;
-	(void)user_data;
 
-	g_print("%s\n", text);
-	g_main_loop_quit(loop);
+	for (i = 0; i < G_N_ELEMENTS(halves); i++)
+		if (json_object_has_member(report, halves[i]))
+			json_object_set_member(checks->report, halves[i],
+				json_node_copy(json_object_get_member(report, halves[i])));
+	one_checked(checks);
+}
+
+static void
+on_realtime_checked(GObject *source, GAsyncResult *result,
+                    gpointer user_data)
+{
+	Checks *checks = user_data;
+
+	(void)source;
+
+	json_object_set_object_member(checks->report, "realtime",
+		clawt_call_realtime_check_finish(result));
+	one_checked(checks);
 }
 
 /* The services to try come on standard input: a key is not an argument. */
@@ -152,6 +187,8 @@ run_check(void)
 		g_unix_input_stream_new(STDIN_FILENO, FALSE);
 	g_autoptr(GError) error = NULL;
 	JsonObject *root;
+	Checks checks = { NULL, 0 };
+	gboolean halves;
 
 	if (!json_parser_load_from_stream(parser, input, NULL, &error) ||
 	    json_parser_get_root(parser) == NULL ||
@@ -161,15 +198,27 @@ run_check(void)
 		return 2;
 	}
 	root = json_node_get_object(json_parser_get_root(parser));
-	if (!json_object_has_member(root, "hear") ||
-	    !json_object_has_member(root, "speak")) {
-		g_printerr("clawtilla-call: --check needs both hear and speak\n");
+	halves = json_object_has_member(root, "hear") &&
+	         json_object_has_member(root, "speak");
+	if (!halves && !json_object_has_member(root, "realtime")) {
+		g_printerr("clawtilla-call: --check needs hear and speak, or "
+		           "realtime\n");
 		return 2;
 	}
-	clawt_call_check_async(json_object_get_object_member(root, "hear"),
-	                       json_object_get_object_member(root, "speak"),
-	                       NULL, NULL, CHECK_MS, on_checked, NULL);
+	/* Counted before either starts: one can be over at once. */
+	checks.report = json_object_new();
+	checks.waiting = (halves ? 1 : 0) +
+	                 (json_object_has_member(root, "realtime") ? 1 : 0);
+	if (json_object_has_member(root, "realtime"))
+		clawt_call_realtime_check_async(
+			json_object_get_object_member(root, "realtime"), CHECK_MS,
+			on_realtime_checked, &checks);
+	if (halves)
+		clawt_call_check_async(json_object_get_object_member(root, "hear"),
+		                       json_object_get_object_member(root, "speak"),
+		                       NULL, NULL, CHECK_MS, on_checked, &checks);
 	g_main_loop_run(loop);
+	json_object_unref(checks.report);
 	return EXIT_SUCCESS;
 }
 

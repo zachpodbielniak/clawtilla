@@ -3877,7 +3877,7 @@ on every device you read Matrix on.
 *** =integrations.events=
 
 - Type :: list of strings
-- Default :: =question,error=
+- Default :: =question,error,call=
 - Since :: 0.2.0
 
 notify: what is worth interrupting you for.
@@ -3885,14 +3885,16 @@ notify: what is worth interrupting you for.
 `question` -- an agent said something to you and is waiting.
 `done` -- a task finished.
 `error` -- an agent stopped in a way nobody asked for.
+`call` -- an agent is ringing you (`agents.calls.may_call_me`, off
+until you allow it).
 `routine` -- a scheduled run failed.
 `update` -- a newer clawtilla exists.
 `budget` -- a daily spending cap refused work
 (`orchestration.daily_fleet_budget_micros`, or an agent's
 `orchestration.daily_agent_budget_micros`).
 
-The default is question and error, which is the whole rule: blocked
-on you, or broken. A notifier that fires on every turn is one people
+The default is question, error and call, which is the whole rule:
+blocked on you, broken, or ringing you. A notifier that fires on every turn is one people
 turn off, and then it is not there for the two that mattered.
 
 *** =integrations.priority=
@@ -5815,6 +5817,74 @@ The service's API key, if it wants one.
 What the service charges to say a thousand characters, in millionths of
 a dollar. As calls.hear.cost_micros_per_minute.
 
+** =calls.realtime=
+
+A voice model that talks to the caller itself, for the agents whose
+calls.mode is realtime. It answers at once, and asks the agent for
+anything that has to be known or done; calls.hear and calls.speak are
+not used on such a call.
+
+*** =calls.realtime.service=
+
+- Type :: enum
+- Values :: none, openai, xai
+- Default :: =none=
+- Since :: 0.110.0
+
+xai: xAI's Grok Voice. openai: OpenAI's Realtime API, or a server of
+your own that speaks it (calls.realtime.url). none: agents answer their
+calls themselves.
+
+All sound of the call is sent there, and so are the agent's name,
+description and SOUL.org, the last messages of your chat with it
+(calls.context_messages) and its answers on the call. A client says
+where to during the call. Your camera and screen are not sent there.
+
+*** =calls.realtime.url=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.110.0
+
+The service's ws:// or wss:// address. Empty for the usual one.
+
+*** =calls.realtime.model=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.110.0
+
+The voice model to ask for. Empty for grok-voice-latest or
+gpt-realtime-2.1.
+
+*** =calls.realtime.voice=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.110.0
+
+The voice, as the service names it. An agent can have one of its own
+(calls.voice on the agent). Empty for the service's usual one.
+
+*** =calls.realtime.key=
+
+- Type :: secret reference
+- Default :: unset
+- Since :: 0.110.0
+
+The service's API key. Only the program that carries the call is given
+it; an agent never is.
+
+*** =calls.realtime.cost_micros_per_minute=
+
+- Type :: integer
+- Default :: =0=
+- Since :: 0.110.0
+
+What the service charges for a minute of a call, in millionths of a
+dollar. Added to the agent's spending when the call ends, instead of
+what calls.hear and calls.speak cost.
+
 *** =calls.models_dir=
 
 - Type :: path
@@ -5889,6 +5959,46 @@ these it would not know what you were just talking about.
 Whether a call leaves a note in your chat. The agent writes it when you
 hang up, which is one more turn, and is told it with your next message
 there. Everything said is kept in the call's own session either way.
+
+*** =calls.ring_seconds=
+
+- Type :: integer
+- Default :: =45=
+- Since :: 0.110.0
+
+How long an agent that calls you rings before it gives up and leaves a
+message (10 to 120). A Matrix client stops ringing after 45 whatever
+this says. Which agents may call you is calls.may_call_me on each.
+
+*** =calls.rings_per_hour=
+
+- Type :: integer
+- Default :: =3=
+- Since :: 0.110.0
+
+How often one agent may ring you in an hour, answered or not. 0 for no
+limit.
+
+*** =calls.quiet_hours=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.110.0
+
+When no agent may ring you, such as 22:00-08:00, by the daemon's clock.
+An agent that tries is told, and can write instead. Empty for never;
+one that cannot be read stops every ring.
+
+*** =calls.matrix_user=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.110.0
+
+Your own Matrix id, @you:example.org. An agent that calls you then rings
+you there as well, in its direct chat with you, and whoever answers as
+that user is taken for you. Empty and only clawtilla's clients ring.
+See docs/calls-matrix.org.
 
 ** =federation=
 
@@ -9646,14 +9756,28 @@ matrix-glib, and runtime.network: open: the sound of a call goes over
 UDP to addresses the call names, which the gate does not carry.
 See docs/calls-matrix.org.
 
+*** =agents.calls.mode=
+
+- Type :: enum
+- Values :: agent, realtime
+- Default :: =agent=
+- Since :: 0.110.0
+
+Who answers when it is called. agent: it does, and everything you say
+is a turn of its own; a faster model for that is calls.model. realtime:
+the voice model in calls.realtime speaks for it, answers at once, and
+asks it for what has to be known or done. That model can only ask the
+agent, see how far it is, and hang up. A Matrix call with several
+people on it is always the agent's own.
+
 *** =agents.calls.voice=
 
 - Type :: string
 - Default :: unset
 - Since :: 0.107.0
 
-Its own voice, as calls.speak.service names it. Empty for the one in
-calls.speak.voice.
+Its own voice, as the service that speaks names it: calls.speak, or
+calls.realtime when calls.mode is realtime. Empty for the voice there.
 
 *** =agents.calls.model=
 
@@ -9672,6 +9796,17 @@ starts to speak sooner. Empty for the one it always uses.
 
 Its reasoning effort on a call: low, medium, high, xhigh or max. Empty
 for the one it always uses.
+
+*** =agents.calls.may_call_me=
+
+- Type :: boolean
+- Default :: =false=
+- Warning :: hands over real authority; see [[file:security.org][security.org]]
+- Since :: 0.110.0
+
+Whether it may ring you by itself (clawtilla_call_user), within
+calls.quiet_hours and calls.rings_per_hour. It has to say why, you see
+that before you answer, and a call you do not take becomes a message.
 
 *** =agents.env=
 

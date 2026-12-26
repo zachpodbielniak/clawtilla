@@ -837,9 +837,14 @@ void clawt_mcp_tools_set_matrix_hooks(ClawtMcpTools             *self,
  * @show: puts the agent's screen on the call that @room is, or takes it
  *   off, and answers what to tell the agent (transfer full), with
  *   @is_error set on a refusal.  Since 0.109.0
+ * @may_ring: whether the agent may call the operator, by its settings.
+ *   Since 0.110.0
+ * @ring: rings the operator with a @reason, the first words to @say and
+ *   what to know on the call, and answers through the reply exactly once:
+ *   what became of it, or why it was refused.  Since 0.110.0
  *
  * What the daemon supplies so an agent can look, and be looked at, while
- * it is on a call.  Unset, the `clawtilla_call_*` tools are offered to
+ * it is on a call, and make one.  Unset, the `clawtilla_call_*` tools are offered to
  * nobody.
  *
  * Since: 0.108.0
@@ -856,6 +861,14 @@ typedef struct {
                      const gchar        *room,
                      gboolean            on,
                      gboolean           *is_error,
+                     gpointer            user_data);
+    gboolean (*may_ring)(const gchar *agent_id, gpointer user_data);
+    void     (*ring)(const gchar        *agent_id,
+                     const gchar        *reason,
+                     const gchar        *say,
+                     const gchar        *notes,
+                     ClawtMcpMediaReply  reply,
+                     gpointer            reply_data,
                      gpointer            user_data);
 } ClawtMcpCallHooks;
 

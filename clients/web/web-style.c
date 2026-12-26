@@ -305,6 +305,7 @@ clawt_web_stylesheet(void)
       "background:var(--info-bg);color:var(--info-fg);font-size:13px}"
     ".call-line .call-text{flex:1;margin:0;min-width:0}"
     ".call-line a{color:inherit}"
+    ".call-line .call-how{margin:0;font-size:13px;opacity:.75}"
     ".call-line form{margin:0}"
     ".call-notice{margin:0;padding:8px 20px;font-size:13px;color:var(--bad-fg)}"
     ".fed-banner{background:var(--info-bg);color:var(--info-fg);"

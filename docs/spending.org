@@ -251,7 +251,7 @@ Since 0.75.0 an agent can spend on two media services as well as on turns (see [
 
 ** Speech on calls
 
-Since 0.107.0. A call's turns are turns like any other. What its speech services charge is recorded when it ends, beside the paid media above (tool =speech=) and with the same effect on the daily caps: the minutes it was on at =calls.hear.cost_micros_per_minute=, and the characters spoken at =calls.speak.cost_micros_per_1000_characters=. Both are 0 until you set them, because clawtilla knows no service's prices; a call through a service with no price set is counted as free and not as unknown.  See [[file:calls.org][calls.org]].
+Since 0.107.0. A call's turns are turns like any other. What its speech services charge is recorded when it ends, beside the paid media above (tool =speech=) and with the same effect on the daily caps: the minutes it was on at =calls.hear.cost_micros_per_minute=, and the characters spoken at =calls.speak.cost_micros_per_1000_characters=. An agent with a voice model in between (=agents.calls.mode: realtime=) costs =calls.realtime.cost_micros_per_minute= instead of both, and its own turns only for what that model asks it. All are 0 until you set them, because clawtilla knows no service's prices; a call through a service with no price set is counted as free and not as unknown.  See [[file:calls.org][calls.org]].
 
 ** Windows
 

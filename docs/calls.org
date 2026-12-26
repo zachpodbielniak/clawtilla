@@ -3,14 +3,21 @@
 #+authors: clawtilla
 #+categories: clients agents speech security
 #+created: 2026-12-25T22:30:00-05:00
-#+updated: 2026-12-26T03:30:00-05:00
-#+version: 0.108.0
+#+updated: 2026-12-26T18:00:00-05:00
+#+version: 0.110.0
 
 * Calls
 
-You can call an agent and talk to it. What you say is written down and goes to the agent as a message; what it answers is read out to you while it is still writing. It is the same agent, with its own tools, memory and rules, and not a voice assistant standing in for it.
+You can call an agent and talk to it. What you say is written down and goes to the agent as a message; what it answers is read out to you while it is still writing. It is the same agent, with its own tools, memory and rules. A voice model can stand between you and it, for quicker answers, if you choose that ([[*A voice model in between][A voice model in between]]).
 
-This is VENTURE #1045. Calling from a terminal is in 0.107.0, and from the desktop client, with your camera and your screen, in 0.108.0. Matrix calls and agents that call you are later parts of it.
+This is VENTURE #1045:
+
+| Since | What |
+|-------+------|
+| 0.107.0 | calling from a terminal |
+| 0.108.0 | from the desktop client, with your camera and your screen |
+| 0.109.0 | over Matrix |
+| 0.110.0 | an agent can call you; a voice model in between |
 
 | Piece | Where |
 |-------+-------|
@@ -21,6 +28,8 @@ This is VENTURE #1045. Calling from a terminal is in 0.107.0, and from the deskt
 | The caller's microphone and speaker | =src/call/clawt-call-phone.[ch]= |
 | The caller's camera and screen | =src/call/clawt-call-source.[ch]= |
 | The speech services, and trying them | =src/call/clawt-call-speech.[ch]=, =src/call/clawt-call-check.[ch]= |
+| A voice model in between | =src/call/clawt-call-realtime.[ch]= |
+| An agent that calls you | =src/core/daemon-call-ring.c= |
 | The local models that can be fetched | =src/call/clawt-call-models.[ch]= |
 | ~clawtilla call~ | =clients/cli/call.[ch]= |
 | The desktop client's call | =clients/gtk/gtk-call.c= |
@@ -133,6 +142,43 @@ agents:
 
 =agents.calls.model= and =agents.calls.effort= are for the call's turns alone. The agent's chat and its other work go on with the model it always uses.
 
+*** A voice model in between
+
+Since 0.110.0. With =agents.calls.mode: realtime= a model that hears and speaks by itself holds the conversation, such as xAI's Grok Voice or OpenAI's Realtime API. It answers at once, and asks the agent for everything that has to be known or done.
+
+#+begin_src yaml
+calls:
+  realtime:
+    service: xai                              # or openai
+    key: { file: ~/.secrets/xai }
+    voice: ara                                # as the service names it
+    cost_micros_per_minute: 50000             # what you pay: 5 cents here
+agents:
+  - id: chief
+    calls:
+      mode: realtime                          # the others go on by themselves
+#+end_src
+
+=clawtilla call check chief= then connects to that service, and answers =Talking   ok=. It says nothing there.
+
+| | The agent itself (=agent=) | A voice model (=realtime=) |
+|-+----------------------------+----------------------------|
+| Who talks to you | the agent | another model, in its name |
+| Small talk, "say that again" | a turn of the agent | the voice model's, at once |
+| A question about your work | a turn of the agent | the voice model asks the agent, and tells you what it said |
+| Your voice goes to | =calls.hear= | the service, all of it |
+| Works on your own machine alone | yes | only with a server of your own that speaks OpenAI's protocol, at =calls.realtime.url= |
+| =calls.hear= and =calls.speak= | needed | not used |
+
+- *It has three tools*: ask the agent, see how far the agent is, and hang up. Anything else it asks for is refused, whatever it calls it. What acts is always the agent, by its own rules, and *nothing said approves anything* here either.
+- *It can be wrong in its own words.* It repeats what the agent said in its own way, and may answer small things without asking. Choose =agent= for a call where every word counts.
+- *The agent knows what was said.* Everything you and the voice said is in the call's session, the voice's words as =[voice]= and its questions as =[the voice asks]=, and the agent is given what is new with each question and before it writes the summary.
+- *What the service is given*: all sound of the call, the agent's name, its description, its =SOUL.org= (or =agents.persona.system_prompt=), the last =calls.context_messages= of your chat with it, and the agent's answers on the call. On a Matrix call with somebody else, not your chat. Your camera and your screen go to the agent and not to the service.
+- *When the line to the service drops* it is dialled again, up to three times, and told what was said. Answers that came meanwhile are not lost. After that the call ends and says why.
+- *A Matrix call in a group* is always the agent's own, whatever its mode: a voice model hears one person. That takes =calls.hear= and =calls.speak=.
+- =agents.calls.voice= is the voice here too, as this service names it. =calls.greeting= and =calls.filler= are said by it in its own voice; =calls.pause_ms= and =calls.filler_ms= do nothing, because the service decides when you have finished.
+- What has been tried: a stand-in of the service on the same machine, with ai-glib's own client (=tests/test-call-realtime-live.c=). Not a paid one.
+
 *** How soon it answers
 
 Measured on 2026-12-26 with clawtilla 0.107.0 and Claude Code 2.1.358, on a desktop with 20 processors: two calls of five short questions, everything but the agent's model on the same machine. The times are averages, in seconds, from the end of the caller's last word.
@@ -195,6 +241,35 @@ The web and libregnum clients cannot hold a call themselves: neither has a way t
 
 Since 0.109.0 an agent that is on Matrix answers when you ring it there, from lattice or Element, wherever you are (VENTURE #1050). It takes a LiveKit server beside your homeserver, and a device verification between you and the agent, without which a call is silent. [[file:calls-matrix.org][calls-matrix.org]] has all of it; =clawtilla call check --matrix= says what is missing.
 
+** When an agent calls you
+
+Since 0.110.0 (VENTURE #1051). An agent may ring you when something cannot wait. *No agent may until you say so*, for each one:
+
+#+begin_src sh
+clawtilla agent set chief calls.may_call_me true
+clawtilla agent restart chief        # it is given the tool when it starts
+#+end_src
+
+[[file:images/calls/call-ringing.png]]
+
+- *It says why.* The reason is on the card, in the notification and in the terminal before you answer.
+- *Every client rings*: the desktop client with its card, a beep, and *Answer* and *Decline*; the web and libregnum clients with the line and *Decline*, because neither holds a call; a terminal with =clawtilla call answer= and =clawtilla call decline=. The first to answer has the call and the rest stop.
+- *Your telephone rings* when you have a notifier: the =call= kind is among the ones it sends by default ([[file:integrations.org][integrations.org]]). An =events= list you wrote before 0.110.0 needs =call= added.
+- *Over Matrix too* when =calls.matrix_user= is your own Matrix id and the agent is there ([[file:calls-matrix.org::*When an agent calls you][calls-matrix.org]]).
+- *One you do not take* is a line in your chat: "I tried to call you: ...". So is one you decline. The agent is told which it was, and not to ring again for it.
+- *The first thing you hear* is what it had to say, and it knows why it called.
+
+| It is not rung when | Set by |
+|---------------------+--------|
+| the agent may not | =agents.calls.may_call_me= |
+| it is night | =calls.quiet_hours=, such as =22:00-08:00=, by the daemon's clock. One that cannot be read stops every ring |
+| it has rung enough | =calls.rings_per_hour= (3), answered or not |
+| you are on a call, or another agent rings | one at a time |
+| it cannot be called itself: speech is not set up, its calls are off | as for your own calls |
+| another agent's message started its turn | an agent cannot have another ring you |
+
+It is an action of the class =external=, so an agent whose rules say ~external=ask~ waits for your approval before it rings.
+
 ** On a call in a terminal
 
 #+begin_src sh
@@ -228,14 +303,14 @@ You hang up; the agent stops; =calls.max_minutes= is up; its budget is spent; th
 
 - *Nothing you say approves anything.* When the agent waits for an approval it can only say so. The inbox, the CLI and the clients answer it, as always. A voice is not a login: anybody in the room has one.
 - *It is held to the same rules.* Its words arrive in the agent's mailbox as any message of yours does, so its action rules, budgets and permissions apply.
-- *An agent cannot make, hear or end a call.* No =call.*= frame is served on an agent's socket. On a Matrix call it can show and take away its own screen (=clawtilla_call_show=).
+- *An agent cannot listen to a call, and can begin one only by ringing you.* No =call.*= frame is served on an agent's socket. On a Matrix call it can show and take away its own screen (=clawtilla_call_show=).
 - *It cannot take a word back.* When a CLI rewrites something it had already streamed, you may have heard the first version.
 - *No sound is kept*, by the daemon, the helper or the client. A picture a client sends is a file in the agent's exchange directory until the call is over, and then deleted.
 
 ** What it costs
 
 - *The agent's turns*, as in the chat, plus one for the summary. They are in the spending ledger, under the session's room.
-- *Speech*, for a service that charges. clawtilla knows nobody's prices, so tell it: =calls.hear.cost_micros_per_minute= and =calls.speak.cost_micros_per_1000_characters=, in millionths of a dollar. It is added to the agent's spending when the call ends ([[file:spending.org][spending.org]]).
+- *Speech*, for a service that charges. clawtilla knows nobody's prices, so tell it: =calls.hear.cost_micros_per_minute= and =calls.speak.cost_micros_per_1000_characters=, in millionths of a dollar. With a voice model in between it is =calls.realtime.cost_micros_per_minute= instead of those two. It is added to the agent's spending when the call ends ([[file:spending.org][spending.org]]).
 
 ** Settings
 
@@ -251,6 +326,9 @@ You hang up; the agent stops; =calls.max_minutes= is up; its budget is spent; th
 | =calls.speak.speed= | =1.0= | =1.2= is a fifth faster |
 | =calls.speak.sample_rate= | =0= | only for a server whose bare samples come at an unusual rate |
 | =calls.hear.cost_micros_per_minute=, =calls.speak.cost_micros_per_1000_characters= | =0= | what they charge |
+| =calls.realtime.service= | =none= | the voice model for agents whose mode is =realtime=: =xai= or =openai= |
+| =calls.realtime.url=, =calls.realtime.model=, =calls.realtime.voice=, =calls.realtime.key= | | where it is (empty: the service's own address), and which |
+| =calls.realtime.cost_micros_per_minute= | =0= | what it charges |
 | =calls.models_dir= | | where local models are |
 | =calls.max_minutes= | =60= | the longest a call may be; =0= for no limit |
 | =calls.pause_ms= | =700= | the silence that ends what you say, 200 to 5000 |
@@ -258,11 +336,17 @@ You hang up; the agent stops; =calls.max_minutes= is up; its budget is spent; th
 | =calls.greeting= | | what it says first |
 | =calls.context_messages= | =20= | how much of your chat it is reminded of |
 | =calls.summary= | =true= | whether a call leaves a line in your chat |
+| =calls.ring_seconds= | =45= | how long an agent that calls you rings, 10 to 120 |
+| =calls.rings_per_hour= | =3= | how often one agent may; =0= for no limit |
+| =calls.quiet_hours= | | when none may, =22:00-08:00= |
+| =calls.matrix_user= | | your Matrix id, to be rung there as well |
 | =agents.calls.enabled= | =true= | whether this agent takes calls |
 | =agents.calls.matrix= | =true= | whether it takes them over Matrix too |
+| =agents.calls.mode= | =agent= | who answers: the agent, or a voice model that asks it (=realtime=) |
+| =agents.calls.may_call_me= | =false= | whether it may ring you |
 | =agents.calls.voice=, =agents.calls.model=, =agents.calls.effort= | | its own |
 
-A change is there for the next call after =clawtilla config reload=. No agent has to be restarted.
+A change is there for the next call after =clawtilla config reload=. No agent has to be restarted, except for =agents.calls.may_call_me=: an agent reads its list of tools when it starts.
 
 ** Troubleshooting
 
@@ -288,6 +372,16 @@ Begin with =clawtilla call check=, on its own or with an agent's name. It speaks
 | It is slow to answer: its words come late too | the agent's model, or a tool it uses | =agents.calls.model= and =agents.calls.effort=; then =calls.pause_ms= down |
 | It answers only when it has written everything | this agent's libreclaw is older than 0.49.0 and does not send words as they are written | update it: =make deps=, and restart the agent |
 | Its voice is too deep and slow, or too high and fast | the server's samples have another rate than was thought | =calls.speak.sample_rate= |
+| "this agent's calls.mode is realtime, and there is no voice for it" | =calls.realtime.service= is =none= | set it, or =agents.calls.mode: agent= |
+| =Talking no: calls.realtime.url has to be ...= | the address is no web socket | =ws://= or =wss://=, or leave it empty |
+| "Realtime voice HTTP status 401" | the service does not take the key | =calls.realtime.key= |
+| "The realtime voice hung up", and the call goes on | the line to the service dropped and is dialled again | nothing; when the call ends with it, =clawtilla call check AGENT= |
+| The voice answers what only the agent can know | a voice model guesses | tell it so in the agent's =SOUL.org=, or =agents.calls.mode: agent= |
+| An agent says that it may not call you | =agents.calls.may_call_me= is off, or it was started before you turned it on | set it, and restart the agent |
+| =clawtilla config validate= warns about =calls.quiet_hours=, =calls.matrix_user= or =agents.calls.mode= | a value that would keep a call from working | what the warning says |
+| "Not rung: ..." | the words after it say what stopped it | the table in [[*When an agent calls you][When an agent calls you]] |
+| It rang and you heard nothing | no client was open | a notifier with the =call= kind, or =calls.matrix_user= |
+| "that call is not ringing any more" | answered elsewhere, or over | the chat says which |
 | "lost the daemon" | the connection broke; the call is over | call again: the chat has the line about it |
 
 The daemon's log says when a call ends and why, on a line that begins =call:=.
@@ -310,11 +404,11 @@ clawtilla call  ── sound ──▶ clawtillad ──▶ clawtilla-call      
 - *The daemon has only words.* They go through ~ClawtMailboxRouter~ like any message, so nothing about permissions is written twice.
 - *What has been spoken is counted by the speaker.* A client says which piece of sound has come out (=PLAYED=). That is how the agent is told where you cut it off.
 
-The helper and the daemon talk in notes: JSON objects with a =kind=, in the same frames as the media ([[file:ipc-protocol.org][ipc-protocol.org]], "Call media"), over a private socket pair. A =turn= numbers what the caller said, from 1.
+The helper and the daemon talk in notes: JSON objects with a =kind=, in the same frames as the media ([[file:ipc-protocol.org][ipc-protocol.org]], "Call media"), over a private socket pair. A =turn= numbers what the caller said, from 1; with a voice model in between, what that asked. Several of its questions can be open at once, and =join=, =heard=, =interrupted= and =command= are never sent.
 
 | Note | From | Members | Means |
 |------+------+---------+-------|
-| =begin= | daemon | =name=, =hear=, =speak=, =can_join=, =filler=, =filler_ms=, =pause_ms=, =greeting= | first, once: how to do it; the keys are in here |
+| =begin= | daemon | =name=, =hear= and =speak= or =realtime= (=service=, =url=, =model=, =voice=, =key=, =instructions=, =workspace=, =follow=), =can_join=, =filler=, =filler_ms=, =pause_ms=, =greeting= | first, once: how to do it; the keys are in here |
 | =ready= | helper | | the services answered |
 | =ask= | helper | =turn=, =text=, =pictures= | the caller said this; so many pictures came just before |
 | =join= | helper | =turn=, =running=, =text=, =pictures= | the same, while turn =running= is still being answered |
@@ -324,9 +418,9 @@ The helper and the daemon talk in notes: JSON objects with a =kind=, in the same
 | =heard= | helper | =turn=, =text= | what of the last answer was heard, when it was cut off |
 | =interrupted= | helper | =turn=, =reason=, =stop= | the caller spoke; with =stop=, they said so |
 | =state= | helper | =state=, =muted= | listening, thinking, speaking |
-| =caption= | helper | =who=, =text=, =final= | what was said, to be shown |
+| =caption= | helper | =who=, =text=, =final=, =cut= | what was said, to be shown; from a voice model also to be written down. =cut= when it was interrupted |
 | =command= | helper | =name= | a spoken command |
-| =trouble= | helper | =text= | something failed and the call goes on |
+| =trouble= | helper | =text= | something failed and the call goes on; with no =text=, it is over |
 | =failed= | helper | =text= | it cannot go on |
 | =mute= | daemon | =on= | |
 | =say= | daemon | =text= | say this, from nobody's turn |

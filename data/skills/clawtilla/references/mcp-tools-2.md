@@ -89,6 +89,7 @@ yourself. See [skills-and-teach.md](skills-and-teach.md).
 | `clawtilla_computer_edit` | exact-text replace inside the computer; unique unless `replace_all` | path*, old_string*, new_string*, replace_all | confined-computer | write |
 | `clawtilla_computer_glob` | find files by pattern (bash globstar, or find) | pattern*, path, offset, limit | confined-computer | read |
 | `clawtilla_computer_grep` | search contents (ripgrep, or grep -r); unreadable files are named after the matches | pattern*, path, glob, ignore_case, files_only, context, offset, limit | confined-computer | read |
+| `clawtilla_call_user` | ring the operator and talk to them; answers when they do, decline, or do not | reason*, say, notes | `calls.may_call_me`; not in a turn another agent started ([calls.md](calls.md)) | external |
 | `clawtilla_call_look` | on a voice call: the newest still of what the caller shows you | source (`camera`, `screen`), turn_room | calls set up, `calls.enabled` | read |
 | `clawtilla_call_show` | on a voice call over Matrix: show everybody on it your virtual display, or take it off | show (default true), turn_room | calls set up, `calls.enabled` | external |
 | `clawtilla_display_screenshot` | picture of your virtual display, in screen pixels | -- | display | read |

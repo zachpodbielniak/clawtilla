@@ -1102,6 +1102,10 @@ on_calls(ClawtLrgApp *app, JsonNode *reply, const GError *error,
 
     /* An older daemon has no calls, which is the same as none. */
     clawt_lrg_calls_draw(app, shell.calls,
+                         root != NULL &&
+                         json_object_has_member(root, "ringing")
+                         ? json_object_get_array_member(root, "ringing")
+                         : NULL,
                          root != NULL && json_object_has_member(root, "calls")
                          ? json_object_get_array_member(root, "calls")
                          : NULL);
@@ -1375,7 +1379,8 @@ clawt_lrg_window_event(ClawtLrgApp *app, ClawtEvent *event)
     if (g_str_has_prefix(kind, "room."))
         refresh_soon(app, REFRESH_ROOMS);
 
-    if (g_strcmp0(kind, "call.changed") == 0)
+    if (g_strcmp0(kind, "call.changed") == 0 ||
+        g_strcmp0(kind, "call.ring") == 0)
         refresh_soon(app, REFRESH_CALLS);
 
     if (g_strcmp0(kind, "turn.step") == 0 ||

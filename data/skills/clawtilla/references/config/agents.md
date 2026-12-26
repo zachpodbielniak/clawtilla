@@ -2831,14 +2831,28 @@ matrix-glib, and runtime.network: open: the sound of a call goes over
 UDP to addresses the call names, which the gate does not carry.
 See docs/calls-matrix.org.
 
+### `agents.calls.mode`
+
+- Type: enum
+- Values: agent, realtime
+- Default: `agent`
+- Since: 0.110.0
+
+Who answers when it is called. agent: it does, and everything you say
+is a turn of its own; a faster model for that is calls.model. realtime:
+the voice model in calls.realtime speaks for it, answers at once, and
+asks it for what has to be known or done. That model can only ask the
+agent, see how far it is, and hang up. A Matrix call with several
+people on it is always the agent's own.
+
 ### `agents.calls.voice`
 
 - Type: string
 - Default: unset
 - Since: 0.107.0
 
-Its own voice, as calls.speak.service names it. Empty for the one in
-calls.speak.voice.
+Its own voice, as the service that speaks names it: calls.speak, or
+calls.realtime when calls.mode is realtime. Empty for the voice there.
 
 ### `agents.calls.model`
 
@@ -2857,6 +2871,17 @@ starts to speak sooner. Empty for the one it always uses.
 
 Its reasoning effort on a call: low, medium, high, xhigh or max. Empty
 for the one it always uses.
+
+### `agents.calls.may_call_me`
+
+- Type: boolean
+- Default: `false`
+- Warning: hands over real authority; read security.md first
+- Since: 0.110.0
+
+Whether it may ring you by itself (clawtilla_call_user), within
+calls.quiet_hours and calls.rings_per_hour. It has to say why, you see
+that before you answer, and a call you do not take becomes a message.
 
 ### `agents.env`
 

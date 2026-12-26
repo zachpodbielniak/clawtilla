@@ -189,6 +189,7 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 3. `clawtilla call check` until both halves say `ok`.
 4. Quicker answers: `clawtilla agent set <agent> calls.model <a fast model of its provider>`.
 5. The operator runs `clawtilla call <agent>`. See [calls.md](calls.md).
+6. To let it ring them: `clawtilla agent set <agent> calls.may_call_me true`, `clawtilla agent restart <agent>`, and `calls.quiet_hours: "22:00-08:00"` in clawtilla.yaml. Only when they asked for it.
 
 ## Recover a stuck task
 

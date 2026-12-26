@@ -3103,10 +3103,47 @@ test_a_call_on_any_page(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * An agent that is calling is on any page too, with its reason and who can
+ * answer; this client can turn it down.
+ */
+static void
+test_a_ring_on_any_page(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *late = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "call.status",
+	     "{\"enabled\":true,\"calls\":[],\"ringing\":[{\"ring\":\"r1\","
+	     "\"agent\":\"beta\",\"state\":\"ringing\","
+	     "\"reason\":\"<b>the shed</b> burns\"}]}");
+	page = get(&fixture, "/calls");
+	g_assert_nonnull(strstr(page, "beta is calling you: "
+	                              "&lt;b&gt;the shed&lt;/b&gt; burns"));
+	g_assert_nonnull(strstr(page, "clawtilla call answer"));
+	g_assert_nonnull(strstr(page, "action=\"/calls/decline\""));
+
+	refuses(fixture.daemon, "call.decline",
+	        "that call is not ringing any more");
+	late = post(&fixture, "/calls/decline", "ring=r1");
+	g_assert_nonnull(strstr(late, "that call is not ringing any more"));
+	{
+		g_autoptr(JsonNode) sent = asked(fixture.daemon, "call.decline");
+
+		g_assert_cmpstr(json_object_get_string_member(
+			json_node_get_object(sent), "ring"), ==, "r1");
+	}
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
 	g_test_init(&argc, &argv, G_TEST_OPTION_ISOLATE_DIRS, NULL);
+
+	g_test_add_func("/web-pages/calls/ringing", test_a_ring_on_any_page);
 
 	g_test_add_func("/web-pages/gate/names", test_the_names_that_are_ours);
 	g_test_add_func("/web-pages/gate/foreign-name",

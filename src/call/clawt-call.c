@@ -103,7 +103,8 @@ take_note(ClawtCall *self, JsonObject *note)
 		self->failure = g_strdup(text);
 	} else if (g_str_equal(kind, "trouble")) {
 		g_free(self->trouble);
-		self->trouble = g_strdup(text);
+		/* None any more, when it says nothing. */
+		self->trouble = *text != '\0' ? g_strdup(text) : NULL;
 		g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
 	} else if (g_str_equal(kind, "state")) {
 		g_free(self->activity);
@@ -577,4 +578,17 @@ clawt_call_status_line(JsonObject *call)
 	return g_strdup_printf("On a call with %s%s%s", agent,
 	                       clock != NULL ? clock : "",
 	                       quiet ? " (muted)" : "");
+}
+
+gchar *
+clawt_call_ring_line(JsonObject *ring)
+{
+	const gchar *agent = call_member(ring, "agent");
+	const gchar *reason = call_member(ring, "reason");
+
+	if (agent == NULL || g_strcmp0(call_member(ring, "state"), "ringing") != 0)
+		return NULL;
+	return g_strdup_printf("%s is calling you%s%s", agent,
+	                       reason != NULL ? ": " : "",
+	                       reason != NULL ? reason : "");
 }

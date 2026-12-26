@@ -419,6 +419,7 @@ struct _ClawtDaemon {
     /* The calls that are on (daemon-call.c). */
     struct _ClawtDaemonCalls *calls;
     struct _ClawtDaemonLegs  *legs;   /* calls over Matrix */
+    struct _ClawtDaemonRings *rings;  /* agents calling the operator */
     gulong                 view_closed_handler;
 
     /*
@@ -2937,8 +2938,9 @@ void clawt_daemon_view_start(ClawtDaemon *self);
 void clawt_daemon_view_stop(ClawtDaemon *self);
 
 /*
- * call.start, .hangup, .mute, .status and .check, and call.media, which is
- * a connection and not a request.  See src/core/daemon-call.c.
+ * call.start, .hangup, .mute, .status and .check, .answer and .decline, and
+ * call.media, which is a connection and not a request.  See
+ * src/core/daemon-call.c and daemon-call-ring.c.
  */
 JsonNode *
 clawt_daemon_handle_call(ClawtDaemon  *self,

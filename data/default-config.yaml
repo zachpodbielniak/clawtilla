@@ -2716,6 +2716,42 @@ calls:
     # a dollar. As calls.hear.cost_micros_per_minute.
     cost_micros_per_1000_characters: 0
 
+  # A voice model that talks to the caller itself, for the agents whose
+  # calls.mode is realtime. It answers at once, and asks the agent for
+  # anything that has to be known or done; calls.hear and calls.speak are
+  # not used on such a call.
+  realtime:
+
+    # xai: xAI's Grok Voice. openai: OpenAI's Realtime API, or a server of
+    # your own that speaks it (calls.realtime.url). none: agents answer their
+    # calls themselves.
+    #
+    # All sound of the call is sent there, and so are the agent's name,
+    # description and SOUL.org, the last messages of your chat with it
+    # (calls.context_messages) and its answers on the call. A client says
+    # where to during the call. Your camera and screen are not sent there.
+    service: "none"
+
+    # The service's ws:// or wss:// address. Empty for the usual one.
+    url: null
+
+    # The voice model to ask for. Empty for grok-voice-latest or
+    # gpt-realtime-2.1.
+    model: null
+
+    # The voice, as the service names it. An agent can have one of its own
+    # (calls.voice on the agent). Empty for the service's usual one.
+    voice: null
+
+    # The service's API key. Only the program that carries the call is given
+    # it; an agent never is.
+    key: null
+
+    # What the service charges for a minute of a call, in millionths of a
+    # dollar. Added to the agent's spending when the call ends, instead of
+    # what calls.hear and calls.speak cost.
+    cost_micros_per_minute: 0
+
   # Where local speech models are kept. Empty for speech-models in
   # daemon.state_dir.
   models_dir: null
@@ -2750,6 +2786,26 @@ calls:
   # hang up, which is one more turn, and is told it with your next message
   # there. Everything said is kept in the call's own session either way.
   summary: true
+
+  # How long an agent that calls you rings before it gives up and leaves a
+  # message (10 to 120). A Matrix client stops ringing after 45 whatever
+  # this says. Which agents may call you is calls.may_call_me on each.
+  ring_seconds: 45
+
+  # How often one agent may ring you in an hour, answered or not. 0 for no
+  # limit.
+  rings_per_hour: 3
+
+  # When no agent may ring you, such as 22:00-08:00, by the daemon's clock.
+  # An agent that tries is told, and can write instead. Empty for never;
+  # one that cannot be read stops every ring.
+  quiet_hours: null
+
+  # Your own Matrix id, @you:example.org. An agent that calls you then rings
+  # you there as well, in its direct chat with you, and whoever answers as
+  # that user is taken for you. Empty and only clawtilla's clients ring.
+  # See docs/calls-matrix.org.
+  matrix_user: null
 
 # Federation: this fleet linked with other clawtilla fleets -- yours on
 # another machine, or other people's.

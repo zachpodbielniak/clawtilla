@@ -425,11 +425,12 @@ void clawt_lrg_chat_open_session(ClawtLrgApp *app, const gchar *room,
                                  const gchar *sid, const gchar *name);
 
 /*
- * lrg-calls.c: fills @box with a line for each of `call.status`' calls and
- * answers how many; it is hidden for none.
+ * lrg-calls.c: fills @box with a line for each of `call.status`' @rings and
+ * @calls, either of which may be %NULL, and answers how many; it is hidden
+ * for none.
  */
 guint clawt_lrg_calls_draw(ClawtLrgApp *app, LrgWidget *box,
-                           JsonArray *calls);
+                           JsonArray *rings, JsonArray *calls);
 
 /*
  * Keeps what is typed in the message box as that conversation's draft.
