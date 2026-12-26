@@ -166,7 +166,8 @@ The ledger is the one step store: a rehearsal records into the same table with =
 
 - =clawt_provenance_record(ledger, step)= with a =ClawtProvenanceStep= (=clawt_provenance_step_new(class)=, then its plain fields: =turn=, =agent=, =task=, =room=, =at= in microseconds, =tool=, =step_class= -- one of the classes above or the rehearsal's own, e.g. =would_send= -- =path=, =detail=, =rehearsal_id=).  The ledger redacts and clips the detail and queues it.
 - =clawt_provenance_steps_for_rehearsal(ledger, id, &error)= reads them back oldest first; =provenance.steps {rehearsal_id}= is the same over IPC.
-- =clawt_provenance_flush()= waits until everything recorded is on disk (shutdown and tests only).
+- =clawt_provenance_flush()= waits until everything recorded is on disk (tests only).
+- =clawt_provenance_close()= writes what is queued and ends the writer, whoever else still holds the ledger.  The daemon's stop calls it: a turn whose commits are still being read on a worker holds the ledger too, and until 0.110.2 the last rows waited for that and were lost when the program exited first (VENTURE #1058).  Reads and commit records still answer; a step recorded afterwards is dropped.
 
 The daemon's ledger is =ClawtDaemon.provenance= (daemon-private), NULL when the file would not open.
 

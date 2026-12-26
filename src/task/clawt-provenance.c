@@ -840,6 +840,14 @@ clawt_provenance_record(ClawtProvenance           *self,
     }
 
     g_mutex_lock(&self->lock);
+
+    /* Nobody is left to write it, and a queue that only grows helps no one. */
+    if (self->stopping) {
+        g_mutex_unlock(&self->lock);
+        clawt_provenance_step_free(row);
+        return;
+    }
+
     row->id = self->next_id++;
     g_queue_push_tail(self->queue, row);
     self->recorded++;
@@ -869,6 +877,24 @@ clawt_provenance_flush(ClawtProvenance *self)
     }
 
     g_mutex_unlock(&self->lock);
+}
+
+void
+clawt_provenance_close(ClawtProvenance *self)
+{
+    GThread *thread;
+
+    g_return_if_fail(CLAWT_IS_PROVENANCE(self));
+
+    g_mutex_lock(&self->lock);
+    self->stopping = TRUE;
+    thread = g_steal_pointer(&self->thread);
+    g_cond_signal(&self->wake);
+    g_mutex_unlock(&self->lock);
+
+    /* The writer drains what is queued before it ends. */
+    if (thread != NULL)
+        g_thread_join(thread);
 }
 
 guint
@@ -1242,16 +1268,7 @@ clawt_provenance_dispose(GObject *object)
 {
     ClawtProvenance *self = CLAWT_PROVENANCE(object);
 
-    /* The writer drains what is queued before it ends. */
-    if (self->thread != NULL) {
-        g_mutex_lock(&self->lock);
-        self->stopping = TRUE;
-        g_cond_signal(&self->wake);
-        g_mutex_unlock(&self->lock);
-
-        g_thread_join(self->thread);
-        self->thread = NULL;
-    }
+    clawt_provenance_close(self);
 
     G_OBJECT_CLASS(clawt_provenance_parent_class)->dispose(object);
 }

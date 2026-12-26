@@ -2235,6 +2235,33 @@ test_checkout_commits_as_the_configured_author(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A job that is still reading a turn's commits holds the ledger past the
+ * daemon's stop.  What was queued is on disk all the same: a program that
+ * exits now has lost nothing.
+ */
+static void
+test_stop_writes_what_is_queued(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtProvenance) held = NULL;
+	g_autoptr(ClawtProvenanceStep) step =
+		clawt_provenance_step_new(CLAWT_PROVENANCE_CLASS_FILE);
+
+	fixture_setup(&fixture);
+	held = g_object_ref(fixture.daemon->provenance);
+	clawt_provenance_set_flush_interval(held, 60000);
+	step->turn = g_strdup("turn-last");
+	clawt_provenance_record(held, step);
+	g_assert_cmpuint(clawt_provenance_get_pending(held), >, 0);
+
+	fixture_stop(&fixture);
+	g_assert_cmpuint(clawt_provenance_get_pending(held), ==, 0);
+
+	g_clear_object(&held);
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2276,6 +2303,8 @@ main(int argc, char *argv[])
 	                test_later_turn_queues_no_mirror_sync);
 	g_test_add_func("/provenance/daemon/checkout-commits-as-the-configured-author",
 	                test_checkout_commits_as_the_configured_author);
+	g_test_add_func("/provenance/daemon/stop-writes-what-is-queued",
+	                test_stop_writes_what_is_queued);
 
 	return g_test_run();
 }

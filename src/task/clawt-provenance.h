@@ -299,6 +299,21 @@ void clawt_provenance_record(ClawtProvenance           *self,
 void clawt_provenance_flush(ClawtProvenance *self);
 
 /**
+ * clawt_provenance_close:
+ * @self: a #ClawtProvenance
+ *
+ * Writes every row that is queued and ends the writer, for shutdown.
+ * Letting go of the ledger does the same, but only with the last
+ * reference: a job that was still reading a turn's commits held one, and
+ * the last rows waited for it (VENTURE #1058).
+ *
+ * Reads and clawt_provenance_record_commits() still answer afterwards; a
+ * step recorded afterwards is dropped.  Closing twice does nothing.
+ * Blocks.
+ */
+void clawt_provenance_close(ClawtProvenance *self);
+
+/**
  * clawt_provenance_get_pending:
  * @self: a #ClawtProvenance
  *
