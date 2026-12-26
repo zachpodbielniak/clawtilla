@@ -576,7 +576,7 @@ see security.md).
 | `calls.hear.cost_micros_per_minute` | integer | `0` |  | What the service charges for a minute of a call, in millionths of a dollar. |
 | `calls.speak` | section |  |  | What gives an agent its voice. |
 | `calls.speak.service` | enum | `none` |  | As calls.hear.service. |
-| `calls.speak.url` | string |  |  | The service's address. |
+| `calls.speak.url` | string |  |  | The service's address, as calls.hear.url: beneath /v1, openai is asked at audio/speech. |
 | `calls.speak.model` | string |  |  | As calls.hear.model. |
 | `calls.speak.voice` | string |  |  | The voice, as the service names it; a local model numbers them from 0. An agent can have one of its own (calls.voice on the agent). |
 | `calls.speak.language` | string |  |  | The language to speak, as a code such as en, for a service that asks. |
@@ -871,6 +871,7 @@ see security.md).
 | `agents.browser.height` | integer | `800` |  | The session's window height, in pixels. |
 | `agents.calls` | section |  |  | Calls to this agent. |
 | `agents.calls.enabled` | boolean | `true` |  | Whether this agent can be called. |
+| `agents.calls.matrix` | boolean | `true` |  | Whether it takes calls over Matrix too, from the people whose messages it answers there. |
 | `agents.calls.voice` | string |  |  | Its own voice, as calls.speak.service names it. |
 | `agents.calls.model` | string |  |  | The model it answers with on a call, one its provider has. |
 | `agents.calls.effort` | string |  |  | Its reasoning effort on a call: low, medium, high, xhigh or max. |

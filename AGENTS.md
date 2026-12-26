@@ -97,7 +97,9 @@ the second is what clawtilla adds:
 | `libqrencode` | `qrencode-devel` (`qrencode-libs` at runtime) | pairing QR codes (optional; detected, `QRENCODE=0` to skip) |
 | `libpipewire-0.3` | `pipewire-devel` (`pipewire-libs` at runtime) | Point and Chat's portal capture: a screen frame and the pointer (optional; detected, `PIPEWIRE=0` to skip) |
 | GStreamer `pngenc`, `pngdec` | `gstreamer1-plugins-good` | Point and Chat's crop and thumbnail; a call's microphone and speaker (runtime) |
-| GStreamer `webrtcdsp` | `gstreamer1-plugins-bad-free` | the echo canceller on a call (runtime; `call --echo` does without) |
+| GStreamer `webrtcdsp`, `webrtcbin` | `gstreamer1-plugins-bad-free` | the echo canceller on a call (runtime; `call --echo` does without), and calls over Matrix |
+| GStreamer `nicesrc` | `libnice-gstreamer1` | calls over Matrix (runtime) |
+| `gstreamer-webrtc-1.0`, `-rtp-1.0`, `-sdp-1.0` | `gstreamer1-plugins-bad-free-devel`, `gstreamer1-plugins-base-devel` | `MATRIX_GLIB=1` (default; `=0` skips): calls over Matrix, in the libreclaw executable only |
 | `libonnxruntime`, `cmake`, `gcc-c++` | `onnxruntime-devel`, `cmake`, `gcc-c++` | only to build sherpa-onnx for local speech (ai-glib's `tools/build-sherpa.sh`); `onnxruntime` and `espeak-ng` to run it |
 | `libvirt` | `libvirt-devel` | podomation's vm_virtmanager module |
 | `cargo`, `rustc` | `rust`, `cargo` | `MATRIX_GLIB=1` (default; `=0` skips): matrix-glib's vodozemac shim (Rust) |
@@ -124,7 +126,7 @@ the Debian and Arch names.
 
 `MATRIX_GLIB=1` (VENTURE #475; the default since 0.94.0, VENTURE #717)
 builds the `libreclaw` executable with the encrypted Matrix channel, and
-`make deps` refuses first, naming the Fedora package, when one of its five
+`make deps` refuses first, naming the Fedora package, when one of its
 dependencies is missing (`tools/clawt-matrix-deps-check.sh`,
 `tests/test-matrix-deps-check.sh`). Every new Matrix integration says
 `backend: matrix-glib` (`clawt_integration_field_initial()`, written by
@@ -516,6 +518,10 @@ A call (docs/calls.org) is a session, a `clawtilla-call` helper and the notes be
 - **An ended call has one more turn**, the summary, and its session is archived after it. What ends a call goes through `clawt_call_end()`, once; the seat is freed in `seat_close()` alone.
 - **A call object's `session` is a name; `sid` is the id.** A client that opened the call's session by the first found nothing, silently.
 - **What a call shows is dropped the moment it is turned off**, in the helper, so nothing asked later can return it. Camera and screen start off in every call, in every client.
+- **A Matrix call is in the agent's libreclaw, never the daemon.** It has the keys; the daemon gets sound on a media connection like a client's (`src/core/daemon-call-matrix.c`), and `clawtillad` still links no matrix-glib. Whose ring counts and who is heard is decided there too, by the rules for messages (`may_speak`), so a new rule about messages is one about calls.
+- **A name on a call is a caller's words.** `with` is cleaned before it is shown and never put in a preamble as an instruction.
+- **Agents join with legacy membership**, so a homeserver that names only `m.livekit` cannot hold their calls. `clawt_matrix_rtc_check_async()` looks where matrix-glib looks, in that order, and stops where it stops; change both together.
+- **`tests/test-call-matrix-integration.sh` is the only check that hears.** The hermetic suites have no media. Run it (both `CLAWT_CALL_STACK`s) when libreclaw, matrix-glib or anything in `src/call/` moves; its image versions are the ones docs/calls-matrix.org names.
 - **A new speech model is a row in `clawt-call-models.c`** with its checksum, and only after somebody has listened to it.
 
 ## Shapes That Keep Recurring

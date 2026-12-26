@@ -70,6 +70,7 @@ enum {
     SIGNAL_MATRIX_VERIFICATION,
     SIGNAL_MATRIX_VERIFY_RESULT,
     SIGNAL_MATRIX_TOOL_RESULT,
+    SIGNAL_CALL,
     SIGNAL_TURN_SESSION,
     SIGNAL_CLOSED,
     N_SIGNALS
@@ -110,12 +111,16 @@ struct _ClawtLink {
     gboolean  can_cancel_turn;  /* "turn_cancel": chat.cancel (0.107.0) */
     gboolean  can_matrix_verify; /* "matrix_verify": matrix.verify (#476) */
     gboolean  can_matrix_tools;  /* "matrix_tools": matrix.tool (#735) */
+    gboolean  can_calls;         /* "calls": the call.* frames (#1050) */
     gboolean  reactions_on;     /* the daemon's orchestration.reactions */
 
     ClawtLinkMcpHandler mcp_handler;
     gpointer            mcp_data;
     GDestroyNotify      mcp_destroy;
     const gchar        *mcp_request_id; /* the frame being handled, or NULL */
+
+    ClawtLinkMediaHandler media_handler;
+    gpointer              media_data;
 
     /*
      * Output the socket had no room for, in order (OutFrame), written
@@ -594,6 +599,7 @@ handle_hello(ClawtLink *self, JsonObject *payload)
     self->can_cancel_turn = FALSE;
     self->can_matrix_verify = FALSE;
     self->can_matrix_tools = FALSE;
+    self->can_calls = FALSE;
     if (json_object_has_member(payload, "features")) {
         JsonNode *node = json_object_get_member(payload, "features");
 
@@ -672,6 +678,12 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                         self->can_deltas = TRUE;
                     else if (g_strcmp0(name, "turn_cancel") == 0)
                         self->can_cancel_turn = TRUE;
+                    /*
+                     * "calls" (libreclaw 0.50.0): listed only by an agent
+                     * whose Matrix channel can carry a call.
+                     */
+                    else if (g_strcmp0(name, "calls") == 0)
+                        self->can_calls = TRUE;
                 }
 
                 /*
@@ -1189,6 +1201,54 @@ handle_matrix_tool_result(ClawtLink *self, const LcBridgeFrame *frame)
                   frame->payload);
 }
 
+/* call.ring and call.state: a call that is not on a client of ours. */
+static void
+handle_call(ClawtLink *self, const gchar *kind, JsonObject *payload)
+{
+    if (payload == NULL || self->agent_id == NULL || !self->can_calls)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_CALL], 0, kind, payload);
+}
+
+/*
+ * `call.media`: this connection becomes a call's sound and pictures, as
+ * the client port's does (clawt-ipc-server.c).  It has to be fresh, and
+ * nothing may have been sent after the frame: those bytes would be media
+ * the new owner never sees.
+ */
+static void
+take_media(ClawtLink *self, JsonObject *payload)
+{
+    static const gchar answer[] =
+        "{\"v\":1,\"kind\":\"call.media\",\"id\":\"media\","
+        "\"payload\":{}}\n";
+    g_autoptr(GError) error = NULL;
+
+    if (self->agent_id != NULL || self->media_handler == NULL ||
+        payload == NULL || clawt_line_reader_held(self->reader) > 0 ||
+        !g_queue_is_empty(&self->out_queue))
+        g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            "call.media is the first and only frame of a "
+                            "connection of its own");
+    else if (self->media_handler(self, payload, self->connection, answer,
+                                 self->media_data, &error)) {
+        /*
+         * Not clawt_link_close(): the connection lives on, in other
+         * hands.  No read is out, since this one is being dispatched.
+         */
+        self->open = FALSE;
+        self->output = NULL;
+        g_clear_object(&self->connection);
+        g_signal_emit(self, signals[SIGNAL_CLOSED], 0);
+        return;
+    }
+
+    /* One guess to a connection. */
+    clawt_link_send_error(self, 403, error->message);
+    clawt_link_close(self, NULL);
+}
+
 static void
 handle_mcp_request(ClawtLink *self, const LcBridgeFrame *frame)
 {
@@ -1298,6 +1358,14 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
         handle_matrix_tool_result(self, frame);
         break;
 
+    case LC_BRIDGE_FRAME_CALL_RING:
+        handle_call(self, "ring", frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CALL_STATE:
+        handle_call(self, "state", frame->payload);
+        break;
+
     case LC_BRIDGE_FRAME_MCP_REQUEST:
         handle_mcp_request(self, frame);
         break;
@@ -1336,6 +1404,15 @@ scrub_undecoded(JsonNode *root)
                         "recovery_key");
 }
 
+/* Whether a frame that decoded is `call.media`. */
+static gboolean
+is_media(JsonNode *root)
+{
+    return g_strcmp0(json_object_get_string_member_with_default(
+                         json_node_get_object(root), "kind", ""),
+                     "call.media") == 0;
+}
+
 /* One whole line from the agent. */
 static void
 handle_line(ClawtLink *self, gchar *line, gsize length)
@@ -1354,7 +1431,12 @@ handle_line(ClawtLink *self, gchar *line, gsize length)
 
         if (lc_bridge_proto_decode(json_parser_get_root(parser), &frame,
                                    &parse_error)) {
-            handle_frame(self, &frame);
+            /* Not one of the protocol's kinds: it ends this as a link. */
+            if (frame.kind == LC_BRIDGE_FRAME_UNKNOWN &&
+                is_media(json_parser_get_root(parser)))
+                take_media(self, frame.payload);
+            else
+                handle_frame(self, &frame);
         } else {
             scrub_undecoded(json_parser_get_root(parser));
             clawt_link_send_error(self, 400, parse_error->message);
@@ -1799,6 +1881,71 @@ clawt_link_matrix_verify(ClawtLink    *self,
 
     return send_frame_wiping(self, LC_BRIDGE_FRAME_MATRIX_VERIFY, id, payload,
                              secret, error);
+}
+
+gboolean
+clawt_link_get_can_calls(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_calls;
+}
+
+void
+clawt_link_set_can_calls(ClawtLink *self, gboolean can_calls)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->can_calls = can_calls;
+}
+
+gboolean
+clawt_link_call(ClawtLink    *self,
+                const gchar  *verb,
+                JsonObject   *payload,
+                GError      **error)
+{
+    static const struct {
+        const gchar       *verb;
+        LcBridgeFrameKind  kind;
+    } verbs[] = {
+        { "join",   LC_BRIDGE_FRAME_CALL_JOIN },
+        { "refuse", LC_BRIDGE_FRAME_CALL_REFUSE },
+        { "place",  LC_BRIDGE_FRAME_CALL_PLACE },
+        { "leave",  LC_BRIDGE_FRAME_CALL_LEAVE }
+    };
+    guint i;
+
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+    g_return_val_if_fail(verb != NULL, FALSE);
+    g_return_val_if_fail(payload != NULL, FALSE);
+
+    if (!self->can_calls) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "the agent cannot carry a Matrix call (it needs "
+                            "libreclaw 0.50.0 built with MATRIX_GLIB=1 and "
+                            "the matrix-glib Matrix channel)");
+        return FALSE;
+    }
+
+    /* A join carries the media token, so the line is wiped once written. */
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++)
+        if (g_str_equal(verbs[i].verb, verb))
+            return send_frame_wiping(self, verbs[i].kind, NULL, payload,
+                                     TRUE, error);
+
+    g_return_val_if_reached(FALSE);
+}
+
+void
+clawt_link_set_media_handler(ClawtLink             *self,
+                             ClawtLinkMediaHandler  handler,
+                             gpointer               user_data)
+{
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    self->media_handler = handler;
+    self->media_data = user_data;
 }
 
 gboolean
@@ -2581,6 +2728,22 @@ clawt_link_class_init(ClawtLinkClass *klass)
      */
     signals[SIGNAL_MATRIX_TOOL_RESULT] =
         g_signal_new("matrix-tool-result", CLAWT_TYPE_LINK,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+                     G_TYPE_STRING,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * ClawtLink::call:
+     * @self: the link
+     * @kind: `ring` or `state`
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * Somebody calls the agent, or a call it carries moved on (libreclaw
+     * 0.50.0; its docs/bridge.org, "Calls").  Emitted only when its hello
+     * listed "calls".  Since: 0.109.0
+     */
+    signals[SIGNAL_CALL] =
+        g_signal_new("call", CLAWT_TYPE_LINK,
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
                      G_TYPE_STRING,
                      JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);

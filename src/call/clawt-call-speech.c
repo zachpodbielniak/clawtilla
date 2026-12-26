@@ -122,6 +122,22 @@ clawt_call_speech_leaves(ClawtCallService service, const gchar *url)
 	return g_strdup(host);
 }
 
+gchar *
+clawt_call_speech_address(const gchar *url, gboolean speaks)
+{
+	g_autofree gchar *base = NULL;
+
+	g_return_val_if_fail(url != NULL, NULL);
+
+	base = g_strdup(url);
+	while (g_str_has_suffix(base, "/"))
+		base[strlen(base) - 1] = '\0';
+	if (!g_str_has_suffix(base, "/v1"))
+		return g_strdup(url);
+	return g_strconcat(base, speaks ? "/audio/speech"
+	                                : "/audio/transcriptions", NULL);
+}
+
 /* Refused before a service object is made of it. */
 static gboolean
 check_member(JsonObject *from, gboolean speaks, GError **error)
@@ -154,11 +170,14 @@ clawt_call_speech_new_recognizer(JsonObject *hear, GError **error)
 		made = G_OBJECT(local);
 		break;
 	}
-	case CLAWT_CALL_SERVICE_OPENAI:
-		made = G_OBJECT(ai_http_recognizer_new(url));
+	case CLAWT_CALL_SERVICE_OPENAI: {
+		g_autofree gchar *address = clawt_call_speech_address(url, FALSE);
+
+		made = G_OBJECT(ai_http_recognizer_new(address));
 		set_if(made, "model", model);
 		g_object_set(made, "partial-interval-ms", PARTIAL_MS, NULL);
 		break;
+	}
 	case CLAWT_CALL_SERVICE_STREAM:
 		made = G_OBJECT(ai_websocket_recognizer_new(url));
 		break;
@@ -224,9 +243,12 @@ clawt_call_speech_new_synthesizer(JsonObject *speak, GError **error)
 	case CLAWT_CALL_SERVICE_XAI: {
 		gint64 rate = json_object_get_int_member_with_default(speak, "rate",
 			0);
+		g_autofree gchar *address =
+			service_of(speak) == CLAWT_CALL_SERVICE_OPENAI
+				? clawt_call_speech_address(url, TRUE)
+				: g_strdup(url != NULL ? url : AI_XAI_TTS_URL);
 
-		made = G_OBJECT(ai_http_synthesizer_new(
-			url != NULL ? url : AI_XAI_TTS_URL));
+		made = G_OBJECT(ai_http_synthesizer_new(address));
 		if (service_of(speak) == CLAWT_CALL_SERVICE_OPENAI)
 			g_object_set(made, "protocol", AI_SPEECH_PROTOCOL_OPENAI, NULL);
 		else if (service_of(speak) == CLAWT_CALL_SERVICE_XAI)

@@ -804,6 +804,20 @@ test_status_line(void)
 		g_date_time_to_unix(at) * G_USEC_PER_SEC);
 	muted = line_of(quiet);
 	g_assert_cmpstr(muted, ==, "On a call with chief since 14:05 (muted)");
+	{
+		g_autofree gchar *ringing = line_of("{\"agent\":\"chief\","
+			"\"state\":\"starting\",\"with\":\"Ada\","
+			"\"over\":\"Matrix\"}");
+		g_autofree gchar *text = g_strdup_printf("{\"agent\":\"chief\","
+			"\"state\":\"live\",\"with\":\"Ada\",\"over\":\"Matrix\","
+			"\"started_at\":%" G_GINT64_FORMAT "}",
+			g_date_time_to_unix(at) * G_USEC_PER_SEC);
+		g_autofree gchar *theirs = line_of(text);
+
+		g_assert_cmpstr(ringing, ==, "Ada is calling chief over Matrix");
+		g_assert_cmpstr(theirs, ==,
+		                "chief is on a call with Ada over Matrix since 14:05");
+	}
 }
 
 gint

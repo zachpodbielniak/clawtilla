@@ -330,7 +330,7 @@ portal_run(gpointer data)
 
 /* It happens on the portal's thread, which wakes nobody here. */
 static void
-portal_wait(Portal *portal, gboolean *flag)
+portal_wait_for(Portal *portal, gboolean *flag, const gchar *what)
 {
 	gboolean value = FALSE;
 	guint tries;
@@ -341,8 +341,10 @@ portal_wait(Portal *portal, gboolean *flag)
 		value = *flag;
 		g_mutex_unlock(&portal->lock);
 	}
-	g_assert_true(value);
+	if (!value)
+		g_error("the portal was never %s", what);
 }
+#define portal_wait(portal, flag) portal_wait_for((portal), (flag), #flag)
 
 /*
  * The desktop is asked, for this window, and to remember nothing.  Cancel

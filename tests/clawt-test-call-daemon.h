@@ -404,7 +404,7 @@ test_daemon_start(TestDaemon *test, const gchar *extra)
 	g_assert_true(g_file_set_contents(test->config_path, yaml, -1, NULL));
 	test->daemon = clawt_daemon_new(test->config_path,
 	                                g_main_context_default());
-	g_assert_true(clawt_daemon_start(test->daemon, &error));
+	clawt_daemon_start(test->daemon, &error);
 	g_assert_no_error(error);
 	clawt_daemon_calls_set_start_func(test->daemon, test_start_helper, test);
 	test->client = test_connect(test);

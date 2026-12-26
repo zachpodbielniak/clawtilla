@@ -99,7 +99,7 @@ calls:
     voice: af_heart
 #+end_src
 
-whisper.cpp answers at =/inference= unless told otherwise; start it with =--inference-path /v1/audio/transcriptions=.
+An address that ends in =/v1= is asked at its =audio/transcriptions= and =audio/speech=; any other is used as it is, so whisper.cpp works at its own address too, =http://127.0.0.1:8080/inference=. Before 0.109.0 the whole address had to be written: with only =/v1= every request came back 404.
 
 *** Local models
 
@@ -187,7 +187,13 @@ Your terminal, the web client and the libregnum client show a call that is on in
 - *Read along* opens the call's session in the chat, where every message of it is written as it is said.
 - *Hang up* ends it. A paired device can end only its own, and is told so.
 
+A call over Matrix is shown the same way, with who is on it: "Ada is calling chief over Matrix" while it rings, then "chief is on a call with Ada over Matrix since 14:05".
+
 The web and libregnum clients cannot hold a call themselves: neither has a way to your microphone. A web page would need one over HTTPS, and to carry the sound past =clawtilla-web=; the media connection is made so that it can be added.
+
+** Over Matrix
+
+Since 0.109.0 an agent that is on Matrix answers when you ring it there, from lattice or Element, wherever you are (VENTURE #1050). It takes a LiveKit server beside your homeserver, and a device verification between you and the agent, without which a call is silent. [[file:calls-matrix.org][calls-matrix.org]] has all of it; =clawtilla call check --matrix= says what is missing.
 
 ** On a call in a terminal
 
@@ -222,7 +228,7 @@ You hang up; the agent stops; =calls.max_minutes= is up; its budget is spent; th
 
 - *Nothing you say approves anything.* When the agent waits for an approval it can only say so. The inbox, the CLI and the clients answer it, as always. A voice is not a login: anybody in the room has one.
 - *It is held to the same rules.* Its words arrive in the agent's mailbox as any message of yours does, so its action rules, budgets and permissions apply.
-- *An agent cannot make, hear or end a call.* No =call.*= frame is served on an agent's socket.
+- *An agent cannot make, hear or end a call.* No =call.*= frame is served on an agent's socket. On a Matrix call it can show and take away its own screen (=clawtilla_call_show=).
 - *It cannot take a word back.* When a CLI rewrites something it had already streamed, you may have heard the first version.
 - *No sound is kept*, by the daemon, the helper or the client. A picture a client sends is a file in the agent's exchange directory until the call is over, and then deleted.
 
@@ -253,18 +259,20 @@ You hang up; the agent stops; =calls.max_minutes= is up; its budget is spent; th
 | =calls.context_messages= | =20= | how much of your chat it is reminded of |
 | =calls.summary= | =true= | whether a call leaves a line in your chat |
 | =agents.calls.enabled= | =true= | whether this agent takes calls |
+| =agents.calls.matrix= | =true= | whether it takes them over Matrix too |
 | =agents.calls.voice=, =agents.calls.model=, =agents.calls.effort= | | its own |
 
 A change is there for the next call after =clawtilla config reload=. No agent has to be restarted.
 
 ** Troubleshooting
 
-Begin with =clawtilla call check=, on its own or with an agent's name. It speaks a sentence and gives it to what hears, with no agent and no microphone, so it tells a speech problem from every other kind.
+Begin with =clawtilla call check=, on its own or with an agent's name. It speaks a sentence and gives it to what hears, with no agent and no microphone, so it tells a speech problem from every other kind. For a call over Matrix there is a table of its own in [[file:calls-matrix.org::*Troubleshooting][calls-matrix.org]].
 
 | What you see | Why | What to do |
 |--------------+-----+------------|
 | "X is not running, so nobody would answer" | a call does not start an agent | =clawtilla agent start X= |
 | =Speaking no:= or =Hearing no:= in the check | the words after it say which setting | set it, =config reload=, check again |
+| "STT HTTP status 404" or "TTS HTTP status 404" | the server answers at another address than was asked | the whole address in =calls.hear.url= or =calls.speak.url=, unless it ends in =/v1= |
 | "trying the speech services stopped clawtilla-call" | a local model of another kind than it seems ends the program that opens it. The daemon is not hurt | use one from =call models=; keep the name its directory had |
 | "Local speech needs sherpa-onnx" | the engine is not built, or not the version ai-glib wants | =tools/build-sherpa.sh= in =deps/libreclaw/deps/ai-glib= |
 | "the microphone or the speaker did not open: no element ..." | a GStreamer plugin is missing: =webrtcdsp= is in =gstreamer1-plugins-bad-free=, the rest in =gstreamer1-plugins-good= | install it, or =--echo= to do without =webrtcdsp= |

@@ -3844,6 +3844,43 @@ clawt_daemon_handle_agent(
         }
 
         /*
+         * Calls over Matrix asked for by name, and what makes them
+         * impossible.  Left at its default the key promises nothing, and
+         * a network is closed without a word about calls.
+         */
+        if (g_strcmp0(key, "calls.matrix") == 0 ||
+            ((g_strcmp0(key, "runtime.network") == 0 ||
+              g_strcmp0(key, "runtime.type") == 0) &&
+             clawt_agent_config_has_key(config, "calls.matrix"))) {
+            gboolean wanted = clawt_agent_config_get_boolean(config,
+                                                             "calls.matrix");
+            gint network = clawt_agent_config_get_enum(config,
+                                                       "runtime.network");
+            gint type = clawt_agent_config_get_enum(config, "runtime.type");
+            const gchar *why;
+
+            if (g_strcmp0(key, "runtime.network") == 0)
+                clawt_enum_from_nick(CLAWT_TYPE_RUNTIME_NETWORK, value,
+                                     &network);
+            else if (g_strcmp0(key, "runtime.type") == 0)
+                clawt_enum_from_nick(CLAWT_TYPE_RUNTIME_TYPE, value, &type);
+            else if (!clawt_boolean_from_text(value, &wanted))
+                wanted = FALSE;
+
+            why = wanted ? clawt_call_matrix_refusal(network, type) : NULL;
+            if (why != NULL) {
+                g_autofree gchar *message = g_strcmp0(key, "calls.matrix") == 0
+                    ? g_strdup(why)
+                    : g_strdup_printf("this agent has calls.matrix on: %s",
+                                      why);
+
+                return clawt_ipc_error_new(request,
+                                           CLAWT_ERROR_INVALID_ARGUMENT,
+                                           message);
+            }
+        }
+
+        /*
          * Fallbacks are checked where they arrive -- the list being set,
          * or the agent's current one against a provider or account being
          * changed under it.  A list that would rotate subscription

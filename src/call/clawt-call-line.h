@@ -93,6 +93,19 @@ void clawt_call_line_drop_sound(ClawtCallLine *self);
 void clawt_call_line_close(ClawtCallLine *self, const gchar *reason);
 
 /**
+ * clawt_call_line_get_queued:
+ * @self: a line
+ *
+ * What the other end has not taken yet.  A picture that is one of many is
+ * better not sent than sent behind others.
+ *
+ * Returns: how many bytes wait to be written
+ *
+ * Since: 0.109.0
+ */
+gsize clawt_call_line_get_queued(ClawtCallLine *self);
+
+/**
  * clawt_call_line_is_open:
  * @self: a line
  *

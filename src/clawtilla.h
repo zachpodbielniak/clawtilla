@@ -220,6 +220,7 @@
 #include "call/clawt-call-line.h"
 #include "call/clawt-call-transport.h"
 #include "call/clawt-call-responder.h"
+#include "call/clawt-call-portrait.h"
 #include "call/clawt-call-speech.h"
 #include "call/clawt-call-engine.h"
 #include "call/clawt-call-pipe.h"
@@ -243,6 +244,7 @@
 #include "integration/clawt-grok.h"
 #include "integration/clawt-grok-store.h"
 #include "integration/clawt-matrix.h"
+#include "integration/clawt-matrix-rtc.h"
 #include "integration/clawt-notify.h"
 
 #include "skill/clawt-skill.h"

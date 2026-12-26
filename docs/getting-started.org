@@ -96,6 +96,7 @@ table, and when the table can install a package this page does not name
 | ~sqlcipher-devel~ | ~libsqlcipher-dev~ | ~sqlcipher~ | ~MATRIX_GLIB=1~ (the default): the encrypted Matrix store (SQLCipher), in the ~libreclaw~ executable only |
 | ~libsecret-devel~ | ~libsecret-1-dev~ | ~libsecret~ | ~MATRIX_GLIB=1~ (the default): matrix-glib links its desktop secret store (libreclaw does not use it) |
 | ~openssl-devel~ | ~libssl-dev~ | ~openssl~ | ~MATRIX_GLIB=1~ (the default): matrix-glib's and libreclaw's crypto (~libcrypto~) |
+| ~gstreamer1-plugins-bad-free-devel~ | ~libgstreamer-plugins-bad1.0-dev~ | ~gst-plugins-bad-libs~ | ~MATRIX_GLIB=1~ (the default): calls over Matrix (~gstreamer-webrtc-1.0~), in the ~libreclaw~ executable only |
 
 Every one of those is needed to *build*, whether or not you will use what
 it is for: a package missing from ~PKG_DEPS~ makes ~pkg-config~ fail for
@@ -115,7 +116,7 @@ libpipewire is optional the same way: without it ~config.mk~ leaves ~CLAWT_HAVE_
 
 Arch has no ~libpq~ package of its own; ~postgresql-libs~ carries it.
 
-The last four rows are the ~libreclaw~ executable's encrypted Matrix channel (see [[*Encrypted Matrix rooms: =MATRIX_GLIB=][Encrypted Matrix rooms]] below), which a plain ~make~ builds since 0.94.0 (VENTURE #717).  ~make deps~ checks for all of them before it builds or cleans anything (~tools/clawt-matrix-deps-check.sh~, run by the ~matrix-deps-check~ target) and refuses with the package for each one missing and the opt-out, ~make MATRIX_GLIB=0~, which never touches them.  At runtime that executable needs ~sqlcipher~, ~libsecret~ and ~openssl-libs~ (Fedora).  Their Fedora names were checked with ~dnf repoquery --whatprovides~ on Fedora 44 on 2026-12-18; the Debian and Arch names are the ones orm-glib's and libreclaw's own build messages give, not checked against those distributions' metadata.  matrix-glib also probes for GStreamer's WebRTC pieces (MatrixRTC) and orm-glib for MySQL; libreclaw builds both without, so those packages are never needed.
+The last five rows are the ~libreclaw~ executable's encrypted Matrix channel (see [[*Encrypted Matrix rooms: =MATRIX_GLIB=][Encrypted Matrix rooms]] below), which a plain ~make~ builds since 0.94.0 (VENTURE #717).  ~make deps~ checks for all of them before it builds or cleans anything (~tools/clawt-matrix-deps-check.sh~, run by the ~matrix-deps-check~ target) and refuses with the package for each one missing and the opt-out, ~make MATRIX_GLIB=0~, which never touches them.  At runtime that executable needs ~sqlcipher~, ~libsecret~ and ~openssl-libs~ (Fedora).  Their Fedora names were checked with ~dnf repoquery --whatprovides~ on Fedora 44 on 2026-12-18; the Debian and Arch names are the ones orm-glib's and libreclaw's own build messages give, not checked against those distributions' metadata.  matrix-glib also probes for GStreamer's WebRTC pieces (MatrixRTC) and orm-glib for MySQL; libreclaw builds both without, so those packages are never needed.
 
 The names were checked against each distribution's own metadata (Fedora
 45, Ubuntu 24.04, Arch) on 2026-11-14.  That says the packages *exist*,
@@ -142,7 +143,8 @@ Only for the features that use them:
 | ~xorg-x11-server-Xvfb~ | ~xvfb~ | ~xorg-server-xvfb~ | browser sessions (~GSURF=1~) |
 | ~apprise~ | ~apprise~ | ~apprise~ | the ~apprise~ notifier (Fedora's ~python3-apprise~ is the library; ~apprise~ is the CLI) |
 | ~gstreamer1-plugins-good~ | ~gstreamer1.0-plugins-good~ | ~gst-plugins-good~ | Point and Chat's crop and thumbnail (~pngenc~, ~pngdec~); the microphone and speaker of ~clawtilla call~ |
-| ~gstreamer1-plugins-bad-free~ | ~gstreamer1.0-plugins-bad~ | ~gst-plugins-bad~ | taking the speaker's echo out of a call (~webrtcdsp~); ~clawtilla call --echo~ does without |
+| ~gstreamer1-plugins-bad-free~ | ~gstreamer1.0-plugins-bad~ | ~gst-plugins-bad~ | taking the speaker's echo out of a call (~webrtcdsp~); ~clawtilla call --echo~ does without. Calls over Matrix (~webrtcbin~) |
+| ~libnice-gstreamer1~ | ~gstreamer1.0-nice~ | ~libnice~ | calls over Matrix (~nicesrc~, [[file:calls-matrix.org][calls-matrix.org]]) |
 
 A call whose speech runs on the daemon's own machine also needs sherpa-onnx, which nobody packages: ~deps/libreclaw/deps/ai-glib/tools/build-sherpa.sh~ builds it, with ~cmake~, ~gcc-c++~ and ~onnxruntime-devel~ (Fedora). At run time it needs ~onnxruntime~, and ~espeak-ng~ for Piper voices ([[file:calls.org][calls.org]]).
 

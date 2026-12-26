@@ -332,6 +332,14 @@ clawt_call_line_close(ClawtCallLine *self, const gchar *reason)
 	write_more(self);
 }
 
+gsize
+clawt_call_line_get_queued(ClawtCallLine *self)
+{
+	g_return_val_if_fail(CLAWT_IS_CALL_LINE(self), 0);
+
+	return self->queued;
+}
+
 gboolean
 clawt_call_line_is_open(ClawtCallLine *self)
 {

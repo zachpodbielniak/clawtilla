@@ -834,9 +834,13 @@ void clawt_mcp_tools_set_matrix_hooks(ClawtMcpTools             *self,
  *   `screen` or %NULL for either, and answers through the reply exactly
  *   once, with the picture; refused unless @room is a call of the agent's
  *   that a turn is running in
+ * @show: puts the agent's screen on the call that @room is, or takes it
+ *   off, and answers what to tell the agent (transfer full), with
+ *   @is_error set on a refusal.  Since 0.109.0
  *
- * What the daemon supplies so an agent can look while it is on a call.
- * Unset, `clawtilla_call_look` is offered to nobody.
+ * What the daemon supplies so an agent can look, and be looked at, while
+ * it is on a call.  Unset, the `clawtilla_call_*` tools are offered to
+ * nobody.
  *
  * Since: 0.108.0
  */
@@ -847,6 +851,11 @@ typedef struct {
                      const gchar        *source,
                      ClawtMcpMediaReply  reply,
                      gpointer            reply_data,
+                     gpointer            user_data);
+    gchar *  (*show)(const gchar        *agent_id,
+                     const gchar        *room,
+                     gboolean            on,
+                     gboolean           *is_error,
                      gpointer            user_data);
 } ClawtMcpCallHooks;
 

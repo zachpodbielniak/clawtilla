@@ -52,6 +52,7 @@
 
 #include "clawtilla.h"
 #include "core/daemon-matrix-tools.h"
+#include "core/daemon-call.h"
 
 #include <string.h>
 
@@ -713,6 +714,10 @@ clawt_daemon_on_matrix_tool_result(ClawtLinkServer *server,
 	(void)server;
 
 	if (state == NULL || envelope_id == NULL || payload == NULL)
+		return;
+
+	/* A call asked what was said before it (daemon-call-matrix.c). */
+	if (g_str_has_prefix(envelope_id, CLAWT_CALL_SEED_PREFIX))
 		return;
 
 	request = g_hash_table_lookup(state->requests, envelope_id);

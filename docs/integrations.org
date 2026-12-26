@@ -554,6 +554,10 @@ clawtilla matrix status chief                 # path only, never the key
 
 The verbs are ~matrix.verify.start~, ~matrix.verify.bootstrap~ and ~matrix.verify.status~ ([[file:ipc-protocol.org][ipc-protocol.org]]); the link frames are libreclaw's ~matrix.verification~, ~matrix.verify~ and ~matrix.verify_result~ (its docs/bridge.org).
 
+*** Calls
+
+Since 0.109.0 an agent on the ~matrix-glib~ backend answers when it is rung in Matrix, by the rules its messages are answered by.  It needs LiveKit beside the homeserver, ~runtime.network: open~, and verified devices on both sides, or the call is silent.  ~clawtilla call check --matrix~ says what is missing; [[file:calls-matrix.org][calls-matrix.org]] is the guide.
+
 *** Testing it against a real homeserver
 
 Since 0.95.0 (VENTURE #730).  Everything above is covered by the hermetic suite against in-process peers; ~tests/test-matrix-live-integration.sh~ runs it for real, and only under ~CLAWT_TEST_INTEGRATION=1~ (~make test-integration~, or the script directly).  ~make test~ runs the script too, and it skips at once without that variable.

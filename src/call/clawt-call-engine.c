@@ -12,6 +12,7 @@
 #include <ai-glib.h>
 
 #include "call/clawt-call-engine.h"
+#include "call/clawt-call-portrait.h"
 #include "call/clawt-call-responder.h"
 #include "call/clawt-call-speech.h"
 #include "call/clawt-call-transport.h"
@@ -22,6 +23,19 @@
  * daemon has limits of its own (agents.turn_timeout_seconds).
  */
 #define TURN_DEADLINE_MS (30 * 60 * 1000)
+
+/*
+ * How often a face is drawn while its mouth moves, and how often anyway: a
+ * camera nobody hears from for long is taken to be off.
+ */
+#define FACE_MS (100)
+#define FACE_STILL_MS (1000)
+
+/* Pictures are not queued behind this much that was not taken. */
+#define PICTURES_WAITING (512 * 1024)
+
+/* The longest side of the agent's screen on a call. */
+#define SCREEN_SIDE (1920)
 
 /* A picture source, and how much of it the agent has been shown. */
 typedef struct {
@@ -41,6 +55,19 @@ struct _ClawtCallEngine {
 	GObject            *synthesizer;
 	GObject            *activity;
 	Source              sources[CLAWT_CALL_PICTURE_SCREEN + 1];
+
+	/* For a caller's end that draws no face of its own. */
+	ClawtCallPortrait  *portrait;
+	GSource            *face_timer;
+	gboolean            drawing;
+	gint64              drawn_at;
+	guint               drawn;       /* the mouth and the lids it had */
+
+	gchar              *screen;      /* a picture of it, to be sent */
+	gboolean            shrinking;
+	gboolean            showing;     /* the last one sent was a picture */
+
+	gboolean            group;
 	gboolean            over;
 };
 
@@ -125,6 +152,183 @@ send_pictures(ClawtCallEngine *self, gboolean all)
 	return sent;
 }
 
+/* ── The agent's own pictures ────────────────────────────────────── */
+
+typedef struct {
+	gdouble mouth;
+	gint64  now_ms;
+	gchar  *path;
+} Drawing;
+
+static void
+drawing_free(gpointer data)
+{
+	Drawing *drawing = data;
+
+	g_free(drawing->path);
+	g_free(drawing);
+}
+
+static void
+send_own(ClawtCallEngine *self, ClawtCallPicture source, GBytes *jpeg)
+{
+	if (!self->over && (jpeg == NULL ||
+	    clawt_call_line_get_queued(self->media) < PICTURES_WAITING))
+		clawt_call_line_send(self->media, clawt_call_media_picture(source,
+			jpeg));
+}
+
+static void
+face_run(GTask *task, gpointer source, gpointer data,
+         GCancellable *cancellable)
+{
+	ClawtCallEngine *self = source;
+	Drawing *drawing = data;
+	GError *error = NULL;
+	GBytes *jpeg = clawt_call_portrait_draw(self->portrait, drawing->now_ms,
+	                                        drawing->mouth, &error);
+
+	(void)cancellable;
+
+	if (jpeg != NULL)
+		g_task_return_pointer(task, jpeg, (GDestroyNotify)g_bytes_unref);
+	else
+		g_task_return_error(task, error);
+}
+
+static void
+on_face(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	ClawtCallEngine *self = CLAWT_CALL_ENGINE(source);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) jpeg = g_task_propagate_pointer(G_TASK(result), &error);
+
+	(void)user_data;
+
+	self->drawing = FALSE;
+	if (jpeg != NULL) {
+		send_own(self, CLAWT_CALL_PICTURE_FACE, jpeg);
+		return;
+	}
+	/* It would fail ten times a second for the whole call. */
+	g_warning("call: no face is shown: %s", error->message);
+	if (self->face_timer != NULL) {
+		g_source_destroy(self->face_timer);
+		g_clear_pointer(&self->face_timer, g_source_unref);
+	}
+}
+
+static gboolean
+on_face_due(gpointer user_data)
+{
+	ClawtCallEngine *self = user_data;
+	g_autoptr(GTask) task = NULL;
+	gint64 now = g_get_monotonic_time() / 1000;
+	Drawing *drawing;
+	guint looks;
+
+	if (self->drawing || self->over)
+		return G_SOURCE_CONTINUE;
+	drawing = g_new0(Drawing, 1);
+	drawing->now_ms = now;
+	drawing->mouth = clawt_call_transport_get_mouth(self->transport);
+	looks = (guint)(drawing->mouth * 32);
+	if (looks == self->drawn && now - self->drawn_at < FACE_STILL_MS) {
+		drawing_free(drawing);
+		return G_SOURCE_CONTINUE;
+	}
+	self->drawn = looks;
+	self->drawn_at = now;
+	self->drawing = TRUE;
+	task = g_task_new(self, NULL, on_face, NULL);
+	g_task_set_source_tag(task, on_face_due);
+	g_task_set_task_data(task, drawing, drawing_free);
+	g_task_run_in_thread(task, face_run);
+	return G_SOURCE_CONTINUE;
+}
+
+static void show_screen(ClawtCallEngine *self);
+
+static void
+screen_run(GTask *task, gpointer source, gpointer data,
+           GCancellable *cancellable)
+{
+	const gchar *path = ((Drawing *)data)->path;
+	g_autoptr(GBytes) image = NULL;
+	GError *error = NULL;
+	GBytes *jpeg = NULL;
+	gchar *contents = NULL;
+	gsize length = 0;
+
+	(void)source;
+	(void)cancellable;
+
+	if (g_file_get_contents(path, &contents, &length, &error)) {
+		image = g_bytes_new_take(contents, length);
+		jpeg = clawt_call_picture_shrink(image, SCREEN_SIDE, &error);
+	}
+	if (jpeg != NULL)
+		g_task_return_pointer(task, jpeg, (GDestroyNotify)g_bytes_unref);
+	else
+		g_task_return_error(task, error);
+}
+
+static void
+on_screen(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	ClawtCallEngine *self = CLAWT_CALL_ENGINE(source);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) jpeg = g_task_propagate_pointer(G_TASK(result), &error);
+
+	(void)user_data;
+
+	self->shrinking = FALSE;
+	/* One missing is one missing: the next comes within the second. */
+	if (jpeg == NULL)
+		g_info("call: a picture of the agent's screen was left out: %s",
+		       error->message);
+	else if (self->showing)
+		send_own(self, CLAWT_CALL_PICTURE_AGENT_SCREEN, jpeg);
+	show_screen(self);
+}
+
+/* Sends the newest picture of the agent's screen, one at a time. */
+static void
+show_screen(ClawtCallEngine *self)
+{
+	g_autoptr(GTask) task = NULL;
+	Drawing *drawing;
+
+	if (self->screen == NULL || self->shrinking || self->over)
+		return;
+	drawing = g_new0(Drawing, 1);
+	drawing->path = g_steal_pointer(&self->screen);
+	self->shrinking = TRUE;
+	task = g_task_new(self, NULL, on_screen, NULL);
+	g_task_set_source_tag(task, show_screen);
+	g_task_set_task_data(task, drawing, drawing_free);
+	g_task_run_in_thread(task, screen_run);
+}
+
+/* `screen`: `path` is a picture the daemon took; none, and it is off. */
+static void
+take_screen(ClawtCallEngine *self, JsonObject *note)
+{
+	const gchar *path = json_object_get_string_member_with_default(note,
+		"path", NULL);
+
+	g_clear_pointer(&self->screen, g_free);
+	if (path == NULL) {
+		if (self->showing)
+			send_own(self, CLAWT_CALL_PICTURE_AGENT_SCREEN, NULL);
+		self->showing = FALSE;
+		return;
+	}
+	self->showing = TRUE;
+	self->screen = g_strdup(path);
+	show_screen(self);
+}
+
 /* ── From the voice engine ───────────────────────────────────────── */
 
 static void
@@ -146,12 +350,16 @@ static void
 on_transcript(AiVoiceSession *session, const gchar *speaker, const gchar *text,
               gboolean final, gpointer user_data)
 {
+	ClawtCallEngine *self = user_data;
 	JsonObject *note = note_new("caption");
 
 	(void)session;
-	(void)speaker;
 
 	json_object_set_string_member(note, "who", "caller");
+	/* Not while they still speak: whose words they are is known after. */
+	if (self->group && final &&
+	    g_strcmp0(speaker, CLAWT_CALL_TRANSPORT_CALLER_NAME) != 0)
+		json_object_set_string_member(note, "speaker", speaker);
 	json_object_set_string_member(note, "text", text);
 	json_object_set_boolean_member(note, "final", final);
 	send_note(user_data, note);
@@ -245,8 +453,16 @@ on_joined(GObject *source, GAsyncResult *result, gpointer user_data)
 	if (!ai_audio_transport_join_finish(AI_AUDIO_TRANSPORT(source), result,
 	                                    &error))
 		fail(self, error->message);
-	else if (!self->over)
+	else if (!self->over) {
 		send_note(self, note_new("ready"));
+		if (self->portrait != NULL) {
+			self->face_timer = g_timeout_source_new(FACE_MS);
+			g_source_set_callback(self->face_timer, on_face_due, self, NULL);
+			g_source_attach(self->face_timer,
+			                g_main_context_get_thread_default());
+			on_face_due(self);
+		}
+	}
 }
 
 static void
@@ -256,8 +472,10 @@ begin(ClawtCallEngine *self, JsonObject *note)
 	g_autoptr(JsonObject) empty = json_object_new();
 	JsonObject *hear = member_object(note, "hear");
 	JsonObject *speak = member_object(note, "speak");
+	JsonObject *face = member_object(note, "face");
 	const gchar *names = json_object_get_string_member_with_default(note,
-		"name", NULL);
+		"names", json_object_get_string_member_with_default(note, "name",
+		                                                    NULL));
 	const gchar *filler = json_object_get_string_member_with_default(note,
 		"filler", "");
 	const gchar *greeting = json_object_get_string_member_with_default(note,
@@ -302,6 +520,19 @@ begin(ClawtCallEngine *self, JsonObject *note)
 	             /* A turn may end with nothing to say, as in a chat. */
 	             "empty-reply-message", "",
 	             NULL);
+	self->group = json_object_get_boolean_member_with_default(note, "group",
+	                                                          FALSE);
+	/*
+	 * Among several people it answers what is said to it, by name, and is
+	 * told the rest with that.
+	 */
+	if (self->group)
+		g_object_set(self->session,
+		             "room-mode", TRUE,
+		             "speaker-identifier", self->transport,
+		             NULL);
+	if (face != NULL)
+		self->portrait = clawt_call_portrait_new(face);
 	g_signal_connect(self->session, "transcript", G_CALLBACK(on_transcript),
 	                 self);
 	g_signal_connect(self->session, "reply", G_CALLBACK(on_reply), self);
@@ -343,6 +574,8 @@ take_note(ClawtCallEngine *self, JsonObject *note)
 		clawt_call_responder_set_can_join(self->responder,
 			json_object_get_boolean_member_with_default(note, "on",
 			                                            FALSE));
+	} else if (g_str_equal(kind, "screen")) {
+		take_screen(self, note);
 	} else if (g_str_equal(kind, "look")) {
 		JsonObject *looked = note_new("looked");
 
@@ -423,6 +656,10 @@ clawt_call_engine_dispose(GObject *object)
 	guint i;
 
 	self->over = TRUE;
+	if (self->face_timer != NULL) {
+		g_source_destroy(self->face_timer);
+		g_clear_pointer(&self->face_timer, g_source_unref);
+	}
 	if (self->session != NULL) {
 		g_signal_handlers_disconnect_by_data(self->session, self);
 		ai_voice_session_stop(self->session);
@@ -453,9 +690,22 @@ clawt_call_engine_dispose(GObject *object)
 }
 
 static void
+clawt_call_engine_finalize(GObject *object)
+{
+	ClawtCallEngine *self = CLAWT_CALL_ENGINE(object);
+
+	/* Not before: a worker that draws keeps the engine, and uses this. */
+	clawt_call_portrait_free(self->portrait);
+	g_free(self->screen);
+
+	G_OBJECT_CLASS(clawt_call_engine_parent_class)->finalize(object);
+}
+
+static void
 clawt_call_engine_class_init(ClawtCallEngineClass *klass)
 {
 	G_OBJECT_CLASS(klass)->dispose = clawt_call_engine_dispose;
+	G_OBJECT_CLASS(klass)->finalize = clawt_call_engine_finalize;
 
 	/**
 	 * ClawtCallEngine::ended:

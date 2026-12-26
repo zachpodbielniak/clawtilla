@@ -37,7 +37,11 @@
  *   RECV <0|1> <body>          the agent said something; 1 = it was encrypted
  *   ERROR <text>               something failed; the peer exits 1
  *
- * What it reads (stdin): `match`, `mismatch`, `send <text>`, `quit`.
+ * and, on a call, the lines clawt-matrix-peer-call.c lists.
+ *
+ * What it reads (stdin): `match`, `mismatch`, `send <text>`, `quit`; and
+ * for a call (tests/test-call-matrix-integration.sh) `call`, `videocall`,
+ * `joincall` (rings nobody), `listen`, `speak <wav file>`, `hangup`.
  *
  * --sabotage=wrong-sas prints a SAS that is not the one it computed (the
  * emoji rotated by one) and confirms it anyway when told `match`: a
@@ -58,6 +62,8 @@
 
 #include <matrix-glib.h>
 
+#include "clawt-matrix-peer-call.h"
+
 #define PEER_DEFAULT_DEADLINE_S (300)
 
 typedef struct {
@@ -71,6 +77,8 @@ typedef struct {
 	gchar                     *agent_id;
 	gchar                     *sabotage;
 	gboolean                   allow_plaintext;
+	gboolean                   share_all;
+	gchar                     *join_id;      /* a chat it is invited to */
 
 	/* the client */
 	gchar                     *token;
@@ -96,6 +104,8 @@ typedef struct {
 	gulong                     state_id;
 	MatrixVerificationState    last_state;
 	gboolean                   state_said;
+
+	PeerCall                  *call;
 
 	/* stdin */
 	GIOChannel                *input;
@@ -527,6 +537,26 @@ on_dm_created(
 	watch_room(self);
 }
 
+static void
+on_room_joined(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Peer *self = user_data;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *room_id = matrix_client_join_room_finish(
+		MATRIX_CLIENT(source), result, &error);
+
+	if (room_id == NULL) {
+		peer_fail(self, "joining the chat", error);
+		return;
+	}
+	self->room_id = g_steal_pointer(&room_id);
+	say("ROOM %s", self->room_id);
+	watch_room(self);
+}
+
 /*
  * on_synced:
  *
@@ -550,6 +580,11 @@ on_synced(
 	}
 	if (self->room_id == NULL && !self->creating) {
 		self->creating = TRUE;
+		if (self->join_id != NULL) {
+			matrix_client_join_room_async(self->client, self->join_id, NULL,
+			                              NULL, on_room_joined, self);
+			return;
+		}
 		matrix_client_create_dm_async(self->client, self->agent_id, TRUE,
 		                              NULL, on_dm_created, self);
 		return;
@@ -594,6 +629,35 @@ send_text(
 /* The commands                                                       */
 /* ------------------------------------------------------------------ */
 
+static void
+say_line(const gchar *line)
+{
+	say("%s", line);
+}
+
+/*
+ * start_call:
+ * @self: the peer
+ * @video: with a camera
+ * @ring: whether the agent is rung
+ *
+ * Calls the agent in the chat; one call at a time, the last one let go.
+ */
+static void
+start_call(
+	Peer     *self,
+	gboolean  video,
+	gboolean  ring
+){
+	if (self->room == NULL) {
+		peer_fail(self, "calling with no chat", NULL);
+		return;
+	}
+	g_clear_pointer(&self->call, peer_call_free);
+	self->call = peer_call_new(self->client, self->room, self->machine,
+	                           self->agent_id, video, ring, say_line);
+}
+
 /*
  * run_command:
  * @self: the peer
@@ -620,6 +684,18 @@ run_command(
 			matrix_verification_request_mismatch_sas(self->request);
 	} else if (g_str_has_prefix(line, "send ")) {
 		send_text(self, line + strlen("send "));
+	} else if (g_strcmp0(line, "call") == 0 ||
+	           g_strcmp0(line, "videocall") == 0) {
+		start_call(self, line[0] == 'v', TRUE);
+	} else if (g_strcmp0(line, "joincall") == 0) {
+		start_call(self, FALSE, FALSE);
+	} else if (self->call != NULL && g_strcmp0(line, "listen") == 0) {
+		peer_call_listen(self->call);
+	} else if (self->call != NULL && g_strcmp0(line, "hangup") == 0) {
+		peer_call_hang_up(self->call);
+	} else if (self->call != NULL && g_str_has_prefix(line, "speak ")) {
+		if (!peer_call_speak(self->call, line + strlen("speak "), &error))
+			peer_fail(self, "speaking", error);
 	} else if (line[0] != '\0') {
 		say("ERROR unknown command: %s", line);
 	}
@@ -710,6 +786,15 @@ on_store_loaded(
 	 * the agent must (encryption_verify_allow_plaintext). */
 	matrix_crypto_machine_set_verification_allow_plaintext(
 		self->machine, self->allow_plaintext);
+	/* Element's default, where lattice's is verified devices only. */
+	if (self->share_all) {
+		g_autoptr(MatrixCryptoPolicy) policy =
+			matrix_crypto_machine_get_policy(self->machine);
+
+		matrix_crypto_policy_set_share_keys_with(policy,
+		                                         MATRIX_KEY_SHARE_ALL);
+		matrix_crypto_machine_set_policy(self->machine, policy);
+	}
 	matrix_crypto_machine_start_async(self->machine, NULL,
 	                                  on_machine_started, self);
 }
@@ -812,6 +897,7 @@ on_signal(gpointer user_data)
 static void
 peer_clear(Peer *self)
 {
+	g_clear_pointer(&self->call, peer_call_free);
 	if (self->input_id != 0)
 		g_source_remove(self->input_id);
 	g_clear_pointer(&self->input, g_io_channel_unref);
@@ -888,6 +974,12 @@ main(
 		  "wrong-sas: show a SAS that is not the computed one", "MODE" },
 		{ "allow-plaintext", 0, 0, G_OPTION_ARG_NONE, NULL,
 		  "Accept plaintext verification messages (to-device SAS)", NULL },
+		{ "share-all", 0, 0, G_OPTION_ARG_NONE, NULL,
+		  "Share message keys with unverified devices, as Element does",
+		  NULL },
+		{ "join", 0, 0, G_OPTION_ARG_STRING, NULL,
+		  "Join this chat, which it is invited to, instead of making one",
+		  "ROOM" },
 		{ "deadline", 0, 0, G_OPTION_ARG_INT, NULL,
 		  "End the whole run after this many seconds (default 300)", "S" },
 		{ "license", 0, 0, G_OPTION_ARG_NONE, NULL,
@@ -902,8 +994,10 @@ main(
 	entries[3].arg_data = &self.agent_id;
 	entries[4].arg_data = &self.sabotage;
 	entries[5].arg_data = &self.allow_plaintext;
-	entries[6].arg_data = &deadline;
-	entries[7].arg_data = &license;
+	entries[6].arg_data = &self.share_all;
+	entries[7].arg_data = &self.join_id;
+	entries[8].arg_data = &deadline;
+	entries[9].arg_data = &license;
 
 	context = g_option_context_new("- the other side of a live Matrix "
 	                               "verification");

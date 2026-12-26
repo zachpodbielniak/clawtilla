@@ -33,6 +33,14 @@ loud. What you write is heard, not read:
 - When it is over you are asked once to write down what was said. Two to
   four sentences, and do none of it then: that goes in the chat.
 
+On a call over Matrix (the message says "over Matrix") others may be on it:
+
+- Each message names who spoke. In a group, answer when they say your name.
+- `clawtilla_call_show` puts your virtual display on everybody's screen,
+  and with `show: false` takes it off. Only when they ask or agree: people
+  you do not hear see it too. It is an outward action.
+- Afterwards you are asked for one to three sentences for that chat.
+
 You cannot start, hear or end a call: every `call.*` frame is refused on
 an agent's socket.
 
@@ -44,7 +52,7 @@ are set.
 | `calls.hear.service`, `calls.speak.service` | Needs |
 |---|---|
 | `local` | sherpa-onnx (`deps/libreclaw/deps/ai-glib/tools/build-sherpa.sh`) and a `model`; no sound leaves the machine |
-| `openai` | `url` of a server with OpenAI's audio API (whisper.cpp, Kokoro-FastAPI), `model`, `key` if it wants one |
+| `openai` | `url` of a server with OpenAI's audio API (whisper.cpp, Kokoro-FastAPI): its base, ending in `/v1`, or the whole address; `model`, `key` if it wants one |
 | `stream` | `url`: `ws://` to hear, `http://` to speak |
 | `xai` | `key` |
 
@@ -61,6 +69,35 @@ words are written seconds before they are heard it is the voice: use
 
 A key is a secret reference (`key: { file: ... }`), never a value.
 
+## Over Matrix
+
+Since 0.109.0 an agent answers when it is rung from lattice or Element
+(`docs/calls-matrix.org`). It needs all of:
+
+1. Speech, as above.
+2. A Matrix integration with `backend: matrix-glib`, and on the agent
+   `runtime.type: process`, `runtime.network: open` and `calls.matrix`
+   (on by default).
+3. Beside the homeserver: LiveKit, and lk-jwt-service. With Synapse 1.167.0
+   or newer take lk-jwt-service 0.11.0, registered as an application
+   service; with any other homeserver 0.10.1, which still runs alone with
+   `LIVEKIT_FULL_ACCESS_HOMESERVERS`.
+4. The homeserver naming them: a transport of type `livekit` with
+   `livekit_service_url`, in Synapse's `matrix_rtc.transports` or in
+   `org.matrix.msc4143.rtc_foci` of `/.well-known/matrix/client`. One of
+   type `m.livekit` alone is not enough.
+5. Open to callers and to the agent's machine: 443/tcp, 7881/tcp and
+   50100-50200/udp.
+6. `clawtilla matrix verify AGENT @you:SERVER`, once for each device they
+   call from. Until then the call connects and is silent both ways.
+
+`clawtilla call check --matrix [AGENT]` names what is missing of 2 to 4,
+without ringing anybody. It cannot see 5 or 6: `clawtilla call status`
+names an unverified device while a call is on.
+
+In a direct chat the agent answers whoever it answers messages from; in a
+group only a ring that names it. Others in the call are never written down.
+
 ## When it goes wrong
 
 | Symptom | Do |
@@ -69,6 +106,10 @@ A key is a secret reference (`key: { file: ... }`), never a value.
 | the check says `no:` | the words after it name the setting |
 | "stopped clawtilla-call" | a local model of another kind than its directory's name says |
 | `no element "webrtcdsp"` | `gstreamer1-plugins-bad-free`, or `call AGENT --echo` with headphones |
+| `HTTP status 404` | `calls.hear.url` / `calls.speak.url`: the base ending in `/v1`, or the whole address |
+| over Matrix: connected and silent | verify the devices; then the UDP ports |
+| over Matrix: "names only an m.livekit call server" | add the `livekit` transport beside it |
+| over Matrix: `M_FORBIDDEN` naming `call.member` | in that room only moderators may join calls: a moderator lowers "Join Element Call calls" |
 | it cuts them off | raise `calls.pause_ms` (700) |
 | it hears itself | headphones |
 | "Your screen did not turn on" | they closed the picker, or the desktop has no screen-cast portal |

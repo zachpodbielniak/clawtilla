@@ -1695,6 +1695,16 @@ A call ([[file:calls.org][calls.org]]) lets whoever is near a microphone talk to
 - *A model is checked before it is unpacked.* =clawtilla call models download= takes only the archives whose SHA-256 is in the source.
 - *Where the sound goes is said.* =leaves= in the reply and in every client names the machines. Nothing records sound. A picture is kept in the agent's exchange directory, readable by its owner alone, until the call is over.
 
+Over Matrix ([[file:calls-matrix.org][calls-matrix.org]]) there are a few more:
+
+- *A ring is judged as a message is*, by the agent's libreclaw, before the daemon hears of it: who sent it, in which room, encrypted or not. One of the fleet's own accounts is never answered.
+- *Who is not answered is not written down.* The sound of anybody else in the call is dropped before it reaches the daemon, verified or not (=tests/test-call-matrix-integration.sh= has such a person speak).
+- *The keys of a call go to verified devices*, so an unverified one hears nothing and is not heard, and LiveKit carries what it cannot open.
+- *The name on a call is that person's own words.* It is cut, cleaned and never read as an instruction. A caller whose device was not verified when it rang has no more trust than such a message has.
+- *The token of a homeserver goes to the homeserver.* ~call check --matrix~ asks the call server without it, over https unless both are on this machine, and follows no redirect.
+- *An agent with a gated network takes no Matrix call.* Its sound would have to go around the gate; it is refused when the setting is made.
+- *The agent's screen is seen by everybody in the call*, also by those it does not listen to. ~clawtilla_call_show~ is an outward action, so action rules can ask or refuse.
+
 What it does not do: know whose voice it is. Anybody in the room is the operator, as anybody at the unlocked keyboard is.
 
 ** Remote view
