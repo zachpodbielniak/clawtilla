@@ -779,6 +779,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-view.c \
 	$(SRCDIR)/core/daemon-call.c \
 	$(SRCDIR)/core/daemon-call-matrix.c \
+	$(SRCDIR)/core/daemon-call-ring.c \
 	$(SRCDIR)/core/daemon-attachment.c \
 	$(SRCDIR)/core/daemon-automation.c
 

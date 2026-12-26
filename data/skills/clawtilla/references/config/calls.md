@@ -249,3 +249,43 @@ these it would not know what you were just talking about.
 Whether a call leaves a note in your chat. The agent writes it when you
 hang up, which is one more turn, and is told it with your next message
 there. Everything said is kept in the call's own session either way.
+
+### `calls.ring_seconds`
+
+- Type: integer
+- Default: `45`
+- Since: 0.110.0
+
+How long an agent that calls you rings before it gives up and leaves a
+message (10 to 120). A Matrix client stops ringing after 45 whatever
+this says. Which agents may call you is calls.may_call_me on each.
+
+### `calls.rings_per_hour`
+
+- Type: integer
+- Default: `3`
+- Since: 0.110.0
+
+How often one agent may ring you in an hour, answered or not. 0 for no
+limit.
+
+### `calls.quiet_hours`
+
+- Type: string
+- Default: unset
+- Since: 0.110.0
+
+When no agent may ring you, such as 22:00-08:00, by the daemon's clock.
+An agent that tries is told, and can write instead. Empty for never;
+one that cannot be read stops every ring.
+
+### `calls.matrix_user`
+
+- Type: string
+- Default: unset
+- Since: 0.110.0
+
+Your own Matrix id, @you:example.org. An agent that calls you then rings
+you there as well, in its direct chat with you, and whoever answers as
+that user is taken for you. Empty and only clawtilla's clients ring.
+See docs/calls-matrix.org.

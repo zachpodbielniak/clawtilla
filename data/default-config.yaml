@@ -2751,6 +2751,26 @@ calls:
   # there. Everything said is kept in the call's own session either way.
   summary: true
 
+  # How long an agent that calls you rings before it gives up and leaves a
+  # message (10 to 120). A Matrix client stops ringing after 45 whatever
+  # this says. Which agents may call you is calls.may_call_me on each.
+  ring_seconds: 45
+
+  # How often one agent may ring you in an hour, answered or not. 0 for no
+  # limit.
+  rings_per_hour: 3
+
+  # When no agent may ring you, such as 22:00-08:00, by the daemon's clock.
+  # An agent that tries is told, and can write instead. Empty for never;
+  # one that cannot be read stops every ring.
+  quiet_hours: null
+
+  # Your own Matrix id, @you:example.org. An agent that calls you then rings
+  # you there as well, in its direct chat with you, and whoever answers as
+  # that user is taken for you. Empty and only clawtilla's clients ring.
+  # See docs/calls-matrix.org.
+  matrix_user: null
+
 # Federation: this fleet linked with other clawtilla fleets -- yours on
 # another machine, or other people's.
 #

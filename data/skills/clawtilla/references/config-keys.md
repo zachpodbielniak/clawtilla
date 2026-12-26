@@ -383,7 +383,7 @@ see security.md).
 | `integrations.token` | secret reference |  |  | notify: the credential for ntfy, gotify or Matrix, as a secret reference. |
 | `integrations.apprise_url` | secret reference |  |  | notify: with `backend: apprise`, the Apprise URL -- or several, one per line -- as a secret reference: `{file: ~/.config/clawtilla/apprise.url}`. |
 | `integrations.room` | string |  |  | notify: with `backend: matrix`, the room id to post into. |
-| `integrations.events` | list of strings | `question,error` |  | notify: what is worth interrupting you for. |
+| `integrations.events` | list of strings | `question,error,call` |  | notify: what is worth interrupting you for. |
 | `integrations.priority` | string | `normal` |  | notify: low, normal, high or urgent. |
 | `integrations.quiet_hours` | string |  |  | notify: a local-time range to stay silent in, such as `23:00-07:00`. |
 | `integrations.title` | string |  |  | notify: a title to use instead of the agent's name. |
@@ -592,6 +592,10 @@ see security.md).
 | `calls.greeting` | string |  |  | What the agent says when the call is connected. |
 | `calls.context_messages` | integer | `20` |  | How many of the last messages of your chat with the agent it is reminded of when a call begins. |
 | `calls.summary` | boolean | `true` |  | Whether a call leaves a note in your chat. |
+| `calls.ring_seconds` | integer | `45` |  | How long an agent that calls you rings before it gives up and leaves a message (10 to 120). |
+| `calls.rings_per_hour` | integer | `3` |  | How often one agent may ring you in an hour, answered or not. |
+| `calls.quiet_hours` | string |  |  | When no agent may ring you, such as 22:00-08:00, by the daemon's clock. An agent that tries is told, and can write instead. |
+| `calls.matrix_user` | string |  |  | Your own Matrix id, @you:example.org. |
 
 ## `federation` ([config/federation.md](config/federation.md))
 
@@ -875,6 +879,7 @@ see security.md).
 | `agents.calls.voice` | string |  |  | Its own voice, as calls.speak.service names it. |
 | `agents.calls.model` | string |  |  | The model it answers with on a call, one its provider has. |
 | `agents.calls.effort` | string |  |  | Its reasoning effort on a call: low, medium, high, xhigh or max. |
+| `agents.calls.may_call_me` | boolean | `false` |  | **D** Whether it may ring you by itself (clawtilla_call_user), within calls.quiet_hours and calls.rings_per_hour. |
 | `agents.env` | mapping |  |  | Environment variables for this agent's process. |
 | `agents.credentials` | mapping |  |  | Secret references for this agent, written to credential files at 0600. |
 | `agents.integrations` | section |  |  | Channels this agent reaches the outside world through. |

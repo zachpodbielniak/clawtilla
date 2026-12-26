@@ -1321,13 +1321,16 @@ typedef enum {
  * @CLAWT_NOTIFY_EVENTS_UPDATE: a newer clawtilla exists
  * @CLAWT_NOTIFY_EVENTS_BUDGET: a daily spending cap refused work --
  *   the fleet's or one agent's (`spending.limit-reached`; since 0.8.0)
+ * @CLAWT_NOTIFY_EVENTS_CALL: an agent is calling the operator (since
+ *   0.110.0)
  *
  * What is worth interrupting somebody for.
  *
- * The default is @CLAWT_NOTIFY_EVENTS_QUESTION and
- * @CLAWT_NOTIFY_EVENTS_ERROR and nothing else, which is the whole rule:
- * an agent *blocked on you* is worth a buzz, and one that has broken is
- * worth a buzz. Everything a fleet does while it works is not -- a
+ * The default is @CLAWT_NOTIFY_EVENTS_QUESTION,
+ * @CLAWT_NOTIFY_EVENTS_ERROR and @CLAWT_NOTIFY_EVENTS_CALL and nothing
+ * else, which is the whole rule: an agent *blocked on you* is worth a
+ * buzz, one that has broken is worth a buzz, and so is one that is
+ * ringing, which it cannot do until it is allowed to. Everything a fleet does while it works is not -- a
  * notifier that fires on every turn is one people turn off, and then it
  * is not there for the two that mattered.
  */
@@ -1338,7 +1341,8 @@ typedef enum {
     CLAWT_NOTIFY_EVENTS_ERROR    = 1 << 2,
     CLAWT_NOTIFY_EVENTS_ROUTINE  = 1 << 3,
     CLAWT_NOTIFY_EVENTS_UPDATE   = 1 << 4,
-    CLAWT_NOTIFY_EVENTS_BUDGET   = 1 << 5
+    CLAWT_NOTIFY_EVENTS_BUDGET   = 1 << 5,
+    CLAWT_NOTIFY_EVENTS_CALL     = 1 << 6
 } ClawtNotifyEvents;
 
 /**

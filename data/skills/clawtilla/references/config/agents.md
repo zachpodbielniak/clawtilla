@@ -2858,6 +2858,17 @@ starts to speak sooner. Empty for the one it always uses.
 Its reasoning effort on a call: low, medium, high, xhigh or max. Empty
 for the one it always uses.
 
+### `agents.calls.may_call_me`
+
+- Type: boolean
+- Default: `false`
+- Warning: hands over real authority; read security.md first
+- Since: 0.110.0
+
+Whether it may ring you by itself (clawtilla_call_user), within
+calls.quiet_hours and calls.rings_per_hour. It has to say why, you see
+that before you answer, and a call you do not take becomes a message.
+
 ### `agents.env`
 
 - Type: mapping

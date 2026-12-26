@@ -1460,6 +1460,7 @@ clawt_notify_events_get_type(void)
             { CLAWT_NOTIFY_EVENTS_ROUTINE, "CLAWT_NOTIFY_EVENTS_ROUTINE", "routine" },
             { CLAWT_NOTIFY_EVENTS_UPDATE, "CLAWT_NOTIFY_EVENTS_UPDATE", "update" },
             { CLAWT_NOTIFY_EVENTS_BUDGET, "CLAWT_NOTIFY_EVENTS_BUDGET", "budget" },
+            { CLAWT_NOTIFY_EVENTS_CALL, "CLAWT_NOTIFY_EVENTS_CALL", "call" },
             { 0, NULL, NULL }
         };
         GType g_define_type_id = g_flags_register_static("ClawtNotifyEvents", values);
