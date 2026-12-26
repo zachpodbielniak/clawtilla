@@ -686,7 +686,7 @@ test_no_events_can_be_stored(void)
     instance = clawt_config_get_integration(fixture.config, "bell");
     before = clawt_integration_config_get_string_list(instance, NULL,
                                                       "events");
-    g_assert_cmpuint(g_strv_length(before), ==, 2);
+    g_assert_cmpuint(g_strv_length(before), ==, 3);
 
     clawt_integration_config_set_string_list(instance, NULL, "events",
                                              nothing);
