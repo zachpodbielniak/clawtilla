@@ -584,6 +584,13 @@ see security.md).
 | `calls.speak.sample_rate` | integer | `0` |  | The rate the service's sound has, in samples a second, for one that sends bare samples at an unusual rate. |
 | `calls.speak.key` | secret reference |  |  | The service's API key, if it wants one. |
 | `calls.speak.cost_micros_per_1000_characters` | integer | `0` |  | What the service charges to say a thousand characters, in millionths of a dollar. |
+| `calls.realtime` | section |  |  | A voice model that talks to the caller itself, for the agents whose calls.mode is realtime. |
+| `calls.realtime.service` | enum | `none` |  | xai: xAI's Grok Voice. |
+| `calls.realtime.url` | string |  |  | The service's ws:// or wss:// address. |
+| `calls.realtime.model` | string |  |  | The voice model to ask for. |
+| `calls.realtime.voice` | string |  |  | The voice, as the service names it. |
+| `calls.realtime.key` | secret reference |  |  | The service's API key. |
+| `calls.realtime.cost_micros_per_minute` | integer | `0` |  | What the service charges for a minute of a call, in millionths of a dollar. |
 | `calls.models_dir` | path |  |  | Where local speech models are kept. |
 | `calls.max_minutes` | integer | `60` |  | The longest a call may be, in minutes; it is ended then. |
 | `calls.pause_ms` | integer | `700` |  | How long you have to be silent before what you said goes to the agent, in thousandths of a second (200 to 5000). |
@@ -876,7 +883,8 @@ see security.md).
 | `agents.calls` | section |  |  | Calls to this agent. |
 | `agents.calls.enabled` | boolean | `true` |  | Whether this agent can be called. |
 | `agents.calls.matrix` | boolean | `true` |  | Whether it takes calls over Matrix too, from the people whose messages it answers there. |
-| `agents.calls.voice` | string |  |  | Its own voice, as calls.speak.service names it. |
+| `agents.calls.mode` | enum | `agent` |  | Who answers when it is called. |
+| `agents.calls.voice` | string |  |  | Its own voice, as the service that speaks names it: calls.speak, or calls.realtime when calls.mode is realtime. |
 | `agents.calls.model` | string |  |  | The model it answers with on a call, one its provider has. |
 | `agents.calls.effort` | string |  |  | Its reasoning effort on a call: low, medium, high, xhigh or max. |
 | `agents.calls.may_call_me` | boolean | `false` |  | **D** Whether it may ring you by itself (clawtilla_call_user), within calls.quiet_hours and calls.rings_per_hour. |

@@ -103,7 +103,8 @@ take_note(ClawtCall *self, JsonObject *note)
 		self->failure = g_strdup(text);
 	} else if (g_str_equal(kind, "trouble")) {
 		g_free(self->trouble);
-		self->trouble = g_strdup(text);
+		/* None any more, when it says nothing. */
+		self->trouble = *text != '\0' ? g_strdup(text) : NULL;
 		g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
 	} else if (g_str_equal(kind, "state")) {
 		g_free(self->activity);

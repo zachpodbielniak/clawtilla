@@ -219,6 +219,7 @@
 #include "call/clawt-call-media.h"
 #include "call/clawt-call-line.h"
 #include "call/clawt-call-transport.h"
+#include "call/clawt-call-realtime.h"
 #include "call/clawt-call-responder.h"
 #include "call/clawt-call-portrait.h"
 #include "call/clawt-call-speech.h"

@@ -433,17 +433,20 @@ check(ClawtClient *client, const gchar *agent)
 {
 	g_autoptr(JsonObject) report = NULL;
 	JsonObject *payload = json_object_new();
-	gboolean speaks;
-	gboolean hears;
+	gboolean fine = TRUE;
 
 	if (agent != NULL)
 		json_object_set_string_member(payload, "agent", agent);
 	report = ask(client, "call.check", payload);
 	if (report == NULL)
 		return EXIT_FAILURE;
-	speaks = print_half(report, "speak", "Speaking");
-	hears = print_half(report, "hear", "Hearing");
-	return speaks && hears ? EXIT_SUCCESS : EXIT_FAILURE;
+	if (json_object_has_member(report, "speak"))
+		fine = print_half(report, "speak", "Speaking");
+	if (json_object_has_member(report, "hear"))
+		fine = print_half(report, "hear", "Hearing") && fine;
+	if (json_object_has_member(report, "realtime"))
+		fine = print_half(report, "realtime", "Talking") && fine;
+	return fine ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static gint

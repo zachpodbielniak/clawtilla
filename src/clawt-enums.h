@@ -210,6 +210,39 @@ typedef enum {
 } ClawtCallService;
 
 /**
+ * ClawtCallMode:
+ * @CLAWT_CALL_MODE_AGENT: the agent, with calls.hear and calls.speak
+ *   between it and the caller
+ * @CLAWT_CALL_MODE_REALTIME: a voice model, which asks the agent
+ *
+ * Who answers when an agent is called (`calls.mode`).
+ *
+ * Since: 0.110.0
+ */
+typedef enum {
+    CLAWT_CALL_MODE_AGENT = 0,
+    CLAWT_CALL_MODE_REALTIME
+} ClawtCallMode;
+
+/**
+ * ClawtCallRealtimeService:
+ * @CLAWT_CALL_REALTIME_SERVICE_NONE: none
+ * @CLAWT_CALL_REALTIME_SERVICE_OPENAI: OpenAI's Realtime API, or a server
+ *   that speaks it
+ * @CLAWT_CALL_REALTIME_SERVICE_XAI: xAI's Grok Voice
+ *
+ * The voice model of a call in %CLAWT_CALL_MODE_REALTIME
+ * (`calls.realtime.service`).
+ *
+ * Since: 0.110.0
+ */
+typedef enum {
+    CLAWT_CALL_REALTIME_SERVICE_NONE = 0,
+    CLAWT_CALL_REALTIME_SERVICE_OPENAI,
+    CLAWT_CALL_REALTIME_SERVICE_XAI
+} ClawtCallRealtimeService;
+
+/**
  * ClawtCallState:
  * @CLAWT_CALL_STATE_STARTING: the caller's sound or the agent's voice is
  *   not there yet
@@ -1705,6 +1738,8 @@ GType clawt_runtime_confine_get_type(void) G_GNUC_CONST;
 GType clawt_runtime_network_get_type(void) G_GNUC_CONST;
 GType clawt_steer_policy_get_type(void) G_GNUC_CONST;
 GType clawt_call_service_get_type(void) G_GNUC_CONST;
+GType clawt_call_mode_get_type(void) G_GNUC_CONST;
+GType clawt_call_realtime_service_get_type(void) G_GNUC_CONST;
 GType clawt_call_state_get_type(void) G_GNUC_CONST;
 GType clawt_refused_drafts_get_type(void) G_GNUC_CONST;
 GType clawt_crosstalk_summary_get_type(void) G_GNUC_CONST;
@@ -1775,6 +1810,8 @@ GType clawt_agent_activity_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_NET_ADDRESS_CLASS (clawt_net_address_class_get_type())
 #define CLAWT_TYPE_STEER_POLICY     (clawt_steer_policy_get_type())
 #define CLAWT_TYPE_CALL_SERVICE     (clawt_call_service_get_type())
+#define CLAWT_TYPE_CALL_MODE        (clawt_call_mode_get_type())
+#define CLAWT_TYPE_CALL_REALTIME_SERVICE (clawt_call_realtime_service_get_type())
 #define CLAWT_TYPE_CALL_STATE       (clawt_call_state_get_type())
 #define CLAWT_TYPE_REFUSED_DRAFTS   (clawt_refused_drafts_get_type())
 #define CLAWT_TYPE_CROSSTALK_SUMMARY (clawt_crosstalk_summary_get_type())

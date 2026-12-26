@@ -251,6 +251,25 @@ test_check(void)
 	run_clear(&run);
 	test_daemon_stop(&test);
 
+	/* The voice model is tried for the agent that has one, and alone. */
+	test_daemon_start(&test, "calls:\n  realtime:\n    service: openai\n"
+	                  "    url: \"http://127.0.0.1:9/v1\"\n"
+	                  "agents:\n  - id: chief\n    calls:\n"
+	                  "      mode: realtime\n  - id: kudu\n");
+	RUN(&test, &run, "check", "chief");
+	g_assert_cmpint(run.status, ==, EXIT_FAILURE);
+	assert_says(run.out, "Talking   no: ");
+	assert_says(run.out, "calls.realtime.url");
+	g_assert_null(strstr(run.out, "Hearing"));
+	RUN(&test, &run, "check", "kudu");
+	g_assert_null(strstr(run.out, "Talking"));
+	assert_says(run.out, "Hearing   no: ");
+	RUN(&test, &run, "check");
+	assert_says(run.out, "Talking   no: ");
+	g_assert_null(strstr(run.out, "Hearing"));
+	run_clear(&run);
+	test_daemon_stop(&test);
+
 	/* A service nobody answers at, and a model that is not there. */
 	test_daemon_start(&test, "calls:\n  speak:\n    service: openai\n"
 	                  "    url: \"http://127.0.0.1:9/v1\"\n"

@@ -175,6 +175,74 @@ The service's API key, if it wants one.
 What the service charges to say a thousand characters, in millionths of
 a dollar. As calls.hear.cost_micros_per_minute.
 
+## `calls.realtime`
+
+A voice model that talks to the caller itself, for the agents whose
+calls.mode is realtime. It answers at once, and asks the agent for
+anything that has to be known or done; calls.hear and calls.speak are
+not used on such a call.
+
+### `calls.realtime.service`
+
+- Type: enum
+- Values: none, openai, xai
+- Default: `none`
+- Since: 0.110.0
+
+xai: xAI's Grok Voice. openai: OpenAI's Realtime API, or a server of
+your own that speaks it (calls.realtime.url). none: agents answer their
+calls themselves.
+
+All sound of the call is sent there, and so are the agent's name,
+description and SOUL.org, the last messages of your chat with it
+(calls.context_messages) and its answers on the call. A client says
+where to during the call. Your camera and screen are not sent there.
+
+### `calls.realtime.url`
+
+- Type: string
+- Default: unset
+- Since: 0.110.0
+
+The service's ws:// or wss:// address. Empty for the usual one.
+
+### `calls.realtime.model`
+
+- Type: string
+- Default: unset
+- Since: 0.110.0
+
+The voice model to ask for. Empty for grok-voice-latest or
+gpt-realtime-2.1.
+
+### `calls.realtime.voice`
+
+- Type: string
+- Default: unset
+- Since: 0.110.0
+
+The voice, as the service names it. An agent can have one of its own
+(calls.voice on the agent). Empty for the service's usual one.
+
+### `calls.realtime.key`
+
+- Type: secret reference
+- Default: unset
+- Since: 0.110.0
+
+The service's API key. Only the program that carries the call is given
+it; an agent never is.
+
+### `calls.realtime.cost_micros_per_minute`
+
+- Type: integer
+- Default: `0`
+- Since: 0.110.0
+
+What the service charges for a minute of a call, in millionths of a
+dollar. Added to the agent's spending when the call ends, instead of
+what calls.hear and calls.speak cost.
+
 ### `calls.models_dir`
 
 - Type: path

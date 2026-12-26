@@ -13,6 +13,7 @@
 
 #include "call/clawt-call-engine.h"
 #include "call/clawt-call-portrait.h"
+#include "call/clawt-call-realtime.h"
 #include "call/clawt-call-responder.h"
 #include "call/clawt-call-speech.h"
 #include "call/clawt-call-transport.h"
@@ -51,6 +52,8 @@ struct _ClawtCallEngine {
 	ClawtCallTransport *transport;
 	ClawtCallResponder *responder;
 	AiVoiceSession     *session;
+	ClawtCallRealtime  *realtime;    /* in the place of the session */
+	gchar              *greeting;    /* for it to say */
 	GObject            *recognizer;
 	GObject            *synthesizer;
 	GObject            *activity;
@@ -104,6 +107,8 @@ end_call(ClawtCallEngine *self, const gchar *reason)
 	g_object_ref(self);
 	if (self->session != NULL)
 		ai_voice_session_stop(self->session);
+	if (self->realtime != NULL)
+		clawt_call_realtime_stop(self->realtime);
 	clawt_call_line_close(self->media, reason);
 	clawt_call_line_close(self->notes, reason);
 	g_signal_emit(self, signals[SIGNAL_ENDED], 0, reason);
@@ -454,7 +459,13 @@ on_joined(GObject *source, GAsyncResult *result, gpointer user_data)
 	                                    &error))
 		fail(self, error->message);
 	else if (!self->over) {
-		send_note(self, note_new("ready"));
+		/* That one says itself when it is ready to listen. */
+		if (self->realtime != NULL)
+			clawt_call_realtime_start(self->realtime, self->greeting);
+		else
+			send_note(self, note_new("ready"));
+		if (self->over)
+			return;
 		if (self->portrait != NULL) {
 			self->face_timer = g_timeout_source_new(FACE_MS);
 			g_source_set_callback(self->face_timer, on_face_due, self, NULL);
@@ -463,6 +474,57 @@ on_joined(GObject *source, GAsyncResult *result, gpointer user_data)
 			on_face_due(self);
 		}
 	}
+}
+
+/* ── A voice model in between ────────────────────────────────────── */
+
+static void
+on_realtime_note(ClawtCallRealtime *realtime, JsonObject *note,
+                 gpointer user_data)
+{
+	ClawtCallEngine *self = user_data;
+
+	(void)realtime;
+
+	/* What they show is the agent's to see, whichever model speaks. */
+	if (g_str_equal(json_object_get_string_member(note, "kind"), "ask"))
+		json_object_set_int_member(note, "pictures",
+		                           send_pictures(self, FALSE));
+	send_note(self, json_object_ref(note));
+}
+
+static void
+on_realtime_ended(ClawtCallRealtime *realtime, const gchar *reason,
+                  gboolean failed, gpointer user_data)
+{
+	(void)realtime;
+	if (failed)
+		fail(user_data, reason);
+	else
+		end_call(user_data, reason);
+}
+
+static void
+begin_realtime(ClawtCallEngine *self, JsonObject *settings, JsonObject *face,
+               const gchar *greeting)
+{
+	g_autoptr(GError) error = NULL;
+
+	self->realtime = clawt_call_realtime_new(G_OBJECT(self->transport),
+	                                         settings, &error);
+	if (self->realtime == NULL) {
+		fail(self, error->message);
+		return;
+	}
+	self->greeting = g_strdup(greeting);
+	if (face != NULL)
+		self->portrait = clawt_call_portrait_new(face);
+	g_signal_connect(self->realtime, "note", G_CALLBACK(on_realtime_note),
+	                 self);
+	g_signal_connect(self->realtime, "ended", G_CALLBACK(on_realtime_ended),
+	                 self);
+	ai_audio_transport_join_async(AI_AUDIO_TRANSPORT(self->transport), "",
+	                              "", NULL, on_joined, g_object_ref(self));
 }
 
 static void
@@ -485,6 +547,10 @@ begin(ClawtCallEngine *self, JsonObject *note)
 	gint64 pause_ms = json_object_get_int_member_with_default(note,
 		"pause_ms", 700);
 
+	if (member_object(note, "realtime") != NULL) {
+		begin_realtime(self, member_object(note, "realtime"), face, greeting);
+		return;
+	}
 	if (self->recognizer == NULL)
 		self->recognizer = clawt_call_speech_new_recognizer(
 			hear != NULL ? hear : empty, &error);
@@ -560,9 +626,21 @@ take_note(ClawtCallEngine *self, JsonObject *note)
 	if (g_str_equal(kind, "end")) {
 		end_call(self, json_object_get_string_member_with_default(note,
 			"reason", "hung up"));
-	} else if (self->session == NULL) {
+	} else if (self->session == NULL && self->realtime == NULL) {
 		if (g_str_equal(kind, "begin"))
 			begin(self, note);
+	} else if (g_str_equal(kind, "screen")) {
+		take_screen(self, note);
+	} else if (g_str_equal(kind, "look")) {
+		JsonObject *looked = note_new("looked");
+
+		json_object_set_int_member(looked, "id",
+			json_object_get_int_member_with_default(note, "id", 0));
+		json_object_set_int_member(looked, "pictures",
+		                           send_pictures(self, TRUE));
+		send_note(self, looked);
+	} else if (self->realtime != NULL) {
+		clawt_call_realtime_take(self->realtime, note);
 	} else if (g_str_equal(kind, "say")) {
 		if (*text != '\0')
 			ai_voice_session_say(self->session, text);
@@ -574,16 +652,6 @@ take_note(ClawtCallEngine *self, JsonObject *note)
 		clawt_call_responder_set_can_join(self->responder,
 			json_object_get_boolean_member_with_default(note, "on",
 			                                            FALSE));
-	} else if (g_str_equal(kind, "screen")) {
-		take_screen(self, note);
-	} else if (g_str_equal(kind, "look")) {
-		JsonObject *looked = note_new("looked");
-
-		json_object_set_int_member(looked, "id",
-			json_object_get_int_member_with_default(note, "id", 0));
-		json_object_set_int_member(looked, "pictures",
-		                           send_pictures(self, TRUE));
-		send_note(self, looked);
 	} else {
 		clawt_call_responder_take(self->responder, note);
 	}
@@ -664,6 +732,10 @@ clawt_call_engine_dispose(GObject *object)
 		g_signal_handlers_disconnect_by_data(self->session, self);
 		ai_voice_session_stop(self->session);
 	}
+	if (self->realtime != NULL) {
+		g_signal_handlers_disconnect_by_data(self->realtime, self);
+		clawt_call_realtime_stop(self->realtime);
+	}
 	/* A line that is being read keeps itself until it is closed. */
 	if (self->notes != NULL) {
 		g_signal_handlers_disconnect_by_data(self->notes, self);
@@ -676,6 +748,7 @@ clawt_call_engine_dispose(GObject *object)
 	if (self->responder != NULL)
 		g_signal_handlers_disconnect_by_data(self->responder, self);
 	g_clear_object(&self->session);
+	g_clear_object(&self->realtime);
 	g_clear_object(&self->transport);
 	g_clear_object(&self->responder);
 	g_clear_object(&self->notes);
@@ -697,6 +770,7 @@ clawt_call_engine_finalize(GObject *object)
 	/* Not before: a worker that draws keeps the engine, and uses this. */
 	clawt_call_portrait_free(self->portrait);
 	g_free(self->screen);
+	g_free(self->greeting);
 
 	G_OBJECT_CLASS(clawt_call_engine_parent_class)->finalize(object);
 }

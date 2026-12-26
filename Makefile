@@ -284,6 +284,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/call/clawt-call-media.h \
 	$(SRCDIR)/call/clawt-call-line.h \
 	$(SRCDIR)/call/clawt-call-transport.h \
+	$(SRCDIR)/call/clawt-call-realtime.h \
 	$(SRCDIR)/call/clawt-call-responder.h \
 	$(SRCDIR)/call/clawt-call-portrait.h \
 	$(SRCDIR)/call/clawt-call-speech.h \
@@ -677,6 +678,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/call/clawt-call-media.c \
 	$(SRCDIR)/call/clawt-call-line.c \
 	$(SRCDIR)/call/clawt-call-transport.c \
+	$(SRCDIR)/call/clawt-call-realtime.c \
 	$(SRCDIR)/call/clawt-call-responder.c \
 	$(SRCDIR)/call/clawt-call-portrait.c \
 	$(SRCDIR)/call/clawt-call-speech.c \
