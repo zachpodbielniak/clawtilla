@@ -914,7 +914,7 @@ integrations:
     scope: all
     backend: ntfy
     url: "https://ntfy.sh/your-topic"
-    events: [question, error]
+    events: [question, error, call]
     quiet_hours: "23:00-07:00"
 #+end_src
 
@@ -929,7 +929,7 @@ clawtilla integration set home rooms=!abc:example.org
 clawtilla integration scope home researcher,writer
 
 clawtilla integration add phone notify scope=all \
-    backend=ntfy url=https://ntfy.sh/your-topic events=question,error
+    backend=ntfy url=https://ntfy.sh/your-topic events=question,error,call
 clawtilla integration test phone
 
 clawtilla integration list

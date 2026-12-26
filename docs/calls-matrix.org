@@ -298,12 +298,27 @@ A call that is on comes alive by itself a few seconds later. With cross-signing 
 - *Everybody else in the call is not passed on.* The sound of somebody the agent does not answer is dropped in its libreclaw, before anything writes it down, whether their device is verified or not.
 - *Never another agent.* A ring from one of the fleet's own Matrix accounts (=bot_users=) is ignored: two agents on the telephone have nobody to end it.
 - *One call at a time* for each agent. A second ring is declined, with a line in the chat that says why.
+- *A voice model in between* (=agents.calls.mode: realtime=, [[file:calls.org][calls.org]]) speaks for the agent in a direct chat. In a group the agent always answers for itself, and needs =calls.hear= and =calls.speak=.
 - *Afterwards* it writes in the same chat, in a sentence or two, what was agreed and what it will do.
 - *It hangs up* 10 seconds after the last person it listens to has gone, and at =calls.max_minutes=.
 
 *In a group room, being in a call takes a permission.* It is a state event, which by default only moderators can send. Element sets this when it makes a room with calls. In any other, a moderator turns on Settings → Voice & Video, or lowers "Join Element Call calls" under Roles & Permissions, or the call ends with =M_FORBIDDEN ... org.matrix.msc3401.call.member=.
 
 =agents.calls.matrix: false= keeps an agent off Matrix calls and leaves its clawtilla ones.
+
+** When an agent calls you
+
+Since 0.110.0. With your own id in =calls.matrix_user= an agent that may ring you ([[file:calls.org::*When an agent calls you][calls.org]]) rings you in its direct chat with you as well as in clawtilla's clients:
+
+#+begin_src yaml
+calls:
+  matrix_user: "@you:example.org"
+#+end_src
+
+- *Whoever answers as that user is taken for you*, so it has to be your own account, with its devices verified. The agent then knows your chat and its reason for calling, as on a call in clawtilla.
+- *There has to be a direct chat* between that user and the agent, encrypted if the agent wants that. Without one only clawtilla's clients ring, and the daemon's log says so.
+- *Matrix clients stop ringing after 45 seconds*, whatever =calls.ring_seconds= says.
+- *Answering or declining in one place* stops the ring in all of them.
 
 ** Its face and its screen
 

@@ -89,6 +89,7 @@ DAEMON_SOURCES=("${ROOT}"/src/core/clawt-daemon.c "${ROOT}"/src/core/daemon-*.c)
 # shellcheck disable=SC2034
 declare -A WEB_MAY_LACK=(
     ["call.start"]="a call needs the person's microphone and speaker, and this client has no path to either: calls are taken in GTK and in the terminal; here one that is on is shown, read along and hung up (docs/calls.org, \"In the other clients\")"
+    ["call.answer"]="answering is starting a call, and it takes the same microphone; an agent that rings is shown here, with its reason and a way to decline (docs/calls.org, \"When an agent calls you\")"
     ["call.mute"]="the other half of the same: only the client that holds the microphone has one to mute"
     ["config.render"]="reading a rendered libreclaw config is a debugging step; \`clawtilla config render\` is the surface for it"
 )
@@ -155,6 +156,9 @@ declare -A AFFORDANCES=(
     # A call held in another client (0.108.0, VENTURE #1049): the line that
     # says so, and its way into the session the words are written in.
     ["call that is on"]="clawt_gtk_call_build_others|clawt_web_calls_slot_new|clawt_lrg_calls_draw"
+    # An agent that rings (0.110.0, VENTURE #1051): who and why, and a way
+    # to decline.  Answering is the desktop client's and the CLI's.
+    ["an agent that rings"]="clawt-ring-decline|call-ringing|call.decline"
     ["read a call along"]="clawt-call-read|Read along|clawt_lrg_chat_open_session"
     ["searchable navigation"]="clawt_gtk_build_navigation|navigation-search|navigation_search_changed"
     # App zoom (VENTURE #277).  Web is the browser's own Ctrl +/-/0 and
@@ -1380,6 +1384,7 @@ declare -A WEB_MAY_NOT_WALK=(
 # shellcheck disable=SC2034
 declare -A LRG_MAY_LACK=(
     ["call.start"]="a call needs the person's microphone and speaker, and this client has no path to either: calls are taken in GTK and in the terminal; here one that is on is shown, read along and hung up (docs/calls.org, \"In the other clients\")"
+    ["call.answer"]="answering is starting a call, and it takes the same microphone; an agent that rings is shown here, with its reason and a way to decline (docs/calls.org, \"When an agent calls you\")"
     ["call.mute"]="the other half of the same: only the client that holds the microphone has one to mute"
     ["agent.file_read"]="same capability as GTK's, same mechanism: the file opens in \$EDITOR, which is the better answer when the client and the daemon share a machine"
     ["agent.file_write"]="the other half of the same; \$EDITOR writes the file directly"

@@ -1012,7 +1012,7 @@ To be woken for a broken agent but not for a question, make two
 instances -- one with quiet hours and one without, each with its own
 =events=.  That is why instances have names.
 
-No =events= key at all means the default, questions and errors.  An empty
+No =events= key at all means the default: questions, errors, and an agent that is ringing you (=call=, since 0.110.0).  An empty
 list, =events: []=, means none: switching every event off in a client
 writes that, and the instance stays for ~integration test~.  In any
 integration a key with nothing after it (=url: ''=) is a key that is not

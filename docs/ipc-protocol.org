@@ -1306,10 +1306,12 @@ Talking to an agent out loud ([[file:calls.org][calls.org]]). A client asks for 
 |------+-----+---------+-------|
 | ~call.start~ | any client | ~agent~ | the call (below), and ~token~ and ~max_minutes~ (integer) |
 | ~call.media~ | nobody yet: the first and only frame of a new connection | ~call~, ~token~ | ~{}~, and from the next byte on the connection is call media |
+| ~call.answer~ (since 0.110.0) | any client | ~ring~, or nothing for the one that rings | as ~call.start~; the call's id is the ring's |
+| ~call.decline~ (since 0.110.0) | any client | ~ring~ or nothing | ~{}~ |
 | ~call.hangup~ | the client on the call; the owner for any, by ~call~ | ~call~, or nothing for your own | ~{}~ |
 | ~call.mute~ | the same | ~call~ or nothing, ~on~ (a JSON boolean; true when left out) | ~{}~ |
-| ~call.status~ | any client | | ~enabled~ (a JSON boolean), ~calls~ (array of calls) |
-| ~call.check~ | any client | ~agent~ or nothing | ~speak~ and ~hear~, each ~{ok, ms, text, error, leaves}~ |
+| ~call.status~ | any client | | ~enabled~ (a JSON boolean), ~calls~ (array of calls), ~ringing~ (array of rings, since 0.110.0) |
+| ~call.check~ | any client | ~agent~ or nothing | ~speak~ and ~hear~, or ~realtime~ for an agent whose ~calls.mode~ is that (since 0.110.0), each ~{ok, ms, text, error, leaves}~. Without ~agent~, whichever are set up |
 | ~call.check~ (since 0.109.0) | any client | ~matrix~ (the JSON boolean true), and ~agent~ or nothing | ~agents~: for each agent on Matrix ~agent~, ~problems~ (sentences for a person; empty when it can be called) and, when known, ~homeserver~ and ~service~ (where its calls go) |
 
 A call is ~call~ (its id), ~agent~, ~room~, ~sid~ (since 0.108.0) and ~session~ (the room, id and name of the session it is held in), ~state~ (=starting=, =live=, =ended=), ~activity~ (=listening=, =thinking=, =speaking=), ~muted~ (a JSON boolean), ~started_at~ (integer, microseconds; 0 before it is live) and, when there is one, ~trouble~ (something failed and the call goes on), ~reason~ (why it ended) and ~leaves~ (the machines its sound is sent to, separated by commas; missing when it stays on the daemon's). One that somebody else made has ~with~ (their name, in their own words) and ~over~ (=Matrix=) as well, since 0.109.0.
@@ -1320,8 +1322,9 @@ A call is ~call~ (its id), ~agent~, ~room~, ~sid~ (since 0.108.0) and ~session~ 
 - ~call.check~ is deferred and can take 100 seconds: a local model has to load. With ~matrix~ it asks homeservers, 15 seconds each at most.
 - A call over Matrix is begun by a ring there, and no client is on it: ~call.transcript~ goes to nobody, and the owner ends it with ~call.hangup~ by its id.
 - A call ends with the connection that started it.
+- A ring is an agent that calls the operator: ~ring~ (its id), ~agent~, ~state~ (=ringing=), ~reason~ (the agent's words), ~since~ and ~until~ (integers, microseconds). There is at most one. ~call.answer~ and ~call.decline~ are refused with ~not_found~ when it is over, whoever ended it.
 
-Events: ~call.changed~ (subject the agent) carries the members of a call as strings, with ~reason~ when it ended. Every client gets it when ~state~, ~muted~ or ~trouble~ changes; one that says only that ~activity~ changed goes to the caller's connection alone. ~call.transcript~ goes to the caller's connection alone: ~call~, ~agent~, ~room~, ~who~ (=caller= or =agent=), ~text~, and ~final~ ("true" / "false": the words so far of a sentence still being said).
+Events: ~call.ring~ (since 0.110.0; subject the agent) goes to every client when a ring begins and once when it is over: ~ring~, ~agent~, ~state~ (=ringing=, =answered=, =declined=, =missed=), ~reason~, ~until~. ~call.changed~ (subject the agent) carries the members of a call as strings, with ~reason~ when it ended. Every client gets it when ~state~, ~muted~ or ~trouble~ changes; one that says only that ~activity~ changed goes to the caller's connection alone. ~call.transcript~ goes to the caller's connection alone: ~call~, ~agent~, ~room~, ~who~ (=caller= or =agent=), ~text~, and ~final~ ("true" / "false": the words so far of a sentence still being said).
 
 **** Call media
 

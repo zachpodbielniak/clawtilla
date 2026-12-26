@@ -688,7 +688,7 @@ Add ~update~ to a notifier's ~events~ to be told where you already are:
 integrations:
   - name: phone
     type: ntfy
-    events: [question, error, update]
+    events: [question, error, call, update]
 #+end_src
 
 It fires once per version, not once per check.  The timer keeps going

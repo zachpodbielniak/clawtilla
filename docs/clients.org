@@ -151,7 +151,7 @@ typed, dashes and all.
 | ~image~ | container images clawtilla suggests, and your own |
 | ~image vm list/catalog/get/rm/cancel~ | disk images for VM agents |
 | ~view status/off/relay~ | remote view: which conversations have it on, the kill switch, and the agent's relay ([[file:remote-view.org][remote-view.org]]) |
-| ~call <agent>~, ~call check/status/hangup/models~ | talk to an agent out loud from the terminal, and set up what hears and speaks ([[file:calls.org][calls.org]]); ~call check --matrix~ says what calls over Matrix lack ([[file:calls-matrix.org][calls-matrix.org]]) |
+| ~call <agent>~, ~call answer/decline/check/status/hangup/models~ | talk to an agent out loud from the terminal, and set up what hears and speaks ([[file:calls.org][calls.org]]); ~call check --matrix~ says what calls over Matrix lack ([[file:calls-matrix.org][calls-matrix.org]]) |
 | ~connector catalog/list/add/connect/discover/key/refresh/revoke/rm~ | accounts clawtilla holds the credential for; ~add --url~ alone is any remote MCP server |
 | ~broker status/start/stop/restart/logs/key~ | the integration broker clawtilla runs in podman, and each gateway server's key |
 | ~plugin list~ | |
@@ -700,6 +700,7 @@ behind a tab rather than a settings dialog somewhere else.
 The telephone in the header (since 0.108.0, VENTURE #1049) calls the agent that is chosen. The card it opens is over every page until the call ends: the agent's face, captions of both sides, and buttons for the microphone, the camera, the screen, the agent's own screen and hanging up. [[file:calls.org][calls.org]] has all of it.
 
 - *Whose call it is does not change with the selection.* The card holds the agent it was opened for; choosing another agent, page or room leaves it alone, and the telephone is grey until it is over.
+- *An agent that calls you* (since 0.110.0) is a card in the same place, with its face, its reason, *Answer* and *Decline*, and one beep. The web and libregnum clients have the line and *Decline*. The words are ~clawt_call_ring_line()~.
 - *A call held somewhere else* -- a terminal, another window, another machine -- is a line in the same place, in all three clients: with whom and since when, *Read along* and *Hang up*. The words of the line are ~clawt_call_status_line()~, so that they cannot differ.
 - *The web and libregnum clients hold no call.* =make parity= has the reason beside each of the two requests they lack.
 
