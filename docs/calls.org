@@ -19,6 +19,7 @@ This is VENTURE #1045. Calling from a terminal is in 0.107.0. The desktop client
 | The program that hears and speaks, one for each call | =clawtilla-call=, =clients/call/main.c=, =src/call/clawt-call-engine.[ch]= |
 | What the media connection carries | =src/call/clawt-call-media.[ch]= |
 | The caller's microphone and speaker | =src/call/clawt-call-phone.[ch]= |
+| The caller's camera and screen | =src/call/clawt-call-source.[ch]= |
 | The speech services, and trying them | =src/call/clawt-call-speech.[ch]=, =src/call/clawt-call-check.[ch]= |
 | The local models that can be fetched | =src/call/clawt-call-models.[ch]= |
 | ~clawtilla call~ | =clients/cli/call.[ch]= |

@@ -15,6 +15,7 @@
 
 #include <gio/gio.h>
 
+#include "call/clawt-call-media.h"
 #include "ipc/clawt-client.h"
 
 G_BEGIN_DECLS
@@ -86,5 +87,37 @@ void clawt_call_phone_set_muted(ClawtCallPhone *self, gboolean muted);
  * Since: 0.107.0
  */
 gboolean clawt_call_phone_get_muted(ClawtCallPhone *self);
+
+/**
+ * clawt_call_phone_send_picture:
+ * @self: a phone
+ * @source: the camera or the screen
+ * @jpeg: (nullable): a JPEG, or %NULL when that source is now off
+ *
+ * Shows the agent a picture.  The helper keeps the newest of each source,
+ * so one a second is enough.  Not sent before the connection is open, nor
+ * after the end, nor when it is over %CLAWT_CALL_MEDIA_MAX_PICTURE.
+ *
+ * Returns: whether it was sent
+ *
+ * Since: 0.108.0
+ */
+gboolean clawt_call_phone_send_picture(ClawtCallPhone   *self,
+                                       ClawtCallPicture  source,
+                                       GBytes           *jpeg);
+
+/**
+ * clawt_call_phone_get_mouth:
+ * @self: a phone
+ *
+ * How open the mouth of the agent's face is at this moment, by the sound
+ * that is coming out of the speaker now, and not by what has arrived.  Ask
+ * once for each frame drawn.
+ *
+ * Returns: 0 .. 1, for clawt_face_mouth()
+ *
+ * Since: 0.108.0
+ */
+gdouble clawt_call_phone_get_mouth(ClawtCallPhone *self);
 
 G_END_DECLS

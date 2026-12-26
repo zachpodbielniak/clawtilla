@@ -288,6 +288,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/call/clawt-call-engine.h \
 	$(SRCDIR)/call/clawt-call-pipe.h \
 	$(SRCDIR)/call/clawt-call-phone.h \
+	$(SRCDIR)/call/clawt-call-source.h \
 	$(SRCDIR)/call/clawt-call-models.h \
 	$(SRCDIR)/call/clawt-call.h \
 	$(SRCDIR)/call/clawt-call-check.h \
@@ -678,6 +679,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/call/clawt-call-engine.c \
 	$(SRCDIR)/call/clawt-call-pipe.c \
 	$(SRCDIR)/call/clawt-call-phone.c \
+	$(SRCDIR)/call/clawt-call-source.c \
 	$(SRCDIR)/call/clawt-call-models.c \
 	$(SRCDIR)/call/clawt-call.c \
 	$(SRCDIR)/call/clawt-call-check.c \

@@ -367,6 +367,71 @@ test_eyes_stay_inside(void)
  * The look is clamped to a disc: a diagonal moves the eyes no further
  * than a straight look, and a huge or NaN look is not a huge offset.
  */
+/* A talking face keeps its mouth on it, and off its eyes, at any width. */
+static void
+test_mouth_stays_inside(void)
+{
+    guint shape;
+    gint x;
+    gint y;
+    gint open;
+
+    for (shape = 0; shape < clawt_face_shape_count(); shape++)
+        for (x = -1; x <= 1; x++)
+            for (y = -1; y <= 1; y++)
+                for (open = 0; open <= 4; open++) {
+                    ClawtFacePose pose = { x * 5.0, y * 5.0, 0.0 };
+                    ClawtFaceEyes eyes;
+                    ClawtFaceEye mouth;
+
+                    clawt_face_eyes((gint)shape, &pose, &eyes);
+                    clawt_face_mouth((gint)shape, &pose, open / 4.0, &mouth);
+                    if (!eye_inside((gint)shape, &mouth))
+                        g_error("%s: mouth off the face, looking (%d, %d), "
+                                "open %d/4", clawt_face_shape_name((gint)shape),
+                                x, y, open);
+                    g_assert_cmpfloat(mouth.y - mouth.height / 2.0, >,
+                                      eyes.left.y + eyes.left.height / 2.0);
+                }
+}
+
+/* Quiet is shut, louder is wider, and nothing makes it wider than wide. */
+static void
+test_mouth_open(void)
+{
+    static const gint16 peaks[] = { 0, 60, 800, 3000, 9000, 32767 };
+    gint16 tone[160];
+    gdouble before = -1.0;
+    ClawtFaceEye shut;
+    ClawtFaceEye wide;
+    guint i;
+    guint k;
+
+    for (i = 0; i < G_N_ELEMENTS(peaks); i++) {
+        gdouble open;
+
+        for (k = 0; k < G_N_ELEMENTS(tone); k++)
+            tone[k] = (k / 4) % 2 ? peaks[i] : (gint16)-peaks[i];
+        open = clawt_face_mouth_open(tone, G_N_ELEMENTS(tone));
+        g_assert_cmpfloat(open, >=, 0.0);
+        g_assert_cmpfloat(open, <=, 1.0);
+        if (i <= 1)
+            g_assert_cmpfloat(open, ==, 0.0);
+        else
+            g_assert_cmpfloat(open, >, before);
+        before = open;
+        if (i == G_N_ELEMENTS(peaks) - 2)
+            before = MIN(before, 0.999);
+    }
+    g_assert_cmpfloat(before, ==, 1.0);
+    g_assert_cmpfloat(clawt_face_mouth_open(NULL, 0), ==, 0.0);
+
+    clawt_face_mouth(0, NULL, 0.0, &shut);
+    clawt_face_mouth(0, NULL, 7.0, &wide);
+    g_assert_cmpfloat(wide.height, >, shut.height * 4.0);
+    g_assert_cmpfloat(wide.height, <, 0.3);
+}
+
 static void
 test_look_clamped(void)
 {
@@ -871,6 +936,8 @@ main(int argc, char **argv)
     g_test_add_func("/face/outline/closed", test_outline_closed);
     g_test_add_func("/face/coverage", test_coverage);
     g_test_add_func("/face/eyes/stay-inside", test_eyes_stay_inside);
+    g_test_add_func("/face/mouth/stays-inside", test_mouth_stays_inside);
+    g_test_add_func("/face/mouth/open", test_mouth_open);
     g_test_add_func("/face/eyes/look-clamped", test_look_clamped);
     g_test_add_func("/face/eyes/blink-shape", test_blink_shape);
     g_test_add_func("/face/look-at", test_look_at);

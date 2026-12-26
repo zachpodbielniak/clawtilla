@@ -1335,7 +1335,7 @@ kind (1 byte) | 0 0 0 | length (4 bytes, big endian) | payload
 | 2 =SOUND= | either | number (4 bytes), samples a second (4 bytes), then 16-bit little-endian mono samples |
 | 3 =PLAYED= | helper | number (4 bytes): the last piece that has come out of the speaker |
 | 4 =FLUSH= | client | empty: drop what has not been played |
-| 5 =PICTURE= | helper | where from (1 byte: 0 the camera, 1 the screen), then a JPEG; with none, that source is off |
+| 5 =PICTURE= | helper | where from (1 byte: 1 the camera, 2 the screen) and three zero bytes, then a JPEG; with none, that source is off |
 | 6 =BYE= | either | JSON ~{"reason": "..."}~; the sender closes after it |
 
 - Numbers are big endian and go up by one for each piece, apart in each direction.

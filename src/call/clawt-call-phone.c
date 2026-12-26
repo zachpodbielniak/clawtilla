@@ -27,6 +27,8 @@ struct _ClawtCallPhone {
 	gboolean          open;       /* the devices */
 	gboolean          muted;
 	gboolean          over;
+	GQueue            playing;    /* Playing, not owned; the head is heard */
+	gint64            began;      /* when the head began to be */
 };
 
 enum { SIGNAL_CONNECTED, SIGNAL_ENDED, N_SIGNALS };
@@ -38,7 +40,12 @@ G_DEFINE_FINAL_TYPE(ClawtCallPhone, clawt_call_phone, G_TYPE_OBJECT)
 typedef struct {
 	ClawtCallPhone *phone;    /* owned */
 	guint32         number;
+	GBytes         *pcm;
+	guint32         rate;
 } Playing;
+
+/* The part of a sound one look at the mouth is about. */
+#define MOUTH_MS (20)
 
 static void
 on_played(GObject *source, GAsyncResult *result, gpointer user_data)
@@ -46,13 +53,62 @@ on_played(GObject *source, GAsyncResult *result, gpointer user_data)
 	Playing *playing = user_data;
 	ClawtCallPhone *self = playing->phone;
 
+	/* The next one is heard from now. */
+	g_queue_remove(&self->playing, playing);
+	self->began = g_get_monotonic_time();
 	/* One that was cut off was not heard, and is not said to have been. */
 	if (ai_audio_transport_write_pcm_finish(AI_AUDIO_TRANSPORT(source),
 	                                        result, NULL) && !self->over)
 		clawt_call_line_send(self->line,
 		                     clawt_call_media_played(playing->number));
 	g_object_unref(playing->phone);
+	g_bytes_unref(playing->pcm);
 	g_free(playing);
+}
+
+gdouble
+clawt_call_phone_get_mouth(ClawtCallPhone *self)
+{
+	const Playing *playing;
+	const gint16 *samples;
+	gsize size;
+	gsize count;
+	gsize window;
+	gsize at;
+
+	g_return_val_if_fail(CLAWT_IS_CALL_PHONE(self), 0.0);
+
+	playing = g_queue_peek_head(&self->playing);
+	if (playing == NULL || self->over)
+		return 0.0;
+	samples = g_bytes_get_data(playing->pcm, &size);
+	count = size / sizeof(gint16);
+	window = MAX(playing->rate * MOUTH_MS / 1000, 1);
+	at = (gsize)(MAX(g_get_monotonic_time() - self->began, 0) *
+	             playing->rate / G_USEC_PER_SEC);
+	/* Late to end: the speaker has said all of it. */
+	if (at >= count)
+		return 0.0;
+	return clawt_face_mouth_open(samples + at, MIN(window, count - at));
+}
+
+gboolean
+clawt_call_phone_send_picture(ClawtCallPhone *self, ClawtCallPicture source,
+                              GBytes *jpeg)
+{
+	g_autoptr(GBytes) frame = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_CALL_PHONE(self), FALSE);
+
+	if (self->over || self->line == NULL)
+		return FALSE;
+	frame = clawt_call_media_picture(source, jpeg);
+	/* One over the limit would end the call. */
+	if (g_bytes_get_size(frame) >
+	    CLAWT_CALL_MEDIA_HEADER_BYTES + CLAWT_CALL_MEDIA_MAX_PICTURE)
+		return FALSE;
+	clawt_call_line_send(self->line, g_steal_pointer(&frame));
+	return TRUE;
 }
 
 static void
@@ -75,6 +131,11 @@ on_frame(ClawtCallLine *line, guint kind, GBytes *payload, gpointer user_data)
 
 		playing->phone = g_object_ref(self);
 		playing->number = number;
+		playing->pcm = g_bytes_ref(pcm);
+		playing->rate = rate;
+		if (g_queue_is_empty(&self->playing))
+			self->began = g_get_monotonic_time();
+		g_queue_push_tail(&self->playing, playing);
 		g_main_context_push_thread_default(self->context);
 		ai_audio_transport_write_pcm_async(self->devices, pcm, rate,
 			self->cancel, on_played, playing);
@@ -295,6 +356,7 @@ static void
 clawt_call_phone_init(ClawtCallPhone *self)
 {
 	self->cancel = g_cancellable_new();
+	g_queue_init(&self->playing);
 	self->context = g_main_context_ref_thread_default();
 }
 

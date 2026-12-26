@@ -311,6 +311,87 @@ test_both_ways(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(got(f, CLAWT_CALL_MEDIA_PLAYED, NULL), ==, 1);
 }
 
+/*
+ * The mouth moves with the sound that is being heard: loud, then quiet, in
+ * the order it is played, and shut when there is none.
+ */
+static void
+test_mouth(Fixture *f, gconstpointer data)
+{
+	const guint rate = 8000;
+	const guint count = rate * 2;      /* two seconds: a slow machine too */
+	g_autofree gint16 *loud = g_new(gint16, count);
+	g_autofree gint16 *still = g_new0(gint16, count);
+	g_autoptr(GBytes) one = NULL;
+	g_autoptr(GBytes) two = NULL;
+	guint i;
+
+	(void)data;
+	for (i = 0; i < count; i++)
+		loud[i] = (i / 8) % 2 ? 12000 : -12000;
+	one = g_bytes_new(loud, count * sizeof *loud);
+	two = g_bytes_new(still, count * sizeof *still);
+	pick_up(f);
+	g_assert_cmpfloat(clawt_call_phone_get_mouth(f->phone), ==, 0.0);
+
+	/* Arrived second, and not yet heard: the first is what counts. */
+	clawt_call_line_send(f->media, clawt_call_media_sound(1, rate, one));
+	clawt_call_line_send(f->media, clawt_call_media_sound(2, rate, two));
+	clawt_test_call_wait(f->devices->played->len == 2);
+	g_assert_cmpfloat(clawt_call_phone_get_mouth(f->phone), >, 0.8);
+	devices_heard(f->devices);
+	clawt_test_call_wait(got(f, CLAWT_CALL_MEDIA_PLAYED, NULL) == 1);
+	g_assert_cmpfloat(clawt_call_phone_get_mouth(f->phone), ==, 0.0);
+
+	/* Talked over: shut at once. */
+	clawt_call_line_send(f->media, clawt_call_media_sound(3, rate, one));
+	clawt_test_call_wait(f->devices->played->len == 3);
+	devices_heard(f->devices);
+	clawt_test_call_wait(got(f, CLAWT_CALL_MEDIA_PLAYED, NULL) == 2);
+	g_assert_cmpfloat(clawt_call_phone_get_mouth(f->phone), >, 0.8);
+	clawt_call_line_send(f->media, clawt_call_media_frame(
+		CLAWT_CALL_MEDIA_FLUSH, NULL, 0));
+	clawt_test_call_wait(clawt_call_phone_get_mouth(f->phone) == 0.0);
+}
+
+/* What is shown goes over the same line; off is said, and too big is not. */
+static void
+test_pictures(Fixture *f, gconstpointer data)
+{
+	static const gchar face[] = "\xff\xd8\xff\xe0 a face";
+	g_autoptr(GBytes) jpeg = g_bytes_new_static(face, sizeof face);
+	g_autoptr(GBytes) back = NULL;
+	g_autoptr(GBytes) huge = g_bytes_new_take(
+		g_malloc0(CLAWT_CALL_MEDIA_MAX_PICTURE), CLAWT_CALL_MEDIA_MAX_PICTURE);
+	GBytes *last = NULL;
+	ClawtCallPicture from;
+
+	(void)data;
+	g_assert_false(clawt_call_phone_send_picture(f->phone,
+		CLAWT_CALL_PICTURE_CAMERA, jpeg));
+	pick_up(f);
+	g_assert_true(clawt_call_phone_send_picture(f->phone,
+		CLAWT_CALL_PICTURE_SCREEN, jpeg));
+	clawt_test_call_wait(got(f, CLAWT_CALL_MEDIA_PICTURE, &last) == 1);
+	g_assert_true(clawt_call_media_parse_picture(last, &from, &back));
+	g_assert_cmpint(from, ==, CLAWT_CALL_PICTURE_SCREEN);
+	g_assert_true(g_bytes_equal(back, jpeg));
+	g_clear_pointer(&back, g_bytes_unref);
+
+	g_assert_false(clawt_call_phone_send_picture(f->phone,
+		CLAWT_CALL_PICTURE_SCREEN, huge));
+	g_assert_true(clawt_call_phone_send_picture(f->phone,
+		CLAWT_CALL_PICTURE_SCREEN, NULL));
+	clawt_test_call_wait(got(f, CLAWT_CALL_MEDIA_PICTURE, &last) == 2);
+	g_assert_true(clawt_call_media_parse_picture(last, &from, &back));
+	g_assert_null(back);
+	g_assert_cmpuint(f->over, ==, 0);
+
+	clawt_call_phone_hang_up(f->phone, NULL);
+	g_assert_false(clawt_call_phone_send_picture(f->phone,
+		CLAWT_CALL_PICTURE_CAMERA, jpeg));
+}
+
 static void
 test_muted(Fixture *f, gconstpointer data)
 {
@@ -425,6 +506,8 @@ main(gint argc, gchar **argv)
 	ADD_REAL("hang-up", test_hang_up);
 	ADD("ended-there", test_ended_there);
 	ADD_REAL("no-microphone", test_no_microphone);
+	ADD("mouth", test_mouth);
+	ADD("pictures", test_pictures);
 	ADD("microphone-stops", test_microphone_stops);
 	ADD("too-late", test_too_late);
 	ADD("wrong-token", test_wrong_token);
