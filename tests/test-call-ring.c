@@ -68,12 +68,13 @@ set_up(Fixture *fixture, const gchar *config)
 static void
 tear_down(Fixture *fixture)
 {
-	g_clear_pointer(&fixture->answer, json_node_unref);
-	g_clear_object(&fixture->agent);
 	g_free(fixture->ring);
 	g_free(fixture->title);
 	g_free(fixture->body);
 	test_daemon_stop(&fixture->test);
+	/* Stopping answers a tool that still waited. */
+	g_clear_object(&fixture->agent);
+	g_clear_pointer(&fixture->answer, json_node_unref);
 }
 
 static void
