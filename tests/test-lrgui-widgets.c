@@ -1301,11 +1301,15 @@ test_calls_that_are_on(Fixture *fixture, gconstpointer data)
         "\"sid\":\"c\",\"session\":\"Call 26 Dec\",\"state\":\"live\",\"muted\":true,"
         "\"started_at\":0},{\"call\":\"c2\",\"agent\":\"gone\","
         "\"state\":\"ended\"}]", NULL);
+    g_autoptr(JsonNode) rings = json_from_string(
+        "[{\"ring\":\"r1\",\"agent\":\"beta\",\"state\":\"ringing\","
+        "\"reason\":\"the shed burns\"},{\"ring\":\"r2\","
+        "\"agent\":\"gone\",\"state\":\"missed\"}]", NULL);
     LrgWidget *box = clawt_lrg_vbox(6.0f);
     LrgContainer *line;
 
     clawt_lrg_take(app->root, box);
-    g_assert_cmpuint(clawt_lrg_calls_draw(app, box,
+    g_assert_cmpuint(clawt_lrg_calls_draw(app, box, NULL,
                                           json_node_get_array(calls)), ==, 1);
     g_assert_true(lrg_widget_get_visible(box));
     g_assert_true(shows(app, "On a call with beta (muted)"));
@@ -1321,7 +1325,16 @@ test_calls_that_are_on(Fixture *fixture, gconstpointer data)
     g_assert_cmpint(app->page, ==, CLAWT_PAGE_CHAT);
     g_assert_cmpstr(app->agent_id, ==, "beta");
 
-    g_assert_cmpuint(clawt_lrg_calls_draw(app, box, NULL), ==, 0);
+    /* One that is calling says why, and where to answer. */
+    g_assert_cmpuint(clawt_lrg_calls_draw(app, box,
+                                          json_node_get_array(rings), NULL),
+                     ==, 1);
+    g_assert_true(shows(app, "beta is calling you: the shed burns"));
+    g_assert_true(shows(app, "clawtilla call answer"));
+    g_assert_true(shows(app, "Decline"));
+    g_assert_false(shows(app, "gone"));
+
+    g_assert_cmpuint(clawt_lrg_calls_draw(app, box, NULL, NULL), ==, 0);
     g_assert_false(lrg_widget_get_visible(box));
 }
 

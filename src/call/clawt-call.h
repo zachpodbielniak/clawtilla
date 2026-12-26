@@ -274,4 +274,18 @@ const gchar *clawt_call_matrix_refusal(ClawtRuntimeNetwork network,
  */
 gchar *clawt_call_status_line(JsonObject *call);
 
+/**
+ * clawt_call_ring_line:
+ * @ring: (nullable): a ring as `call.status` lists it under `ringing`
+ *
+ * The one line every client draws for an agent that is calling the
+ * operator: "chief is calling you: the build is broken".
+ *
+ * Returns: (transfer full) (nullable): the line, or %NULL for a ring that
+ *   is over or is none
+ *
+ * Since: 0.110.0
+ */
+gchar *clawt_call_ring_line(JsonObject *ring);
+
 G_END_DECLS

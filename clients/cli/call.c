@@ -26,7 +26,9 @@ static const gchar *usage =
 "Commands:\n"
 "  start AGENT             the same as `call AGENT`, for an agent whose\n"
 "                          name is one of the words below\n"
-"  status                  the calls that are on\n"
+"  answer [RING]           take the call an agent is making to you\n"
+"  decline [RING]          do not; it leaves its reason in your chat\n"
+"  status                  the calls that are on, and who is calling you\n"
 "  hangup [CALL]           end a call; with no CALL, the only one there is\n"
 "  check [AGENT]           try what hears and what speaks, and say what is\n"
 "                          missing; with AGENT, in its own voice\n"
@@ -48,6 +50,7 @@ static const gchar *usage =
 "Examples:\n"
 "  clawtilla call chief\n"
 "  clawtilla call chief --echo\n"
+"  clawtilla call answer\n"
 "  clawtilla call check\n"
 "  clawtilla call check --matrix\n"
 "  clawtilla call models download kokoro-int8-en-v0_19\n";
@@ -218,9 +221,13 @@ on_goodbye(gpointer user_data)
 	return G_SOURCE_REMOVE;
 }
 
+/*
+ * Calls @agent; or, with %NULL, answers the one that is calling: @ring, or
+ * whichever it is.
+ */
 static gint
-talk_to(ClawtClient *client, const gchar *agent, const gchar *input,
-        const gchar *output, gboolean echo)
+talk_to(ClawtClient *client, const gchar *agent, const gchar *ring,
+        const gchar *input, const gchar *output, gboolean echo)
 {
 	g_autoptr(JsonObject) answer = NULL;
 	g_autoptr(AiLocalAudioTransport) devices = NULL;
@@ -231,13 +238,17 @@ talk_to(ClawtClient *client, const gchar *agent, const gchar *input,
 	guint keys = 0;
 	gboolean over = FALSE;
 
-	json_object_set_string_member(payload, "agent", agent);
-	answer = ask(client, "call.start", payload);
+	if (agent != NULL)
+		json_object_set_string_member(payload, "agent", agent);
+	else if (ring != NULL)
+		json_object_set_string_member(payload, "ring", ring);
+	answer = ask(client, agent != NULL ? "call.start" : "call.answer",
+	             payload);
 	if (answer == NULL)
 		return EXIT_FAILURE;
 
 	talk.client = client;
-	talk.agent = agent;
+	talk.agent = text_of(answer, "agent");
 	talk.call = g_strdup(text_of(answer, "call"));
 	talk.loop = g_main_loop_new(NULL, FALSE);
 	devices = g_object_new(AI_TYPE_LOCAL_AUDIO_TRANSPORT, "input", input,
@@ -253,7 +264,8 @@ talk_to(ClawtClient *client, const gchar *agent, const gchar *input,
 	if (*text_of(answer, "leaves") != '\0')
 		g_print("The sound of this call is sent to %s.\n",
 		        text_of(answer, "leaves"));
-	g_print("Calling %s...\n", agent);
+	g_print(agent != NULL ? "Calling %s...\n" : "Answering %s...\n",
+	        talk.agent);
 	interrupt = g_unix_signal_add(SIGINT, on_interrupt, &talk);
 	terminate = g_unix_signal_add(SIGTERM, on_interrupt, &talk);
 	terminal_raw(&talk);
@@ -300,6 +312,7 @@ show_status(ClawtClient *client)
 	g_autoptr(JsonObject) answer = ask(client, "call.status",
 	                                   json_object_new());
 	JsonArray *calls;
+	JsonArray *rings;
 	guint i;
 
 	if (answer == NULL)
@@ -309,6 +322,17 @@ show_status(ClawtClient *client)
 		g_print("Calls are switched off (calls.enabled).\n");
 	else if (json_array_get_length(calls) == 0)
 		g_print("Nobody is on a call.\n");
+	/* A daemon before 0.110.0 says nothing of who is calling. */
+	rings = json_object_has_member(answer, "ringing")
+		? json_object_get_array_member(answer, "ringing") : NULL;
+	for (i = 0; rings != NULL && i < json_array_get_length(rings); i++) {
+		JsonObject *ring = json_array_get_object_element(rings, i);
+		g_autofree gchar *line = clawt_call_ring_line(ring);
+
+		if (line != NULL)
+			g_print("%s  %s\n          clawtilla call answer, or decline\n",
+			        text_of(ring, "ring"), line);
+	}
 	for (i = 0; i < json_array_get_length(calls); i++) {
 		JsonObject *call = json_array_get_object_element(calls, i);
 		gint64 started = json_object_get_int_member_with_default(call,
@@ -360,6 +384,21 @@ hang_up(ClawtClient *client, const gchar *id)
 	if (answer == NULL)
 		return EXIT_FAILURE;
 	g_print("Hung up.\n");
+	return EXIT_SUCCESS;
+}
+
+static gint
+decline(ClawtClient *client, const gchar *ring)
+{
+	g_autoptr(JsonObject) answer = NULL;
+	JsonObject *payload = json_object_new();
+
+	if (ring != NULL)
+		json_object_set_string_member(payload, "ring", ring);
+	answer = ask(client, "call.decline", payload);
+	if (answer == NULL)
+		return EXIT_FAILURE;
+	g_print("Declined. Its reason is in your chat with it.\n");
 	return EXIT_SUCCESS;
 }
 
@@ -584,10 +623,12 @@ clawt_cli_call(gint argc, gchar **argv, ClawtClient *(*connect)(void),
 	if (g_str_equal(verb, "models"))
 		most = 3;
 	else if (g_str_equal(verb, "start") || g_str_equal(verb, "hangup") ||
-	         g_str_equal(verb, "check"))
+	         g_str_equal(verb, "check") || g_str_equal(verb, "answer") ||
+	         g_str_equal(verb, "decline"))
 		most = 2;
 	if (words->len > most ||
-	    (options && one != NULL && !g_str_equal(verb, "start")) ||
+	    (options && one != NULL && !g_str_equal(verb, "start") &&
+	     !g_str_equal(verb, "answer")) ||
 	    (matrix && !g_str_equal(verb, "check"))) {
 		g_printerr("clawtilla: call %s does not take that (clawtilla call "
 		           "--help)\n", verb);
@@ -614,6 +655,10 @@ clawt_cli_call(gint argc, gchar **argv, ClawtClient *(*connect)(void),
 		return hang_up(client, one);
 	if (g_str_equal(verb, "check"))
 		return matrix ? check_matrix(client, one) : check(client, one);
-	return talk_to(client, g_str_equal(verb, "start") ? one : verb, input,
-	               output, echo);
+	if (g_str_equal(verb, "decline"))
+		return decline(client, one);
+	if (g_str_equal(verb, "answer"))
+		return talk_to(client, NULL, one, input, output, echo);
+	return talk_to(client, g_str_equal(verb, "start") ? one : verb, NULL,
+	               input, output, echo);
 }

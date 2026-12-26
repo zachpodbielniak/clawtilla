@@ -784,6 +784,13 @@ test_status_line(void)
 		"\"state\":\"ended\"}");
 	g_autofree gchar *odd = line_of("{\"agent\":7,\"state\":[]}");
 	g_autofree gchar *none = clawt_call_status_line(NULL);
+	g_autoptr(JsonObject) rings = test_json("{\"agent\":\"chief\","
+		"\"state\":\"ringing\",\"reason\":\"the shed burns\"}");
+	g_autoptr(JsonObject) rang = test_json("{\"agent\":\"chief\","
+		"\"state\":\"missed\",\"reason\":\"the shed burns\"}");
+	g_autofree gchar *calls_you = clawt_call_ring_line(rings);
+	g_autofree gchar *missed = clawt_call_ring_line(rang);
+	g_autofree gchar *no_ring = clawt_call_ring_line(NULL);
 	g_autofree gchar *live = NULL;
 	g_autofree gchar *muted = NULL;
 	g_autofree gchar *json = NULL;
@@ -794,6 +801,9 @@ test_status_line(void)
 	g_assert_null(over);
 	g_assert_null(odd);
 	g_assert_null(none);
+	g_assert_cmpstr(calls_you, ==, "chief is calling you: the shed burns");
+	g_assert_null(missed);
+	g_assert_null(no_ring);
 	json = g_strdup_printf("{\"agent\":\"chief\",\"state\":\"live\","
 		"\"muted\":false,\"started_at\":%" G_GINT64_FORMAT "}",
 		g_date_time_to_unix(at) * G_USEC_PER_SEC);

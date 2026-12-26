@@ -14,6 +14,7 @@
  */
 
 #include "../../clients/gtk/gtk-call.c"
+#include "core/daemon-call.h"
 
 #include "clawt-test-call-daemon.h"
 
@@ -66,7 +67,11 @@ setup(Fixture *f, gconstpointer data)
 
 	f->daemon.by_hand = TRUE;
 	test_daemon_start(&f->daemon, "calls:\n  summary: false\n"
-	                  TEST_CALLS_SPEECH TEST_CALLS_AGENTS
+	                  TEST_CALLS_SPEECH
+	                  "agents:\n"
+	                  "  - id: chief\n    name: Chief\n    calls:\n"
+	                  "      may_call_me: true\n"
+	                  "  - id: kudu\n    name: Kudu\n"
 	                  "    calls:\n      enabled: false\n");
 	test_agent_open(&f->daemon, &f->daemon.chief, "chief",
 	                TEST_ALL_FEATURES);
@@ -537,6 +542,105 @@ test_held_elsewhere(Fixture *f, gconstpointer data)
 	g_assert_null(gtk_widget_get_first_child(call->others));
 }
 
+/* What clawtilla_call_user was told. */
+static void
+on_ring_told(const gchar *text, GBytes *image, gboolean is_error,
+             gpointer user_data)
+{
+	gchar **told = user_data;
+
+	(void)image;
+	(void)is_error;
+	g_free(*told);
+	*told = g_strdup(text);
+}
+
+/* chief calls the operator. */
+static void
+chief_rings(ClawtDaemon *daemon, gchar **told)
+{
+	g_clear_pointer(told, g_free);
+	clawt_daemon_rings_ring("chief", "the shed is on fire", NULL, NULL,
+	                        on_ring_told, told, daemon);
+}
+
+static GtkWidget *
+ringing(Fixture *f, const gchar *name)
+{
+	return named(f->window->call->others, name);
+}
+
+/* Nothing of the card is left. */
+static gboolean
+quiet(Fixture *f)
+{
+	return gtk_widget_get_first_child(f->window->call->others) == NULL;
+}
+
+/*
+ * chief calls while kudu is open: the card says who and why, and Answer is
+ * a call with chief, of the kind any other is.
+ */
+static void
+test_ring_answered(Fixture *f, gconstpointer data)
+{
+	ClawtGtkCall *call = f->window->call;
+	g_autofree gchar *told = NULL;
+
+	(void)data;
+	clawt_gtk_select_agent(f->window, "kudu");
+	chief_rings(f->daemon.daemon, &told);
+	clawt_test_call_wait(ringing(f, "clawt-ring-answer") != NULL);
+	g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(ringing(f,
+		"clawt-ring-reason"))), ==, "the shed is on fire");
+	g_assert_false(card_shown(f));
+	shot(f, "call-ringing");
+
+	click(ringing(f, "clawt-ring-answer"));
+	clawt_test_call_wait(f->daemon.helper_media != NULL);
+	f->media = clawt_call_line_new(f->daemon.helper_media);
+	g_signal_connect(f->media, "frame", G_CALLBACK(on_media_frame), f);
+	clawt_call_line_start(f->media, NULL);
+	test_helper_says(&f->daemon, "{\"kind\":\"ready\"}");
+	clawt_test_call_wait(call->connected_at != 0);
+	clawt_test_call_wait(f->sounds > 0);
+	clawt_test_call_wait(quiet(f));
+	g_assert_true(card_shown(f));
+	g_assert_cmpstr(call->agent, ==, "chief");
+	g_assert_nonnull(strstr(told, "They answered in clawtilla"));
+	/* Off, as at the start of any call. */
+	g_assert_false(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(
+		call->show[CLAWT_CALL_PICTURE_CAMERA])));
+}
+
+static void
+test_ring_declined(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *told = NULL;
+
+	(void)data;
+	chief_rings(f->daemon.daemon, &told);
+	clawt_test_call_wait(ringing(f, "clawt-ring-decline") != NULL);
+	click(ringing(f, "clawt-ring-decline"));
+	clawt_test_call_wait(quiet(f));
+	g_assert_nonnull(strstr(told, "They declined"));
+	g_assert_false(card_shown(f));
+}
+
+/* Answered at a terminal, or by nobody: the card goes by itself. */
+static void
+test_ring_over(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *told = NULL;
+
+	(void)data;
+	clawt_daemon_rings_set_ms(f->daemon.daemon, 1500);
+	chief_rings(f->daemon.daemon, &told);
+	clawt_test_call_wait(ringing(f, "clawt-ring") != NULL);
+	clawt_test_call_wait(quiet(f));
+	g_assert_nonnull(strstr(told, "Nobody answered"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -554,5 +658,8 @@ main(int argc, char **argv)
 	CASE("/gtk/call/window-closed", test_window_closed);
 	CASE("/gtk/call/its-screen", test_its_screen);
 	CASE("/gtk/call/held-elsewhere", test_held_elsewhere);
+	CASE("/gtk/call/ring/answered", test_ring_answered);
+	CASE("/gtk/call/ring/declined", test_ring_declined);
+	CASE("/gtk/call/ring/over", test_ring_over);
 	return g_test_run();
 }

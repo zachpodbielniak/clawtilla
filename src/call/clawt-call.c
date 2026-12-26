@@ -578,3 +578,16 @@ clawt_call_status_line(JsonObject *call)
 	                       clock != NULL ? clock : "",
 	                       quiet ? " (muted)" : "");
 }
+
+gchar *
+clawt_call_ring_line(JsonObject *ring)
+{
+	const gchar *agent = call_member(ring, "agent");
+	const gchar *reason = call_member(ring, "reason");
+
+	if (agent == NULL || g_strcmp0(call_member(ring, "state"), "ringing") != 0)
+		return NULL;
+	return g_strdup_printf("%s is calling you%s%s", agent,
+	                       reason != NULL ? ": " : "",
+	                       reason != NULL ? reason : "");
+}
