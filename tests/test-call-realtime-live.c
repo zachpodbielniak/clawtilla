@@ -188,6 +188,14 @@ test_call_through(void)
 	clawt_test_call_wait(of(live.got, "type", "response.create") != NULL);
 
 	clawt_test_call_wait(live.caller->rate > 0);
+	/* What they show goes with the question, and not to the service. */
+	{
+		static const guint8 jpeg[] = { 0xff, 0xd8, 0xff, 0xe0, 'd', 'e' };
+		g_autoptr(GBytes) still = g_bytes_new_static(jpeg, sizeof(jpeg));
+
+		clawt_call_line_send(live.caller->line, clawt_call_media_picture(
+			CLAWT_CALL_PICTURE_SCREEN, still));
+	}
 	clawt_test_caller_say(live.caller, "is it done");
 	clawt_test_call_wait(live.sound > 0);
 	soup_websocket_connection_send_text(live.ws,
@@ -197,6 +205,8 @@ test_call_through(void)
 	clawt_test_call_wait(of(live.took, "kind", "ask") != NULL);
 	g_assert_cmpstr(json_object_get_string_member(
 		of(live.took, "kind", "ask"), "text"), ==, "Is it done?");
+	g_assert_cmpint(json_object_get_int_member(
+		of(live.took, "kind", "ask"), "pictures"), ==, 1);
 	tell(&live, "{\"kind\":\"text\",\"turn\":1,\"text\":\"It is.\"}");
 	tell(&live, "{\"kind\":\"finished\",\"turn\":1}");
 	for (i = 0; found == NULL; i++) {
