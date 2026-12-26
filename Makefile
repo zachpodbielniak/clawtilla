@@ -280,6 +280,12 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/view/clawt-view-desk.h \
 	$(SRCDIR)/view/clawt-view-relay.h \
 	$(SRCDIR)/view/clawt-view-host.h \
+	$(SRCDIR)/call/clawt-call-media.h \
+	$(SRCDIR)/call/clawt-call-line.h \
+	$(SRCDIR)/call/clawt-call-transport.h \
+	$(SRCDIR)/call/clawt-call-responder.h \
+	$(SRCDIR)/call/clawt-call-speech.h \
+	$(SRCDIR)/call/clawt-call-engine.h \
 	$(SRCDIR)/inbox/clawt-inbox-store.h \
 	$(SRCDIR)/inbox/clawt-inbox-backend.h \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.h \
@@ -658,6 +664,12 @@ LIB_SOURCES = \
 	$(SRCDIR)/view/clawt-view-desk.c \
 	$(SRCDIR)/view/clawt-view-relay.c \
 	$(SRCDIR)/view/clawt-view-host.c \
+	$(SRCDIR)/call/clawt-call-media.c \
+	$(SRCDIR)/call/clawt-call-line.c \
+	$(SRCDIR)/call/clawt-call-transport.c \
+	$(SRCDIR)/call/clawt-call-responder.c \
+	$(SRCDIR)/call/clawt-call-speech.c \
+	$(SRCDIR)/call/clawt-call-engine.c \
 	$(SRCDIR)/inbox/clawt-inbox-store.c \
 	$(SRCDIR)/inbox/clawt-inbox-backend.c \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.c \

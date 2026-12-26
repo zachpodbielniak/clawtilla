@@ -167,6 +167,27 @@ clawt_net_address_class_get_type(void)
     return g_define_type_id__volatile;
 }
 
+/* Register ClawtCallService as a GLib enum type */
+GType
+clawt_call_service_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_CALL_SERVICE_NONE, "CLAWT_CALL_SERVICE_NONE", "none" },
+            { CLAWT_CALL_SERVICE_LOCAL, "CLAWT_CALL_SERVICE_LOCAL", "local" },
+            { CLAWT_CALL_SERVICE_OPENAI, "CLAWT_CALL_SERVICE_OPENAI", "openai" },
+            { CLAWT_CALL_SERVICE_STREAM, "CLAWT_CALL_SERVICE_STREAM", "stream" },
+            { CLAWT_CALL_SERVICE_XAI, "CLAWT_CALL_SERVICE_XAI", "xai" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtCallService", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
 /* Register ClawtSteerPolicy as a GLib enum type */
 GType
 clawt_steer_policy_get_type(void)
