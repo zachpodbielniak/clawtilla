@@ -1,0 +1,479 @@
+/*
+ * clawt-call-engine.c - One call's voice: what clawtilla-call runs
+ *
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This file is part of clawtilla.
+ */
+
+#include "clawtilla.h"
+
+#include <ai-glib.h>
+
+#include "call/clawt-call-engine.h"
+#include "call/clawt-call-responder.h"
+#include "call/clawt-call-speech.h"
+#include "call/clawt-call-transport.h"
+
+/*
+ * How long a turn may take before the caller is told that it is taking too
+ * long and it is given up.  An agent at work is not a chat model, and the
+ * daemon has limits of its own (agents.turn_timeout_seconds).
+ */
+#define TURN_DEADLINE_MS (30 * 60 * 1000)
+
+/* A picture source, and how much of it the agent has been shown. */
+typedef struct {
+	GBytes   *newest;
+	gboolean  fresh;      /* newer than what the agent has */
+} Source;
+
+struct _ClawtCallEngine {
+	GObject parent_instance;
+
+	ClawtCallLine      *notes;
+	ClawtCallLine      *media;
+	ClawtCallTransport *transport;
+	ClawtCallResponder *responder;
+	AiVoiceSession     *session;
+	GObject            *recognizer;
+	GObject            *synthesizer;
+	GObject            *activity;
+	Source              sources[CLAWT_CALL_PICTURE_SCREEN + 1];
+	gboolean            over;
+};
+
+enum { SIGNAL_ENDED, N_SIGNALS };
+static guint signals[N_SIGNALS];
+
+G_DEFINE_TYPE(ClawtCallEngine, clawt_call_engine, G_TYPE_OBJECT)
+
+static JsonObject *
+note_new(const gchar *kind)
+{
+	JsonObject *note = json_object_new();
+
+	json_object_set_string_member(note, "kind", kind);
+	return note;
+}
+
+static void
+send_note(ClawtCallEngine *self, JsonObject *note)
+{
+	clawt_call_line_send(self->notes, clawt_call_media_json(
+		CLAWT_CALL_MEDIA_NOTE, note));
+	json_object_unref(note);
+}
+
+/* The end of the call, once, and both connections with it. */
+static void
+end_call(ClawtCallEngine *self, const gchar *reason)
+{
+	if (self->over)
+		return;
+	self->over = TRUE;
+
+	g_object_ref(self);
+	if (self->session != NULL)
+		ai_voice_session_stop(self->session);
+	clawt_call_line_close(self->media, reason);
+	clawt_call_line_close(self->notes, reason);
+	g_signal_emit(self, signals[SIGNAL_ENDED], 0, reason);
+	g_object_unref(self);
+}
+
+/* ── Pictures ────────────────────────────────────────────────────── */
+
+static void
+on_picture(ClawtCallTransport *transport, guint source, GBytes *jpeg,
+           gpointer user_data)
+{
+	ClawtCallEngine *self = user_data;
+	Source *from = &self->sources[source];
+
+	(void)transport;
+
+	/* The same picture again is nothing new to look at. */
+	if (jpeg != NULL && from->newest != NULL &&
+	    g_bytes_equal(jpeg, from->newest))
+		return;
+
+	g_clear_pointer(&from->newest, g_bytes_unref);
+	if (jpeg != NULL)
+		from->newest = g_bytes_ref(jpeg);
+	from->fresh = jpeg != NULL;
+}
+
+/* Ahead of the note that says how many there are.  @all: seen or not. */
+static guint
+send_pictures(ClawtCallEngine *self, gboolean all)
+{
+	guint sent = 0;
+	guint i;
+
+	for (i = CLAWT_CALL_PICTURE_CAMERA; i <= CLAWT_CALL_PICTURE_SCREEN; i++) {
+		Source *from = &self->sources[i];
+
+		if (from->newest == NULL || (!from->fresh && !all))
+			continue;
+		from->fresh = FALSE;
+		clawt_call_line_send(self->notes, clawt_call_media_picture(i,
+			from->newest));
+		sent++;
+	}
+	return sent;
+}
+
+/* ── From the voice engine ───────────────────────────────────────── */
+
+static void
+on_responder_note(ClawtCallResponder *responder, JsonObject *note,
+                  gpointer user_data)
+{
+	ClawtCallEngine *self = user_data;
+	const gchar *kind = json_object_get_string_member(note, "kind");
+
+	(void)responder;
+
+	if (g_str_equal(kind, "ask") || g_str_equal(kind, "join"))
+		json_object_set_int_member(note, "pictures",
+		                           send_pictures(self, FALSE));
+	send_note(self, json_object_ref(note));
+}
+
+static void
+on_transcript(AiVoiceSession *session, const gchar *speaker, const gchar *text,
+              gboolean final, gpointer user_data)
+{
+	JsonObject *note = note_new("caption");
+
+	(void)session;
+	(void)speaker;
+
+	json_object_set_string_member(note, "who", "caller");
+	json_object_set_string_member(note, "text", text);
+	json_object_set_boolean_member(note, "final", final);
+	send_note(user_data, note);
+}
+
+/* A sentence, as it begins to be spoken. */
+static void
+on_reply(AiVoiceSession *session, const gchar *text, gpointer user_data)
+{
+	JsonObject *note = note_new("caption");
+
+	(void)session;
+
+	json_object_set_string_member(note, "who", "agent");
+	json_object_set_string_member(note, "text", text);
+	json_object_set_boolean_member(note, "final", TRUE);
+	send_note(user_data, note);
+}
+
+static void
+on_command(AiVoiceSession *session, const gchar *name, gpointer user_data)
+{
+	ClawtCallEngine *self = user_data;
+	JsonObject *note = note_new("command");
+
+	(void)session;
+
+	json_object_set_string_member(note, "name", name);
+	send_note(self, note);
+	if (g_strcmp0(name, "hangup") == 0)
+		end_call(self, "the caller said to hang up");
+}
+
+static void
+on_state(GObject *session, GParamSpec *pspec, gpointer user_data)
+{
+	JsonObject *note = note_new("state");
+	g_autoptr(GEnumClass) klass = g_type_class_ref(AI_TYPE_VOICE_STATE);
+	GEnumValue *value = g_enum_get_value(klass,
+		(gint)ai_voice_session_get_state(AI_VOICE_SESSION(session)));
+	gboolean muted = FALSE;
+
+	(void)pspec;
+
+	g_object_get(session, "muted", &muted, NULL);
+	json_object_set_string_member(note, "state",
+	                              value != NULL ? value->value_nick : "");
+	json_object_set_boolean_member(note, "muted", muted);
+	send_note(user_data, note);
+}
+
+/* A service failed.  The caller is told aloud; the daemon is told what. */
+static void
+on_trouble(AiVoiceSession *session, GError *error, gpointer user_data)
+{
+	JsonObject *note = note_new("trouble");
+
+	(void)session;
+
+	json_object_set_string_member(note, "text", error->message);
+	send_note(user_data, note);
+}
+
+/* ── From the daemon ─────────────────────────────────────────────── */
+
+static void
+fail(ClawtCallEngine *self, const gchar *why)
+{
+	JsonObject *note = note_new("failed");
+
+	json_object_set_string_member(note, "text", why);
+	send_note(self, note);
+	end_call(self, why);
+}
+
+static JsonObject *
+member_object(JsonObject *note, const gchar *name)
+{
+	JsonNode *node = json_object_get_member(note, name);
+
+	return node != NULL && JSON_NODE_HOLDS_OBJECT(node)
+		? json_node_get_object(node) : NULL;
+}
+
+static void
+on_joined(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	g_autoptr(ClawtCallEngine) self = user_data;
+	g_autoptr(GError) error = NULL;
+
+	if (!ai_audio_transport_join_finish(AI_AUDIO_TRANSPORT(source), result,
+	                                    &error))
+		fail(self, error->message);
+	else if (!self->over)
+		send_note(self, note_new("ready"));
+}
+
+static void
+begin(ClawtCallEngine *self, JsonObject *note)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) empty = json_object_new();
+	JsonObject *hear = member_object(note, "hear");
+	JsonObject *speak = member_object(note, "speak");
+	const gchar *names = json_object_get_string_member_with_default(note,
+		"name", NULL);
+	const gchar *filler = json_object_get_string_member_with_default(note,
+		"filler", "");
+	const gchar *greeting = json_object_get_string_member_with_default(note,
+		"greeting", "");
+	gint64 filler_ms = json_object_get_int_member_with_default(note,
+		"filler_ms", 1500);
+	gint64 pause_ms = json_object_get_int_member_with_default(note,
+		"pause_ms", 700);
+
+	if (self->recognizer == NULL)
+		self->recognizer = clawt_call_speech_new_recognizer(
+			hear != NULL ? hear : empty, &error);
+	if (self->recognizer != NULL && self->synthesizer == NULL)
+		self->synthesizer = clawt_call_speech_new_synthesizer(
+			speak != NULL ? speak : empty, &error);
+	if (self->recognizer == NULL || self->synthesizer == NULL) {
+		fail(self, error->message);
+		return;
+	}
+	if (self->activity == NULL) {
+		self->activity = G_OBJECT(ai_webrtc_voice_activity_new());
+		g_object_set(self->activity, "trailing-silence-ms",
+		             (guint)CLAMP(pause_ms, 200, 5000), NULL);
+	}
+
+	clawt_call_responder_set_can_join(self->responder,
+		json_object_get_boolean_member_with_default(note, "can_join",
+		                                            FALSE));
+	self->session = ai_voice_session_new_with_responder(
+		AI_AUDIO_TRANSPORT(self->transport),
+		AI_SPEECH_RECOGNIZER(self->recognizer),
+		AI_SPEECH_SYNTHESIZER(self->synthesizer),
+		AI_VOICE_ACTIVITY(self->activity),
+		AI_VOICE_RESPONDER(self->responder));
+	g_object_set(self->session,
+	             "thinking-barge-in-confirm", TRUE,
+	             "turn-deadline-ms", (guint)TURN_DEADLINE_MS,
+	             "voice-commands", TRUE,
+	             "assistant-names", names,
+	             "tool-progress-message", filler,
+	             "tool-progress-delay-ms", (guint)CLAMP(filler_ms, 0, 60000),
+	             /* A turn may end with nothing to say, as in a chat. */
+	             "empty-reply-message", "",
+	             NULL);
+	g_signal_connect(self->session, "transcript", G_CALLBACK(on_transcript),
+	                 self);
+	g_signal_connect(self->session, "reply", G_CALLBACK(on_reply), self);
+	g_signal_connect(self->session, "command", G_CALLBACK(on_command), self);
+	g_signal_connect(self->session, "error", G_CALLBACK(on_trouble), self);
+	g_signal_connect(self->session, "notify::state", G_CALLBACK(on_state),
+	                 self);
+	g_signal_connect(self->session, "notify::muted", G_CALLBACK(on_state),
+	                 self);
+
+	ai_audio_transport_join_async(AI_AUDIO_TRANSPORT(self->transport), "",
+	                              "", NULL, on_joined, g_object_ref(self));
+	if (*greeting != '\0')
+		ai_voice_session_say(self->session, greeting);
+}
+
+static void
+take_note(ClawtCallEngine *self, JsonObject *note)
+{
+	const gchar *kind = json_object_get_string_member_with_default(note,
+		"kind", "");
+	const gchar *text = json_object_get_string_member_with_default(note,
+		"text", "");
+
+	if (g_str_equal(kind, "end")) {
+		end_call(self, json_object_get_string_member_with_default(note,
+			"reason", "hung up"));
+	} else if (self->session == NULL) {
+		if (g_str_equal(kind, "begin"))
+			begin(self, note);
+	} else if (g_str_equal(kind, "say")) {
+		if (*text != '\0')
+			ai_voice_session_say(self->session, text);
+	} else if (g_str_equal(kind, "mute")) {
+		g_object_set(self->session, "muted",
+			json_object_get_boolean_member_with_default(note, "on",
+			                                            TRUE), NULL);
+	} else if (g_str_equal(kind, "can_join")) {
+		clawt_call_responder_set_can_join(self->responder,
+			json_object_get_boolean_member_with_default(note, "on",
+			                                            FALSE));
+	} else if (g_str_equal(kind, "look")) {
+		JsonObject *looked = note_new("looked");
+
+		json_object_set_int_member(looked, "id",
+			json_object_get_int_member_with_default(note, "id", 0));
+		json_object_set_int_member(looked, "pictures",
+		                           send_pictures(self, TRUE));
+		send_note(self, looked);
+	} else {
+		clawt_call_responder_take(self->responder, note);
+	}
+}
+
+static void
+on_notes_frame(ClawtCallLine *line, guint kind, GBytes *payload,
+               gpointer user_data)
+{
+	g_autoptr(ClawtCallEngine) self = g_object_ref(user_data);
+	g_autoptr(JsonObject) note = NULL;
+
+	(void)line;
+
+	if (kind != CLAWT_CALL_MEDIA_NOTE || self->over)
+		return;
+	note = clawt_call_media_parse_json(payload);
+	if (note != NULL)
+		take_note(self, note);
+}
+
+static void
+on_line_closed(ClawtCallLine *line, const gchar *reason, gpointer user_data)
+{
+	(void)line;
+	end_call(user_data, reason);
+}
+
+void
+clawt_call_engine_set_speech(ClawtCallEngine *self, GObject *recognizer,
+                             GObject *synthesizer, GObject *activity)
+{
+	g_return_if_fail(CLAWT_IS_CALL_ENGINE(self));
+	g_return_if_fail(AI_IS_SPEECH_RECOGNIZER(recognizer));
+	g_return_if_fail(AI_IS_SPEECH_SYNTHESIZER(synthesizer));
+	g_return_if_fail(AI_IS_VOICE_ACTIVITY(activity));
+
+	g_set_object(&self->recognizer, recognizer);
+	g_set_object(&self->synthesizer, synthesizer);
+	g_set_object(&self->activity, activity);
+}
+
+ClawtCallEngine *
+clawt_call_engine_new(GIOStream *notes, GIOStream *media)
+{
+	ClawtCallEngine *self;
+
+	g_return_val_if_fail(G_IS_IO_STREAM(notes), NULL);
+	g_return_val_if_fail(G_IS_IO_STREAM(media), NULL);
+
+	self = g_object_new(CLAWT_TYPE_CALL_ENGINE, NULL);
+	self->notes = clawt_call_line_new(notes);
+	self->media = clawt_call_line_new(media);
+	self->transport = clawt_call_transport_new(self->media);
+	self->responder = clawt_call_responder_new();
+	g_signal_connect(self->notes, "frame", G_CALLBACK(on_notes_frame), self);
+	g_signal_connect(self->notes, "closed", G_CALLBACK(on_line_closed), self);
+	g_signal_connect(self->media, "closed", G_CALLBACK(on_line_closed), self);
+	g_signal_connect(self->transport, "picture", G_CALLBACK(on_picture), self);
+	g_signal_connect(self->responder, "note", G_CALLBACK(on_responder_note),
+	                 self);
+	clawt_call_line_start(self->notes, NULL);
+	return self;
+}
+
+static void
+clawt_call_engine_dispose(GObject *object)
+{
+	ClawtCallEngine *self = CLAWT_CALL_ENGINE(object);
+	guint i;
+
+	self->over = TRUE;
+	if (self->session != NULL) {
+		g_signal_handlers_disconnect_by_data(self->session, self);
+		ai_voice_session_stop(self->session);
+	}
+	/* A line that is being read keeps itself until it is closed. */
+	if (self->notes != NULL) {
+		g_signal_handlers_disconnect_by_data(self->notes, self);
+		clawt_call_line_close(self->notes, "hung up");
+	}
+	if (self->media != NULL)
+		g_signal_handlers_disconnect_by_data(self->media, self);
+	if (self->transport != NULL)
+		g_signal_handlers_disconnect_by_data(self->transport, self);
+	if (self->responder != NULL)
+		g_signal_handlers_disconnect_by_data(self->responder, self);
+	g_clear_object(&self->session);
+	g_clear_object(&self->transport);
+	g_clear_object(&self->responder);
+	g_clear_object(&self->notes);
+	g_clear_object(&self->media);
+	g_clear_object(&self->recognizer);
+	g_clear_object(&self->synthesizer);
+	g_clear_object(&self->activity);
+	for (i = 0; i < G_N_ELEMENTS(self->sources); i++)
+		g_clear_pointer(&self->sources[i].newest, g_bytes_unref);
+
+	G_OBJECT_CLASS(clawt_call_engine_parent_class)->dispose(object);
+}
+
+static void
+clawt_call_engine_class_init(ClawtCallEngineClass *klass)
+{
+	G_OBJECT_CLASS(klass)->dispose = clawt_call_engine_dispose;
+
+	/**
+	 * ClawtCallEngine::ended:
+	 * @self: the engine
+	 * @reason: why, in words
+	 *
+	 * The call is over.  Emitted once; the goodbyes may still be on their
+	 * way out.
+	 *
+	 * Since: 0.107.0
+	 */
+	signals[SIGNAL_ENDED] = g_signal_new("ended", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1,
+		G_TYPE_STRING);
+}
+
+static void
+clawt_call_engine_init(ClawtCallEngine *self)
+{
+	(void)self;
+}

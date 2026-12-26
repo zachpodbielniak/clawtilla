@@ -146,6 +146,7 @@ The assembly.  Owns:
 | ~ClawtLinkServer~ | where agents dial in |
 | ~ClawtIpcServer~ | where clients connect |
 | ~ClawtViewDesk~ | remote view: each room's lease to the operator's screen, and the calls in flight to the client that offered it ([[file:remote-view.org][remote-view.org]]) |
+| =src/core/daemon-call.c= | calls: a session, a ~clawtilla-call~ helper and the words between them; the sound passes on threads of its own ([[file:calls.org][calls.org]]) |
 | ~ClawtMcpTools~ | the tools agents call to work together |
 | ~ClawtPluginManager~ | third-party extensions |
 | ~ClawtPodBridge~ | podomation, for containers and VMs |

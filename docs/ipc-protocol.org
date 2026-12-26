@@ -1298,6 +1298,53 @@ It is not a reply, so ~ClawtClient~ routes it to its ~view-call~ signal rather t
 
 Events: ~view.offered~ (also on renew) and ~view.withdrawn~. Their subject is the agent, and their detail is ~lease~, ~room~, ~agent~, ~drive~ ("true" / "false"), ~expires_at~, ~endpoints~ (comma-separated names) and, on withdrawal, ~reason~ (=off=, =closed=, =expired=, =replaced=, =stopped=). ~view.call~ has detail ~agent~, ~room~, ~endpoint~, ~tool~, ~class~ (=observe= / =drive=), ~outcome~ (=ok=, =error=, =refused=, =timeout=, =withdrawn=, =malformed=) and ~ms~. No event carries a picture or a result.
 
+*** call.* (since 0.107.0)
+
+Talking to an agent out loud ([[file:calls.org][calls.org]]). A client asks for a call on its ordinary connection and carries the sound on a second one. An agent's socket serves none of these.
+
+| Kind | Who | Payload | Reply |
+|------+-----+---------+-------|
+| ~call.start~ | any client | ~agent~ | the call (below), and ~token~ and ~max_minutes~ (integer) |
+| ~call.media~ | nobody yet: the first and only frame of a new connection | ~call~, ~token~ | ~{}~, and from the next byte on the connection is call media |
+| ~call.hangup~ | the client on the call; the owner for any, by ~call~ | ~call~, or nothing for your own | ~{}~ |
+| ~call.mute~ | the same | ~call~ or nothing, ~on~ (a JSON boolean; true when left out) | ~{}~ |
+| ~call.status~ | any client | | ~enabled~ (a JSON boolean), ~calls~ (array of calls) |
+| ~call.check~ | any client | ~agent~ or nothing | ~speak~ and ~hear~, each ~{ok, ms, text, error, leaves}~ |
+
+A call is ~call~ (its id), ~agent~, ~room~ and ~session~ (the session it is held in, and that session's name), ~state~ (=starting=, =live=, =ended=), ~activity~ (=listening=, =thinking=, =speaking=), ~muted~ (a JSON boolean), ~started_at~ (integer, microseconds; 0 before it is live) and, when there is one, ~trouble~ (something failed and the call goes on), ~reason~ (why it ended) and ~leaves~ (the machines its sound is sent to, separated by commas; missing when it stays on the daemon's).
+
+- ~call.start~ is refused when calls are off for the fleet or the agent (~permission_denied~), when the agent is not running (~agent_state~), when what hears or speaks is not set up (the message names the key), and when this connection is on a call (~already_exists~).
+- The token opens one media connection, once, within 20 seconds. It is in that reply and nowhere else. A wrong one, a used one and a call that does not exist get the same words, and the connection is closed.
+- The media connection sends no ~hello~: the token is its authority. A client that dials over TLS dials this one over TLS too.
+- ~call.check~ is deferred and can take 100 seconds: a local model has to load.
+- A call ends with the connection that started it.
+
+Events: ~call.changed~ (subject the agent) carries the members of a call as strings, with ~reason~ when it ended. Every client gets it when ~state~, ~muted~ or ~trouble~ changes; one that says only that ~activity~ changed goes to the caller's connection alone. ~call.transcript~ goes to the caller's connection alone: ~call~, ~agent~, ~room~, ~who~ (=caller= or =agent=), ~text~, and ~final~ ("true" / "false": the words so far of a sentence still being said).
+
+**** Call media
+
+Both ways, one after another:
+
+#+begin_example
+kind (1 byte) | 0 0 0 | length (4 bytes, big endian) | payload
+#+end_example
+
+| Kind | To | Payload |
+|------+----+---------|
+| 1 =READY= | client | once, first: JSON ~{"format": 1, "caller_rate": 16000}~ |
+| 2 =SOUND= | either | number (4 bytes), samples a second (4 bytes), then 16-bit little-endian mono samples |
+| 3 =PLAYED= | helper | number (4 bytes): the last piece that has come out of the speaker |
+| 4 =FLUSH= | client | empty: drop what has not been played |
+| 5 =PICTURE= | helper | where from (1 byte: 0 the camera, 1 the screen), then a JPEG; with none, that source is off |
+| 6 =BYE= | either | JSON ~{"reason": "..."}~; the sender closes after it |
+
+- Numbers are big endian and go up by one for each piece, apart in each direction.
+- The caller's sound is always 16000 samples a second; the agent's is whatever its frame says, from 8000 to 48000.
+- A picture is at most 2 MiB; anything else at most 64 KiB. A frame that is longer, out of place or malformed ends the call.
+- Send =PLAYED= when a piece has been *heard*, not when it arrived: it is how the agent is told where it was cut off, and the call is ended when nothing is played for a long time.
+- A piece dropped for =FLUSH= is not answered.
+- Kind 7 is the daemon's and its helper's own ([[file:calls.org][calls.org]], "How it works inside").
+
 *** msg.* and room.*
 
 ~msg.send~ (~target~, ~body~, ~from~) → ~queued~, the number of mailboxes

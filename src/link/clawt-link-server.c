@@ -73,6 +73,8 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
+    SIGNAL_DELTA,
+    SIGNAL_CANCELLED,
     SIGNAL_REACTION,
     SIGNAL_SESSION_DROPPED,
     SIGNAL_SESSION_FORKED,
@@ -198,6 +200,33 @@ on_link_failover(ClawtLink  *link,
 }
 
 /* Relays what became of a steer, with the agent the link belongs to. */
+static void
+on_link_delta(ClawtLink   *link,
+              const gchar *room_id,
+              const gchar *message_id,
+              const gchar *kind,
+              gint         block,
+              const gchar *text,
+              gpointer     user_data)
+{
+    g_signal_emit(user_data, signals[SIGNAL_DELTA], 0,
+                  clawt_link_get_agent_id(link), room_id, message_id, kind,
+                  block, text);
+}
+
+static void
+on_link_cancelled(ClawtLink   *link,
+                  const gchar *id,
+                  const gchar *room_id,
+                  const gchar *message_id,
+                  const gchar *outcome,
+                  gpointer     user_data)
+{
+    g_signal_emit(user_data, signals[SIGNAL_CANCELLED], 0,
+                  clawt_link_get_agent_id(link), id, room_id, message_id,
+                  outcome);
+}
+
 static void
 on_link_steered(ClawtLink   *link,
                 const gchar *room_id,
@@ -600,6 +629,8 @@ on_incoming(GSocketService    *service,
     g_signal_connect(link, "step", G_CALLBACK(on_link_step), self);
     g_signal_connect(link, "failover", G_CALLBACK(on_link_failover), self);
     g_signal_connect(link, "steered", G_CALLBACK(on_link_steered), self);
+    g_signal_connect(link, "delta", G_CALLBACK(on_link_delta), self);
+    g_signal_connect(link, "cancelled", G_CALLBACK(on_link_cancelled), self);
     g_signal_connect(link, "reaction", G_CALLBACK(on_link_reaction), self);
     g_signal_connect(link, "session-dropped",
                      G_CALLBACK(on_link_session_dropped), self);
@@ -1073,6 +1104,41 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
                      0, NULL, NULL, NULL, G_TYPE_NONE, 6,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
+
+    /**
+     * ClawtLinkServer::delta:
+     * @self: the server
+     * @agent_id: the agent
+     * @room_id: the room being answered
+     * @message_id: the daemon's id for the message it answers
+     * @kind: "text", "tool", "tool_end" or "retract"
+     * @block: which block of the reply; 0 for a tool
+     * @text: (nullable): the words, or the tool's name
+     *
+     * See #ClawtLink::delta.  Since: 0.107.0
+     */
+    signals[SIGNAL_DELTA] =
+        g_signal_new("delta", CLAWT_TYPE_LINK_SERVER, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 6,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING, G_TYPE_INT, G_TYPE_STRING);
+
+    /**
+     * ClawtLinkServer::cancelled:
+     * @self: the server
+     * @agent_id: the agent
+     * @id: (nullable): the request
+     * @room_id: the room
+     * @message_id: (nullable): the message
+     * @outcome: what became of its turn
+     *
+     * See #ClawtLink::cancelled.  Since: 0.107.0
+     */
+    signals[SIGNAL_CANCELLED] =
+        g_signal_new("cancelled", CLAWT_TYPE_LINK_SERVER, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 5,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING, G_TYPE_STRING);
 
     /**
      * ClawtLinkServer::reaction:

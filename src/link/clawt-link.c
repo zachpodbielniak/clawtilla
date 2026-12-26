@@ -62,6 +62,8 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_STEERED,
+    SIGNAL_DELTA,
+    SIGNAL_CANCELLED,
     SIGNAL_REACTION,
     SIGNAL_SESSION_DROPPED,
     SIGNAL_SESSION_FORKED,
@@ -104,6 +106,8 @@ struct _ClawtLink {
     gboolean  can_session_fork; /* "session_fork": chat.session_fork */
     gboolean  can_reactions;    /* "reactions": chat.reaction, `reactions` */
     gboolean  can_task_scope;
+    gboolean  can_deltas;       /* "reply_deltas": chat.delta (0.107.0) */
+    gboolean  can_cancel_turn;  /* "turn_cancel": chat.cancel (0.107.0) */
     gboolean  can_matrix_verify; /* "matrix_verify": matrix.verify (#476) */
     gboolean  can_matrix_tools;  /* "matrix_tools": matrix.tool (#735) */
     gboolean  reactions_on;     /* the daemon's orchestration.reactions */
@@ -586,6 +590,8 @@ handle_hello(ClawtLink *self, JsonObject *payload)
     self->can_session_fork = FALSE;
     self->can_reactions = FALSE;
     self->can_task_scope = FALSE;
+    self->can_deltas = FALSE;
+    self->can_cancel_turn = FALSE;
     self->can_matrix_verify = FALSE;
     self->can_matrix_tools = FALSE;
     if (json_object_has_member(payload, "features")) {
@@ -656,6 +662,17 @@ handle_hello(ClawtLink *self, JsonObject *payload)
                     g_strcmp0(json_node_get_string(element),
                               "task_scope") == 0)
                     self->can_task_scope = TRUE;
+
+                /* "reply_deltas" and "turn_cancel" (libreclaw 0.49.0). */
+                if (JSON_NODE_HOLDS_VALUE(element) &&
+                    json_node_get_value_type(element) == G_TYPE_STRING) {
+                    const gchar *name = json_node_get_string(element);
+
+                    if (g_strcmp0(name, "reply_deltas") == 0)
+                        self->can_deltas = TRUE;
+                    else if (g_strcmp0(name, "turn_cancel") == 0)
+                        self->can_cancel_turn = TRUE;
+                }
 
                 /*
                  * "matrix_verify" (libreclaw 0.42.0, VENTURE #476): it
@@ -949,6 +966,57 @@ handle_steered(ClawtLink *self, JsonObject *payload)
                   outcome, reason, asked);
 }
 
+/* A piece of a reply that is still being written (chat.delta). */
+static void
+handle_delta(ClawtLink *self, JsonObject *payload)
+{
+    const gchar *room_id;
+    const gchar *message_id;
+    const gchar *kind;
+
+    if (payload == NULL || self->agent_id == NULL || !self->can_deltas)
+        return;
+
+    room_id = json_object_get_string_member_with_default(payload, "room_id",
+                                                         NULL);
+    message_id = json_object_get_string_member_with_default(payload,
+                                                            "message_id",
+                                                            NULL);
+    kind = json_object_get_string_member_with_default(payload, "kind", NULL);
+    if (room_id == NULL || message_id == NULL || kind == NULL)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_DELTA], 0, room_id, message_id, kind,
+                  (gint)json_object_get_int_member_with_default(payload,
+                                                                "block", 0),
+                  json_object_get_string_member_with_default(payload, "text",
+                                                             NULL));
+}
+
+/* What became of a turn the daemon asked to end (chat.cancelled). */
+static void
+handle_cancelled(ClawtLink *self, const gchar *id, JsonObject *payload)
+{
+    const gchar *room_id;
+    const gchar *outcome;
+
+    if (payload == NULL || self->agent_id == NULL || !self->can_cancel_turn)
+        return;
+
+    room_id = json_object_get_string_member_with_default(payload, "room_id",
+                                                         NULL);
+    outcome = json_object_get_string_member_with_default(payload, "outcome",
+                                                         NULL);
+    if (room_id == NULL || outcome == NULL)
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_CANCELLED], 0, id, room_id,
+                  json_object_get_string_member_with_default(payload,
+                                                             "message_id",
+                                                             NULL),
+                  outcome);
+}
+
 /*
  * An agent reacted (Since 0.83.0): one chat.reaction, from an agent that
  * listed the feature.  Its own reaction, whatever `sender` says -- the
@@ -1196,6 +1264,14 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_STEERED:
         handle_steered(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_DELTA:
+        handle_delta(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_CANCELLED:
+        handle_cancelled(self, frame->id, frame->payload);
         break;
 
     case LC_BRIDGE_FRAME_CHAT_REACTION:
@@ -1537,6 +1613,82 @@ clawt_link_set_can_steer(ClawtLink *self, gboolean can_steer)
     g_return_if_fail(CLAWT_IS_LINK(self));
 
     self->can_steer = can_steer;
+}
+
+G_DEFINE_BOXED_TYPE(ClawtTurnShape, clawt_turn_shape, clawt_turn_shape_copy,
+                    clawt_turn_shape_free)
+
+ClawtTurnShape *
+clawt_turn_shape_new(void)
+{
+    return g_new0(ClawtTurnShape, 1);
+}
+
+ClawtTurnShape *
+clawt_turn_shape_copy(const ClawtTurnShape *self)
+{
+    ClawtTurnShape *copy;
+
+    g_return_val_if_fail(self != NULL, NULL);
+
+    copy = g_memdup2(self, sizeof *self);
+    copy->model = g_strdup(self->model);
+    copy->effort = g_strdup(self->effort);
+    copy->images = self->images != NULL ? json_array_ref(self->images) : NULL;
+    return copy;
+}
+
+void
+clawt_turn_shape_free(ClawtTurnShape *self)
+{
+    if (self == NULL)
+        return;
+    g_free(self->model);
+    g_free(self->effort);
+    g_clear_pointer(&self->images, json_array_unref);
+    g_free(self);
+}
+
+gboolean
+clawt_link_get_can_deltas(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_deltas;
+}
+
+gboolean
+clawt_link_get_can_cancel_turn(ClawtLink *self)
+{
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+
+    return self->can_cancel_turn;
+}
+
+gboolean
+clawt_link_cancel_turn(ClawtLink    *self,
+                       const gchar  *room_id,
+                       const gchar  *message_id,
+                       const gchar  *id,
+                       GError      **error)
+{
+    g_autoptr(JsonObject) payload = json_object_new();
+
+    g_return_val_if_fail(CLAWT_IS_LINK(self), FALSE);
+    g_return_val_if_fail(room_id != NULL, FALSE);
+
+    if (!self->can_cancel_turn) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "this agent's libreclaw needs 0.49.0 or later "
+                            "to end one conversation's turn");
+        return FALSE;
+    }
+
+    json_object_set_string_member(payload, "room_id", room_id);
+    if (message_id != NULL)
+        json_object_set_string_member(payload, "message_id", message_id);
+
+    return send_frame(self, LC_BRIDGE_FRAME_CHAT_CANCEL, id, payload, error);
 }
 
 gboolean
@@ -1884,7 +2036,7 @@ clawt_link_deliver_task(ClawtLink    *self,
     return clawt_link_deliver_turn(self, room_id, sender_id, sender_name,
                                    body, thread_id, session_peer, model,
                                    overrides_allowed, message_id, steer,
-                                   task_id, task_cgroup, NULL, error);
+                                   task_id, task_cgroup, NULL, NULL, error);
 }
 
 gboolean
@@ -1902,6 +2054,7 @@ clawt_link_deliver_turn(ClawtLink    *self,
                         const gchar  *task_id,
                         const gchar  *task_cgroup,
                         const gchar  *session_dir,
+                        const ClawtTurnShape *shape,
                         GError      **error)
 {
     g_autoptr(JsonObject) payload = json_object_new();
@@ -1986,6 +2139,23 @@ clawt_link_deliver_turn(ClawtLink    *self,
      */
     if (session_dir != NULL && *session_dir != '\0')
         json_object_set_string_member(payload, "session_dir", session_dir);
+
+    /*
+     * Members an older libreclaw passes over.  It would answer whole and
+     * from a file of its own choosing, which is what it did before.
+     */
+    if (shape != NULL) {
+        if (shape->deltas && self->can_deltas && message_id != NULL)
+            json_object_set_boolean_member(payload, "deltas", TRUE);
+        if (shape->keep_process)
+            json_object_set_boolean_member(payload, "keep_process", TRUE);
+        if (shape->effort != NULL && *shape->effort != '\0')
+            json_object_set_string_member(payload, "effort", shape->effort);
+        if (shape->images != NULL &&
+            json_array_get_length(shape->images) > 0)
+            json_object_set_array_member(payload, "images",
+                                         json_array_ref(shape->images));
+    }
 
     return send_frame(self, LC_BRIDGE_FRAME_CHAT_MESSAGE_IN, NULL, payload,
                       error);
@@ -2298,6 +2468,44 @@ clawt_link_class_init(ClawtLinkClass *klass)
                      NULL, NULL, NULL, G_TYPE_NONE, 5,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING, G_TYPE_BOOLEAN);
+
+    /**
+     * ClawtLink::delta:
+     * @self: the link
+     * @room_id: the room being answered
+     * @message_id: the daemon's id for the message it answers
+     * @kind: "text", "tool", "tool_end" or "retract"
+     * @block: which block of the reply, from 1; 0 for a tool
+     * @text: (nullable): the words, or the tool's name
+     *
+     * The next piece of a reply that is still being written, for a
+     * delivery whose #ClawtTurnShape asked for it.  #ClawtLink::message
+     * still brings the whole reply, and is the one that counts.
+     * Since: 0.107.0
+     */
+    signals[SIGNAL_DELTA] =
+        g_signal_new("delta", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
+                     NULL, NULL, NULL, G_TYPE_NONE, 5,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT,
+                     G_TYPE_STRING);
+
+    /**
+     * ClawtLink::cancelled:
+     * @self: the link
+     * @id: (nullable): the id clawt_link_cancel_turn() was given
+     * @room_id: the room
+     * @message_id: (nullable): the message, when the request named one
+     * @outcome: "cancelled", "dropped", "absent", "invalid" or
+     *   "unsupported"
+     *
+     * What became of a turn the agent was asked to end.
+     * Since: 0.107.0
+     */
+    signals[SIGNAL_CANCELLED] =
+        g_signal_new("cancelled", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
+                     NULL, NULL, NULL, G_TYPE_NONE, 4,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING);
 
     /**
      * ClawtLink::reaction:

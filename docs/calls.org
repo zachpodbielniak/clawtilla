@@ -1,0 +1,260 @@
+#+title: Calls
+#+description: Talking to an agent out loud: setting up speech, what happens on a call, what it costs and where your voice goes
+#+authors: clawtilla
+#+categories: clients agents speech security
+#+created: 2026-12-25T22:30:00-05:00
+#+updated: 2026-12-25T22:30:00-05:00
+#+version: 0.107.0
+
+* Calls
+
+You can call an agent and talk to it. What you say is written down and goes to the agent as a message; what it answers is read out to you while it is still writing. It is the same agent, with its own tools, memory and rules, and not a voice assistant standing in for it.
+
+This is VENTURE #1045. Calling from a terminal is in 0.107.0. The desktop client, video, Matrix calls and agents that call you are later parts of it.
+
+| Piece | Where |
+|-------+-------|
+| The =call.*= frames, a call's words, its session and its summary | =src/core/daemon-call.c= |
+| One call: its token, its helper, how it ends | =src/call/clawt-call.[ch]= |
+| The program that hears and speaks, one for each call | =clawtilla-call=, =clients/call/main.c=, =src/call/clawt-call-engine.[ch]= |
+| What the media connection carries | =src/call/clawt-call-media.[ch]= |
+| The caller's microphone and speaker | =src/call/clawt-call-phone.[ch]= |
+| The speech services, and trying them | =src/call/clawt-call-speech.[ch]=, =src/call/clawt-call-check.[ch]= |
+| The local models that can be fetched | =src/call/clawt-call-models.[ch]= |
+| ~clawtilla call~ | =clients/cli/call.[ch]= |
+
+** Quick start
+
+Everything on the daemon's own machine, so that no sound leaves it:
+
+#+begin_src sh
+# once: the speech engine (builds a pinned sherpa-onnx, installs it in ~/.local/lib/ai-glib)
+deps/libreclaw/deps/ai-glib/tools/build-sherpa.sh
+
+# once: a model that hears and one that speaks
+clawtilla call models download sherpa-onnx-streaming-zipformer-en-2023-06-26
+clawtilla call models download kokoro-int8-en-v0_19
+#+end_src
+
+#+begin_src yaml
+calls:
+  hear:
+    service: local
+    model: sherpa-onnx-streaming-zipformer-en-2023-06-26
+  speak:
+    service: local
+    model: kokoro-int8-en-v0_19
+#+end_src
+
+#+begin_src sh
+clawtilla config reload
+clawtilla call check      # speaks a sentence and listens to it
+clawtilla call chief
+#+end_src
+
+=call check= answers with what it did and how long each half took:
+
+#+begin_example
+Speaking  ok, 3343 ms; no sound leaves the daemon's machine
+Hearing   ok, 1738 ms; no sound leaves the daemon's machine
+          it heard: the quick brown fox jumps over the lazy dog
+#+end_example
+
+The times are for a whole sentence, with the model loaded first. On a call it is loaded once, when the call begins.
+
+** Choosing what hears and what speaks
+
+=calls.hear.service= and =calls.speak.service= are chosen apart, and are =none= until you set them. There are no calls until both are set.
+
+| Service | What it is | Where the sound goes | Needs |
+|---------+------------+----------------------+-------|
+| =local= | a model run by =clawtilla-call= itself | nowhere | sherpa-onnx and a model; =model= |
+| =openai= | a server with OpenAI's audio API: whisper.cpp's server and Kokoro-FastAPI are two you can host | to =url= | =url=, usually =model=, a =key= if it wants one |
+| =stream= | a server that speaks ai-glib's streaming protocol | to =url= | =url=: =ws://= or =wss://= to hear, =http://= or =https://= to speak |
+| =xai= | xAI's speech services | to xAI | a =key= |
+
+- *A service on another machine hears you.* =call check= names the machine for each half, and =clawtilla call= says it as the call begins: "The sound of this call is sent to ...".
+- *A key is a secret reference*, as everywhere: =key: { file: ~/.secrets/speech }=, or =env= or =command=. Only =clawtilla-call= is given it, on a private pipe. It is in no argument, environment, log or event, and no agent ever has it.
+- What has been tried: the four local models below, by ear and by =call check=. The =openai=, =stream= and =xai= services are tested against stand-ins of those servers, not against a live one.
+
+*** Your own servers
+
+With whisper.cpp's server listening on 8080 and Kokoro-FastAPI on 8880:
+
+#+begin_src yaml
+calls:
+  hear:
+    service: openai
+    url: http://127.0.0.1:8080/v1
+    model: whisper-1
+  speak:
+    service: openai
+    url: http://127.0.0.1:8880/v1
+    model: kokoro
+    voice: af_heart
+#+end_src
+
+whisper.cpp answers at =/inference= unless told otherwise; start it with =--inference-path /v1/audio/transcriptions=.
+
+*** Local models
+
+=clawtilla call models= lists the ones known to work and says which are there. They are fetched only when you ask for one by name, from sherpa-onnx's releases on GitHub. An archive is unpacked only when its checksum is the one clawtilla knows; anything else is thrown away.
+
+| Model | For | To fetch | Languages | Licence |
+|-------+-----+----------+-----------+---------|
+| =sherpa-onnx-streaming-zipformer-en-2023-06-26= | hearing; writes while you speak | 310 MB | English | Apache-2.0 |
+| =sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8= | hearing; writes when you pause, with punctuation | 488 MB | 25 European ones | CC-BY-4.0 |
+| =kokoro-int8-en-v0_19= | speaking; voices 0 to 10 | 103 MB | English | Apache-2.0 |
+| =vits-piper-en_US-amy-low= | speaking; one voice | 67 MB | English | see its =MODEL_CARD= |
+
+- They are kept in =calls.models_dir=, which is =speech-models= in =daemon.state_dir= when it is empty. Run =call models= on the daemon's machine: it refuses when the daemon is elsewhere.
+- One of your own goes in that directory, or anywhere: =model= with a =/= in it is a path.
+- The engine is sherpa-onnx, and only the version ai-glib was built for. To build it: =git cmake gcc-c++ onnxruntime-devel=. To run it: =onnxruntime=, and =espeak-ng= for every Piper voice.
+- It is looked for in =~/.local/lib/ai-glib=, then beside ai-glib, then where the system keeps libraries. =AI_SHERPA_LIBRARY= in the daemon's environment names one file instead.
+
+*** A voice, a model and an effort for each agent
+
+#+begin_src yaml
+agents:
+  - id: chief
+    calls:
+      voice: "3"              # as calls.speak.service names it
+      model: claude-haiku-5-5 # answers sooner; one its provider has
+      effort: low
+  - id: archivist
+    calls:
+      enabled: false          # takes no calls
+#+end_src
+
+=agents.calls.model= and =agents.calls.effort= are for the call's turns alone. The agent's chat and its other work go on with the model it always uses.
+
+** On a call
+
+#+begin_src sh
+clawtilla call chief                 # with the echo of your own speaker taken out
+clawtilla call chief --echo          # with headphones: leaves the sound alone
+clawtilla call chief --input 'pipewiresrc target-object=my-mic' --output pipewiresink
+#+end_src
+
+- Speak when you like. It goes to the agent when you have been silent for =calls.pause_ms=.
+- Both sides are written in the terminal as they are said.
+- =m= mutes the microphone: nothing leaves your machine until you press it again. =q= or Ctrl-C hangs up.
+- *Speak over it and it stops.* The turn goes on, and your words join it when the agent's CLI can take them; they are the next turn when it cannot. The agent is told where you cut it off, so that it does not think you heard the rest.
+- *Say "stop"* and the turn is cancelled. Only this call's: whatever else the agent is doing goes on.
+- *A tool that takes long* and has said nothing yet makes it say =calls.filler= ("Let me check."), once.
+- An agent name that is also one of the command's words needs =clawtilla call start NAME=.
+
+*** What the agent knows
+
+- A call is a conversation of its own, with a session named after when it was. It begins with the last =calls.context_messages= messages of your chat, as quoted history.
+- The agent is told it is on a call, to answer in a sentence or two of plain words, and that speech recognition may have misheard you.
+- When you hang up it gets one more turn, in which it writes down what was said. That goes in your chat as one line, and the agent is told it with your next message there. =calls.summary: false= leaves both out.
+- Everything said is kept in the call's session, which is archived: =clawtilla session list AGENT --archived=.
+
+*** When it ends
+
+You hang up; the agent stops; =calls.max_minutes= is up; its budget is spent; the connection is lost; the daemon stops. The caller is told which. A call never outlives the client that made it, and a daemon that was killed archives what it left behind when it starts.
+
+=clawtilla call status= shows the calls that are on, and =clawtilla call hangup= ends one from another terminal. The owner can end any call; a paired device only its own.
+
+** What it cannot do
+
+- *Nothing you say approves anything.* When the agent waits for an approval it can only say so. The inbox, the CLI and the clients answer it, as always. A voice is not a login: anybody in the room has one.
+- *It is held to the same rules.* Its words arrive in the agent's mailbox as any message of yours does, so its action rules, budgets and permissions apply.
+- *An agent cannot make, hear or end a call.* No =call.*= frame is served on an agent's socket.
+- *It cannot take a word back.* When a CLI rewrites something it had already streamed, you may have heard the first version.
+- *No sound is kept*, by the daemon, the helper or the client. A picture a client sends is a file in the agent's exchange directory until the call is over, and then deleted.
+
+** What it costs
+
+- *The agent's turns*, as in the chat, plus one for the summary. They are in the spending ledger, under the session's room.
+- *Speech*, for a service that charges. clawtilla knows nobody's prices, so tell it: =calls.hear.cost_micros_per_minute= and =calls.speak.cost_micros_per_1000_characters=, in millionths of a dollar. It is added to the agent's spending when the call ends ([[file:spending.org][spending.org]]).
+
+** Settings
+
+| Setting | Default | What it does |
+|---------+---------+--------------|
+| =calls.enabled= | =true= | whether agents can be called |
+| =calls.hear.service=, =calls.speak.service= | =none= | what hears and what speaks |
+| =calls.hear.url=, =calls.speak.url= | | where it is |
+| =calls.hear.model=, =calls.speak.model= | | which model |
+| =calls.hear.language=, =calls.speak.language= | | a code such as =en= |
+| =calls.hear.key=, =calls.speak.key= | | its API key, a secret reference |
+| =calls.speak.voice= | | the voice; a local model's are numbers from 0 |
+| =calls.speak.speed= | =1.0= | =1.2= is a fifth faster |
+| =calls.speak.sample_rate= | =0= | only for a server whose bare samples come at an unusual rate |
+| =calls.hear.cost_micros_per_minute=, =calls.speak.cost_micros_per_1000_characters= | =0= | what they charge |
+| =calls.models_dir= | | where local models are |
+| =calls.max_minutes= | =60= | the longest a call may be; =0= for no limit |
+| =calls.pause_ms= | =700= | the silence that ends what you say, 200 to 5000 |
+| =calls.filler=, =calls.filler_ms= | =Let me check.=, =1500= | what it says while a tool runs, and after how long |
+| =calls.greeting= | | what it says first |
+| =calls.context_messages= | =20= | how much of your chat it is reminded of |
+| =calls.summary= | =true= | whether a call leaves a line in your chat |
+| =agents.calls.enabled= | =true= | whether this agent takes calls |
+| =agents.calls.voice=, =agents.calls.model=, =agents.calls.effort= | | its own |
+
+A change is there for the next call after =clawtilla config reload=. No agent has to be restarted.
+
+** Troubleshooting
+
+Begin with =clawtilla call check=, on its own or with an agent's name. It speaks a sentence and gives it to what hears, with no agent and no microphone, so it tells a speech problem from every other kind.
+
+| What you see | Why | What to do |
+|--------------+-----+------------|
+| "X is not running, so nobody would answer" | a call does not start an agent | =clawtilla agent start X= |
+| =Speaking no:= or =Hearing no:= in the check | the words after it say which setting | set it, =config reload=, check again |
+| "trying the speech services stopped clawtilla-call" | a local model of another kind than it seems ends the program that opens it. The daemon is not hurt | use one from =call models=; keep the name its directory had |
+| "Local speech needs sherpa-onnx" | the engine is not built, or not the version ai-glib wants | =tools/build-sherpa.sh= in =deps/libreclaw/deps/ai-glib= |
+| "the microphone or the speaker did not open: no element ..." | a GStreamer plugin is missing: =webrtcdsp= is in =gstreamer1-plugins-bad-free=, the rest in =gstreamer1-plugins-good= | install it, or =--echo= to do without =webrtcdsp= |
+| It connects, and hears nothing | the wrong microphone, or a muted one | press =m=; name one with =--input= |
+| It cuts you off | you pause for longer than it waits | raise =calls.pause_ms= to 1000 or more |
+| It hears itself, and stops for its own voice | the speaker reaches the microphone past the canceller | headphones; and not =--echo= without them |
+| It is slow to answer | the agent's model, most often, and not the speech | =agents.calls.model= and =agents.calls.effort=; then =calls.pause_ms= down |
+| It answers only when it has written everything | this agent's libreclaw is older than 0.49.0 and does not send words as they are written | update it: =make deps=, and restart the agent |
+| Its voice is too deep and slow, or too high and fast | the server's samples have another rate than was thought | =calls.speak.sample_rate= |
+| "lost the daemon" | the connection broke; the call is over | call again: the chat has the line about it |
+
+The daemon's log says when a call ends and why, on a line that begins =call:=.
+
+** How it works inside
+
+#+begin_example
+clawtilla call  ── sound ──▶ clawtillad ──▶ clawtilla-call      one for each call
+  microphone                 (passes it      hears, speaks,
+  speaker       ◀── sound ── on, on a        decides when you
+                             thread of        have finished
+                             its own)              │ words
+                                 ▲                 ▼
+                      agent ◀── mailbox ◀──── clawtillad, the call's session
+                        └──── what it writes, a piece at a time ────▶ spoken
+#+end_example
+
+- *The sound never touches the daemon's main loop.* The daemon hands the client's connection to a thread that copies bytes to the helper and back, so a busy daemon does not make the voice stutter and a call does not make the daemon slow.
+- *The helper is a program of its own* because what it links can end a process: sherpa-onnx does on a wrong model, and GStreamer plugins are other people's. Each call has its own, and it dies with the daemon.
+- *The daemon has only words.* They go through ~ClawtMailboxRouter~ like any message, so nothing about permissions is written twice.
+- *What has been spoken is counted by the speaker.* A client says which piece of sound has come out (=PLAYED=). That is how the agent is told where you cut it off.
+
+The helper and the daemon talk in notes: JSON objects with a =kind=, in the same frames as the media ([[file:ipc-protocol.org][ipc-protocol.org]], "Call media"), over a private socket pair. A =turn= numbers what the caller said, from 1.
+
+| Note | From | Members | Means |
+|------+------+---------+-------|
+| =begin= | daemon | =name=, =hear=, =speak=, =can_join=, =filler=, =filler_ms=, =pause_ms=, =greeting= | first, once: how to do it; the keys are in here |
+| =ready= | helper | | the services answered |
+| =ask= | helper | =turn=, =text=, =pictures= | the caller said this; so many pictures came just before |
+| =join= | helper | =turn=, =running=, =text=, =pictures= | the same, while turn =running= is still being answered |
+| =text= | daemon | =turn=, =text= | the next words of the answer |
+| =tool=, =tool_end= | daemon | =turn=, =id=, =name= | a tool began, and ended |
+| =finished= | daemon | =turn=, =text=, =error= | nothing more comes; =text= is the whole answer |
+| =heard= | helper | =turn=, =text= | what of the last answer was heard, when it was cut off |
+| =interrupted= | helper | =turn=, =reason=, =stop= | the caller spoke; with =stop=, they said so |
+| =state= | helper | =state=, =muted= | listening, thinking, speaking |
+| =caption= | helper | =who=, =text=, =final= | what was said, to be shown |
+| =command= | helper | =name= | a spoken command |
+| =trouble= | helper | =text= | something failed and the call goes on |
+| =failed= | helper | =text= | it cannot go on |
+| =mute= | daemon | =on= | |
+| =say= | daemon | =text= | say this, from nobody's turn |
+| =look=, =looked= | daemon, helper | =id= | the newest picture, now |
+| =can_join= | daemon | =on= | whether the agent now takes words into a running turn |
+| =end= | daemon | =reason= | say goodbye and go |

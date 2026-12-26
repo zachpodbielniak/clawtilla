@@ -300,6 +300,108 @@ gboolean clawt_link_deliver_task(ClawtLink    *self,
                                  GError      **error);
 
 /**
+ * ClawtTurnShape:
+ * @deltas: send the reply as it is written (#ClawtLink::delta)
+ * @keep_process: another message follows soon; keep the CLI for it
+ * @steer: ask for the running turn to take the words, whatever
+ *   `agents.steer` says
+ * @model: (nullable): a model for this turn alone
+ * @effort: (nullable): an effort for this turn alone
+ * @images: (nullable): pictures: `{path, mime, name}` objects
+ *
+ * How one turn is to be run, beyond what it is about: what a live call
+ * asks of its turns.  An agent whose libreclaw does not know a member
+ * passes over it.
+ *
+ * Since: 0.107.0
+ */
+typedef struct _ClawtTurnShape ClawtTurnShape;
+
+struct _ClawtTurnShape {
+    gboolean   deltas;
+    gboolean   keep_process;
+    gboolean   steer;
+    gchar     *model;
+    gchar     *effort;
+    JsonArray *images;
+};
+
+#define CLAWT_TYPE_TURN_SHAPE (clawt_turn_shape_get_type())
+GType clawt_turn_shape_get_type(void) G_GNUC_CONST;
+
+/**
+ * clawt_turn_shape_new:
+ *
+ * Returns: (transfer full): a shape that asks for nothing
+ *
+ * Since: 0.107.0
+ */
+ClawtTurnShape *clawt_turn_shape_new(void);
+
+/**
+ * clawt_turn_shape_copy:
+ * @self: a #ClawtTurnShape
+ *
+ * Returns: (transfer full): a copy
+ *
+ * Since: 0.107.0
+ */
+ClawtTurnShape *clawt_turn_shape_copy(const ClawtTurnShape *self);
+
+/**
+ * clawt_turn_shape_free:
+ * @self: (nullable) (transfer full): a #ClawtTurnShape
+ *
+ * Since: 0.107.0
+ */
+void clawt_turn_shape_free(ClawtTurnShape *self);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ClawtTurnShape, clawt_turn_shape_free)
+
+/**
+ * clawt_link_get_can_deltas:
+ * @self: a #ClawtLink
+ *
+ * Returns: whether the agent sends a reply as it is written when asked
+ *   (`reply_deltas`, libreclaw 0.49.0)
+ *
+ * Since: 0.107.0
+ */
+gboolean clawt_link_get_can_deltas(ClawtLink *self);
+
+/**
+ * clawt_link_get_can_cancel_turn:
+ * @self: a #ClawtLink
+ *
+ * Returns: whether the agent answers clawt_link_cancel_turn()
+ *   (`turn_cancel`, libreclaw 0.49.0)
+ *
+ * Since: 0.107.0
+ */
+gboolean clawt_link_get_can_cancel_turn(ClawtLink *self);
+
+/**
+ * clawt_link_cancel_turn:
+ * @self: a #ClawtLink
+ * @room_id: the room whose turn to end
+ * @message_id: (nullable): the message it answers, or %NULL for whichever
+ *   is running
+ * @id: (nullable): what #ClawtLink::cancelled is to name
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Ends one room's turn and leaves the agent's others alone.
+ *
+ * Returns: %FALSE when the agent cannot be asked
+ *
+ * Since: 0.107.0
+ */
+gboolean clawt_link_cancel_turn(ClawtLink    *self,
+                                const gchar  *room_id,
+                                const gchar  *message_id,
+                                const gchar  *id,
+                                GError      **error);
+
+/**
  * clawt_link_deliver_turn:
  * @self: a #ClawtLink
  * @room_id: (nullable): the room the message is in
@@ -316,6 +418,7 @@ gboolean clawt_link_deliver_task(ClawtLink    *self,
  * @task_cgroup: (nullable): as for clawt_link_deliver_task()
  * @session_dir: (nullable): the directory of @room_id's own, made for
  *   this conversation alone (VENTURE #213), or %NULL for none
+ * @shape: (nullable): how the turn is to be run (since 0.107.0)
  * @error: (out) (optional): return location for a #GError
  *
  * clawt_link_deliver_task() with `session_dir`, which libreclaw exports
@@ -341,6 +444,7 @@ gboolean clawt_link_deliver_turn(ClawtLink    *self,
                                  const gchar  *task_id,
                                  const gchar  *task_cgroup,
                                  const gchar  *session_dir,
+                                 const ClawtTurnShape *shape,
                                  GError      **error);
 
 /**

@@ -182,6 +182,14 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 3. Caps: `orchestration.daily_fleet_budget_micros` (fleet per day), `orchestration.task_budget_usd` (per task and everything under it),
    a project's `monthly_budget_usd` (`clawtilla project set <id> monthly_budget_usd 40`). See [spending-and-usage.md](spending-and-usage.md).
 
+## Let the operator call an agent
+
+1. `clawtilla call models`, then `clawtilla call models download sherpa-onnx-streaming-zipformer-en-2023-06-26` and `... kokoro-int8-en-v0_19` (over 400 MB: ask first; run it on the daemon's machine).
+2. In clawtilla.yaml (`clawtilla config edit`, which reloads on save): `calls: {hear: {service: local, model: sherpa-onnx-streaming-zipformer-en-2023-06-26}, speak: {service: local, model: kokoro-int8-en-v0_19}}`.
+3. `clawtilla call check` until both halves say `ok`.
+4. Quicker answers: `clawtilla agent set <agent> calls.model <a fast model of its provider>`.
+5. The operator runs `clawtilla call <agent>`. See [calls.md](calls.md).
+
 ## Recover a stuck task
 
 1. `clawtilla activity` -- is a turn actually running, and its last step.

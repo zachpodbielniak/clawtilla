@@ -76,6 +76,8 @@ struct _ClawtMailboxRouter {
 	ClawtMailboxRouterTaskScopeFunc task_scope_func;
 	gpointer task_scope_data;
 	gboolean task_scope_defer;
+	ClawtMailboxRouterShapeFunc shape_func;       /* a call's turns */
+	gpointer shape_data;
 	ClawtMailboxRouterSessionDirFunc session_dir_func;  /* VENTURE #213 */
 	gpointer session_dir_data;
 
@@ -4481,6 +4483,17 @@ hold_for_session_dir(ClawtMailboxRouter *self, const gchar *agent_id,
 	return TRUE;
 }
 
+/* How the turn @item starts in @room_id is to be run, or NULL. */
+static ClawtTurnShape *
+turn_shape(ClawtMailboxRouter *self, const gchar *agent_id,
+           const gchar *room_id, ClawtMailboxItem *item)
+{
+	return self->shape_func != NULL && room_id != NULL
+		? self->shape_func(self, agent_id, room_id, item,
+		                   self->shape_data)
+		: NULL;
+}
+
 /*
  * One delivery, one entry, one turn.
  *
@@ -4499,6 +4512,9 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	g_autofree gchar *session_dir = NULL;
 	g_autofree gchar *body = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtTurnShape) shape = turn_shape(self, agent_id,
+		clawt_mailbox_item_get_room(item), item);
+	const gchar *model = clawt_mailbox_item_get_model(item);
 	ClawtRoom *item_room = NULL;
 	gboolean peer = FALSE;
 	gboolean replies = TRUE;
@@ -4521,7 +4537,16 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	 * history (with_preface()).  The model a routine or a delegation
 	 * chose is sent on its own, for that turn only.
 	 */
-	steer = steer_wanted(self, agent, link, item);
+	/*
+	 * A shape says it for a call's words, not agents.steer: the call knows
+	 * which turn is still heard, and joined to one that is not, their
+	 * answer would never be spoken.
+	 */
+	steer = shape != NULL
+		? shape->steer && clawt_link_get_can_steer(link)
+		: steer_wanted(self, agent, link, item);
+	if (model == NULL && shape != NULL)
+		model = shape->model;
 	if (turn_task_scope(self, agent_id, link, task_id, &task_cgroup) ==
 	    SCOPE_LATER) {
 		/*
@@ -4551,7 +4576,7 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	                             body,
 	                             clawt_mailbox_item_get_task_id(item),
 	                             session_peer_for(item_room, agent_id),
-	                             clawt_mailbox_item_get_model(item),
+	                             model,
 	                             clawt_mailbox_item_get_operator_typed(item) &&
 	                             !peer && !prefaced,
 	                             clawt_mailbox_item_get_id(item),
@@ -4559,6 +4584,7 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	                             task_id,
 	                             task_cgroup,
 	                             session_dir,
+	                             shape,
 	                             &error)) {
 		/*
 		 * Put back and the drain stops here.  Continuing past a failed
@@ -4692,6 +4718,7 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	const gchar *task_id = clawt_mailbox_item_get_task_id(first);
 	const gchar *own_task;
 	g_autofree gchar *task_cgroup = NULL;
+	g_autoptr(ClawtTurnShape) shape = NULL;
 	g_autofree gchar *session_dir = NULL;
 	gboolean any_peer = FALSE;
 	gboolean any_replies = FALSE;
@@ -4825,10 +4852,12 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		return FALSE;
 	}
 	session_dir = turn_session_dir(self, agent_id, room_id);
+	shape = turn_shape(self, agent_id, room_id, NULL);
 	if (!clawt_link_deliver_turn(link, room_id, from, NULL, text, task_id,
-	                             session_peer_for(room, agent_id), NULL,
+	                             session_peer_for(room, agent_id),
+	                             shape != NULL ? shape->model : NULL,
 	                             FALSE, NULL, FALSE, own_task, task_cgroup,
-	                             session_dir, &error)) {
+	                             session_dir, shape, &error)) {
 		/* Every part goes back, in order, and the drain stops. */
 		for (i = 0; i < parts->len; i++)
 			clawt_mailbox_nack(mailbox,
@@ -6084,6 +6113,17 @@ clawt_mailbox_router_set_task_scope_func(
 
 	self->task_scope_func = func;
 	self->task_scope_data = user_data;
+}
+
+void
+clawt_mailbox_router_set_shape_func(ClawtMailboxRouter          *self,
+                                    ClawtMailboxRouterShapeFunc  func,
+                                    gpointer                     user_data)
+{
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+
+	self->shape_func = func;
+	self->shape_data = user_data;
 }
 
 void

@@ -1812,6 +1812,189 @@ test_real_channel_talks_to_the_server(void)
     fixture_teardown(&fixture);
 }
 
+/* ── How a turn is to be run, its reply as it is written, and ending it ── */
+
+typedef struct {
+    GString *deltas;
+    gchar   *cancelled;
+} Spoken;
+
+static void
+on_delta(ClawtLinkServer *server, const gchar *agent, const gchar *room,
+         const gchar *message, const gchar *kind, gint block,
+         const gchar *text, gpointer user_data)
+{
+    Spoken *spoken = user_data;
+
+    (void)server;
+    g_string_append_printf(spoken->deltas, "%s/%s/%s/%s/%d/%s;", agent, room,
+                           message, kind, block, text != NULL ? text : "-");
+}
+
+static void
+on_cancelled(ClawtLinkServer *server, const gchar *agent, const gchar *id,
+             const gchar *room, const gchar *message, const gchar *outcome,
+             gpointer user_data)
+{
+    Spoken *spoken = user_data;
+
+    (void)server;
+    g_free(spoken->cancelled);
+    spoken->cancelled = g_strdup_printf("%s/%s/%s/%s/%s", agent, id, room,
+                                        message, outcome);
+}
+
+static gboolean
+have_cancelled(gpointer data)
+{
+    return ((Spoken *)data)->cancelled != NULL;
+}
+
+/* Says hello with @features and hands over one shaped turn. */
+static JsonObject *
+deliver_shaped(const gchar *features, Fixture *fixture, Capture *capture,
+               Client *client, const ClawtTurnShape *shape)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) welcome = NULL;
+    g_autoptr(JsonObject) delivered = NULL;
+    g_autofree gchar *hello = NULL;
+    g_autofree gchar *kind = NULL;
+
+    fixture_setup(fixture);
+    g_signal_connect(fixture->server, "link-added",
+                     G_CALLBACK(on_link_added), capture);
+    g_assert_true(clawt_link_server_start(fixture->server, &error));
+    g_assert_true(client_connect(client, fixture->socket_path));
+    hello = g_strdup_printf(
+        "{\"v\":1,\"kind\":\"control.hello\",\"payload\":{"
+        "\"agent_id\":\"chief\",\"features\":[%s]}}", features);
+    client_send(client, hello);
+    g_assert_true(pump_until(have_added, capture, 2000));
+    welcome = client_read(client, NULL);
+
+    g_assert_true(clawt_link_deliver_turn(
+        clawt_link_server_get_link(fixture->server, "chief"),
+        "call:1", "user", NULL, "what time is it", NULL, NULL, NULL, FALSE,
+        "m-1", FALSE, NULL, NULL, NULL, shape, &error));
+    g_assert_no_error(error);
+
+    delivered = client_read(client, &kind);
+    g_assert_cmpstr(kind, ==, "chat.message_in");
+    return json_object_ref(json_object_get_object_member(delivered,
+                                                         "payload"));
+}
+
+static ClawtTurnShape *
+spoken_shape(void)
+{
+    ClawtTurnShape *shape = clawt_turn_shape_new();
+    JsonObject *picture = json_object_new();
+
+    shape->deltas = TRUE;
+    shape->keep_process = TRUE;
+    shape->effort = g_strdup("low");
+    shape->images = json_array_new();
+    json_object_set_string_member(picture, "path", "/tmp/look.jpg");
+    json_array_add_object_element(shape->images, picture);
+    return shape;
+}
+
+static void
+test_a_shaped_turn(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    Spoken spoken = { 0 };
+    g_autoptr(ClawtTurnShape) first = spoken_shape();
+    g_autoptr(ClawtTurnShape) shape = clawt_turn_shape_copy(first);
+    g_autoptr(JsonObject) payload = NULL;
+    g_autoptr(JsonObject) asked = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *kind = NULL;
+    ClawtLink *link;
+
+    payload = deliver_shaped("\"reply_deltas\",\"turn_cancel\"", &fixture,
+                             &capture, &client, shape);
+    g_assert_true(json_object_get_boolean_member(payload, "deltas"));
+    g_assert_true(json_object_get_boolean_member(payload, "keep_process"));
+    g_assert_cmpstr(json_object_get_string_member(payload, "effort"), ==,
+                    "low");
+    g_assert_cmpstr(json_object_get_string_member(
+        json_array_get_object_element(
+            json_object_get_array_member(payload, "images"), 0), "path"),
+        ==, "/tmp/look.jpg");
+
+    /* The reply as it is written; a piece that names no message is not. */
+    spoken.deltas = g_string_new(NULL);
+    g_signal_connect(fixture.server, "delta", G_CALLBACK(on_delta), &spoken);
+    g_signal_connect(fixture.server, "cancelled", G_CALLBACK(on_cancelled),
+                     &spoken);
+    client_send(&client, "{\"v\":1,\"kind\":\"chat.delta\",\"payload\":{"
+        "\"room_id\":\"call:1\",\"message_id\":\"m-1\",\"seq\":1,"
+        "\"kind\":\"tool\",\"text\":\"Bash\"}}");
+    client_send(&client, "{\"v\":1,\"kind\":\"chat.delta\",\"payload\":{"
+        "\"room_id\":\"call:1\",\"seq\":2,\"kind\":\"text\","
+        "\"text\":\"lost\"}}");
+    client_send(&client, "{\"v\":1,\"kind\":\"chat.delta\",\"payload\":{"
+        "\"room_id\":\"call:1\",\"message_id\":\"m-1\",\"seq\":3,"
+        "\"kind\":\"text\",\"block\":2,\"text\":\"Noon.\"}}");
+
+    /* Ending the turn is asked by name and answered by name. */
+    link = clawt_link_server_get_link(fixture.server, "chief");
+    g_assert_true(clawt_link_get_can_deltas(link));
+    g_assert_true(clawt_link_cancel_turn(link, "call:1", "m-1", "x-3",
+                                         &error));
+    g_assert_no_error(error);
+    asked = client_read(&client, &kind);
+    g_assert_cmpstr(kind, ==, "chat.cancel");
+    g_assert_cmpstr(json_object_get_string_member(asked, "id"), ==, "x-3");
+    g_assert_cmpstr(json_object_get_string_member(
+        json_object_get_object_member(asked, "payload"), "message_id"),
+        ==, "m-1");
+    client_send(&client, "{\"v\":1,\"kind\":\"chat.cancelled\","
+        "\"id\":\"x-3\",\"payload\":{\"room_id\":\"call:1\","
+        "\"message_id\":\"m-1\",\"outcome\":\"cancelled\"}}");
+    g_assert_true(pump_until(have_cancelled, &spoken, 2000));
+    g_assert_cmpstr(spoken.cancelled, ==, "chief/x-3/call:1/m-1/cancelled");
+    g_assert_cmpstr(spoken.deltas->str, ==,
+                    "chief/call:1/m-1/tool/0/Bash;"
+                    "chief/call:1/m-1/text/2/Noon.;");
+
+    g_free(spoken.cancelled);
+    g_string_free(spoken.deltas, TRUE);
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
+/* An agent that never said it can is neither asked nor listened to. */
+static void
+test_a_shaped_turn_needs_the_features(void)
+{
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(ClawtTurnShape) shape = spoken_shape();
+    g_autoptr(JsonObject) payload = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtLink *link;
+
+    payload = deliver_shaped("", &fixture, &capture, &client, shape);
+    g_assert_false(json_object_has_member(payload, "deltas"));
+
+    link = clawt_link_server_get_link(fixture.server, "chief");
+    g_assert_false(clawt_link_get_can_deltas(link));
+    g_assert_false(clawt_link_get_can_cancel_turn(link));
+    g_assert_false(clawt_link_cancel_turn(link, "call:1", NULL, NULL, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED);
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1858,6 +2041,9 @@ main(int argc, char *argv[])
                     test_a_silent_connection_is_closed);
     g_test_add_func("/link/hello-outlives-deadline",
                     test_a_link_that_said_hello_outlives_the_deadline);
+    g_test_add_func("/link/shaped-turn", test_a_shaped_turn);
+    g_test_add_func("/link/shaped-turn-needs-features",
+                    test_a_shaped_turn_needs_the_features);
     g_test_add_func("/link/real-channel", test_real_channel_talks_to_the_server);
 
     return g_test_run();

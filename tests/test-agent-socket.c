@@ -415,6 +415,13 @@ test_box_refuses_operator_verbs(void)
         { "agent.restart", "{\"agent\":\"alpha\"}" },
         { "agent.stop", "{\"agent\":\"beta\"}" },
         { "task.cancel", "{\"id\":\"task-1\"}" },
+
+        /* Nobody's voice is an agent's to listen to, start or cut off. */
+        { "call.start", "{\"agent\":\"alpha\"}" },
+        { "call.status", NULL },
+        { "call.hangup", "{\"call\":\"call-1\"}" },
+        { "call.mute", "{\"call\":\"call-1\",\"on\":true}" },
+        { "call.check", NULL },
         { "routine.add",
           "{\"agent\":\"alpha\",\"id\":\"r1\",\"cron\":\"* * * * *\","
           "\"prompt\":\"x\"}" },

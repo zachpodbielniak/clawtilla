@@ -96,7 +96,9 @@ the second is what clawtilla adds:
 | `libadwaita-1` | `libadwaita-devel` | GTK client |
 | `libqrencode` | `qrencode-devel` (`qrencode-libs` at runtime) | pairing QR codes (optional; detected, `QRENCODE=0` to skip) |
 | `libpipewire-0.3` | `pipewire-devel` (`pipewire-libs` at runtime) | Point and Chat's portal capture: a screen frame and the pointer (optional; detected, `PIPEWIRE=0` to skip) |
-| GStreamer `pngenc`, `pngdec` | `gstreamer1-plugins-good` | Point and Chat's crop and thumbnail (runtime) |
+| GStreamer `pngenc`, `pngdec` | `gstreamer1-plugins-good` | Point and Chat's crop and thumbnail; a call's microphone and speaker (runtime) |
+| GStreamer `webrtcdsp` | `gstreamer1-plugins-bad-free` | the echo canceller on a call (runtime; `call --echo` does without) |
+| `libonnxruntime`, `cmake`, `gcc-c++` | `onnxruntime-devel`, `cmake`, `gcc-c++` | only to build sherpa-onnx for local speech (ai-glib's `tools/build-sherpa.sh`); `onnxruntime` and `espeak-ng` to run it |
 | `libvirt` | `libvirt-devel` | podomation's vm_virtmanager module |
 | `cargo`, `rustc` | `rust`, `cargo` | `MATRIX_GLIB=1` (default; `=0` skips): matrix-glib's vodozemac shim (Rust) |
 | `sqlcipher` | `sqlcipher-devel` (`sqlcipher` at runtime) | `MATRIX_GLIB=1` (default; `=0` skips): the encrypted Matrix store, in the libreclaw executable only |
@@ -181,6 +183,7 @@ and builds `GSURF_DIR` when its binary is missing; building that needs
 | `clawtilla-gtk` | the GTK4 client |
 | `clawtilla-mcp-server` | serves the orchestration tools to an agent's CLI |
 | `clawtilla-relay` | runs inside a gated agent's bwrap box; bridges its loopback to the egress gate and broker |
+| `clawtilla-call` | one call's ears and voice: the daemon starts one for each call, and speech engines and GStreamer run in it and not in the daemon |
 | `clawtilla-web` | the htmx web client |
 | `clawtilla-lrg` | the libregnum client (`LRG_BACKEND=1` only) |
 | `clawtilla-office` | the drawn office: a window, `--screenshot`, `--embed` for the GTK client (`OFFICE=1` only) |
@@ -500,6 +503,18 @@ The eye beside a client's composer offers the room's agent tools that run on the
 - **A call answers late, never on the main context.** `view.rpc` is deferred and answered from `ClawtViewDesk`'s callback: the client's `view.result`, the call timeout, or the lease ending, exactly once. `ClawtViewHost` captures and talks to gowl and cmacs on workers. `tests/test-view.c` asserts that an unrelated timer keeps firing through a slow call; keep it that way.
 - **The drive table is the only list.** `clawt_view_tool_class()` decides observe or drive. gowl's half is the desktop add-on's `observing_tools[]`, never a copy; anything unknown is drive. A new endpoint tool that only looks is a row there, and in the fixture under `tests/fixtures/view/`.
 - **A lease is per room, for one named agent, on one connection.** A call with no room is off, not a guess. Calls go to the offering connection alone, and its close ends the lease (`ClawtIpcServer::client-closed`). Push a frame to one connection with `clawt_ipc_server_push_to()`, never by broadcasting.
+
+## Calls: the daemon has the words, never the sound
+
+A call (docs/calls.org) is a session, a `clawtilla-call` helper and the notes between them (`src/core/daemon-call.c`). Rules that keep it safe and quick:
+
+- **No media on the main loop.** `clawt-call-pipe.c` copies bytes on threads and looks inside none. `/call/loop-runs-on` floods a call and asserts an unrelated timer; a feature that needs a frame's contents belongs in the helper.
+- **What ends a process stays in the helper.** sherpa-onnx aborts on a model of the wrong kind, and GStreamer plugins are other people's. Never open a speech model in the daemon or a client; `call.check` runs the helper too.
+- **Speech approves nothing.** The caller's words go through `clawt_mailbox_router_send()` as any message and answer no decision. `tests/test-call-policy.c` says every word an approval could be.
+- **A turn that was dropped must not take new words.** Whether a call's delivery is steered is the call's to say (`ClawtTurnShape::steer`), and never `agents.steer`'s: only the call knows which turn is still heard, and words joined to a turn nobody is listening to are never answered aloud.
+- **Heard is not sent.** `PLAYED` is sent when a sound has come out of the speaker, and is how the agent is told where it was cut off. A new client answers from the completion of the write, as `ClawtCallPhone` does, never on arrival.
+- **An ended call has one more turn**, the summary, and its session is archived after it. What ends a call goes through `clawt_call_end()`, once; the seat is freed in `seat_close()` alone.
+- **A new speech model is a row in `clawt-call-models.c`** with its checksum, and only after somebody has listened to it.
 
 ## Shapes That Keep Recurring
 

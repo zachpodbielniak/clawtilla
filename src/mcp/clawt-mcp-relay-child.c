@@ -658,6 +658,13 @@ end_group(ClawtMcpRelayChild *self, gint hurry)
 			               g_get_monotonic_time() + END_HURRY_USEC);
 	}
 
+	/*
+	 * Killed is not dead yet: on a busy machine the leader's children run
+	 * for a moment after it, and its pid is kept until they do not.
+	 */
+	for (pass = 0; pass < KILL_PASSES && group_is_alive(self); pass++)
+		g_usleep(END_POLL_MSEC * 1000);
+
 	if (!self->reaped)
 		reap_leader(self);
 

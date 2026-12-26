@@ -561,6 +561,38 @@ see security.md).
 | `remote_view.max_lease_minutes` | integer | `60` |  | The longest a client may turn remote view on for at once, in minutes. A longer request, or a renewal (view.renew), is shortened to this. clawtilla's own clients do not renew: the eye goes off when the time is up, and turning it on again starts a new lease. |
 | `remote_view.call_timeout_seconds` | integer | `30` |  | How long the operator's client has to answer one remote-view call before the agent is told it did not. |
 
+## `calls` ([config/calls.md](config/calls.md))
+
+| Key | Type | Default | Agent | Summary |
+|---|---|---|---|---|
+| `calls` | section |  |  | Calls: talking to an agent out loud (clawtilla call AGENT). |
+| `calls.enabled` | boolean | `true` |  | Whether agents can be called at all. |
+| `calls.hear` | section |  |  | What turns a caller's voice into words. |
+| `calls.hear.service` | enum | `none` |  | local: a model on the daemon's machine; no sound leaves it. |
+| `calls.hear.url` | string |  |  | The service's address, for instance http://127.0.0.1:8080/v1. |
+| `calls.hear.model` | string |  |  | The model to ask the service for. |
+| `calls.hear.language` | string |  |  | The language that is spoken, as a code such as en. |
+| `calls.hear.key` | secret reference |  |  | The service's API key, if it wants one. |
+| `calls.hear.cost_micros_per_minute` | integer | `0` |  | What the service charges for a minute of a call, in millionths of a dollar. |
+| `calls.speak` | section |  |  | What gives an agent its voice. |
+| `calls.speak.service` | enum | `none` |  | As calls.hear.service. |
+| `calls.speak.url` | string |  |  | The service's address. |
+| `calls.speak.model` | string |  |  | As calls.hear.model. |
+| `calls.speak.voice` | string |  |  | The voice, as the service names it; a local model numbers them from 0. An agent can have one of its own (calls.voice on the agent). |
+| `calls.speak.language` | string |  |  | The language to speak, as a code such as en, for a service that asks. |
+| `calls.speak.speed` | number | `1.0` |  | How fast to speak: 1.2 is a fifth faster. |
+| `calls.speak.sample_rate` | integer | `0` |  | The rate the service's sound has, in samples a second, for one that sends bare samples at an unusual rate. |
+| `calls.speak.key` | secret reference |  |  | The service's API key, if it wants one. |
+| `calls.speak.cost_micros_per_1000_characters` | integer | `0` |  | What the service charges to say a thousand characters, in millionths of a dollar. |
+| `calls.models_dir` | path |  |  | Where local speech models are kept. |
+| `calls.max_minutes` | integer | `60` |  | The longest a call may be, in minutes; it is ended then. |
+| `calls.pause_ms` | integer | `700` |  | How long you have to be silent before what you said goes to the agent, in thousandths of a second (200 to 5000). |
+| `calls.filler` | string | `Let me check.` |  | What the agent says when it starts to look something up and has said nothing yet. |
+| `calls.filler_ms` | integer | `1500` |  | How long a tool has to have run before calls.filler is said, in thousandths of a second. |
+| `calls.greeting` | string |  |  | What the agent says when the call is connected. |
+| `calls.context_messages` | integer | `20` |  | How many of the last messages of your chat with the agent it is reminded of when a call begins. |
+| `calls.summary` | boolean | `true` |  | Whether a call leaves a note in your chat. |
+
 ## `federation` ([config/federation.md](config/federation.md))
 
 | Key | Type | Default | Agent | Summary |
@@ -837,6 +869,11 @@ see security.md).
 | `agents.browser.secrets` | list of strings |  |  | The vault: entries this agent may have filled into a page, by name. Empty, the agent is offered no secret tools. |
 | `agents.browser.width` | integer | `1280` |  | The session's window width, in pixels. |
 | `agents.browser.height` | integer | `800` |  | The session's window height, in pixels. |
+| `agents.calls` | section |  |  | Calls to this agent. |
+| `agents.calls.enabled` | boolean | `true` |  | Whether this agent can be called. |
+| `agents.calls.voice` | string |  |  | Its own voice, as calls.speak.service names it. |
+| `agents.calls.model` | string |  |  | The model it answers with on a call, one its provider has. |
+| `agents.calls.effort` | string |  |  | Its reasoning effort on a call: low, medium, high, xhigh or max. |
 | `agents.env` | mapping |  |  | Environment variables for this agent's process. |
 | `agents.credentials` | mapping |  |  | Secret references for this agent, written to credential files at 0600. |
 | `agents.integrations` | section |  |  | Channels this agent reaches the outside world through. |
