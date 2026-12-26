@@ -124,6 +124,7 @@ Everything clawtilla already needs, plus what libregnum links.  On Fedora:
 | ~libX11-devel~ | the window under X11 or Xwayland |
 | ~wayland-devel~, ~libxkbcommon-devel~ | native Wayland windows, when found |
 | ~fribidi-devel~ | right-to-left text in libregnum's text layout |
+| ~harfbuzz-devel~ | shaped text (Arabic, Indic scripts) in libregnum 0.39.0 and newer; used when found, as libregnum does |
 | ~zlib-devel~, ~openssl-devel~ | libregnum's core |
 | ~readline-devel~ | crispy, libregnum's C scripting, on by default |
 | ~luajit-devel~, ~python3-devel~ | only if libregnum found them when it was built; the link line follows |

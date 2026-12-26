@@ -152,7 +152,8 @@ libadwaita is absent -- everything else here is headless and still useful.
 `clawtilla-lrg`, the libregnum client, is opt-in (`LRG_BACKEND=1`) and
 builds against a libregnum checkout at `LRG_DIR` (default `../libregnum`),
 never a submodule -- recursively libregnum is enormous.  It adds
-`mesa-libGL-devel`, `libX11-devel`, `fribidi-devel`, `zlib-devel`,
+`mesa-libGL-devel`, `libX11-devel`, `fribidi-devel`, `harfbuzz-devel`
+(libregnum 0.39.0 and newer), `zlib-devel`,
 `openssl-devel` and `readline-devel` (plus `wayland-devel` and
 `libxkbcommon-devel` when present, and `luajit-devel`/`python3-devel` if
 libregnum found them).  `make lrg-lib` rebuilds that checkout's archive in

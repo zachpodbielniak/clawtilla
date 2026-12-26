@@ -330,7 +330,10 @@ LRG_CFLAGS = -include stdbool.h $(LRG_HAS_DEFS) \
              -isystem $(LRG_DIR)/deps/graylib/src \
              -isystem $(LRG_DIR)/deps/graylib/deps/raylib/src
 
+# HarfBuzz from libregnum 0.39.0 on, by its own test for it: an archive
+# built with it does not link without it, and an older one ignores it.
 LRG_PKG_DEPS = zlib libpq openssl sqlite3 fribidi \
+               $(if $(shell pkg-config --exists 'harfbuzz >= 7.0' && echo y),harfbuzz) \
                $(if $(shell pkg-config --exists luajit && echo y),luajit) \
                $(if $(shell pkg-config --exists python3-embed && echo y),python3-embed)
 LRG_SYS_LIBS = $(shell pkg-config --libs $(LRG_PKG_DEPS) 2>/dev/null) \
