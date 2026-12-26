@@ -558,6 +558,14 @@ HtmxElement *clawt_web_matrix_verify_card(ClawtWebApp *app,
 void clawt_web_register_matrix_verify(HtmxRouter *router, ClawtWebApp *app);
 
 /*
+ * web-calls.c: a line for each call that is on, over any page, with where
+ * to read along and a button that hangs up (0.108.0).  The empty slot is in
+ * web-ui.c, so that every page can carry it.
+ */
+HtmxElement *clawt_web_calls_slot_new(const gchar *trigger);
+void clawt_web_register_calls(HtmxRouter *router, ClawtWebApp *app);
+
+/*
  * web-verify-prompt.c (VENTURE #716): the Matrix verification prompt, a
  * dialog over whatever page is open.  Every full page carries an empty
  * slot for it (clawt_web_verify_slot_new(), in web-ui.c so every page

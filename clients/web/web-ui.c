@@ -3944,6 +3944,25 @@ clawt_web_verify_slot_new(const gchar *page)
     return HTMX_ELEMENT(slot);
 }
 
+/*
+ * The slot for the calls that are on.  A page carries it empty and it asks
+ * for itself once loaded, so that no page waits on one more request; what
+ * /calls answers is this slot again, filled, and listening only for `call`
+ * events -- `load` in there would ask for ever.
+ */
+HtmxElement *
+clawt_web_calls_slot_new(const gchar *trigger)
+{
+    HtmxDiv *slot = htmx_div_new();
+
+    htmx_element_set_id(HTMX_ELEMENT(slot), "calls");
+    htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-get", "/calls");
+    htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-trigger", trigger);
+    htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-swap", "outerHTML");
+
+    return HTMX_ELEMENT(slot);
+}
+
 gchar *
 clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
                HtmxElement *body, HtmxRequest *request)
@@ -4078,6 +4097,9 @@ clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
             htmx_node_add_child(HTMX_NODE(content), HTMX_NODE(banner));
         }
     }
+
+    /* A call goes on whatever page is read. */
+    clawt_web_add(content, clawt_web_calls_slot_new("load, sse:call"));
 
     if (body != NULL) {
         restore_refused_form(body, request);

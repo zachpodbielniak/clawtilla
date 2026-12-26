@@ -133,6 +133,24 @@ void clawt_gtk_face_get_pose(ClawtGtkFace *self,
                              gdouble      *target_y);
 
 /**
+ * clawt_gtk_face_set_mouth:
+ * @self: a face
+ * @open: how open its mouth is, 0 .. 1; below 0 for no mouth, as every
+ *   face has until it is on a call
+ *
+ * What a call does once a frame with clawt_call_phone_get_mouth().
+ */
+void clawt_gtk_face_set_mouth(ClawtGtkFace *self, gdouble open);
+
+/**
+ * clawt_gtk_face_get_mouth:
+ * @self: a face
+ *
+ * Returns: what clawt_gtk_face_set_mouth() was last given
+ */
+gdouble clawt_gtk_face_get_mouth(ClawtGtkFace *self);
+
+/**
  * clawt_gtk_face_step:
  * @self: a face
  * @dt_ms: milliseconds to advance

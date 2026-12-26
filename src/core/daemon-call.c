@@ -46,6 +46,9 @@
 /* A call's session is told from a person's by its id. */
 #define SID_PREFIX "call-"
 
+/* How long the picture an agent asks for may take. */
+#define LOOK_MS (10 * 1000)
+
 /* What the check has altogether, beyond what it gives each service. */
 #define CHECK_SECONDS (100)
 
@@ -69,6 +72,16 @@ typedef struct {
 	GSource    *timer;
 } Turn;
 
+/* An agent that asked to see what the caller shows. */
+typedef struct {
+	Seat               *seat;
+	gint64              id;
+	gint                source;  /* a ClawtCallPicture; 0: either */
+	ClawtMcpMediaReply  reply;
+	gpointer            reply_data;
+	GSource            *timer;
+} Look;
+
 struct _Seat {
 	ClawtDaemon *daemon;     /* the table is the daemon's */
 	ClawtCall   *call;
@@ -83,6 +96,8 @@ struct _Seat {
 	gboolean     saving;     /* pictures of the first of them */
 	GPtrArray   *files;      /* pictures written for the agent */
 	guint        pictures;   /* how many, for their names */
+	GPtrArray   *looks;      /* Look, not answered yet */
+	gint64       looked;     /* how many, for their ids */
 	guint        said;       /* by the caller */
 	gsize        spoken;     /* characters given to the voice */
 	gint64       ended_at;
@@ -576,6 +591,94 @@ pump(Seat *seat)
 	}
 }
 
+/* ── An agent that looks ─────────────────────────────────────────── */
+
+/* Answers @look, once, and forgets it. */
+static void
+look_answer(Look *look, GBytes *jpeg, const gchar *text)
+{
+	g_ptr_array_remove(look->seat->looks, look);
+	if (look->timer != NULL) {
+		g_source_destroy(look->timer);
+		g_source_unref(look->timer);
+	}
+	look->reply(text, jpeg, jpeg == NULL, look->reply_data);
+	g_free(look);
+}
+
+static gboolean
+on_look_late(gpointer user_data)
+{
+	look_answer(user_data, NULL, "The picture did not come. Try again, or "
+	            "go on without it.");
+	return G_SOURCE_REMOVE;
+}
+
+/* The helper sent what the caller shows, for the look it names. */
+static void
+looks_take(Seat *seat, gint64 id, GPtrArray *pictures)
+{
+	g_autoptr(GBytes) camera = NULL;
+	g_autoptr(GBytes) screen = NULL;
+	Look *look = NULL;
+	GBytes *shown;
+	const gchar *text;
+	guint i;
+
+	for (i = 0; i < seat->looks->len && look == NULL; i++)
+		if (((Look *)g_ptr_array_index(seat->looks, i))->id == id)
+			look = g_ptr_array_index(seat->looks, i);
+	if (look == NULL)
+		return;
+	for (i = 0; i < pictures->len; i++) {
+		ClawtCallPicture from;
+		GBytes *jpeg = NULL;
+
+		/* This refuses what is no JPEG. */
+		if (!clawt_call_media_parse_picture(g_ptr_array_index(pictures, i),
+		                                    &from, &jpeg) || jpeg == NULL)
+			continue;
+		if (from == CLAWT_CALL_PICTURE_SCREEN) {
+			g_clear_pointer(&screen, g_bytes_unref);
+			screen = jpeg;
+		} else {
+			g_clear_pointer(&camera, g_bytes_unref);
+			camera = jpeg;
+		}
+	}
+
+	if (look->source == CLAWT_CALL_PICTURE_CAMERA)
+		shown = camera;
+	else if (look->source == CLAWT_CALL_PICTURE_SCREEN)
+		shown = screen;
+	else
+		shown = screen != NULL ? screen : camera;
+	if (shown == NULL)
+		text = camera == NULL && screen == NULL
+			? "They are showing you nothing: their camera and screen are "
+			  "off. Ask them to turn one on."
+			: camera != NULL
+				? "They are not sharing their screen; their camera is on."
+				: "Their camera is off; they are sharing their screen.";
+	else if (shown == screen)
+		text = camera != NULL
+			? "Their screen at this moment. Their camera is on too: ask for "
+			  "it with source camera."
+			: "Their screen at this moment.";
+	else
+		text = "Their camera at this moment.";
+	look_answer(look, shown, text);
+}
+
+/* Nobody is showing anything any more. */
+static void
+looks_end(Seat *seat)
+{
+	while (seat->looks->len > 0)
+		look_answer(g_ptr_array_index(seat->looks, 0), NULL,
+		            "The call is over.");
+}
+
 /* ── What the helper says ────────────────────────────────────────── */
 
 static void
@@ -617,6 +720,9 @@ on_note(ClawtCall *call, JsonObject *note, GPtrArray *pictures,
 		g_ptr_array_add(seat->turns, turn);
 		g_queue_push_tail(&seat->waiting, turn);
 		pump(seat);
+	} else if (g_str_equal(kind, "looked")) {
+		looks_take(seat, json_object_get_int_member_with_default(note, "id",
+		                                                         0), pictures);
 	} else if (g_str_equal(kind, "heard")) {
 		glong length = g_utf8_strlen(text, -1);
 
@@ -1058,6 +1164,7 @@ seat_free(gpointer data)
 	g_queue_clear(&seat->waiting);
 	g_ptr_array_unref(seat->turns);
 	g_ptr_array_unref(seat->files);
+	g_ptr_array_unref(seat->looks);
 	g_free(seat->sid);
 	g_free(seat->room);
 	g_free(seat->agent);
@@ -1159,6 +1266,7 @@ on_ended(ClawtCall *call, const gchar *reason, gpointer user_data)
 	clawt_event_bus_publish(self->bus, event);
 	record_speech(seat);
 	remove_files(self->exchange, seat->files);
+	looks_end(seat);
 
 	/* Nobody hears the rest, and what was not sent is not going to be. */
 	g_queue_clear(&seat->waiting);
@@ -1409,6 +1517,7 @@ seat_to_json(Seat *seat)
 	json_object_set_string_member(object, "agent", seat->agent);
 	json_object_set_string_member(object, "room", seat->room);
 	json_object_set_string_member(object, "session", seat->name);
+	json_object_set_string_member(object, "sid", seat->sid);
 	json_object_set_string_member(object, "state", clawt_enum_to_nick(
 		CLAWT_TYPE_CALL_STATE, clawt_call_get_state(seat->call)));
 	json_object_set_string_member(object, "activity",
@@ -1547,6 +1656,7 @@ call_start(ClawtDaemon *self, JsonNode *request, JsonObject *payload,
 	seat->leaves = join_hosts(hear_host, speak_host);
 	seat->turns = g_ptr_array_new_with_free_func(turn_free);
 	seat->files = g_ptr_array_new_with_free_func(g_free);
+	seat->looks = g_ptr_array_new();
 	g_queue_init(&seat->waiting);
 	context = clawt_config_get_int(self->config, "calls.context_messages");
 	if (context > 0)
@@ -1926,9 +2036,72 @@ archive_leftovers(ClawtDaemon *self)
 	}
 }
 
+/* Whether @agent_id could be on a call: its settings, and no call. */
+static gboolean
+may_look(const gchar *agent_id, gpointer user_data)
+{
+	ClawtDaemon *self = user_data;
+	ClawtAgentConfig *config = clawt_config_get_agent(self->config, agent_id);
+
+	return config != NULL &&
+	       clawt_config_get_boolean(self->config, "calls.enabled") &&
+	       clawt_config_get_enum(self->config, "calls.hear.service") !=
+	       	CLAWT_CALL_SERVICE_NONE &&
+	       clawt_agent_config_get_boolean(config, "calls.enabled");
+}
+
+/*
+ * Only for the turn the caller is talking to.  The same agent may be
+ * answering somebody else in another room, who was not shown this.
+ */
+static void
+look(const gchar *agent_id, const gchar *room, const gchar *source,
+     ClawtMcpMediaReply reply, gpointer reply_data, gpointer user_data)
+{
+	ClawtDaemon *self = user_data;
+	Seat *seat = find_room(self, agent_id, room);
+	ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+	JsonObject *note;
+	Look *asked;
+	gint from = 0;
+
+	if (g_strcmp0(source, "camera") == 0) {
+		from = CLAWT_CALL_PICTURE_CAMERA;
+	} else if (g_strcmp0(source, "screen") == 0) {
+		from = CLAWT_CALL_PICTURE_SCREEN;
+	} else if (source != NULL && *source != '\0') {
+		reply("source is camera or screen.", NULL, TRUE, reply_data);
+		return;
+	}
+	if (seat == NULL || agent == NULL ||
+	    clawt_call_get_state(seat->call) != CLAWT_CALL_STATE_LIVE ||
+	    !clawt_agent_is_typing_in(agent, room)) {
+		reply("This conversation is not a call, so there is nobody showing "
+		      "you anything.", NULL, TRUE, reply_data);
+		return;
+	}
+
+	asked = g_new0(Look, 1);
+	asked->seat = seat;
+	asked->id = ++seat->looked;
+	asked->source = from;
+	asked->reply = reply;
+	asked->reply_data = reply_data;
+	asked->timer = g_timeout_source_new(LOOK_MS);
+	g_source_set_callback(asked->timer, on_look_late, asked, NULL);
+	g_source_attach(asked->timer, self->main_context);
+	g_ptr_array_add(seat->looks, asked);
+	note = json_object_new();
+	json_object_set_string_member(note, "kind", "look");
+	json_object_set_int_member(note, "id", asked->id);
+	clawt_call_send(seat->call, note);
+}
+
 void
 clawt_daemon_calls_start(ClawtDaemon *self)
 {
+	static const ClawtMcpCallHooks hooks = { may_look, look };
+
 	g_return_if_fail(CLAWT_IS_DAEMON(self));
 
 	if (self->calls != NULL)
@@ -1945,6 +2118,8 @@ clawt_daemon_calls_start(ClawtDaemon *self)
 	clawt_ipc_server_set_media_handler(self->ipc_server, take_media, self);
 	self->calls->closed_handler = g_signal_connect(self->ipc_server,
 		"client-closed", G_CALLBACK(on_client_closed), self);
+	if (self->mcp_tools != NULL)
+		clawt_mcp_tools_set_call_hooks(self->mcp_tools, &hooks, self);
 }
 
 void
@@ -1959,6 +2134,8 @@ clawt_daemon_calls_stop(ClawtDaemon *self)
 
 	if (self->calls == NULL)
 		return;
+	if (self->mcp_tools != NULL)
+		clawt_mcp_tools_set_call_hooks(self->mcp_tools, NULL, NULL);
 	if (self->ipc_server != NULL) {
 		clawt_ipc_server_set_media_handler(self->ipc_server, NULL, NULL);
 		g_signal_handler_disconnect(self->ipc_server,

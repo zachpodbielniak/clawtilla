@@ -766,6 +766,46 @@ test_loop(void)
 	test_daemon_stop(&test);
 }
 
+static gchar *
+line_of(const gchar *json)
+{
+	g_autoptr(JsonObject) call = test_json(json);
+
+	return clawt_call_status_line(call);
+}
+
+/* The line every client draws for a call that is held somewhere else. */
+static void
+test_status_line(void)
+{
+	g_autofree gchar *calling = line_of("{\"agent\":\"chief\","
+		"\"state\":\"starting\",\"muted\":false,\"started_at\":0}");
+	g_autofree gchar *over = line_of("{\"agent\":\"chief\","
+		"\"state\":\"ended\"}");
+	g_autofree gchar *odd = line_of("{\"agent\":7,\"state\":[]}");
+	g_autofree gchar *none = clawt_call_status_line(NULL);
+	g_autofree gchar *live = NULL;
+	g_autofree gchar *muted = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *quiet = NULL;
+	g_autoptr(GDateTime) at = g_date_time_new_local(2026, 12, 24, 14, 5, 9);
+
+	g_assert_cmpstr(calling, ==, "Calling chief");
+	g_assert_null(over);
+	g_assert_null(odd);
+	g_assert_null(none);
+	json = g_strdup_printf("{\"agent\":\"chief\",\"state\":\"live\","
+		"\"muted\":false,\"started_at\":%" G_GINT64_FORMAT "}",
+		g_date_time_to_unix(at) * G_USEC_PER_SEC);
+	live = line_of(json);
+	g_assert_cmpstr(live, ==, "On a call with chief since 14:05");
+	quiet = g_strdup_printf("{\"agent\":\"chief\",\"state\":\"live\","
+		"\"muted\":true,\"started_at\":%" G_GINT64_FORMAT "}",
+		g_date_time_to_unix(at) * G_USEC_PER_SEC);
+	muted = line_of(quiet);
+	g_assert_cmpstr(muted, ==, "On a call with chief since 14:05 (muted)");
+}
+
 gint
 main(gint argc, gchar **argv)
 {
@@ -792,6 +832,7 @@ main(gint argc, gchar **argv)
 	g_test_add_func("/call/summary-off", test_summary_off);
 	g_test_add_func("/call/left-over", test_left_over);
 	g_test_add_func("/call/refused", test_refused);
+	g_test_add_func("/call/status-line", test_status_line);
 	g_test_add_func("/call/two", test_two);
 	g_test_add_func("/call/key", test_key);
 	g_test_add_func("/call/who-hears", test_who_hears);

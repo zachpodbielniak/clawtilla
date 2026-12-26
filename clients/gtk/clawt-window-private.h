@@ -129,6 +129,9 @@ typedef enum {
 typedef struct _InspectorPage InspectorPage;
 typedef struct _InspectorEdits InspectorEdits;
 
+/* gtk-call.c's own. */
+typedef struct _ClawtGtkCall ClawtGtkCall;
+
 struct _ClawtWindow {
     AdwApplicationWindow parent_instance;
 
@@ -796,6 +799,9 @@ struct _ClawtWindow {
      * and usually does nothing teaches people it does nothing.
      */
     GtkWidget         *stop_turn;
+
+    /* The call button and the card of the call (gtk-call.c). */
+    ClawtGtkCall      *call;
 
     /*
      * Remote view (gtk-view.c, docs/remote-view.org): the eye beside the
@@ -2712,6 +2718,35 @@ clawt_gtk_show_exchange(
 	const gchar *agent_id,
 	const gchar *peer_id
 );
+
+/* ── Defined in gtk-call.c: talking to an agent ──────────────────── */
+
+/* The card of the call that is on, hidden until there is one. */
+GtkWidget *clawt_gtk_call_build(ClawtWindow *self);
+
+/* The lines for calls held in other clients, after the card. */
+GtkWidget *clawt_gtk_call_build_others(ClawtWindow *self);
+
+/* Asks which calls there are; drawn when the daemon has said. */
+void clawt_gtk_call_refresh(ClawtWindow *self);
+
+/* The telephone for the header, after the card. */
+GtkWidget *clawt_gtk_call_build_button(ClawtWindow *self);
+
+/* Says whom the telephone calls, for the selected conversation. */
+void clawt_gtk_call_sync(ClawtWindow *self);
+
+/* Hangs up, while the daemon the call is on can still be told. */
+void clawt_gtk_call_leave(ClawtWindow *self);
+
+/* And lets go of all of it: the window closes. */
+void clawt_gtk_call_free(ClawtWindow *self);
+
+/* `call.*` */
+void clawt_gtk_call_on_event(ClawtWindow *self, ClawtEvent *event);
+
+/* The rules for the card, appended to the structure sheet. */
+const gchar *clawt_gtk_call_css(void);
 
 /* ── Defined in gtk-view.c: remote view ──────────────────────────── */
 

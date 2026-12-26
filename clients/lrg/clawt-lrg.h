@@ -420,6 +420,17 @@ void clawt_lrg_chat_open_conversation(ClawtLrgApp *app, const gchar *peer);
  */
 void clawt_lrg_chat_reopen(ClawtLrgApp *app);
 
+/* Shows a named session of the selected agent's, by its room and its id. */
+void clawt_lrg_chat_open_session(ClawtLrgApp *app, const gchar *room,
+                                 const gchar *sid, const gchar *name);
+
+/*
+ * lrg-calls.c: fills @box with a line for each of `call.status`' calls and
+ * answers how many; it is hidden for none.
+ */
+guint clawt_lrg_calls_draw(ClawtLrgApp *app, LrgWidget *box,
+                           JsonArray *calls);
+
 /*
  * Keeps what is typed in the message box as that conversation's draft.
  * For the ways out of a conversation the page never sees: the window

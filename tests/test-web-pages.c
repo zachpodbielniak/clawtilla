@@ -350,6 +350,7 @@ fixture_setup(Fixture *fixture)
 	clawt_web_register_review(router, fixture->app);
 	clawt_web_register_extras(router, fixture->app);
 	clawt_web_register_decisions(router, fixture->app);
+	clawt_web_register_calls(router, fixture->app);
 	clawt_web_register_views(router, fixture->app);
 }
 
@@ -3046,6 +3047,62 @@ test_a_rule_is_removed_by_its_text(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A call held in another client is on whatever page is read, leads to the
+ * session its words are written in, and can be hung up; a refusal is said
+ * in the same place.
+ */
+static void
+test_a_call_on_any_page(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *refused = NULL;
+	g_autofree gchar *none = NULL;
+	g_autofree gchar *older = NULL;
+
+	fixture_setup(&fixture);
+	says(fixture.daemon, "call.status",
+	     "{\"enabled\":true,\"calls\":[{\"call\":\"c1\","
+	     "\"agent\":\"beta\",\"room\":\"session:beta:call-9\","
+	     "\"sid\":\"call-9\",\"state\":\"live\",\"muted\":true,"
+	     "\"started_at\":0},{\"call\":\"c2\",\"agent\":\"zebu\","
+	     "\"state\":\"ended\"}]}");
+	page = get(&fixture, "/a/beta/chat");
+	g_assert_nonnull(strstr(page, "hx-trigger=\"load, sse:call\""));
+	g_clear_pointer(&page, g_free);
+	page = get(&fixture, "/calls");
+	g_assert_null(strstr(page, "load"));
+	g_assert_nonnull(strstr(page, "On a call with beta (muted)"));
+	g_assert_nonnull(strstr(page,
+		"/a/beta/chat?session=session%3Abeta%3Acall-9"));
+	g_assert_nonnull(strstr(page, "sse:call"));
+	g_assert_null(strstr(page, "zebu"));
+
+	refuses(fixture.daemon, "call.hangup", "that call is not yours");
+	refused = post(&fixture, "/calls/hangup", "call=c1");
+	g_assert_nonnull(strstr(refused, "that call is not yours"));
+	g_assert_nonnull(strstr(refused, "On a call with beta"));
+	{
+		g_autoptr(JsonNode) sent = asked(fixture.daemon, "call.hangup");
+
+		g_assert_cmpstr(json_object_get_string_member(
+			json_node_get_object(sent), "call"), ==, "c1");
+	}
+
+	says(fixture.daemon, "call.status", "{\"enabled\":true,\"calls\":[]}");
+	none = get(&fixture, "/calls");
+	g_assert_nonnull(strstr(none, "id=\"calls\""));
+	g_assert_null(strstr(none, "call-line"));
+
+	/* A daemon that knows of no calls is one with none, and no error. */
+	refuses(fixture.daemon, "call.status", "unknown request");
+	older = get(&fixture, "/calls");
+	g_assert_null(strstr(older, "unknown request"));
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3141,6 +3198,7 @@ main(int argc, char *argv[])
 	                test_a_connector_gives_its_token_up);
 	g_test_add_func("/web-pages/integrations/health",
 	                test_a_health_check_is_asked_and_told);
+	g_test_add_func("/web-pages/calls", test_a_call_on_any_page);
 	g_test_add_func("/web-pages/connection/switched",
 	                test_a_switched_daemon_is_watched);
 

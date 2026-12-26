@@ -224,6 +224,7 @@
 #include "call/clawt-call-engine.h"
 #include "call/clawt-call-pipe.h"
 #include "call/clawt-call-phone.h"
+#include "call/clawt-call-source.h"
 #include "call/clawt-call-models.h"
 #include "call/clawt-call.h"
 #include "call/clawt-call-check.h"

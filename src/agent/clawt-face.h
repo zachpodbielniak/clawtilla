@@ -286,6 +286,39 @@ void clawt_face_eyes(gint shape, const ClawtFacePose *pose,
                      ClawtFaceEyes *out);
 
 /**
+ * clawt_face_mouth:
+ * @shape: a shape index
+ * @pose: (nullable): what the face is doing; %NULL for at rest
+ * @open: how open it is: 0 (a line) .. 1 (wide)
+ * @out: (out caller-allocates): the mouth, a rounded rectangle as an eye is
+ *
+ * Where the mouth of a face that is on a call is.  A face has none
+ * otherwise.  It goes with the eyes when the face looks aside, and never
+ * meets them or leaves the face.
+ *
+ * Since: 0.108.0
+ */
+void clawt_face_mouth(gint                 shape,
+                      const ClawtFacePose *pose,
+                      gdouble              open,
+                      ClawtFaceEye        *out);
+
+/**
+ * clawt_face_mouth_open:
+ * @samples: (array length=n_samples): 16-bit mono sound
+ * @n_samples: how many
+ *
+ * How open a mouth that is saying this is.  It follows the loudness as an
+ * ear hears it, so ordinary speech moves it and a quiet room does not.
+ * About 20 ms at a time looks like talking.
+ *
+ * Returns: 0 .. 1, for clawt_face_mouth()
+ *
+ * Since: 0.108.0
+ */
+gdouble clawt_face_mouth_open(const gint16 *samples, gsize n_samples);
+
+/**
  * clawt_face_look_at:
  * @center_x: the face's centre, in any coordinates
  * @center_y: the face's centre, in the same coordinates

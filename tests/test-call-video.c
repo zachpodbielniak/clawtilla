@@ -131,6 +131,210 @@ test_hung_up_on(void)
 	test_daemon_stop(&test);
 }
 
+/* ── An agent that looks for itself ──────────────────────────────── */
+
+static void
+on_looked(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	JsonNode **answer = user_data;
+
+	*answer = clawt_client_request_finish(CLAWT_CLIENT(source), result, NULL);
+	if (*answer == NULL)
+		*answer = json_node_new(JSON_NODE_NULL);
+}
+
+/* chief's tool call, from its turn in @room; answered into @answer. */
+static void
+look(TestDaemon *test, ClawtClient *agent, const gchar *room,
+     const gchar *source, JsonNode **answer)
+{
+	g_autofree gchar *state = clawt_config_agent_state_dir(
+		clawt_daemon_get_config(test->daemon), "chief");
+	g_autofree gchar *path = g_build_filename(state, "token", NULL);
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *text = NULL;
+	g_autoptr(JsonNode) payload = NULL;
+
+	g_assert_true(g_file_get_contents(path, &token, NULL, NULL));
+	text = g_strdup_printf("{\"agent\":\"chief\",\"token\":\"%s\","
+		"\"room\":\"%s\",\"request\":{\"jsonrpc\":\"2.0\",\"id\":1,"
+		"\"method\":\"tools/call\",\"params\":{\"name\":"
+		"\"clawtilla_call_look\",\"arguments\":{%s%s%s}}}}",
+		g_strstrip(token), room,
+		source != NULL ? "\"source\":\"" : "", source != NULL ? source : "",
+		source != NULL ? "\"" : "");
+	payload = json_from_string(text, NULL);
+	g_assert_nonnull(payload);
+	*answer = NULL;
+	clawt_client_request_async(agent, "tool.rpc",
+	                           g_steal_pointer(&payload), NULL, on_looked,
+	                           answer);
+}
+
+/* What the tool said, as the text the agent reads; takes @answer. */
+static gchar *
+looked(JsonNode **answer)
+{
+	gchar *text;
+
+	clawt_test_call_wait(*answer != NULL);
+	text = json_to_string(*answer, FALSE);
+	g_test_message("%s", text);
+	g_clear_pointer(answer, json_node_unref);
+	return text;
+}
+
+/* The helper answers the look it was asked for. */
+static void
+helper_shows(TestDaemon *test, gboolean with_camera, gboolean with_screen)
+{
+	g_autoptr(JsonObject) asked = NULL;
+	g_autofree gchar *done = NULL;
+
+	clawt_test_call_wait((asked = test_told(test, "look")) != NULL);
+	if (with_camera)
+		show(test, CLAWT_CALL_PICTURE_CAMERA, camera, sizeof(camera) - 1);
+	if (with_screen)
+		show(test, CLAWT_CALL_PICTURE_SCREEN, screen, sizeof(screen) - 1);
+	done = g_strdup_printf("{\"kind\":\"looked\",\"id\":%" G_GINT64_FORMAT
+	                       ",\"pictures\":%d}",
+	                       json_object_get_int_member(asked, "id"),
+	                       (gint)with_camera + (gint)with_screen);
+	test_helper_says(test, done);
+}
+
+/*
+ * The agent is given the picture itself, as what it is; the one it asked
+ * for, or the screen before the camera; words when there is none; and
+ * nothing at all from a conversation that is not the call.
+ */
+static void
+test_looking(void)
+{
+	TestDaemon test = { 0 };
+	g_autoptr(JsonObject) asked = NULL;
+	g_autoptr(ClawtClient) agent = NULL;
+	g_autofree gchar *face = g_base64_encode((const guchar *)camera,
+	                                         sizeof(camera) - 1);
+	g_autofree gchar *page = g_base64_encode((const guchar *)screen,
+	                                         sizeof(screen) - 1);
+	JsonNode *answer = NULL;
+	JsonNode *second = NULL;
+	gchar *text;
+
+	test.by_hand = TRUE;
+	test_daemon_start(&test, "calls:\n  summary: false\n" TEST_CALLS_SPEECH
+	                         TEST_CALLS_AGENTS);
+	test_agent_open(&test, &test.chief, "chief", TEST_ALL_FEATURES);
+	test_call(&test, "chief");
+	test_helper_says(&test, "{\"kind\":\"ready\"}");
+	test_join(&test);
+	clawt_test_call_wait(test_event(&test, "call.changed", "state", "live"));
+	agent = test_connect(&test);
+
+	/* Before the caller has said a word, no turn is theirs to look from. */
+	look(&test, agent, test.room, NULL, &answer);
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, "is not a call"));
+	g_free(text);
+
+	test_helper_says(&test,
+		"{\"kind\":\"ask\",\"turn\":1,\"text\":\"and now?\"}");
+	asked = test_agent_asked(&test.chief);
+	test_agent_typing(&test.chief, test.room, TRUE);
+	clawt_test_call_wait(clawt_agent_is_typing_in(clawt_agent_manager_get(
+		test.daemon->agents, "chief"), test.room));
+
+	look(&test, agent, test.room, NULL, &answer);
+	helper_shows(&test, TRUE, TRUE);
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, page));
+	g_assert_null(strstr(text, face));
+	g_assert_nonnull(strstr(text, "image/jpeg"));
+	g_assert_nonnull(strstr(text, "camera is on too"));
+	g_free(text);
+
+	look(&test, agent, test.room, "camera", &answer);
+	helper_shows(&test, TRUE, TRUE);
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, face));
+	g_assert_null(strstr(text, page));
+	g_free(text);
+
+	/* What is off is not made up for by what is on. */
+	look(&test, agent, test.room, "screen", &answer);
+	helper_shows(&test, TRUE, FALSE);
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, "not sharing their screen"));
+	g_assert_null(strstr(text, face));
+	g_free(text);
+
+	look(&test, agent, test.room, NULL, &answer);
+	helper_shows(&test, FALSE, FALSE);
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, "showing you nothing"));
+	g_free(text);
+
+	look(&test, agent, test.room, "keyhole", &answer);
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, "camera or screen"));
+	g_free(text);
+
+	/* The same agent, busy with somebody else, is shown nothing. */
+	test_agent_typing(&test.chief, "dm:chief:kudu", TRUE);
+	clawt_test_call_wait(clawt_agent_is_typing_in(clawt_agent_manager_get(
+		test.daemon->agents, "chief"), "dm:chief:kudu"));
+	look(&test, agent, "dm:chief:kudu", NULL, &answer);
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, "is not a call"));
+	g_free(text);
+
+	/* Two at once, and the call ends under both: each is told, once. */
+	look(&test, agent, test.room, NULL, &answer);
+	look(&test, agent, test.room, "camera", &second);
+	{
+		g_autoptr(JsonObject) told = NULL;
+
+		clawt_test_call_wait((told = test_told(&test, "look")) != NULL);
+	}
+	clawt_call_line_close(test.helper, "gone");
+	text = looked(&answer);
+	g_assert_nonnull(strstr(text, "call is over"));
+	g_free(text);
+	text = looked(&second);
+	g_assert_nonnull(strstr(text, "call is over"));
+	g_free(text);
+	test_daemon_stop(&test);
+}
+
+/* Who is offered the tool: who can be called, on a call or not. */
+static void
+test_who_looks(void)
+{
+	TestDaemon test = { 0 };
+	ClawtMcpTools *tools;
+
+	test.by_hand = TRUE;
+	test_daemon_start(&test, "calls:\n" TEST_CALLS_SPEECH "agents:\n"
+	                         "  - id: chief\n    name: Chief\n"
+	                         "  - id: kudu\n    name: Kudu\n"
+	                         "    calls:\n      enabled: false\n");
+	tools = clawt_daemon_get_mcp_tools(test.daemon);
+	g_assert_true(clawt_mcp_tools_is_permitted(tools, "chief",
+	                                           "clawtilla_call_look"));
+	g_assert_false(clawt_mcp_tools_is_permitted(tools, "kudu",
+	                                            "clawtilla_call_look"));
+	test_daemon_stop(&test);
+
+	memset(&test, 0, sizeof(test));
+	test.by_hand = TRUE;
+	test_daemon_start(&test, TEST_CALLS_AGENTS);
+	tools = clawt_daemon_get_mcp_tools(test.daemon);
+	g_assert_false(clawt_mcp_tools_is_permitted(tools, "chief",
+	                                            "clawtilla_call_look"));
+	test_daemon_stop(&test);
+}
+
 gint
 main(gint argc, gchar **argv)
 {
@@ -138,5 +342,7 @@ main(gint argc, gchar **argv)
 
 	g_test_add_func("/call-video/pictures", test_pictures);
 	g_test_add_func("/call-video/hung-up-on", test_hung_up_on);
+	g_test_add_func("/call-video/looking", test_looking);
+	g_test_add_func("/call-video/who-looks", test_who_looks);
 	return g_test_run();
 }

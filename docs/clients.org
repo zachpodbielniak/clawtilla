@@ -695,6 +695,16 @@ GTK4 and libadwaita.  Agents are presented as chats: a sidebar of who is
 here, a transcript in the middle, and everything else about an agent
 behind a tab rather than a settings dialog somewhere else.
 
+*** Calling an agent
+
+The telephone in the header (since 0.108.0, VENTURE #1049) calls the agent that is chosen. The card it opens is over every page until the call ends: the agent's face, captions of both sides, and buttons for the microphone, the camera, the screen, the agent's own screen and hanging up. [[file:calls.org][calls.org]] has all of it.
+
+- *Whose call it is does not change with the selection.* The card holds the agent it was opened for; choosing another agent, page or room leaves it alone, and the telephone is grey until it is over.
+- *A call held somewhere else* -- a terminal, another window, another machine -- is a line in the same place, in all three clients: with whom and since when, *Read along* and *Hang up*. The words of the line are ~clawt_call_status_line()~, so that they cannot differ.
+- *The web and libregnum clients hold no call.* =make parity= has the reason beside each of the two requests they lack.
+
+Tests: =make test-gtk-call= (the card against a daemon of the test's own, with made-up sound and pictures), =tests/test-web-pages.c=, =tests/test-lrgui-widgets.c=.
+
 *** Group rooms in the sidebar
 
 A room with more than two members is a sidebar entry in its own right,

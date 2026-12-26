@@ -1196,6 +1196,12 @@ on_daemon_event(ClawtClient *client, ClawtEvent *event, gpointer user_data)
                                            subject != NULL ? subject : "",
                                            NULL);
 
+        /* The lines for calls that are on, on every page (web-calls.c). */
+        if (kind != NULL && g_str_has_prefix(kind, "call."))
+            htmx_sse_connection_send_event(connection, "call",
+                                           subject != NULL ? subject : "",
+                                           NULL);
+
         /*
          * session.created and the rest have a dot, and a dot in an
          * hx-trigger is a class selector.  The session switcher listens

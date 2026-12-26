@@ -520,7 +520,7 @@ clawt_gtk_apply_appearance(ClawtAppearance *appearance)
             /* Remote view's tones come from the library's colours. */
             g_autofree gchar *view = clawt_gtk_view_css();
             g_autofree gchar *sheet = g_strconcat(CLAWT_STRUCTURE_CSS, view,
-                                                  NULL);
+                                                  clawt_gtk_call_css(), NULL);
 
             gtk_css_provider_load_from_string(structure_provider, sheet);
         }

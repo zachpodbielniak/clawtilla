@@ -229,4 +229,20 @@ const gchar *clawt_call_get_reason(ClawtCall *self);
  */
 const gchar *clawt_call_get_trouble(ClawtCall *self);
 
+/**
+ * clawt_call_status_line:
+ * @call: (nullable): a call as `call.status` lists it
+ *
+ * The one line every client draws for a call that is held somewhere else:
+ * "On a call with chief since 14:05 (muted)".  The time is the clock's and
+ * not a length, because a page nobody redraws would go on saying the same
+ * length.
+ *
+ * Returns: (transfer full) (nullable): the line, or %NULL for a call that
+ *   is over or is none
+ *
+ * Since: 0.108.0
+ */
+gchar *clawt_call_status_line(JsonObject *call);
+
 G_END_DECLS

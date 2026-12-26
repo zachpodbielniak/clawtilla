@@ -3019,6 +3019,8 @@ handle_event(ClawtWindow *self, ClawtEvent *event)
      */
     clawt_gtk_spend_on_event(self, event);
 
+    clawt_gtk_call_on_event(self, event);
+
     /*
      * The notification list is the daemon's (docs/clients.org,
      * "Notifications"), so nothing is recorded here: the panel and the
@@ -5814,6 +5816,7 @@ clawt_window_set_remembered(ClawtWindow *self, gboolean remembered)
 static void
 read_the_fleet(ClawtWindow *self)
 {
+    clawt_gtk_call_refresh(self);
     clawt_gtk_refresh_agents(self);
     clawt_gtk_refresh_selected(self);
     clawt_gtk_refresh_tasks(self);
@@ -6413,6 +6416,7 @@ finish_switch(ClawtWindow *self, ClawtConnection *connection,
      * before the wait, a dialog opened during it went on to the new
      * daemon.
      */
+    clawt_gtk_call_leave(self);
     clawt_gtk_computer_forget(self);
 
     /* and the window itself may have been closed meanwhile */
@@ -9020,6 +9024,12 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
     gtk_widget_add_css_class(self->fed_banner, "clawt-fed-banner");
     gtk_box_append(GTK_BOX(content), self->fed_banner);
 
+    /* Over the pages: a call goes on while something else is read. */
+    gtk_box_append(GTK_BOX(content), clawt_gtk_call_build(self));
+    gtk_box_append(GTK_BOX(content), clawt_gtk_call_build_others(self));
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header),
+                            clawt_gtk_call_build_button(self));
+
     /*
      * The remembered daemon's bar, in the banner's place and shown
      * instead of it (update_connection_banner()).  Use Local is the
@@ -9226,6 +9236,7 @@ clawt_window_new(AdwApplication *app, ClawtClient *client,
     g_signal_connect(self, "notify::is-active",
                      G_CALLBACK(on_window_active_changed), NULL);
 
+    clawt_gtk_call_refresh(self);
     clawt_gtk_refresh_agents(self);
     clawt_gtk_refresh_routines(self);
     clawt_gtk_bind_zoom(self);
@@ -9293,6 +9304,7 @@ clawt_window_dispose(GObject *object)
     forget_pending_switch(self);
 
     clawt_gtk_view_detach(self);
+    clawt_gtk_call_free(self);
 
     if (self->client != NULL) {
         g_autoptr(ClawtClient) client = g_steal_pointer(&self->client);

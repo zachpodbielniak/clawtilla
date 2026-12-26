@@ -492,3 +492,46 @@ clawt_call_init(ClawtCall *self)
 	self->token = clawt_generate_token(NULL);
 	self->activity = g_strdup("idle");
 }
+
+/* ── For the clients ─────────────────────────────────────────────── */
+
+static const gchar *
+call_member(JsonObject *call, const gchar *name)
+{
+	JsonNode *node = call != NULL ? json_object_get_member(call, name) : NULL;
+
+	return node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+	       json_node_get_value_type(node) == G_TYPE_STRING
+		? json_node_get_string(node) : NULL;
+}
+
+gchar *
+clawt_call_status_line(JsonObject *call)
+{
+	const gchar *agent = call_member(call, "agent");
+	const gchar *state = call_member(call, "state");
+	g_autoptr(GDateTime) started = NULL;
+	g_autofree gchar *clock = NULL;
+	JsonNode *muted;
+	JsonNode *at;
+	gboolean quiet;
+
+	if (agent == NULL || state == NULL || g_str_equal(state, "ended"))
+		return NULL;
+	if (g_str_equal(state, "starting"))
+		return g_strdup_printf("Calling %s", agent);
+
+	muted = json_object_get_member(call, "muted");
+	quiet = muted != NULL && JSON_NODE_HOLDS_VALUE(muted) &&
+	        json_node_get_value_type(muted) == G_TYPE_BOOLEAN &&
+	        json_node_get_boolean(muted);
+	at = json_object_get_member(call, "started_at");
+	if (at != NULL && JSON_NODE_HOLDS_VALUE(at) && json_node_get_int(at) > 0)
+		started = g_date_time_new_from_unix_local(json_node_get_int(at) /
+		                                          G_USEC_PER_SEC);
+	if (started != NULL)
+		clock = g_date_time_format(started, " since %H:%M");
+	return g_strdup_printf("On a call with %s%s%s", agent,
+	                       clock != NULL ? clock : "",
+	                       quiet ? " (muted)" : "");
+}

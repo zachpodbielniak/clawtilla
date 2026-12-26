@@ -32,6 +32,14 @@
 #define FACE_EYE_WIDTH     (0.17)
 #define FACE_EYE_HEIGHT    (0.32)
 #define FACE_EYE_MIN       (0.035) /* a shut eye is a line this thick */
+#define FACE_MOUTH_DROP    (0.31)  /* its middle, below the eyes' */
+#define FACE_MOUTH_WIDTH   (0.24)
+#define FACE_MOUTH_WIDE    (0.05)  /* narrower by this when wide open */
+#define FACE_MOUTH_SHUT    (0.045)
+#define FACE_MOUTH_HEIGHT  (0.22)
+#define FACE_MOUTH_MARGIN  (0.03)  /* left between it and the edge */
+#define FACE_QUIET_DB      (-45.0) /* as loud as a room, and shut */
+#define FACE_LOUD_DB       (-15.0) /* a raised voice, and wide open */
 #define FACE_LOOK_REACH_Y  (0.7)   /* share of the reach up and down */
 #define FACE_LOOK_SPAN     (3.0)   /* radii to reach full look */
 #define FACE_EASE_MS       (70.0)
@@ -453,6 +461,73 @@ clawt_face_eyes(gint shape, const ClawtFacePose *pose, ClawtFaceEyes *out)
     out->left.width = out->right.width = FACE_EYE_WIDTH;
     out->left.height = out->right.height = height;
     out->left.radius = out->right.radius = MIN(FACE_EYE_WIDTH, height) / 2.0;
+}
+
+/* Whether all four corners are on the face, and a little to spare. */
+static gboolean
+mouth_fits(gint shape, const ClawtFaceEye *mouth)
+{
+    gint i;
+
+    for (i = 0; i < 4; i++) {
+        gdouble x = mouth->x + mouth->width / 2.0 * (i & 1 ? 1.0 : -1.0);
+        gdouble y = mouth->y + mouth->height / 2.0 * (i & 2 ? 1.0 : -1.0);
+
+        if (sqrt(x * x + y * y) >
+            clawt_face_radius_at(shape, atan2(y, x)) - FACE_MOUTH_MARGIN)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+void
+clawt_face_mouth(gint shape, const ClawtFacePose *pose, gdouble open,
+                 ClawtFaceEye *out)
+{
+    ClawtFaceEyes eyes;
+
+    g_return_if_fail(out != NULL);
+
+    open = isfinite(open) ? CLAMP(open, 0.0, 1.0) : 0.0;
+    clawt_face_eyes(shape, pose, &eyes);
+    /*
+     * Aside, it goes half as far as the eyes do: lower down most faces are
+     * narrower, and a drop is a point.
+     */
+    out->x = shape_of(shape)->eye_x +
+             ((eyes.left.x + eyes.right.x) / 2.0 - shape_of(shape)->eye_x) / 2.0;
+    out->y = eyes.left.y + FACE_MOUTH_DROP;
+    out->width = FACE_MOUTH_WIDTH - FACE_MOUTH_WIDE * open;
+    out->height = FACE_MOUTH_SHUT +
+                  (FACE_MOUTH_HEIGHT - FACE_MOUTH_SHUT) * open;
+    /* A face that is narrow there, a drop above all, talks smaller. */
+    while (!mouth_fits(shape, out) &&
+           (out->width > FACE_MOUTH_SHUT || out->height > FACE_MOUTH_SHUT)) {
+        out->width = MAX(out->width * 0.95, FACE_MOUTH_SHUT);
+        out->height = MAX(out->height * 0.9, FACE_MOUTH_SHUT);
+    }
+    out->radius = MIN(out->width, out->height) / 2.0;
+}
+
+gdouble
+clawt_face_mouth_open(const gint16 *samples, gsize n_samples)
+{
+    gdouble sum = 0.0;
+    gdouble db;
+    gsize i;
+
+    if (samples == NULL || n_samples == 0)
+        return 0.0;
+    for (i = 0; i < n_samples; i++) {
+        gdouble v = samples[i] / 32768.0;
+
+        sum += v * v;
+    }
+    if (!(sum > 0.0))
+        return 0.0;
+    db = 10.0 * log10(sum / (gdouble)n_samples);
+    return CLAMP((db - FACE_QUIET_DB) / (FACE_LOUD_DB - FACE_QUIET_DB),
+                 0.0, 1.0);
 }
 
 void

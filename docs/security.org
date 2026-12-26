@@ -1691,6 +1691,7 @@ A call ([[file:calls.org][calls.org]]) lets whoever is near a microphone talk to
 - *One token, one connection, once.* The sound comes on a second connection opened with a token that is in one reply, works once and lasts 20 seconds. A wrong one learns nothing about which calls exist, and has one guess to a connection.
 - *Captions go to the caller.* Other clients are told that a call is on, with whom and in which session, and not what is said. The session itself is readable by the clients that can read the agent's other sessions.
 - *A program of its own.* =clawtilla-call= opens models and media other people made. It has an environment made for it and not the daemon's, a private socket to the daemon and no other way in; one that crashes ends one call. The speech keys reach it on that socket, never in an argument or an environment.
+- *Camera and screen are off in every call until they are pressed.* The screen goes through the desktop's own picker each time. Turned off, the helper drops the last picture, so that ~clawtilla_call_look~ cannot return one that is no longer shown. The tool answers only for the conversation that is the call, while a turn runs there (=tests/test-call-video.c=).
 - *A model is checked before it is unpacked.* =clawtilla call models download= takes only the archives whose SHA-256 is in the source.
 - *Where the sound goes is said.* =leaves= in the reply and in every client names the machines. Nothing records sound. A picture is kept in the agent's exchange directory, readable by its owner alone, until the call is over.
 
