@@ -491,6 +491,17 @@ gint64   clawt_config_get_int(ClawtConfig *self, const gchar *key);
 gdouble  clawt_config_get_double(ClawtConfig *self, const gchar *key);
 
 /**
+ * clawt_config_call_models_dir:
+ * @self: a #ClawtConfig
+ *
+ * Returns: (transfer full): where a call's local speech models are:
+ *   `calls.models_dir`, or `speech-models` in the state directory
+ *
+ * Since: 0.107.0
+ */
+gchar *clawt_config_call_models_dir(ClawtConfig *self);
+
+/**
  * clawt_config_get_enum:
  * @self: a #ClawtConfig
  * @key: a dotted path

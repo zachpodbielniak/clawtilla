@@ -2632,6 +2632,123 @@ remote_view:
   # fails the call; it never holds the agent's turn.
   call_timeout_seconds: 30
 
+# Calls: talking to an agent out loud (clawtilla call AGENT).
+#
+# What you say is written down by the service under calls.hear and goes
+# to the agent as a message; what it answers is read out by the one under
+# calls.speak. Neither is set to begin with, and there are no calls until
+# both are. No sound is ever kept, only the words.
+# See docs/calls.org.
+calls:
+
+  # Whether agents can be called at all. Which ones can is calls.enabled on
+  # each agent.
+  enabled: true
+
+  # What turns a caller's voice into words.
+  hear:
+
+    # local: a model on the daemon's machine; no sound leaves it. Needs
+    # sherpa-onnx and a model (clawtilla call models). openai: a server with
+    # OpenAI's audio API, such as whisper.cpp's own, or OpenAI. stream: a
+    # server with ai-glib's streaming protocol (a ws:// address). xai: xAI's
+    # speech service. none: nothing, so no calls.
+    #
+    # With any but local, a caller's voice is sent to that address. A client
+    # says so during the call when it is another machine's.
+    service: "none"
+
+    # The service's address, for instance http://127.0.0.1:8080/v1. Not
+    # needed for local or xai.
+    url: null
+
+    # The model to ask the service for. For local, a name from `clawtilla
+    # call models`, or the directory a model is in.
+    model: null
+
+    # The language that is spoken, as a code such as en. Empty leaves it to
+    # the service.
+    language: null
+
+    # The service's API key, if it wants one. Only the program that carries
+    # the call is given it; an agent never is.
+    key: null
+
+    # What the service charges for a minute of a call, in millionths of a
+    # dollar. Added to the agent's spending when the call ends. 0 for one
+    # that costs nothing: clawtilla does not know any service's prices.
+    cost_micros_per_minute: 0
+
+  # What gives an agent its voice.
+  speak:
+
+    # As calls.hear.service. For openai, a server such as Kokoro-FastAPI; for
+    # stream, an http:// address that answers with sound.
+    service: "none"
+
+    # The service's address. Not needed for local or xai.
+    url: null
+
+    # As calls.hear.model.
+    model: null
+
+    # The voice, as the service names it; a local model numbers them from 0.
+    # An agent can have one of its own (calls.voice on the agent).
+    voice: null
+
+    # The language to speak, as a code such as en, for a service that asks.
+    language: null
+
+    # How fast to speak: 1.2 is a fifth faster.
+    speed: 1.0
+
+    # The rate the service's sound has, in samples a second, for one that
+    # sends bare samples at an unusual rate. 0 for the usual one. Speech
+    # that is too deep and slow, or too high and fast, is this.
+    sample_rate: 0
+
+    # The service's API key, if it wants one.
+    key: null
+
+    # What the service charges to say a thousand characters, in millionths of
+    # a dollar. As calls.hear.cost_micros_per_minute.
+    cost_micros_per_1000_characters: 0
+
+  # Where local speech models are kept. Empty for speech-models in
+  # daemon.state_dir.
+  models_dir: null
+
+  # The longest a call may be, in minutes; it is ended then. 0 for no
+  # limit.
+  max_minutes: 60
+
+  # How long you have to be silent before what you said goes to the agent,
+  # in thousandths of a second (200 to 5000). Longer if it cuts you off;
+  # shorter if it is slow to answer.
+  pause_ms: 700
+
+  # What the agent says when it starts to look something up and has said
+  # nothing yet. Empty for silence.
+  filler: "Let me check."
+
+  # How long a tool has to have run before calls.filler is said, in
+  # thousandths of a second.
+  filler_ms: 1500
+
+  # What the agent says when the call is connected. Empty and it waits for
+  # you to speak.
+  greeting: null
+
+  # How many of the last messages of your chat with the agent it is reminded
+  # of when a call begins. A call is a conversation of its own; without
+  # these it would not know what you were just talking about.
+  context_messages: 20
+
+  # Whether a call leaves a note in your chat. The agent writes it when you
+  # hang up, which is one more turn, and is told it with your next message
+  # there. Everything said is kept in the call's own session either way.
+  summary: true
+
 # Federation: this fleet linked with other clawtilla fleets -- yours on
 # another machine, or other people's.
 #

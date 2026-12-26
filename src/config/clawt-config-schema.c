@@ -4163,6 +4163,128 @@ static const ClawtSchemaEntry schema[] = {
   "before the agent is told it did not. A client that stops answering\n"
   "fails the call; it never holds the agent's turn.", "0.93.0" },
 
+{ "calls", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Calls: talking to an agent out loud (clawtilla call AGENT).\n"
+  "\n"
+  "What you say is written down by the service under calls.hear and goes\n"
+  "to the agent as a message; what it answers is read out by the one under\n"
+  "calls.speak. Neither is set to begin with, and there are no calls until\n"
+  "both are. No sound is ever kept, only the words.\n"
+  "See docs/calls.org.", "0.107.0" },
+
+{ "calls.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
+  "Whether agents can be called at all. Which ones can is calls.enabled on\n"
+  "each agent.", "0.107.0" },
+
+{ "calls.hear", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "What turns a caller's voice into words.", "0.107.0" },
+
+{ "calls.hear.service", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "none", clawt_call_service_get_type,
+  "local: a model on the daemon's machine; no sound leaves it. Needs\n"
+  "sherpa-onnx and a model (clawtilla call models). openai: a server with\n"
+  "OpenAI's audio API, such as whisper.cpp's own, or OpenAI. stream: a\n"
+  "server with ai-glib's streaming protocol (a ws:// address). xai: xAI's\n"
+  "speech service. none: nothing, so no calls.\n"
+  "\n"
+  "With any but local, a caller's voice is sent to that address. A client\n"
+  "says so during the call when it is another machine's.", "0.107.0" },
+
+{ "calls.hear.url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The service's address, for instance http://127.0.0.1:8080/v1. Not\n"
+  "needed for local or xai.", "0.107.0" },
+
+{ "calls.hear.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The model to ask the service for. For local, a name from `clawtilla\n"
+  "call models`, or the directory a model is in.", "0.107.0" },
+
+{ "calls.hear.language", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The language that is spoken, as a code such as en. Empty leaves it to\n"
+  "the service.", "0.107.0" },
+
+{ "calls.hear.key", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The service's API key, if it wants one. Only the program that carries\n"
+  "the call is given it; an agent never is.", "0.107.0" },
+
+{ "calls.hear.cost_micros_per_minute", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "0", NULL,
+  "What the service charges for a minute of a call, in millionths of a\n"
+  "dollar. Added to the agent's spending when the call ends. 0 for one\n"
+  "that costs nothing: clawtilla does not know any service's prices.",
+  "0.107.0" },
+
+{ "calls.speak", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "What gives an agent its voice.", "0.107.0" },
+
+{ "calls.speak.service", CLAWT_SCHEMA_ENUM, CLAWT_SCHEMA_FLAG_NONE,
+  "none", clawt_call_service_get_type,
+  "As calls.hear.service. For openai, a server such as Kokoro-FastAPI; for\n"
+  "stream, an http:// address that answers with sound.", "0.107.0" },
+
+{ "calls.speak.url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The service's address. Not needed for local or xai.", "0.107.0" },
+
+{ "calls.speak.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "As calls.hear.model.", "0.107.0" },
+
+{ "calls.speak.voice", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The voice, as the service names it; a local model numbers them from 0.\n"
+  "An agent can have one of its own (calls.voice on the agent).", "0.107.0" },
+
+{ "calls.speak.language", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The language to speak, as a code such as en, for a service that asks.",
+  "0.107.0" },
+
+{ "calls.speak.speed", CLAWT_SCHEMA_DOUBLE, CLAWT_SCHEMA_FLAG_NONE, "1.0", NULL,
+  "How fast to speak: 1.2 is a fifth faster.", "0.107.0" },
+
+{ "calls.speak.sample_rate", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "0", NULL,
+  "The rate the service's sound has, in samples a second, for one that\n"
+  "sends bare samples at an unusual rate. 0 for the usual one. Speech\n"
+  "that is too deep and slow, or too high and fast, is this.", "0.107.0" },
+
+{ "calls.speak.key", CLAWT_SCHEMA_SECRET, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "The service's API key, if it wants one.", "0.107.0" },
+
+{ "calls.speak.cost_micros_per_1000_characters", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "0", NULL,
+  "What the service charges to say a thousand characters, in millionths of\n"
+  "a dollar. As calls.hear.cost_micros_per_minute.", "0.107.0" },
+
+{ "calls.models_dir", CLAWT_SCHEMA_PATH, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Where local speech models are kept. Empty for speech-models in\n"
+  "daemon.state_dir.", "0.107.0" },
+
+{ "calls.max_minutes", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "60", NULL,
+  "The longest a call may be, in minutes; it is ended then. 0 for no\n"
+  "limit.", "0.107.0" },
+
+{ "calls.pause_ms", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "700", NULL,
+  "How long you have to be silent before what you said goes to the agent,\n"
+  "in thousandths of a second (200 to 5000). Longer if it cuts you off;\n"
+  "shorter if it is slow to answer.", "0.107.0" },
+
+{ "calls.filler", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, "Let me check.", NULL,
+  "What the agent says when it starts to look something up and has said\n"
+  "nothing yet. Empty for silence.", "0.107.0" },
+
+{ "calls.filler_ms", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "1500", NULL,
+  "How long a tool has to have run before calls.filler is said, in\n"
+  "thousandths of a second.", "0.107.0" },
+
+{ "calls.greeting", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "What the agent says when the call is connected. Empty and it waits for\n"
+  "you to speak.", "0.107.0" },
+
+{ "calls.context_messages", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_NONE, "20", NULL,
+  "How many of the last messages of your chat with the agent it is reminded\n"
+  "of when a call begins. A call is a conversation of its own; without\n"
+  "these it would not know what you were just talking about.", "0.107.0" },
+
+{ "calls.summary", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE, "true", NULL,
+  "Whether a call leaves a note in your chat. The agent writes it when you\n"
+  "hang up, which is one more turn, and is told it with your next message\n"
+  "there. Everything said is kept in the call's own session either way.",
+  "0.107.0" },
+
 { "federation", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Federation: this fleet linked with other clawtilla fleets -- yours on\n"
   "another machine, or other people's.\n"
@@ -6936,6 +7058,25 @@ static const ClawtSchemaEntry schema[] = {
 { "agents.browser.height", CLAWT_SCHEMA_INT, CLAWT_SCHEMA_FLAG_PACK_OK,
   "800", NULL,
   "The session's window height, in pixels.", "0.9.0" },
+
+{ "agents.calls", CLAWT_SCHEMA_SECTION, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
+  "Calls to this agent. What hears and speaks is the fleet's (calls).",
+  "0.107.0" },
+
+{ "agents.calls.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK, "true", NULL,
+  "Whether this agent can be called.", "0.107.0" },
+
+{ "agents.calls.voice", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
+  "Its own voice, as calls.speak.service names it. Empty for the one in\n"
+  "calls.speak.voice.", "0.107.0" },
+
+{ "agents.calls.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
+  "The model it answers with on a call, one its provider has. A faster one\n"
+  "starts to speak sooner. Empty for the one it always uses.", "0.107.0" },
+
+{ "agents.calls.effort", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
+  "Its reasoning effort on a call: low, medium, high, xhigh or max. Empty\n"
+  "for the one it always uses.", "0.107.0" },
 
 { "agents.env", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "Environment variables for this agent's process.\n"

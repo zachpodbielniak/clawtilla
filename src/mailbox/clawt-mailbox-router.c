@@ -4537,8 +4537,14 @@ deliver_single(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 	 * history (with_preface()).  The model a routine or a delegation
 	 * chose is sent on its own, for that turn only.
 	 */
-	steer = steer_wanted(self, agent, link, item) ||
-		(shape != NULL && shape->steer && clawt_link_get_can_steer(link));
+	/*
+	 * A shape says it for a call's words, not agents.steer: the call knows
+	 * which turn is still heard, and joined to one that is not, their
+	 * answer would never be spoken.
+	 */
+	steer = shape != NULL
+		? shape->steer && clawt_link_get_can_steer(link)
+		: steer_wanted(self, agent, link, item);
 	if (model == NULL && shape != NULL)
 		model = shape->model;
 	if (turn_task_scope(self, agent_id, link, task_id, &task_cgroup) ==

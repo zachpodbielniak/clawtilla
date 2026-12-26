@@ -570,8 +570,24 @@ on_link_steered(ClawtLinkServer *server, const gchar *agent_id,
 
     (void)server;
 
-    clawt_daemon_turn_settle_steer(self, agent_id, room_id, item_id, outcome,
-                                   reason, asked);
+    clawt_daemon_calls_steered(
+        self, agent_id, room_id, item_id,
+        clawt_daemon_turn_settle_steer(self, agent_id, room_id, item_id,
+                                       outcome, reason, asked) ==
+            CLAWT_STEER_SETTLE_JOINED);
+}
+
+/* A piece of a reply that is still being written: only a call asks. */
+static void
+on_link_delta(ClawtLinkServer *server, const gchar *agent_id,
+              const gchar *room_id, const gchar *message_id,
+              const gchar *kind, gint block, const gchar *text,
+              gpointer user_data)
+{
+    (void)server;
+
+    clawt_daemon_calls_delta(user_data, agent_id, room_id, message_id, kind,
+                             block, text);
 }
 
 /* clawtilla_react / clawtilla_unreact: the agent's reaction (0.83.0). */
@@ -731,6 +747,9 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
 
     /* And its Matrix tool calls are answered as failed (VENTURE #735). */
     clawt_daemon_matrix_tools_link_lost(self, agent_id);
+
+    /* A caller would be talking to nobody. */
+    clawt_daemon_calls_agent_gone(self, agent_id);
     clawt_event_bus_emit(self->bus, "agent.disconnected", agent_id);
 }
 
@@ -3617,6 +3636,10 @@ on_link_typing(ClawtLinkServer *server,
                       CLAWT_LINK_ENDED_STOP_HOOK_CAPPED) == 0)
             turn_was_capped(self, agent, room_id);
     }
+
+    if (agent != NULL && room_id != NULL && !typing &&
+        (edge & CLAWT_TYPING_EDGE_ROOM) != 0)
+        clawt_daemon_calls_turn_over(self, agent_id, room_id);
 }
 
 /*
@@ -4846,6 +4869,9 @@ on_link_message(ClawtLinkServer *server, const gchar *agent_id,
         clawt_daemon_note_reply_failure(self, agent_id, room_id,
                                         clawt_link_get_reply_failure(link));
 
+    clawt_daemon_calls_reply(self, agent_id, room_id, body,
+                             link != NULL
+                                 ? clawt_link_get_reply_failure(link) : NULL);
     clawt_daemon_link_reply(self, agent_id, room_id, body, thread_id,
                             CLAWT_REPLY_PART_LIVE);
 }
@@ -12317,6 +12343,7 @@ release_components(ClawtDaemon *self)
     g_clear_object(&self->skills);
 
     clawt_daemon_view_stop(self);
+    clawt_daemon_calls_stop(self);
     clawt_daemon_attachments_stop(self);
     g_clear_object(&self->ipc_server);
     g_clear_object(&self->devices);
@@ -15557,6 +15584,8 @@ daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(on_link_failover), self);
     g_signal_connect(self->link_server, "steered",
                      G_CALLBACK(on_link_steered), self);
+    g_signal_connect(self->link_server, "delta",
+                     G_CALLBACK(on_link_delta), self);
     g_signal_connect(self->link_server, "reaction",
                      G_CALLBACK(on_link_reaction), self);
     g_signal_connect(self->link_server, "session-dropped",
@@ -15609,6 +15638,7 @@ daemon_start(ClawtDaemon *self, GError **error)
     /* Before any listener binds, for the same reason: a client's first
      * request may be view.list. */
     clawt_daemon_view_start(self);
+    clawt_daemon_calls_start(self);
 
     {
         g_autoptr(GError) port_error = NULL;
@@ -16253,6 +16283,7 @@ clawt_daemon_stop(ClawtDaemon *self)
      * remote-view call in flight, and those answers go out through it.
      */
     clawt_daemon_view_stop(self);
+    clawt_daemon_calls_stop(self);
     clawt_daemon_attachments_stop(self);
 
     /* Likewise what another fleet sent and is still being recorded. */
@@ -19568,6 +19599,7 @@ static const ClawtDaemonFamilyFunc family_handlers[] = {
     clawt_daemon_handle_hold,
     clawt_daemon_handle_device,
     clawt_daemon_handle_view,
+    clawt_daemon_handle_call,
     clawt_daemon_handle_attachment,
     clawt_daemon_handle_misc,
     clawt_daemon_handle_agent,

@@ -15,6 +15,7 @@
 
 #include <clawtilla.h>
 #include "backup.h"
+#include "call.h"
 #include "routine.h"
 #include "matrix-verify.h"
 
@@ -3544,13 +3545,20 @@ cmd_session(gint argc, gchar **argv)
         JsonArray *sessions = NULL;
         guint i;
 
-        if (argc != 4) {
-            g_printerr("Usage: clawtilla session list <agent>\n");
+        g_autoptr(JsonNode) payload = NULL;
+        gboolean archived = argc == 5 &&
+                            g_strcmp0(argv[4], "--archived") == 0;
+
+        if (argc != 4 && !archived) {
+            g_printerr("Usage: clawtilla session list <agent> "
+                       "[--archived]\n");
             return EXIT_FAILURE;
         }
 
-        reply = call(client, "session.list",
-                     build_payload("agent", agent, NULL));
+        payload = build_payload("agent", agent, NULL);
+        json_object_set_boolean_member(json_node_get_object(payload),
+                                       "archived", archived);
+        reply = call(client, "session.list", g_steal_pointer(&payload));
 
         if (reply == NULL)
             return EXIT_FAILURE;
@@ -14381,6 +14389,13 @@ cmd_view(int argc, char *argv[])
 }
 
 static gint
+cmd_call(int argc, char *argv[])
+{
+    return clawt_cli_call(MAX(argc - 2, 0), argv + 2, connect_to_daemon,
+                          require_this_machine, opt_config_path);
+}
+
+static gint
 cmd_connector(int argc, char *argv[])
 {
     g_autoptr(ClawtClient) client = NULL;
@@ -19645,6 +19660,8 @@ static const ClawtVerb verbs[] = {
       cmd_connector },
     { "view",    "<verb>",   "Remote view: an agent seeing your screen (status, off)",
       cmd_view },
+    { "call",    "<agent>",  "Talk to an agent out loud (check, status, hangup, models)",
+      cmd_call },
     { "broker",  "<verb>",   "The integration broker clawtilla runs",
       cmd_broker },
     { "inbox",   "<verb>",   "Agents' own email inboxes",

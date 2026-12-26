@@ -287,6 +287,8 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/call/clawt-call-speech.h \
 	$(SRCDIR)/call/clawt-call-engine.h \
 	$(SRCDIR)/call/clawt-call-pipe.h \
+	$(SRCDIR)/call/clawt-call-phone.h \
+	$(SRCDIR)/call/clawt-call-models.h \
 	$(SRCDIR)/call/clawt-call.h \
 	$(SRCDIR)/call/clawt-call-check.h \
 	$(SRCDIR)/call/clawt-call-helper.h \
@@ -675,6 +677,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/call/clawt-call-speech.c \
 	$(SRCDIR)/call/clawt-call-engine.c \
 	$(SRCDIR)/call/clawt-call-pipe.c \
+	$(SRCDIR)/call/clawt-call-phone.c \
+	$(SRCDIR)/call/clawt-call-models.c \
 	$(SRCDIR)/call/clawt-call.c \
 	$(SRCDIR)/call/clawt-call-check.c \
 	$(SRCDIR)/call/clawt-call-helper.c \
@@ -767,6 +771,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-held.c \
 	$(SRCDIR)/core/daemon-device.c \
 	$(SRCDIR)/core/daemon-view.c \
+	$(SRCDIR)/core/daemon-call.c \
 	$(SRCDIR)/core/daemon-attachment.c \
 	$(SRCDIR)/core/daemon-automation.c
 
@@ -1700,6 +1705,8 @@ $(OUTDIR)/tests/test-backup: $(CLI_BIN_TARGET)
 $(OUTDIR)/tests/test-config-offline: $(CLI_BIN_TARGET)
 # The call connection test starts the real clawtilla-call.
 $(OUTDIR)/tests/test-call-connect: $(CALL_BIN_TARGET)
+# And this one the CLI, which asks the daemon to start it too.
+$(OUTDIR)/tests/test-call-cli: $(CLI_BIN_TARGET) $(CALL_BIN_TARGET)
 # The sentinel test runs the real CLI as the daemon's child.
 $(OUTDIR)/tests/test-sentinel: $(CLI_BIN_TARGET)
 # The policy hook test runs the real CLI's policy-hook against a fake daemon.

@@ -618,6 +618,15 @@ clawt_daemon_handle_room(
 
             clawt_message_set_operator_typed(
                 typed, from == NULL || g_strcmp0(from, "user") == 0);
+
+            /* What the two of them said on the telephone since. */
+            if (from == NULL || g_strcmp0(from, "user") == 0) {
+                g_autofree gchar *told =
+                    clawt_daemon_calls_take_brief(self, target, body);
+
+                if (told != NULL)
+                    clawt_message_set_delivered_body(typed, told);
+            }
             queued = clawt_mailbox_router_send(self->router, typed, &error);
         }
 

@@ -415,6 +415,9 @@ struct _ClawtDaemon {
      * handler that ends a connection's leases when it closes.
      */
     struct _ClawtViewDesk *view_desk;
+
+    /* The calls that are on (daemon-call.c). */
+    struct _ClawtDaemonCalls *calls;
     gulong                 view_closed_handler;
 
     /*
@@ -2931,6 +2934,57 @@ clawt_daemon_handle_view(ClawtDaemon  *self,
                          gboolean     *handled);
 void clawt_daemon_view_start(ClawtDaemon *self);
 void clawt_daemon_view_stop(ClawtDaemon *self);
+
+/*
+ * call.start, .hangup, .mute, .status and .check, and call.media, which is
+ * a connection and not a request.  See src/core/daemon-call.c.
+ */
+JsonNode *
+clawt_daemon_handle_call(ClawtDaemon  *self,
+                         const gchar  *kind,
+                         JsonNode     *request,
+                         JsonObject   *payload,
+                         gboolean     *handled);
+void clawt_daemon_calls_start(ClawtDaemon *self);
+void clawt_daemon_calls_stop(ClawtDaemon *self);
+
+/* What an agent's link says of a turn; ignored for a room with no call. */
+void clawt_daemon_calls_delta(ClawtDaemon *self, const gchar *agent,
+                              const gchar *room, const gchar *message,
+                              const gchar *kind, gint block,
+                              const gchar *text);
+void clawt_daemon_calls_steered(ClawtDaemon *self, const gchar *agent,
+                                const gchar *room, const gchar *item,
+                                gboolean joined);
+void clawt_daemon_calls_turn_over(ClawtDaemon *self, const gchar *agent,
+                                  const gchar *room);
+void clawt_daemon_calls_reply(ClawtDaemon *self, const gchar *agent,
+                              const gchar *room, const gchar *body,
+                              const gchar *failure);
+/* It stopped, or its link went. */
+void clawt_daemon_calls_agent_gone(ClawtDaemon *self, const gchar *agent);
+
+/*
+ * @body as it is given to the agent when the two of them have been on a
+ * call since: with what was written down of it, which is told once.
+ * %NULL when there is nothing to add.
+ */
+gchar *clawt_daemon_calls_take_brief(ClawtDaemon *self, const gchar *target,
+                                     const gchar *body);
+
+/* Starts what carries a call's sound; replaced by tests. */
+typedef gboolean (*ClawtDaemonCallStartFunc)(ClawtDaemon        *self,
+                                             GSocketConnection **notes,
+                                             GSocketConnection **media,
+                                             GSubprocess       **process,
+                                             gpointer            user_data,
+                                             GError            **error);
+void clawt_daemon_calls_set_start_func(ClawtDaemon *self,
+                                       ClawtDaemonCallStartFunc start,
+                                       gpointer user_data);
+/* Test only: how long the agent has to write a call down. */
+void clawt_daemon_calls_set_summary_ms(ClawtDaemon *self,
+                                       gint64 milliseconds);
 
 /*
  * attachment.put, .begin, .piece, .abort and .get: a file's bytes, in one

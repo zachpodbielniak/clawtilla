@@ -7229,6 +7229,21 @@ clawt_config_get_path_value(ClawtConfig *self, const gchar *key)
     return clawt_expand_path(clawt_config_get_string(self, key));
 }
 
+gchar *
+clawt_config_call_models_dir(ClawtConfig *self)
+{
+    g_autofree gchar *state_dir = NULL;
+    const gchar *named;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(self), NULL);
+
+    named = clawt_config_get_string(self, "calls.models_dir");
+    if (named != NULL && *named != '\0')
+        return clawt_expand_path(named);
+    state_dir = clawt_config_get_path_value(self, "daemon.state_dir");
+    return g_build_filename(state_dir, "speech-models", NULL);
+}
+
 gboolean
 clawt_config_get_boolean(ClawtConfig *self, const gchar *key)
 {
