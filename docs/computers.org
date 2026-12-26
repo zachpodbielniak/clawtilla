@@ -4473,7 +4473,10 @@ began (=clawt_screen_hash_bytes()=) and the title read after it began
 function, =clawt_screen_parse_focused_title()=, so the checkpoint is the
 same string whichever compositor wrote it; "" means no window had the
 focus, and an answer that cannot be read (not JSON, two focused windows)
-is no title at all.
+is no title at all.  An X virtual display (Xvfb, Xvnc) is asked through
+~xdotool~ instead (=clawt_display_server_read_focused_title()=): with no
+window manager, or nothing open, X says nobody has the focus, and that is
+"" too, not a failure.
 
 *How a list is checked is chosen per list* (=ClawtStepCheck=):
 

@@ -404,8 +404,7 @@ display_observe_focused_title(ClawtObservable *observable, GError **error)
 {
     ClawtDisplayComputer *self = CLAWT_DISPLAY_COMPUTER(observable);
 
-    (void)error;
-    return clawt_display_server_dup_focused_title(self->server);
+    return clawt_display_server_read_focused_title(self->server, error);
 }
 
 static void

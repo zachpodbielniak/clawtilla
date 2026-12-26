@@ -664,6 +664,83 @@ fake_x_teardown(FakeX *fake)
 }
 
 /*
+ * The focused window's title: a name, "" when nothing has the focus, or an
+ * error that says why there is no answer -- never NULL with no reason.  X
+ * says "nobody" as window 1, and the stand-in fails on that window's name
+ * as the real xdotool does.
+ */
+static void
+test_the_focused_title(void)
+{
+    static const gchar *tool =
+        "d=$(dirname \"$0\")\n"
+        "[ -e \"$d/broken\" ] && { echo 'no such display' >&2; exit 1; }\n"
+        "[ \"$1 $2\" = 'getwindowfocus -f' ] && { cat \"$d/focus\"; exit 0; }\n"
+        "[ \"$(cat \"$d/focus\")\" = 1 ] && { echo BadWindow >&2; exit 1; }\n"
+        "cat \"$d/name\"\n";
+    FakeX fake = { 0 };
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *script = NULL;
+    g_autofree gchar *focus = NULL;
+    g_autofree gchar *name = NULL;
+    g_autofree gchar *broken = NULL;
+    g_autoptr(ClawtDisplayServer) server = NULL;
+    g_autoptr(GError) error = NULL;
+    gchar *title;
+
+    fake_x_setup(&fake);
+    script = write_script(fake.bin, "xdotool", tool);
+    focus = g_build_filename(fake.bin, "focus", NULL);
+    name = g_build_filename(fake.bin, "name", NULL);
+    broken = g_build_filename(fake.bin, "broken", NULL);
+    dir = g_build_filename(fake.root, "display", NULL);
+    server = clawt_display_server_new(CLAWT_DISPLAY_BACKEND_XVFB, dir, 640,
+                                      480);
+
+    g_assert_null(clawt_display_server_read_focused_title(server, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_CONNECTED);
+    g_clear_error(&error);
+
+    g_assert_true(clawt_display_server_start(server, &error));
+    g_assert_no_error(error);
+
+    g_assert_true(g_file_set_contents(focus, "4194307\n", -1, NULL));
+    g_assert_true(g_file_set_contents(name, "Report - Editor\n", -1, NULL));
+    title = clawt_display_server_read_focused_title(server, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(title, ==, "Report - Editor");
+    g_free(title);
+
+    /* A window that has no name. */
+    g_assert_true(g_file_set_contents(name, "", -1, NULL));
+    title = clawt_display_server_read_focused_title(server, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(title, ==, "");
+    g_free(title);
+
+    /* Nobody has the focus. */
+    g_assert_true(g_file_set_contents(focus, "1\n", -1, NULL));
+    title = clawt_display_server_read_focused_title(server, &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(title, ==, "");
+    g_free(title);
+
+    /* No answer is not "nobody". */
+    g_assert_true(g_file_set_contents(focus, "", -1, NULL));
+    g_assert_null(clawt_display_server_read_focused_title(server, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+    g_clear_error(&error);
+
+    g_assert_true(g_file_set_contents(broken, "", -1, NULL));
+    g_assert_null(clawt_display_server_read_focused_title(server, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+    g_assert_nonnull(strstr(error->message, "no such display"));
+
+    clawt_display_server_stop(server);
+    fake_x_teardown(&fake);
+}
+
+/*
  * Start, picture, environment, stop -- the whole life of a display on
  * the stand-in.  After a stop nothing the server made is left: the
  * framebuffer directory is the one an agent's next screen would reuse.
@@ -2090,6 +2167,15 @@ test_real_xvfb(void)
         g_assert_true(JSON_NODE_HOLDS_ARRAY(none));
     }
 
+    /* An empty screen: nobody has the focus, which is an answer. */
+    {
+        g_autofree gchar *title =
+            clawt_display_server_read_focused_title(server, &error);
+
+        g_assert_no_error(error);
+        g_assert_cmpstr(title, ==, "");
+    }
+
     if (xterm != NULL) {
         g_autoptr(JsonNode) windows = NULL;
         guint waited;
@@ -2612,6 +2698,7 @@ main(int argc, char *argv[])
                     test_viewer_password_only_on_computer_viewer);
     g_test_add_func("/display/ipc/vm-viewer-password-only-on-computer-viewer",
                     test_vm_viewer_password_only_on_computer_viewer);
+    g_test_add_func("/display/focused-title", test_the_focused_title);
     g_test_add_func("/display/real/xvfb", test_real_xvfb);
     g_test_add_func("/display/real/xvnc", test_real_xvnc);
     g_test_add_func("/display/real/xvnc-refuses-a-stranger",

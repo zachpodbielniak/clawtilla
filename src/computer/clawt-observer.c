@@ -960,6 +960,11 @@ title_thread(GTask        *task,
                                            &error);
 
     if (title == NULL) {
+        /* A backend that broke its promise: no title, and no reason. */
+        if (error == NULL)
+            g_set_error(&error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                        "%s did not say which window has the focus",
+                        G_OBJECT_TYPE_NAME(computer));
         g_task_return_error(task, g_steal_pointer(&error));
         return;
     }

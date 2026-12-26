@@ -2466,42 +2466,94 @@ clawt_display_server_list_windows(ClawtDisplayServer *self, GError **error)
     return out;
 }
 
+/*
+ * What X calls the focus, as a title.  With no window manager, or with
+ * nothing open, X answers "none" (0) or "wherever the pointer is" (1), and
+ * plain `getwindowfocus` then asks window 1 for its name and fails.  That is
+ * an answer -- no window has the focus -- and not a failure to answer, so
+ * the raw focus is read first.
+ */
+static gchar *
+x_focused_title(ClawtDisplayServer *self, GError **error)
+{
+    g_autofree gchar *xdotool = need_tool("xdotool", "xdotool",
+                                          "reading the focused window",
+                                          error);
+    g_autoptr(GBytes) focus = NULL;
+    g_autoptr(GBytes) name = NULL;
+    g_autofree gchar *id = NULL;
+    gchar *title;
+
+    if (xdotool == NULL)
+        return NULL;
+
+    {
+        const gchar *argv[] = { xdotool, "getwindowfocus", "-f", NULL };
+
+        focus = run_x_tool(self, argv, CALL_TIMEOUT_S, error);
+    }
+    if (focus == NULL)
+        return NULL;
+    id = g_strndup(g_bytes_get_size(focus) > 0
+                       ? g_bytes_get_data(focus, NULL) : "",
+                   g_bytes_get_size(focus));
+    if (!g_ascii_isdigit(*g_strstrip(id))) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                            "xdotool named no focused window");
+        return NULL;
+    }
+    if (g_ascii_strtoull(id, NULL, 10) <= 1)
+        return g_strdup("");
+
+    {
+        const gchar *argv[] = { xdotool, "getwindowfocus", "getwindowname",
+                                NULL };
+
+        name = run_x_tool(self, argv, CALL_TIMEOUT_S, error);
+    }
+    if (name == NULL)
+        return NULL;
+    /* A window with no name prints nothing, and no bytes are a NULL here. */
+    title = g_strndup(g_bytes_get_size(name) > 0
+                          ? g_bytes_get_data(name, NULL) : "",
+                      g_bytes_get_size(name));
+    return g_strstrip(title);
+}
+
 gchar *
-clawt_display_server_dup_focused_title(ClawtDisplayServer *self)
+clawt_display_server_read_focused_title(ClawtDisplayServer *self,
+                                        GError            **error)
 {
     gchar *title = NULL;
 
     g_return_val_if_fail(CLAWT_IS_DISPLAY_SERVER(self), NULL);
 
     g_mutex_lock(&self->op);
-    if (!clawt_display_child_alive(self->server)) {
+    if (!check_running(self, error)) {
         g_mutex_unlock(&self->op);
         return NULL;
     }
 
     if (self->backend == CLAWT_DISPLAY_BACKEND_GOWL) {
-        g_autoptr(JsonNode) focused =
-            gowl_tool_json(self->mcp_socket, "get_focused_client", NULL);
+        g_autoptr(JsonNode) result =
+            clawt_mcp_socket_call(self->mcp_socket, "get_focused_client",
+                                  NULL, CALL_TIMEOUT_S, error);
 
-        if (focused != NULL && JSON_NODE_HOLDS_OBJECT(focused))
-            title = g_strdup(json_object_get_string_member_with_default(
-                json_node_get_object(focused), "title", NULL));
-    } else {
-        g_autofree gchar *xdotool = g_find_program_in_path("xdotool");
+        if (result != NULL) {
+            g_autofree gchar *text = clawt_mcp_socket_result_text(result);
 
-        if (xdotool != NULL) {
-            const gchar *argv[] = { xdotool, "getwindowfocus",
-                                    "getwindowname", NULL };
-            g_autoptr(GBytes) out = run_x_tool(self, argv, CALL_TIMEOUT_S, NULL);
-
-            if (out != NULL) {
-                title = g_strndup(g_bytes_get_data(out, NULL),
-                                  g_bytes_get_size(out));
-                g_strstrip(title);
-            }
+            (void)clawt_screen_parse_focused_title(text, &title, error);
         }
+    } else {
+        title = x_focused_title(self, error);
     }
 
     g_mutex_unlock(&self->op);
     return title;
+}
+
+gchar *
+clawt_display_server_dup_focused_title(ClawtDisplayServer *self)
+{
+    return clawt_display_server_read_focused_title(self, NULL);
 }
