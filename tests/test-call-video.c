@@ -292,7 +292,11 @@ test_looking(void)
 	/* Two at once, and the call ends under both: each is told, once. */
 	look(&test, agent, test.room, NULL, &answer);
 	look(&test, agent, test.room, "camera", &second);
-	clawt_test_call_wait(test_told(&test, "look") != NULL);
+	{
+		g_autoptr(JsonObject) told = NULL;
+
+		clawt_test_call_wait((told = test_told(&test, "look")) != NULL);
+	}
 	clawt_call_line_close(test.helper, "gone");
 	text = looked(&answer);
 	g_assert_nonnull(strstr(text, "call is over"));
