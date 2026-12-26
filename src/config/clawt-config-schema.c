@@ -4191,8 +4191,9 @@ static const ClawtSchemaEntry schema[] = {
   "says so during the call when it is another machine's.", "0.107.0" },
 
 { "calls.hear.url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
-  "The service's address, for instance http://127.0.0.1:8080/v1. Not\n"
-  "needed for local or xai.", "0.107.0" },
+  "The service's address, for instance http://127.0.0.1:8080/v1. For\n"
+  "openai, one that ends in /v1 is asked at its audio/transcriptions, and\n"
+  "any other is used as it is. Not needed for local or xai.", "0.107.0" },
 
 { "calls.hear.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "The model to ask the service for. For local, a name from `clawtilla\n"
@@ -4221,7 +4222,8 @@ static const ClawtSchemaEntry schema[] = {
   "stream, an http:// address that answers with sound.", "0.107.0" },
 
 { "calls.speak.url", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
-  "The service's address. Not needed for local or xai.", "0.107.0" },
+  "The service's address, as calls.hear.url: beneath /v1, openai is asked\n"
+  "at audio/speech. Not needed for local or xai.", "0.107.0" },
 
 { "calls.speak.model", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
   "As calls.hear.model.", "0.107.0" },
@@ -7065,6 +7067,13 @@ static const ClawtSchemaEntry schema[] = {
 
 { "agents.calls.enabled", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK, "true", NULL,
   "Whether this agent can be called.", "0.107.0" },
+
+{ "agents.calls.matrix", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_PACK_OK, "true", NULL,
+  "Whether it takes calls over Matrix too, from the people whose messages\n"
+  "it answers there. That needs a Matrix integration with backend:\n"
+  "matrix-glib, and runtime.network: open: the sound of a call goes over\n"
+  "UDP to addresses the call names, which the gate does not carry.\n"
+  "See docs/calls-matrix.org.", "0.109.0" },
 
 { "agents.calls.voice", CLAWT_SCHEMA_STRING, CLAWT_SCHEMA_FLAG_PACK_OK, NULL, NULL,
   "Its own voice, as calls.speak.service names it. Empty for the one in\n"

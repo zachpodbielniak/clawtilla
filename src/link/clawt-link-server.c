@@ -81,6 +81,7 @@ enum {
     SIGNAL_MATRIX_VERIFICATION,
     SIGNAL_MATRIX_VERIFY_RESULT,
     SIGNAL_MATRIX_TOOL_RESULT,
+    SIGNAL_CALL,
     SIGNAL_LINK_CONTESTED,
     N_SIGNALS
 };
@@ -115,6 +116,9 @@ struct _ClawtLinkServer {
     GHashTable     *pending_timers;
     guint           hello_timeout_ms;
     GMainContext   *context;
+
+    ClawtLinkMediaHandler media_handler;
+    gpointer              media_data;
 
     ClawtLinkAuthFunc auth_func;
     gpointer          auth_data;
@@ -334,6 +338,19 @@ on_link_matrix_tool_result(ClawtLink   *link,
 
     g_signal_emit(self, signals[SIGNAL_MATRIX_TOOL_RESULT], 0,
                   clawt_link_get_agent_id(link), envelope_id, payload);
+}
+
+/* Relays a ring or a call's state, with the agent the link belongs to. */
+static void
+on_link_call(ClawtLink   *link,
+             const gchar *kind,
+             JsonObject  *payload,
+             gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_CALL], 0,
+                  clawt_link_get_agent_id(link), kind, payload);
 }
 
 /*
@@ -642,7 +659,9 @@ on_incoming(GSocketService    *service,
                      G_CALLBACK(on_link_matrix_verify_result), self);
     g_signal_connect(link, "matrix-tool-result",
                      G_CALLBACK(on_link_matrix_tool_result), self);
+    g_signal_connect(link, "call", G_CALLBACK(on_link_call), self);
     g_signal_connect(link, "closed", G_CALLBACK(on_link_closed), self);
+    clawt_link_set_media_handler(link, self->media_handler, self->media_data);
 
     /*
      * Held in `pending` until it says who it is.  Without this the link is
@@ -710,6 +729,23 @@ clawt_link_server_new(const gchar *socket_path)
     self->socket_path = clawt_expand_path(socket_path);
 
     return self;
+}
+
+void
+clawt_link_server_set_media_handler(ClawtLinkServer       *self,
+                                    ClawtLinkMediaHandler  handler,
+                                    gpointer               user_data)
+{
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_LINK_SERVER(self));
+
+    self->media_handler = handler;
+    self->media_data = user_data;
+    /* One that has said nothing yet may still ask. */
+    for (i = 0; self->pending != NULL && i < self->pending->len; i++)
+        clawt_link_set_media_handler(g_ptr_array_index(self->pending, i),
+                                     handler, user_data);
 }
 
 void
@@ -1253,6 +1289,21 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
      */
     signals[SIGNAL_MATRIX_TOOL_RESULT] =
         g_signal_new("matrix-tool-result", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
+                     G_TYPE_STRING, G_TYPE_STRING,
+                     JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
+     * ClawtLinkServer::call:
+     * @self: the server
+     * @agent_id: the agent
+     * @kind: `ring` or `state`
+     * @payload: the frame's payload, borrowed for the emission
+     *
+     * See #ClawtLink::call.  Since: 0.109.0
+     */
+    signals[SIGNAL_CALL] =
+        g_signal_new("call", CLAWT_TYPE_LINK_SERVER,
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3,
                      G_TYPE_STRING, G_TYPE_STRING,
                      JSON_TYPE_OBJECT | G_SIGNAL_TYPE_STATIC_SCOPE);

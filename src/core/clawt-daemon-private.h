@@ -418,6 +418,7 @@ struct _ClawtDaemon {
 
     /* The calls that are on (daemon-call.c). */
     struct _ClawtDaemonCalls *calls;
+    struct _ClawtDaemonLegs  *legs;   /* calls over Matrix */
     gulong                 view_closed_handler;
 
     /*

@@ -2819,6 +2819,18 @@ Calls to this agent. What hears and speaks is the fleet's (calls).
 
 Whether this agent can be called.
 
+### `agents.calls.matrix`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.109.0
+
+Whether it takes calls over Matrix too, from the people whose messages
+it answers there. That needs a Matrix integration with backend:
+matrix-glib, and runtime.network: open: the sound of a call goes over
+UDP to addresses the call names, which the gate does not carry.
+See docs/calls-matrix.org.
+
 ### `agents.calls.voice`
 
 - Type: string

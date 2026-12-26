@@ -620,6 +620,88 @@ gboolean clawt_link_matrix_verify(ClawtLink    *self,
                                   GError      **error);
 
 /**
+ * ClawtLinkMediaHandler:
+ * @link: a connection that has not said who it is, and now never will
+ * @payload: what its `call.media` frame said
+ * @connection: the connection
+ * @answer: the line to write before any media, without its newline
+ * @user_data: the handler's data
+ * @error: (out) (optional): why it is refused
+ *
+ * Takes a connection that carries a call's media from here on.  A handler
+ * that returns %TRUE owns it and writes @answer; one that returns %FALSE
+ * sets @error.
+ *
+ * Returns: %TRUE when the connection was taken
+ *
+ * Since: 0.109.0
+ */
+typedef gboolean (*ClawtLinkMediaHandler)(ClawtLink         *link,
+                                          JsonObject        *payload,
+                                          GSocketConnection *connection,
+                                          const gchar       *answer,
+                                          gpointer           user_data,
+                                          GError           **error);
+
+/**
+ * clawt_link_set_media_handler:
+ * @self: a #ClawtLink
+ * @handler: (nullable) (scope forever): takes a `call.media` connection
+ * @user_data: for @handler
+ *
+ * What a connection is offered to when its first frame is `call.media`
+ * and not a hello.  With none, such a frame is refused.
+ *
+ * Since: 0.109.0
+ */
+void clawt_link_set_media_handler(ClawtLink             *self,
+                                  ClawtLinkMediaHandler  handler,
+                                  gpointer               user_data);
+
+/**
+ * clawt_link_get_can_calls:
+ * @self: a #ClawtLink
+ *
+ * Whether the agent can carry a Matrix call: its hello listed "calls"
+ * (libreclaw 0.50.0, a Matrix channel on matrix-glib).
+ *
+ * Returns: %TRUE if clawt_link_call() may be used
+ *
+ * Since: 0.109.0
+ */
+gboolean clawt_link_get_can_calls(ClawtLink *self);
+
+/**
+ * clawt_link_set_can_calls:
+ * @self: a #ClawtLink
+ * @can_calls: what the agent said
+ *
+ * For tests standing in for an agent's hello.
+ *
+ * Since: 0.109.0
+ */
+void clawt_link_set_can_calls(ClawtLink *self, gboolean can_calls);
+
+/**
+ * clawt_link_call:
+ * @self: a #ClawtLink
+ * @verb: `join`, `refuse`, `place` or `leave`
+ * @payload: the frame's members (libreclaw's docs/bridge.org, "Calls")
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Tells the agent what to do about a call.  What comes of it arrives as
+ * #ClawtLink::call.
+ *
+ * Returns: %TRUE if the frame reached the socket
+ *
+ * Since: 0.109.0
+ */
+gboolean clawt_link_call(ClawtLink    *self,
+                         const gchar  *verb,
+                         JsonObject   *payload,
+                         GError      **error);
+
+/**
  * clawt_link_get_can_matrix_tools:
  * @self: a #ClawtLink
  *

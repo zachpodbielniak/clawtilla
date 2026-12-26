@@ -255,6 +255,8 @@ typedef struct {
 	guint          rate;      /* what READY said */
 	gboolean       deaf;      /* takes sound and never says it was played */
 	guint32        last;      /* the last piece's number */
+	guint          pictures[2]; /* of its face, and of its screen */
+	gboolean       shown[2];
 } TestCaller;
 
 G_GNUC_UNUSED static void
@@ -271,6 +273,22 @@ clawt_test_caller_frame(ClawtCallLine *line, guint kind, GBytes *payload,
 		self->rate = (guint)json_object_get_int_member(said, "caller_rate");
 	} else if (kind == CLAWT_CALL_MEDIA_FLUSH) {
 		self->flushes++;
+	} else if (kind == CLAWT_CALL_MEDIA_PICTURE) {
+		gsize length = 0;
+		const guint8 *data = g_bytes_get_data(payload, &length);
+		guint of = data[0] == CLAWT_CALL_PICTURE_FACE ? 0 : 1;
+
+		/* The agent's face, or its screen; four bytes, then a JPEG. */
+		g_assert_true(data[0] == CLAWT_CALL_PICTURE_FACE ||
+		              data[0] == CLAWT_CALL_PICTURE_AGENT_SCREEN);
+		g_assert_cmpuint(length, >=, 4);
+		self->shown[of] = length > 4;
+		self->pictures[of]++;
+		if (length > 4) {
+			g_assert_cmpuint(length, >, 104);
+			g_assert_cmphex(data[4], ==, 0xff);
+			g_assert_cmphex(data[5], ==, 0xd8);
+		}
 	} else if (kind == CLAWT_CALL_MEDIA_SOUND &&
 	           clawt_call_media_parse_sound(payload, &number, &rate, &pcm)) {
 		self->sounds++;

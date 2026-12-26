@@ -30,6 +30,8 @@ static const gchar *usage =
 "  hangup [CALL]           end a call; with no CALL, the only one there is\n"
 "  check [AGENT]           try what hears and what speaks, and say what is\n"
 "                          missing; with AGENT, in its own voice\n"
+"  check --matrix [AGENT]  what is missing for calls over Matrix: on the\n"
+"                          homeserver, and for each agent that is there\n"
 "  models                  the speech models that can run on the daemon's\n"
 "                          own machine, and which are there\n"
 "  models download NAME    fetch one (run it on the daemon's machine)\n"
@@ -47,6 +49,7 @@ static const gchar *usage =
 "  clawtilla call chief\n"
 "  clawtilla call chief --echo\n"
 "  clawtilla call check\n"
+"  clawtilla call check --matrix\n"
 "  clawtilla call models download kokoro-int8-en-v0_19\n";
 
 /* What a request answers, or NULL having said why not. */
@@ -318,6 +321,11 @@ show_status(ClawtClient *client)
 		        text_of(call, "state"), seconds / 60, seconds % 60,
 		        json_object_get_boolean_member_with_default(call, "muted",
 		        	FALSE) ? "  muted" : "");
+		if (*text_of(call, "with") != '\0')
+			g_print("          with %s, over %s\n", text_of(call, "with"),
+			        text_of(call, "over"));
+		if (*text_of(call, "trouble") != '\0')
+			g_print("          %s\n", text_of(call, "trouble"));
 	}
 	return EXIT_SUCCESS;
 }
@@ -397,6 +405,53 @@ check(ClawtClient *client, const gchar *agent)
 	speaks = print_half(report, "speak", "Speaking");
 	hears = print_half(report, "hear", "Hearing");
 	return speaks && hears ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static gint
+check_matrix(ClawtClient *client, const gchar *agent)
+{
+	g_autoptr(JsonObject) report = NULL;
+	JsonObject *payload = json_object_new();
+	JsonArray *agents;
+	gboolean fine = TRUE;
+	guint i;
+	guint j;
+
+	json_object_set_boolean_member(payload, "matrix", TRUE);
+	if (agent != NULL)
+		json_object_set_string_member(payload, "agent", agent);
+	report = ask(client, "call.check", payload);
+	if (report == NULL)
+		return EXIT_FAILURE;
+	agents = json_object_has_member(report, "agents")
+		? json_object_get_array_member(report, "agents") : NULL;
+	if (agents == NULL) {
+		g_printerr("clawtilla: this daemon is too old to say\n");
+		return EXIT_FAILURE;
+	}
+	if (json_array_get_length(agents) == 0) {
+		g_print("No agent is on Matrix.\n");
+		return EXIT_FAILURE;
+	}
+	for (i = 0; i < json_array_get_length(agents); i++) {
+		JsonObject *one = json_array_get_object_element(agents, i);
+		JsonArray *problems = json_object_get_array_member(one, "problems");
+
+		if (json_array_get_length(problems) == 0) {
+			g_print("%s: ready; calls go through %s\n",
+			        text_of(one, "agent"), text_of(one, "service"));
+			continue;
+		}
+		fine = FALSE;
+		g_print("%s: not yet\n", text_of(one, "agent"));
+		for (j = 0; j < json_array_get_length(problems); j++)
+			g_print("  - %s\n", json_array_get_string_element(problems, j));
+	}
+	if (fine)
+		g_print("\nA call is silent until you and the agent have verified "
+		        "each other's devices:\n"
+		        "  clawtilla matrix verify AGENT @you:SERVER\n");
+	return fine ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 typedef struct {
@@ -488,6 +543,7 @@ clawt_cli_call(gint argc, gchar **argv, ClawtClient *(*connect)(void),
 	const gchar *one;
 	gboolean echo = FALSE;
 	gboolean options = FALSE;
+	gboolean matrix = FALSE;
 	guint most = 1;
 	gint i;
 
@@ -498,6 +554,8 @@ clawt_cli_call(gint argc, gchar **argv, ClawtClient *(*connect)(void),
 		}
 		if (g_str_equal(argv[i], "--echo")) {
 			echo = options = TRUE;
+		} else if (g_str_equal(argv[i], "--matrix")) {
+			matrix = TRUE;
 		} else if ((g_str_equal(argv[i], "--input") ||
 		            g_str_equal(argv[i], "--output")) && i + 1 < argc) {
 			options = TRUE;
@@ -529,7 +587,8 @@ clawt_cli_call(gint argc, gchar **argv, ClawtClient *(*connect)(void),
 	         g_str_equal(verb, "check"))
 		most = 2;
 	if (words->len > most ||
-	    (options && one != NULL && !g_str_equal(verb, "start"))) {
+	    (options && one != NULL && !g_str_equal(verb, "start")) ||
+	    (matrix && !g_str_equal(verb, "check"))) {
 		g_printerr("clawtilla: call %s does not take that (clawtilla call "
 		           "--help)\n", verb);
 		return EXIT_FAILURE;
@@ -554,7 +613,7 @@ clawt_cli_call(gint argc, gchar **argv, ClawtClient *(*connect)(void),
 	if (g_str_equal(verb, "hangup"))
 		return hang_up(client, one);
 	if (g_str_equal(verb, "check"))
-		return check(client, one);
+		return matrix ? check_matrix(client, one) : check(client, one);
 	return talk_to(client, g_str_equal(verb, "start") ? one : verb, input,
 	               output, echo);
 }

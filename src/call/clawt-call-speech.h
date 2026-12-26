@@ -53,6 +53,21 @@ gboolean clawt_call_speech_check(ClawtCallService   service,
 gchar *clawt_call_speech_leaves(ClawtCallService service, const gchar *url);
 
 /**
+ * clawt_call_speech_address:
+ * @url: the address an `openai` service was given
+ * @speaks: whether it speaks, rather than hears
+ *
+ * An OpenAI-compatible service is known by its base address, ending in
+ * `/v1`; what is asked is `/audio/speech` or `/audio/transcriptions`
+ * beneath that.  Any other address is taken to be the whole of it.
+ *
+ * Returns: (transfer full): the address to ask
+ *
+ * Since: 0.109.0
+ */
+gchar *clawt_call_speech_address(const gchar *url, gboolean speaks);
+
+/**
  * clawt_call_speech_new_recognizer:
  * @hear: the `hear` member of a `begin` note: `service`, `url`, `model`,
  *   `language` and `key`

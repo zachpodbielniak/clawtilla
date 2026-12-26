@@ -51,8 +51,9 @@ says so during the call when it is another machine's.
 - Default: unset
 - Since: 0.107.0
 
-The service's address, for instance http://127.0.0.1:8080/v1. Not
-needed for local or xai.
+The service's address, for instance http://127.0.0.1:8080/v1. For
+openai, one that ends in /v1 is asked at its audio/transcriptions, and
+any other is used as it is. Not needed for local or xai.
 
 ### `calls.hear.model`
 
@@ -111,7 +112,8 @@ stream, an http:// address that answers with sound.
 - Default: unset
 - Since: 0.107.0
 
-The service's address. Not needed for local or xai.
+The service's address, as calls.hear.url: beneath /v1, openai is asked
+at audio/speech. Not needed for local or xai.
 
 ### `calls.speak.model`
 

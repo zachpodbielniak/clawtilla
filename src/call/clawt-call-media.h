@@ -50,7 +50,7 @@ G_BEGIN_DECLS
  * @CLAWT_CALL_MEDIA_PLAYED: to the helper: the number of the last sound
  *   that has come out of the speaker
  * @CLAWT_CALL_MEDIA_FLUSH: to the client: forget the sound not yet played
- * @CLAWT_CALL_MEDIA_PICTURE: to the helper: where it is from and a JPEG;
+ * @CLAWT_CALL_MEDIA_PICTURE: where it is from and a JPEG;
  *   with no JPEG, that source is off
  * @CLAWT_CALL_MEDIA_BYE: either way: a JSON object with `reason`; the
  *   sender closes after it
@@ -75,6 +75,10 @@ typedef enum {
  * ClawtCallPicture:
  * @CLAWT_CALL_PICTURE_CAMERA: the caller's camera
  * @CLAWT_CALL_PICTURE_SCREEN: the caller's screen
+ * @CLAWT_CALL_PICTURE_FACE: the agent's face, from the helper; for a
+ *   caller's end that draws none itself (since 0.109.0)
+ * @CLAWT_CALL_PICTURE_AGENT_SCREEN: the agent's screen, likewise (since
+ *   0.109.0)
  *
  * Where a call's picture is from.
  *
@@ -82,7 +86,9 @@ typedef enum {
  */
 typedef enum {
 	CLAWT_CALL_PICTURE_CAMERA = 1,
-	CLAWT_CALL_PICTURE_SCREEN = 2
+	CLAWT_CALL_PICTURE_SCREEN = 2,
+	CLAWT_CALL_PICTURE_FACE = 3,
+	CLAWT_CALL_PICTURE_AGENT_SCREEN = 4
 } ClawtCallPicture;
 
 /**

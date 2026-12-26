@@ -99,7 +99,7 @@ calls:
     voice: af_heart
 #+end_src
 
-whisper.cpp answers at =/inference= unless told otherwise; start it with =--inference-path /v1/audio/transcriptions=.
+An address that ends in =/v1= is asked at its =audio/transcriptions= and =audio/speech=; any other is used as it is, so whisper.cpp works at its own address too, =http://127.0.0.1:8080/inference=. Before 0.109.0 the whole address had to be written: with only =/v1= every request came back 404.
 
 *** Local models
 

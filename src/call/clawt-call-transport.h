@@ -40,6 +40,10 @@ G_DECLARE_FINAL_TYPE(ClawtCallTransport, clawt_call_transport, CLAWT,
  * says that it has been heard, so the engine knows where the agent was cut
  * off.  The caller's sound comes in at %CLAWT_CALL_MEDIA_CALLER_RATE.
  *
+ * All of it is one participant, whoever speaks.  Where several people
+ * share the line it says who is heard (a note with `speaker`), and the
+ * transport is the #AiSpeakerIdentifier that knows (since 0.109.0).
+ *
  * Returns: (transfer full): a transport
  *
  * Since: 0.107.0
@@ -58,5 +62,18 @@ ClawtCallTransport *clawt_call_transport_new(ClawtCallLine *line);
  */
 void clawt_call_transport_set_stall_ms(ClawtCallTransport *self,
                                        guint               milliseconds);
+
+/**
+ * clawt_call_transport_get_mouth:
+ * @self: a transport
+ *
+ * What the caller's end is playing at this moment, as a mouth: it says
+ * which pieces it has played, so the next one is being heard now.
+ *
+ * Returns: 0 (silence) .. 1, for clawt_face_mouth()
+ *
+ * Since: 0.109.0
+ */
+gdouble clawt_call_transport_get_mouth(ClawtCallTransport *self);
 
 G_END_DECLS

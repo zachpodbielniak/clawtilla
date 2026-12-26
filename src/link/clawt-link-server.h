@@ -54,6 +54,22 @@ typedef gboolean (*ClawtLinkAuthFunc)(const gchar *agent_id,
 ClawtLinkServer *clawt_link_server_new(const gchar *socket_path);
 
 /**
+ * clawt_link_server_set_media_handler:
+ * @self: a #ClawtLinkServer
+ * @handler: (nullable) (scope forever): takes `call.media` connections;
+ *   %NULL refuses them
+ * @user_data: for @handler
+ *
+ * An agent that carries a Matrix call opens a second connection here for
+ * its sound and pictures.  See clawt_link_set_media_handler().
+ *
+ * Since: 0.109.0
+ */
+void clawt_link_server_set_media_handler(ClawtLinkServer       *self,
+                                         ClawtLinkMediaHandler  handler,
+                                         gpointer               user_data);
+
+/**
  * clawt_link_server_set_auth_func:
  * @self: a #ClawtLinkServer
  * @func: (nullable) (scope notified): called to authorise each handshake

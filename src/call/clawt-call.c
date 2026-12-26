@@ -46,6 +46,7 @@ struct _ClawtCall {
 	gint64             started_at;
 	gchar             *activity;
 	gchar             *trouble;
+	gchar             *line_trouble;
 	gchar             *failure;   /* why the helper could not begin */
 	gchar             *reason;
 };
@@ -378,7 +379,22 @@ const gchar *
 clawt_call_get_trouble(ClawtCall *self)
 {
 	g_return_val_if_fail(CLAWT_IS_CALL(self), NULL);
-	return self->trouble;
+	return self->line_trouble != NULL ? self->line_trouble : self->trouble;
+}
+
+void
+clawt_call_set_line_trouble(ClawtCall *self, const gchar *text)
+{
+	g_return_if_fail(CLAWT_IS_CALL(self));
+
+	if (text != NULL && *text == '\0')
+		text = NULL;
+	if (self->state == CLAWT_CALL_STATE_ENDED ||
+	    g_strcmp0(self->line_trouble, text) == 0)
+		return;
+	g_free(self->line_trouble);
+	self->line_trouble = g_strdup(text);
+	g_signal_emit(self, signals[SIGNAL_CHANGED], 0);
 }
 
 ClawtCall *
@@ -418,6 +434,7 @@ clawt_call_finalize(GObject *object)
 	g_free(self->room);
 	g_free(self->activity);
 	g_free(self->trouble);
+	g_free(self->line_trouble);
 	g_free(self->failure);
 	g_free(self->reason);
 
@@ -505,11 +522,27 @@ call_member(JsonObject *call, const gchar *name)
 		? json_node_get_string(node) : NULL;
 }
 
+const gchar *
+clawt_call_matrix_refusal(ClawtRuntimeNetwork network, ClawtRuntimeType type)
+{
+	if (type == CLAWT_RUNTIME_EMBEDDED)
+		return "an embedded agent has no process of its own to hold a "
+		       "Matrix call; set runtime.type to process first";
+	if (network != CLAWT_RUNTIME_NETWORK_OPEN)
+		return "the sound of a Matrix call goes over UDP to addresses the "
+		       "call names, which only runtime.network: open lets out; set "
+		       "that first, or leave calls.matrix off (calls from a "
+		       "clawtilla client work either way)";
+	return NULL;
+}
+
 gchar *
 clawt_call_status_line(JsonObject *call)
 {
 	const gchar *agent = call_member(call, "agent");
 	const gchar *state = call_member(call, "state");
+	const gchar *with = call_member(call, "with");
+	const gchar *over = call_member(call, "over");
 	g_autoptr(GDateTime) started = NULL;
 	g_autofree gchar *clock = NULL;
 	JsonNode *muted;
@@ -518,6 +551,11 @@ clawt_call_status_line(JsonObject *call)
 
 	if (agent == NULL || state == NULL || g_str_equal(state, "ended"))
 		return NULL;
+	/* Somebody else's call: who with is the news of it. */
+	if (with != NULL && g_str_equal(state, "starting"))
+		return g_strdup_printf("%s is calling %s%s%s", with, agent,
+		                       over != NULL ? " over " : "",
+		                       over != NULL ? over : "");
 	if (g_str_equal(state, "starting"))
 		return g_strdup_printf("Calling %s", agent);
 
@@ -531,6 +569,11 @@ clawt_call_status_line(JsonObject *call)
 		                                          G_USEC_PER_SEC);
 	if (started != NULL)
 		clock = g_date_time_format(started, " since %H:%M");
+	if (with != NULL)
+		return g_strdup_printf("%s is on a call with %s%s%s%s", agent, with,
+		                       over != NULL ? " over " : "",
+		                       over != NULL ? over : "",
+		                       clock != NULL ? clock : "");
 	return g_strdup_printf("On a call with %s%s%s", agent,
 	                       clock != NULL ? clock : "",
 	                       quiet ? " (muted)" : "");

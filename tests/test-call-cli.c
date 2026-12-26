@@ -220,6 +220,8 @@ test_words(void)
 	g_assert_cmpint(run.status, ==, EXIT_FAILURE);
 	RUN(&test, &run, "chief", "--loud");
 	assert_says(run.complaint, "--loud is not an option");
+	RUN(&test, &run, "status", "--matrix");
+	g_assert_cmpint(run.status, ==, EXIT_FAILURE);
 	RUN(&test, &run, "--help");
 	g_assert_cmpint(run.status, ==, EXIT_SUCCESS);
 	assert_says(run.out, "clawtilla call chief");

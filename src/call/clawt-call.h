@@ -230,13 +230,42 @@ const gchar *clawt_call_get_reason(ClawtCall *self);
 const gchar *clawt_call_get_trouble(ClawtCall *self);
 
 /**
+ * clawt_call_set_line_trouble:
+ * @self: a call
+ * @text: (nullable): what is wrong with the line it is held over, in words
+ *   for a person; %NULL or empty when nothing is any more
+ *
+ * What clawt_call_get_trouble() says until it is over: a line that fails
+ * matters more than anything that is wrong with the speech on it.
+ *
+ * Since: 0.109.0
+ */
+void clawt_call_set_line_trouble(ClawtCall *self, const gchar *text);
+
+/**
+ * clawt_call_matrix_refusal:
+ * @network: an agent's runtime.network
+ * @type: its runtime.type
+ *
+ * Why an agent that runs so cannot be in a call over Matrix, whatever
+ * calls.matrix says.  Its own process is what carries the call.
+ *
+ * Returns: (transfer none) (nullable): the reason, or %NULL when it can
+ *
+ * Since: 0.109.0
+ */
+const gchar *clawt_call_matrix_refusal(ClawtRuntimeNetwork network,
+                                       ClawtRuntimeType    type);
+
+/**
  * clawt_call_status_line:
  * @call: (nullable): a call as `call.status` lists it
  *
  * The one line every client draws for a call that is held somewhere else:
  * "On a call with chief since 14:05 (muted)".  The time is the clock's and
  * not a length, because a page nobody redraws would go on saying the same
- * length.
+ * length.  A call somebody else is on says with whom: "chief is on a call
+ * with Ada over Matrix since 14:05".
  *
  * Returns: (transfer full) (nullable): the line, or %NULL for a call that
  *   is over or is none

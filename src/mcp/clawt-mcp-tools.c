@@ -132,6 +132,16 @@ static const ClawtParamInfo call_look_params[] = {
       "when you are working in more than one at once.", FALSE }
 };
 
+static const ClawtParamInfo call_show_params[] = {
+    { "show", "boolean",
+      "true to show your screen, which is what it is without this; false "
+      "to take it off the call.", FALSE },
+    { "turn_room", "string",
+      "Which of your conversations this call is part of, from the "
+      "[clawtilla] line on the message you are handling. Only needed "
+      "when you are working in more than one at once.", FALSE }
+};
+
 static const ClawtParamInfo get_agent_params[] = {
     { "agent_id", "string", "The agent to look up.", TRUE }
 };
@@ -2528,6 +2538,12 @@ static const ToolDefinition tools[] = {
          "when they have moved, scrolled or opened something since. It "
          "shows nothing they have not turned on.",
          NEEDS_CALL, call_look_params, CLAWT_ACTION_READ),
+
+    TOOL("clawtilla_call_show",
+         "On a voice call over Matrix: show everybody on it your screen "
+         "-- your virtual display -- or take it off again. Only when they "
+         "ask to see it, or agree to.",
+         NEEDS_CALL, call_show_params, CLAWT_ACTION_EXTERNAL),
 
     TOOL("clawtilla_grok_dispatch",
          "Hand a piece of work to one of the Grok bots listed in your "
@@ -20728,6 +20744,14 @@ tools_call_run(ClawtMcpTools *self,
          */
         text = g_strdup("clawtilla_grok_jobs is not available to you here.");
         is_error = TRUE;
+    }
+    else if (g_strcmp0(tool_name, "clawtilla_call_show") == 0) {
+        text = self->call.show == NULL
+            ? g_strdup("There are no calls here.")
+            : self->call.show(agent_id,
+                              call_room(self, agent_id, room_id, arguments),
+                              argument_boolean(arguments, "show", TRUE),
+                              &is_error, self->call_data);
     }
     else if (g_strcmp0(tool_name, "clawtilla_call_look") == 0) {
         /* The same: the picture comes from another program. */

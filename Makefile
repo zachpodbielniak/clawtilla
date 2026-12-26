@@ -129,6 +129,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/integration/clawt-connector-accounts.h \
 	$(SRCDIR)/integration/clawt-broker.h \
 	$(SRCDIR)/integration/clawt-matrix.h \
+	$(SRCDIR)/integration/clawt-matrix-rtc.h \
 	$(SRCDIR)/integration/clawt-notify.h \
 	$(SRCDIR)/config/clawt-config.h \
 	$(SRCDIR)/config/clawt-config-render.h \
@@ -284,6 +285,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/call/clawt-call-line.h \
 	$(SRCDIR)/call/clawt-call-transport.h \
 	$(SRCDIR)/call/clawt-call-responder.h \
+	$(SRCDIR)/call/clawt-call-portrait.h \
 	$(SRCDIR)/call/clawt-call-speech.h \
 	$(SRCDIR)/call/clawt-call-engine.h \
 	$(SRCDIR)/call/clawt-call-pipe.h \
@@ -508,6 +510,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/integration/clawt-connector-accounts.c \
 	$(SRCDIR)/integration/clawt-broker.c \
 	$(SRCDIR)/integration/clawt-matrix.c \
+	$(SRCDIR)/integration/clawt-matrix-rtc.c \
 	$(SRCDIR)/integration/clawt-matrix-auth.c \
 	$(SRCDIR)/core/daemon-matrix-sso.c \
 	$(SRCDIR)/integration/clawt-notify.c \
@@ -675,6 +678,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/call/clawt-call-line.c \
 	$(SRCDIR)/call/clawt-call-transport.c \
 	$(SRCDIR)/call/clawt-call-responder.c \
+	$(SRCDIR)/call/clawt-call-portrait.c \
 	$(SRCDIR)/call/clawt-call-speech.c \
 	$(SRCDIR)/call/clawt-call-engine.c \
 	$(SRCDIR)/call/clawt-call-pipe.c \
@@ -774,6 +778,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/daemon-device.c \
 	$(SRCDIR)/core/daemon-view.c \
 	$(SRCDIR)/core/daemon-call.c \
+	$(SRCDIR)/core/daemon-call-matrix.c \
 	$(SRCDIR)/core/daemon-attachment.c \
 	$(SRCDIR)/core/daemon-automation.c
 
@@ -913,16 +918,26 @@ $(LIBRECLAW_STATIC):
 # In $(OUTDIR)/integration/, never $(OUTDIR) itself: it links SQLCipher
 # and matrix-glib, and tests/test-clawtillad-no-matrix-glib.sh refuses any
 # ELF file at the top of the build directory that does.
+#
+# It can call the agent too (clawt-matrix-peer-call.c), for
+# tests/test-call-matrix-integration.sh; clawt-speech-mock is that test's
+# speech service.
 MATRIX_PEER          = $(OUTDIR)/integration/clawt-matrix-peer
+SPEECH_MOCK          = $(OUTDIR)/integration/clawt-speech-mock
 MATRIX_PEER_GLIB_DIR = $(LIBRECLAW_DIR)/deps/matrix-glib
 MATRIX_PEER_ORM_DIR  = $(MATRIX_PEER_GLIB_DIR)/deps/orm-glib
-MATRIX_PEER_ARCHIVES = $(MATRIX_PEER_GLIB_DIR)/build/release/libmatrix-glib-1.0.a \
+MATRIX_PEER_ARCHIVES = $(MATRIX_PEER_GLIB_DIR)/build/release/libmatrix-glib-rtc-1.0.a \
+                       $(MATRIX_PEER_GLIB_DIR)/build/release/libmatrix-glib-1.0.a \
                        $(wildcard $(MATRIX_PEER_ORM_DIR)/build/release/liborm-glib-*.a) \
                        $(MATRIX_PEER_GLIB_DIR)/build/cargo/release/libmvz.a
 MATRIX_PEER_PKGS     = glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0 \
-                       libsoup-3.0 json-glib-1.0 libsecret-1
+                       libsoup-3.0 json-glib-1.0 libsecret-1 \
+                       gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 \
+                       gstreamer-audio-1.0 gstreamer-rtp-1.0 \
+                       gstreamer-sdp-1.0 gstreamer-webrtc-1.0
 MATRIX_PEER_CFLAGS   = $(CSTD) $(WARNINGS) -O2 -g \
                        -I$(MATRIX_PEER_GLIB_DIR)/src -I$(MATRIX_PEER_GLIB_DIR)/build/release \
+                       -I$(MATRIX_PEER_GLIB_DIR)/src/rtc \
                        -I$(MATRIX_PEER_ORM_DIR)/src \
                        $(patsubst -I/%,-isystem /%,$(shell pkg-config --cflags $(MATRIX_PEER_PKGS) 2>/dev/null))
 # SQLCipher and libcrypto first, as libreclaw's MATRIX_LINK does, so
@@ -935,15 +950,22 @@ MATRIX_PEER_LIBS     = -Wl,--start-group $(MATRIX_PEER_ARCHIVES) -Wl,--end-group
 
 .PHONY: matrix-peer  ## Build the live Matrix test's second client (MATRIX_GLIB=1; a no-op otherwise)
 ifeq ($(MATRIX_GLIB),1)
-matrix-peer: $(MATRIX_PEER)
+matrix-peer: $(MATRIX_PEER) $(SPEECH_MOCK)
 else
 matrix-peer:
 	@true
 endif
 
-$(MATRIX_PEER): tests/integration/clawt-matrix-peer.c $(MATRIX_PEER_ARCHIVES) | $(OUTDIR)
+MATRIX_PEER_SOURCES  = tests/integration/clawt-matrix-peer.c \
+                       tests/integration/clawt-matrix-peer-call.c
+
+$(MATRIX_PEER): $(MATRIX_PEER_SOURCES) tests/integration/clawt-matrix-peer-call.h $(MATRIX_PEER_ARCHIVES) | $(OUTDIR)
 	@mkdir -p $(@D)
-	$(CC) $(MATRIX_PEER_CFLAGS) $< -o $@ $(MATRIX_PEER_LIBS)
+	$(CC) $(MATRIX_PEER_CFLAGS) $(MATRIX_PEER_SOURCES) -o $@ $(MATRIX_PEER_LIBS)
+
+$(SPEECH_MOCK): tests/integration/clawt-speech-mock.c | $(OUTDIR)
+	@mkdir -p $(@D)
+	$(CC) $(CSTD) $(WARNINGS) -O2 -g $(shell pkg-config --cflags libsoup-3.0 json-glib-1.0 2>/dev/null) $< -o $@ $(shell pkg-config --libs libsoup-3.0 json-glib-1.0 2>/dev/null) -lm
 
 # ── podomation modules ────────────────────────────────────────────────
 #
