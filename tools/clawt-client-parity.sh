@@ -154,7 +154,7 @@ declare -A AFFORDANCE_MAY_LACK=(
 declare -A AFFORDANCES=(
     # A call held in another client (0.108.0, VENTURE #1049): the line that
     # says so, and its way into the session the words are written in.
-    ["call that is on"]="clawt_gtk_call_build_others|clawt_web_calls_slot|clawt_lrg_calls_draw"
+    ["call that is on"]="clawt_gtk_call_build_others|clawt_web_calls_slot_new|clawt_lrg_calls_draw"
     ["read a call along"]="clawt-call-read|Read along|clawt_lrg_chat_open_session"
     ["searchable navigation"]="clawt_gtk_build_navigation|navigation-search|navigation_search_changed"
     # App zoom (VENTURE #277).  Web is the browser's own Ctrl +/-/0 and

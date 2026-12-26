@@ -3069,6 +3069,10 @@ test_a_call_on_any_page(void)
 	     "\"started_at\":0},{\"call\":\"c2\",\"agent\":\"zebu\","
 	     "\"state\":\"ended\"}]}");
 	page = get(&fixture, "/a/beta/chat");
+	g_assert_nonnull(strstr(page, "hx-trigger=\"load, sse:call\""));
+	g_clear_pointer(&page, g_free);
+	page = get(&fixture, "/calls");
+	g_assert_null(strstr(page, "load"));
 	g_assert_nonnull(strstr(page, "On a call with beta (muted)"));
 	g_assert_nonnull(strstr(page,
 		"/a/beta/chat?session=session%3Abeta%3Acall-9"));

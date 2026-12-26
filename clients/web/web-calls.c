@@ -56,20 +56,16 @@ read_link(JsonObject *call)
  * Every call that is on, a line each, and why one could not be hung up.
  * An older daemon knows of no calls, which draws the same nothing.
  */
-HtmxElement *
-clawt_web_calls_slot(ClawtWebApp *app, const gchar *notice)
+static HtmxElement *
+calls_slot(ClawtWebApp *app, const gchar *notice)
 {
-	HtmxDiv *slot = htmx_div_new();
+	/* A dot would be a class selector: web-app.c sends it undotted. */
+	HtmxElement *slot = clawt_web_calls_slot_new("sse:call");
 	g_autoptr(JsonNode) reply = clawt_web_app_call_checked(app,
 		"call.status", NULL, NULL);
 	JsonArray *calls = clawt_web_member_array(clawt_web_root(reply), "calls");
 	guint i;
 
-	htmx_element_set_id(HTMX_ELEMENT(slot), SLOT_ID);
-	htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-get", "/calls");
-	/* A dot would be a class selector: web-app.c sends it undotted. */
-	htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-trigger", "sse:call");
-	htmx_element_set_attribute(HTMX_ELEMENT(slot), "hx-swap", "outerHTML");
 	for (i = 0; calls != NULL && i < json_array_get_length(calls); i++) {
 		JsonObject *call = json_array_get_object_element(calls, i);
 		g_autofree gchar *text = clawt_call_status_line(call);
@@ -87,13 +83,13 @@ clawt_web_calls_slot(ClawtWebApp *app, const gchar *notice)
 	}
 	if (notice != NULL)
 		clawt_web_add(slot, clawt_web_text(notice, "call-notice"));
-	return HTMX_ELEMENT(slot);
+	return slot;
 }
 
 static HtmxResponse *
 slot_response(ClawtWebApp *app, const gchar *notice)
 {
-	g_autoptr(HtmxElement) slot = clawt_web_calls_slot(app, notice);
+	g_autoptr(HtmxElement) slot = calls_slot(app, notice);
 	g_autofree gchar *html = htmx_element_render(slot);
 
 	return clawt_web_html_response(html);
