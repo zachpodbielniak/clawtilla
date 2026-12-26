@@ -591,6 +591,8 @@ test_matrix_answered(void)
 
 	clawt_test_call_wait((how = test_told(test, "begin")) != NULL);
 	g_assert_cmpstr(text_in(how, "greeting"), ==, "the shed is on fire");
+	/* Named as a person is, not as an address made plain. */
+	g_assert_nonnull(test_event(test, "call.changed", "with", "zed"));
 	test_helper_says(test, "{\"kind\":\"ask\",\"turn\":1,\"text\":\"go "
 	                       "on\"}");
 	first = test_agent_asked(&test->chief);

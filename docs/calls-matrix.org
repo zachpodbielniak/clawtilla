@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: clawtilla calls matrix
 #+created: 2026-12-26T00:00:00-05:00
-#+updated: 2026-12-26T00:00:00-05:00
-#+version: 0.109.0
+#+updated: 2026-12-26T08:30:00-05:00
+#+version: 0.110.1
 
 * Calls over Matrix
 
@@ -28,9 +28,9 @@ A homeserver cannot carry a call by itself. It takes two more programs:
 
 1. [[*What the server needs][Set up LiveKit and lk-jwt-service]], and have the homeserver say where they are.
 2. Set up what hears and what speaks: [[file:calls.org::*Choosing what hears and what speaks][calls.org]].
-3. The agent's Matrix integration has to say =backend: matrix-glib= (new ones do) and the agent =runtime.type: process= and =runtime.network: open=.
+3. [[*The agent's account][Give the agent a Matrix account]], if it has none. Its integration has to say =backend: matrix-glib= (new ones do) and the agent =runtime.type: process= and =runtime.network: open=.
 4. =clawtilla call check --matrix= until it says =ready=.
-5. [[*Verify the agent's device][Verify each other's devices]], once. *Until then a call connects and is silent.*
+5. [[*Verify the agent's device][Verify each other's devices]], once. *Until then a call is silent, or not answered at all.* Element Web and Desktop need a setting first.
 6. Open the direct chat with the agent and press the telephone.
 
 ** What the server needs
@@ -234,6 +234,34 @@ matrix-rtc.example.com {
 
 The machine the agent runs on needs to reach the same ports: its libreclaw is a caller like any other. That is why it needs =runtime.network: open=.
 
+** The agent's account
+
+An agent that writes to you on Matrix already has one. Otherwise, make an account for it on your homeserver, as you would for a person, and sign it in. The password is asked for and not kept:
+
+#+begin_src sh
+clawtilla integration add home matrix homeserver=https://matrix.example.com encryption=true scope=none
+clawtilla integration matrix-login home https://matrix.example.com chief
+clawtilla integration scope home chief
+#+end_src
+
+It joins a chat, and answers a ring, only for people it knows. In ~clawtilla.yaml~:
+
+#+begin_src yaml
+agents:
+  - id: chief
+    libreclaw:
+      channels:
+        matrix:
+          accept_invites_from: ["@you:example.com"]
+#+end_src
+
+#+begin_src sh
+clawtilla config reload
+clawtilla agent restart chief
+#+end_src
+
+Then start an encrypted direct chat with it from your client. All of what an agent can do on Matrix is in [[file:integrations.org::*Matrix][integrations.org]].
+
 ** Is it ready?
 
 #+begin_src sh
@@ -246,7 +274,7 @@ It asks the homeserver as the agent would, with the agent's own login, and then 
 #+begin_example
 chief: ready; calls go through https://matrix-rtc.example.com/livekit/jwt
 
-A call is silent until you and the agent have verified each other's devices:
+A call is silent, or not answered at all, until you and the agent have verified each other's devices:
   clawtilla matrix verify AGENT @you:SERVER
 #+end_example
 
@@ -268,13 +296,34 @@ It does not try LiveKit itself, nor the UDP ports: only a call does.
 
 ** Verify the agent's device
 
-A call in an encrypted room has keys of its own, and an agent gives them to verified devices only. So does lattice. Until you have verified each other *the call connects, you see each other, and neither hears anything*. After 4 seconds the agent says so in the chat, and =clawtilla call status= has the same sentence:
+A call in an encrypted room has keys of its own, and an agent gives them to verified devices only. So does lattice. What you notice until you have verified each other depends on your client:
+
+- *Element*: the call connects, you see each other, and neither hears anything. After 4 seconds the agent says so in the chat, and =clawtilla call status= has the same sentence, as below.
+- *lattice*: you are alone in the call. It does not give an unverified device the key to its messages either, so the agent cannot read that it is being rung, and cannot answer or say why. A minute later its log has =no room key for ...= (=clawtilla agent logs chief=).
 
 #+begin_example
 01marvkh861cwyp4r5ek  chief            live  0:12
           with Ada, over Matrix
           Ada's device QXRTVWYZAB is not verified with this agent, so neither side can hear the other. Verify it, and the call goes on.
 #+end_example
+
+*Element Web and Desktop first need a setting.* They send their half of a verification without encrypting it, also in an encrypted chat, and an agent takes only encrypted ones. Element then waits for ever, and the terminal and the other clients say ="... is verifying in plaintext"=. Allow it for this agent, in ~clawtilla.yaml~:
+
+#+begin_src yaml
+agents:
+  - id: chief
+    libreclaw:
+      channels:
+        matrix:
+          encryption_verify_allow_plaintext: true
+#+end_src
+
+#+begin_src sh
+clawtilla config reload
+clawtilla agent restart chief
+#+end_src
+
+With it on, comparing the seven emoji is the only thing that shows that the other side is you and not your homeserver or another device in your name. So do compare them. You can take it out again, reload and restart when you have verified: what is verified stays verified. lattice does not need it.
 
 You need to do this once for each device you call from. Start it from clawtilla, with the client you call from open:
 
@@ -283,7 +332,7 @@ clawtilla matrix verify chief @you:example.com            # any of your devices
 clawtilla matrix verify chief @you:example.com QXRTVWYZAB # that one
 #+end_src
 
-1. The request arrives in your chat with the agent. *lattice*: press Verify in the toast, then Accept. *Element*: press "Verify" (on a phone "Start verification") on the message in the chat.
+1. The request arrives in your chat with the agent. *lattice*: press Verify in the toast, then Accept; in the terminal it opens by itself, and =a= accepts. *Element*: press "Verify" (on a phone "Start verification") on the message in the chat.
 2. Seven emoji appear in both places. Compare them, in order.
 3. When every one is the same: "They match" in your client, and =y= in the terminal. The desktop and web clients show the same prompt with buttons.
 
@@ -336,7 +385,9 @@ Begin with =clawtilla call check --matrix= and =clawtilla call check=, the secon
 |--------------+-----+------------|
 | It rings and rings | the agent does not run, calls are off, or it is a group and the ring did not name it | =clawtilla call check --matrix chief= |
 | It is declined at once | it is on another call, or speech is not set up | the line it wrote in the chat says which |
+| lattice shows you alone in the call | the devices are not verified, and the agent cannot read the ring | [[*Verify the agent's device][verify]] |
 | Connected and silent, both ways | the devices are not verified | [[*Verify the agent's device][verify]]; =clawtilla call status= names the device |
+| Element waits for ever while verifying | it does not encrypt its half | =encryption_verify_allow_plaintext=, in [[*Verify the agent's device][Verify the agent's device]] |
 | Connected, verified and silent | sound does not get through: the UDP ports, or LiveKit gives an address you cannot reach | open the ports; =use_external_ip= or =node_ip= |
 | Works at home and not outside | LiveKit gives its address in your network | =use_external_ip: true=, and the ports forwarded by the router |
 | "The homeserver advertises no usable MatrixRTC transport" | it names none, or only ~m.livekit~ | the =livekit= transport |
@@ -364,8 +415,12 @@ CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_LIVE_SABOTAGE=no-stranger bash tests/test-ca
 | tuwunel 2.1.1, lk-jwt-service 0.10.1, LiveKit 1.13.11 | passed |
 | called from matrix-glib v0.24.1, which the agent uses | passed |
 | called from matrix-glib v0.14.0, which lattice v0.40.2 uses | passed |
-| Element Call v0.30.1 | not with an agent. matrix-glib held encrypted calls with it both ways on 2026-12-08 (its =docs/rtc/index.org=) |
+| Element Web 1.12.38 with its own Element Call, tuwunel 2.1.1 | an agent called and calling: verification with the setting above, speech both ways, its face, answered and declined |
+| lattice v0.40.2 in a terminal, tuwunel 2.1.1 | an agent called and calling: verification, speech both ways, its face, lattice's camera and shared screen seen by the agent, answered and declined, hung up and back within the 10 seconds |
+| Element Call on its own, v0.30.1 | not with an agent. matrix-glib held encrypted calls with it both ways on 2026-12-08 (its =docs/rtc/index.org=) |
+| with a real microphone, camera or screen | not tested: the sound and the pictures were made ones |
 | Element X | not tested |
+| this page, followed word for word with 0.110.1 | LiveKit, lk-jwt-service and Caddy as above on a private network, with Synapse 1.167.0, tuwunel with its own setting, and tuwunel with the =.well-known= file: ready, verified, face and speech both ways on the first two; ready, verified and heard on the third |
 | over the internet, behind a router | not tested |
 
 ** How it works inside

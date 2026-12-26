@@ -2161,6 +2161,9 @@ test_cli_wait_verifies(void)
 	g_assert_nonnull(strstr(follow.output->str, "\xf0\x9f\x90\xb6 Dog   "));
 	g_assert_nonnull(strstr(follow.output->str, "Elephant"));
 	g_assert_nonnull(strstr(follow.output->str, "1234 5678 9012"));
+	/* The reason a flow gets nowhere is said, and not only "waiting". */
+	g_assert_nonnull(strstr(follow.output->str, "Note: @zach:example.org is "
+	                        "verifying in plaintext"));
 	g_assert_nonnull(strstr(follow.output->str, "Verified."));
 	g_string_free(follow.output, TRUE);
 

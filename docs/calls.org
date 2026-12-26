@@ -4,7 +4,7 @@
 #+categories: clients agents speech security
 #+created: 2026-12-25T22:30:00-05:00
 #+updated: 2026-12-26T18:00:00-05:00
-#+version: 0.110.0
+#+version: 0.110.1
 
 * Calls
 
@@ -366,6 +366,7 @@ Begin with =clawtilla call check=, on its own or with an agent's name. It speaks
 | "Your camera is off: ..." or "Your camera did not turn on: ..." | there is no camera, another program has it, or it was pulled out | the words after it say which; the call goes on |
 | "Your screen did not turn on: ..." | the picker was closed, or the desktop has no screen-cast portal | press it again; install =xdg-desktop-portal= and your desktop's part of it |
 | It says it cannot see what you show | its model takes no pictures | =agents.calls.model= with one that does |
+| It writes down other words than you said | the hearing model. The small English one gets a word wrong now and then, most often the first | =sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8= in =calls.hear.model=, which is more accurate and writes when you pause |
 | It cuts you off | you pause for longer than it waits | raise =calls.pause_ms= to 1000 or more |
 | It hears itself, and stops for its own voice | the speaker reaches the microphone past the canceller | headphones; and not =--echo= without them |
 | It is slow to answer: its words are in the terminal seconds before you hear them | the voice; Kokoro on the daemon's own processor is slow | =calls.speak.model: vits-piper-en_US-amy-low= |

@@ -120,7 +120,11 @@ Since 0.109.0 an agent answers when it is rung from lattice or Element
 5. Open to callers and to the agent's machine: 443/tcp, 7881/tcp and
    50100-50200/udp.
 6. `clawtilla matrix verify AGENT @you:SERVER`, once for each device they
-   call from. Until then the call connects and is silent both ways.
+   call from. Until then the call is silent both ways (Element), or never
+   answered because the agent cannot read the ring (lattice). Element Web and
+   Desktop need `libreclaw.channels.matrix.encryption_verify_allow_plaintext:
+   true` on the agent first, then `config reload` and `agent restart`; the
+   seven emoji are then the only proof, so tell them to compare them.
 
 `clawtilla call check --matrix [AGENT]` names what is missing of 2 to 4,
 without ringing anybody. It cannot see 5 or 6: `clawtilla call status`
@@ -140,7 +144,9 @@ group only a ring that names it. Others in the call are never written down.
 | `HTTP status 404` | `calls.hear.url` / `calls.speak.url`: the base ending in `/v1`, or the whole address |
 | "there is no voice for it" | `calls.realtime.service`, or `calls.mode agent` |
 | an agent "may not call" | `calls.may_call_me` on that agent, then restart it |
+| other words than were said | the hearing model: `calls.hear.model: sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8` is more accurate |
 | over Matrix: connected and silent | verify the devices; then the UDP ports |
+| over Matrix: rings from lattice are never answered | verify the devices |
 | over Matrix: "names only an m.livekit call server" | add the `livekit` transport beside it |
 | over Matrix: `M_FORBIDDEN` naming `call.member` | in that room only moderators may join calls: a moderator lowers "Join Element Call calls" |
 | it cuts them off | raise `calls.pause_ms` (700) |

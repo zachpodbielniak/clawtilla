@@ -490,8 +490,8 @@ check_matrix(ClawtClient *client, const gchar *agent)
 			g_print("  - %s\n", json_array_get_string_element(problems, j));
 	}
 	if (fine)
-		g_print("\nA call is silent until you and the agent have verified "
-		        "each other's devices:\n"
+		g_print("\nA call is silent, or not answered at all, until you and the "
+		        "agent have verified each other's devices:\n"
 		        "  clawtilla matrix verify AGENT @you:SERVER\n");
 	return fine ? EXIT_SUCCESS : EXIT_FAILURE;
 }

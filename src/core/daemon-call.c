@@ -450,6 +450,9 @@ turn_send(Seat *seat, Turn *turn)
 		clawt_message_set_delivered_body(message, delivered);
 	} else {
 		seat->said++;
+		/* People say "yes" twice, and ask twice whether it is done yet.
+		 * As going in circles the second ended the call. */
+		clawt_message_set_by_hand(message, TRUE);
 		delivered = turn_compose(seat, turn);
 		clawt_message_set_delivered_body(message, delivered);
 	}
