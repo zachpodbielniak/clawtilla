@@ -41,7 +41,7 @@
  *
  * What it reads (stdin): `match`, `mismatch`, `send <text>`, `quit`; and
  * for a call (tests/test-call-matrix-integration.sh) `call`, `videocall`,
- * `listen`, `speak <wav file>`, `hangup`.
+ * `joincall` (rings nobody), `listen`, `speak <wav file>`, `hangup`.
  *
  * --sabotage=wrong-sas prints a SAS that is not the one it computed (the
  * emoji rotated by one) and confirms it anyway when told `match`: a
@@ -78,6 +78,7 @@ typedef struct {
 	gchar                     *sabotage;
 	gboolean                   allow_plaintext;
 	gboolean                   share_all;
+	gchar                     *join_id;      /* a chat it is invited to */
 
 	/* the client */
 	gchar                     *token;
@@ -536,6 +537,26 @@ on_dm_created(
 	watch_room(self);
 }
 
+static void
+on_room_joined(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Peer *self = user_data;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *room_id = matrix_client_join_room_finish(
+		MATRIX_CLIENT(source), result, &error);
+
+	if (room_id == NULL) {
+		peer_fail(self, "joining the chat", error);
+		return;
+	}
+	self->room_id = g_steal_pointer(&room_id);
+	say("ROOM %s", self->room_id);
+	watch_room(self);
+}
+
 /*
  * on_synced:
  *
@@ -559,6 +580,11 @@ on_synced(
 	}
 	if (self->room_id == NULL && !self->creating) {
 		self->creating = TRUE;
+		if (self->join_id != NULL) {
+			matrix_client_join_room_async(self->client, self->join_id, NULL,
+			                              NULL, on_room_joined, self);
+			return;
+		}
 		matrix_client_create_dm_async(self->client, self->agent_id, TRUE,
 		                              NULL, on_dm_created, self);
 		return;
@@ -613,13 +639,15 @@ say_line(const gchar *line)
  * start_call:
  * @self: the peer
  * @video: with a camera
+ * @ring: whether the agent is rung
  *
  * Calls the agent in the chat; one call at a time, the last one let go.
  */
 static void
 start_call(
 	Peer     *self,
-	gboolean  video
+	gboolean  video,
+	gboolean  ring
 ){
 	if (self->room == NULL) {
 		peer_fail(self, "calling with no chat", NULL);
@@ -627,7 +655,7 @@ start_call(
 	}
 	g_clear_pointer(&self->call, peer_call_free);
 	self->call = peer_call_new(self->client, self->room, self->machine,
-	                           self->agent_id, video, TRUE, say_line);
+	                           self->agent_id, video, ring, say_line);
 }
 
 /*
@@ -658,7 +686,9 @@ run_command(
 		send_text(self, line + strlen("send "));
 	} else if (g_strcmp0(line, "call") == 0 ||
 	           g_strcmp0(line, "videocall") == 0) {
-		start_call(self, line[0] == 'v');
+		start_call(self, line[0] == 'v', TRUE);
+	} else if (g_strcmp0(line, "joincall") == 0) {
+		start_call(self, FALSE, FALSE);
 	} else if (self->call != NULL && g_strcmp0(line, "listen") == 0) {
 		peer_call_listen(self->call);
 	} else if (self->call != NULL && g_strcmp0(line, "hangup") == 0) {
@@ -947,6 +977,9 @@ main(
 		{ "share-all", 0, 0, G_OPTION_ARG_NONE, NULL,
 		  "Share message keys with unverified devices, as Element does",
 		  NULL },
+		{ "join", 0, 0, G_OPTION_ARG_STRING, NULL,
+		  "Join this chat, which it is invited to, instead of making one",
+		  "ROOM" },
 		{ "deadline", 0, 0, G_OPTION_ARG_INT, NULL,
 		  "End the whole run after this many seconds (default 300)", "S" },
 		{ "license", 0, 0, G_OPTION_ARG_NONE, NULL,
@@ -962,8 +995,9 @@ main(
 	entries[4].arg_data = &self.sabotage;
 	entries[5].arg_data = &self.allow_plaintext;
 	entries[6].arg_data = &self.share_all;
-	entries[7].arg_data = &deadline;
-	entries[8].arg_data = &license;
+	entries[7].arg_data = &self.join_id;
+	entries[8].arg_data = &deadline;
+	entries[9].arg_data = &license;
 
 	context = g_option_context_new("- the other side of a live Matrix "
 	                               "verification");

@@ -21,7 +21,9 @@
 #      agent joins, hears a spoken sentence, its AI answers, the answer is
 #      spoken and arrives as the sound the speech service made, with the
 #      agent's face as a picture;
-#   5. it hangs up: the agent leaves, and the call's session is put away.
+#   5. somebody the agent does not answer, whose device is verified all the
+#      same, joins the call and talks: nothing of it is written down;
+#   6. everybody hangs up: the agent leaves, and the call's session is put away.
 #
 # The speech service is clawt-speech-mock (a fixed sentence, a tone), and
 # the AI is a fake `claude`, so nothing leaves this machine and nothing is
@@ -32,6 +34,8 @@
 #
 # CLAWT_CALL_LIVE_SABOTAGE=no-verify leaves step 4's verification out, and
 # must make the test FAIL: it is how the test was shown to hear.
+# CLAWT_CALL_LIVE_SABOTAGE=no-stranger makes the third account one the agent
+# answers, and must fail in step 5.
 #
 # Behind CLAWT_TEST_INTEGRATION.  Every missing piece is a skip with a
 # reason, decided without starting anything.
@@ -89,7 +93,8 @@ ROOT="$(CDPATH='' cd -- "$(dirname -- "${0}")/.." && pwd)"
 BUILD="${CLAWT_BUILD_DIR:-build/release}"
 [[ "${BUILD}" == /* ]] || BUILD="${ROOT}/${BUILD}"
 LIBRECLAW="${ROOT}/deps/libreclaw/build/release/libreclaw"
-PEER_BIN="${BUILD}/integration/clawt-matrix-peer"
+# Another build of it calls from another matrix-glib: lattice's, say.
+PEER_BIN="${CLAWT_CALL_PEER:-${BUILD}/integration/clawt-matrix-peer}"
 SPEECH_BIN="${BUILD}/integration/clawt-speech-mock"
 STACK="${CLAWT_CALL_STACK:-tuwunel}"
 SABOTAGE="${CLAWT_CALL_LIVE_SABOTAGE:-}"
@@ -114,8 +119,8 @@ done
 grep -aq 'matrix-forget' "${LIBRECLAW}" ||
 	skip "${LIBRECLAW} was built without MATRIX_GLIB=1"
 case "${SABOTAGE}" in
-	''|no-verify) ;;
-	*) echo "${NAME}: CLAWT_CALL_LIVE_SABOTAGE must be no-verify"; exit 2 ;;
+	''|no-verify|no-stranger) ;;
+	*) echo "${NAME}: CLAWT_CALL_LIVE_SABOTAGE must be no-verify or no-stranger"; exit 2 ;;
 esac
 case "${STACK}" in
 	tuwunel) IMAGES=( "${TUWUNEL}" "${LIVEKIT}" "${JWT_ALONE}" ) ;;
@@ -142,6 +147,7 @@ declare -A PIDS=()
 PEER_IN_FD=''
 PEER_OUT_FD=''
 VERIFY_IN_FD=''
+OTHER_IN_FD=''
 
 cleanup () {
 	local rc=$?
@@ -150,6 +156,7 @@ cleanup () {
 	# A second TERM must not cut this short: containers would outlive it.
 	trap '' INT TERM HUP
 	[[ -n "${VERIFY_IN_FD}" ]] && exec {VERIFY_IN_FD}>&- 2>/dev/null
+	[[ -n "${OTHER_IN_FD}" ]] && exec {OTHER_IN_FD}>&- 2>/dev/null
 	[[ -n "${PEER_IN_FD}" ]] && exec {PEER_IN_FD}>&- 2>/dev/null
 	[[ -n "${PEER_OUT_FD}" ]] && exec {PEER_OUT_FD}<&- 2>/dev/null
 	for pid in "${PIDS[@]}"
@@ -185,7 +192,7 @@ fail () {
 
 	echo "${NAME}: FAILED: ${1}"
 	echo "${NAME}: after $(( SECONDS - STARTED ))s"
-	for log in peer.out peer.err verify.out check.out status.out speech.out daemon.log \
+	for log in peer.out peer.err other.out other.err verify.out check.out status.out speech.out daemon.log \
 		state/agents/agent/libreclaw.log
 	do
 		[[ -s "${RUN}/${log}" ]] || continue
@@ -240,6 +247,12 @@ pick_port; LK_UDP="${PORT}"
 pick_port; JWT_PORT="${PORT}"
 HS="http://127.0.0.1:${HS_PORT}"
 SERVER_NAME="localhost:${HS_PORT}"
+if [[ "${STACK}" == 'synapse' ]]
+then
+	# tuwunel speaks both on one port; Synapse has a port for each.
+	pick_port; CLIENT_PORT="${PORT}"
+	HS="http://127.0.0.1:${CLIENT_PORT}"
+fi
 REG_TOKEN="$(secret 16)"
 LK_SECRET="$(secret 24)"
 
@@ -338,7 +351,78 @@ then
 		"${JWT_ALONE}"
 	start_homeserver 0
 else
-	fail "synapse is not written yet"
+	AS_TOKEN="$(secret 32)"
+	HS_TOKEN="$(secret 32)"
+	cat > "${RUN}/servers/lk-jwt-service.yaml" <<YAML
+id: lk-jwt-service
+url: null
+as_token: ${AS_TOKEN}
+hs_token: ${HS_TOKEN}
+sender_localpart: _lk_jwt_service
+namespaces:
+  users: [{exclusive: false, regex: ".*"}]
+io.element.msc4502.scopes: ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
+io.element.msc4512.proxy_prefix: rtc/livekit
+io.element.msc4512.proxy_url: "http://127.0.0.1:${JWT_PORT}"
+YAML
+	cat > "${RUN}/servers/homeserver.yaml" <<YAML
+server_name: "${SERVER_NAME}"
+public_baseurl: "${HS}/"
+pid_file: /data/homeserver.pid
+signing_key_path: /data/signing.key
+report_stats: false
+macaroon_secret_key: "$(secret 24)"
+form_secret: "$(secret 24)"
+tls_certificate_path: /servers/cert.pem
+tls_private_key_path: /servers/key.pem
+listeners:
+  - port: ${HS_PORT}
+    bind_addresses: ["127.0.0.1"]
+    type: http
+    tls: true
+    resources: [{names: [client, federation]}]
+  - port: ${CLIENT_PORT}
+    bind_addresses: ["127.0.0.1"]
+    type: http
+    tls: false
+    resources: [{names: [client, federation]}]
+database:
+  name: sqlite3
+  args: {database: /data/homeserver.db}
+media_store_path: /data/media
+trusted_key_servers: []
+enable_registration: true
+registration_requires_token: false
+enable_registration_without_verification: true
+rc_registration: {per_second: 100, burst_count: 100}
+rc_login:
+  address: {per_second: 100, burst_count: 100}
+  account: {per_second: 100, burst_count: 100}
+rc_message: {per_second: 100, burst_count: 200}
+app_service_config_files: [/servers/lk-jwt-service.yaml]
+max_event_delay_duration: 24h
+experimental_features:
+  msc4143_enabled: true
+  msc4502_enabled: true
+  msc4512_enabled: true
+matrix_rtc:
+  advertise_msc4195_stable: true
+  transports:
+    - type: m.livekit
+      url: "wss://calls.example"
+    - type: livekit
+      livekit_service_url: "http://127.0.0.1:${JWT_PORT}"
+YAML
+	chmod 644 "${RUN}/servers/"*
+	run homeserver -v "${RUN}/data:/data:z" -v "${RUN}/servers:/servers:ro,z" \
+		--user 0:0 --entrypoint /bin/sh "${SYNAPSE}" -c \
+		'python -m synapse.app.homeserver -c /servers/homeserver.yaml --generate-keys && exec python -m synapse.app.homeserver -c /servers/homeserver.yaml'
+	wait_for "${BOOT_DEADLINE}" "the homeserver did not answer" \
+		curl -sf -m 2 "${HS}/_matrix/client/versions"
+	run jwt "${JWT[@]}" -e "LIVEKIT_HS_SERVER_NAME=${SERVER_NAME}" \
+		-e "LIVEKIT_CS_API_URL_OVERRIDES=${SERVER_NAME}=${HS}" \
+		-e LIVEKIT_AS_REGISTRATION_FILE=/servers/lk-jwt-service.yaml \
+		-v "${RUN}/servers:/servers:ro,z" "${JWT_SERVICE}"
 fi
 wait_for "${BOOT_DEADLINE}" "lk-jwt-service did not answer" \
 	curl -sf -m 2 "http://127.0.0.1:${JWT_PORT}/healthz"
@@ -354,16 +438,22 @@ register () {
 	session="$(curl -s -m 10 -X POST -d "${body}}" \
 		"${HS}/_matrix/client/v3/register" | yq -p json -r '.session // ""')"
 	[[ -n "${session}" ]] || return 1
-	curl -sf -m 10 -X POST -d "${body},\"auth\":{\"type\":\"m.login.registration_token\",\"token\":\"${REG_TOKEN}\",\"session\":\"${session}\"}}" \
+	local auth="\"type\":\"m.login.registration_token\",\"token\":\"${REG_TOKEN}\""
+
+	[[ "${STACK}" == 'synapse' ]] && auth='"type":"m.login.dummy"'
+	curl -sf -m 10 -X POST -d "${body},\"auth\":{${auth},\"session\":\"${session}\"}}" \
 		"${HS}/_matrix/client/v3/register"
 }
 
 AGENT_MXID="@agent:${SERVER_NAME}"
 PEER_MXID="@peer:${SERVER_NAME}"
+OTHER_MXID="@other:${SERVER_NAME}"
 AGENT_PASSWORD="$(secret 18)"
 register agent "${AGENT_PASSWORD}" true >/dev/null || fail "registering ${AGENT_MXID}"
 ( umask 077; register peer "$(secret 18)" false | yq -p json -r '.access_token' > "${RUN}/peer.token" ) ||
 	fail "registering ${PEER_MXID}"
+( umask 077; register other "$(secret 18)" false | yq -p json -r '.access_token' > "${RUN}/other.token" ) ||
+	fail "registering ${OTHER_MXID}"
 
 # ── 2. The daemon, the agent and its speech ───────────────────────────
 
@@ -403,6 +493,8 @@ fi
 FAKE
 chmod 700 "${RUN}/bin/claude"
 
+UNANSWERED="${OTHER_MXID}"
+[[ "${SABOTAGE}" == 'no-stranger' ]] && UNANSWERED="@nobody:${SERVER_NAME}"
 cat > "${RUN}/clawtilla.yaml" <<YAML
 daemon:
   tailscale: false
@@ -435,6 +527,7 @@ agents:
       channels:
         matrix:
           accept_invites_from: ["${PEER_MXID}"]
+          bot_users: ["${UNANSWERED}"]
 YAML
 
 HOME="${RUN}/home" XDG_CONFIG_HOME="${RUN}/home/.config" \
@@ -467,8 +560,11 @@ then
 	start_homeserver 1
 fi
 ctl agent start agent >/dev/null </dev/null || fail 'agent start'
+is_ready () {
+	ctl call check --matrix > "${RUN}/check.out" 2>&1
+}
 wait_for "${JOIN_DEADLINE}" "call check never said ready" \
-	eval 'ctl call check --matrix > "${RUN}/check.out" 2>&1'
+	is_ready
 say "$(head -n 1 "${RUN}/check.out")"
 
 # ── 3. The other client, and a call before it is verified ─────────────
@@ -507,6 +603,8 @@ in_status () {
 	ctl call status > "${RUN}/status.out" 2>&1 && grep -q -- "${1}" "${RUN}/status.out"
 }
 
+expect "${JOIN_DEADLINE}" '^ROOM '
+ROOM="${LINE#ROOM }"
 expect "${JOIN_DEADLINE}" '^JOINED$'
 say 'the agent is in the encrypted chat'
 
@@ -561,14 +659,80 @@ expect "${CALL_DEADLINE}" '^HEARD$'
 say 'its answer was heard'
 in_status 'verif' && fail "a verified call still says it is not"
 
-# ── 5. Hanging up ─────────────────────────────────────────────────────
+# ── 5. Somebody it does not answer ────────────────────────────────────
+
+# as_peer <method> <what in the room> [body]
+as_peer () {
+	curl -sf -m 10 -X "${1}" ${3:+-d "${3}"} \
+		-H @<(printf 'Authorization: Bearer %s' "$(< "${RUN}/peer.token")") \
+		"${HS}/_matrix/client/v3/rooms/$(yq -n -r "\"${ROOM}\" | @uri")/${2}"
+}
+# Being in a call is a state event, which takes a moderator unless the
+# room says otherwise: Element says so in the rooms it makes.
+levels="$(as_peer GET state/m.room.power_levels |
+	yq -p json -o json -I 0 '.events."org.matrix.msc3401.call.member" = 0')" ||
+	fail "reading the room's permissions"
+as_peer PUT state/m.room.power_levels "${levels}" >/dev/null ||
+	fail "letting everybody into calls"
+as_peer POST invite "{\"user_id\":\"${OTHER_MXID}\"}" >/dev/null ||
+	fail "inviting ${OTHER_MXID}"
+mkfifo "${RUN}/other.in" "${RUN}/verify2.in"
+exec {OTHER_IN_FD}<>"${RUN}/other.in"
+"${PEER_BIN}" --homeserver "${HS}" --user "${OTHER_MXID}" \
+	--token-file "${RUN}/other.token" --agent "${AGENT_MXID}" \
+	--deadline "${PEER_DEADLINE}" --share-all --join "${ROOM}" \
+	< "${RUN}/other.in" > "${RUN}/other.out" 2> "${RUN}/other.err" &
+PIDS[other]=$!
+
+other () {
+	printf '%s\n' "$*" >&"${OTHER_IN_FD}"
+	wait_for "${CALL_DEADLINE}" "no '${WANT}' from the other after '${1}'" \
+		grep -q -- "${WANT}" "${RUN}/other.out"
+}
+
+wait_for "${JOIN_DEADLINE}" "the other did not join" grep -q '^JOINED' "${RUN}/other.out"
+exec {VERIFY_IN_FD}>&-
+exec {VERIFY_IN_FD}<>"${RUN}/verify2.in"
+HOME="${RUN}/home" "${BUILD}/clawtilla" -s "${RUN}/d.sock" matrix verify \
+	agent "${OTHER_MXID}" --wait < "${RUN}/verify2.in" > "${RUN}/verify.out" 2>&1 &
+PIDS[verify]=$!
+wait_for "${JOIN_DEADLINE}" "no numbers for the other" grep -q '^DECIMALS' "${RUN}/other.out"
+wait_for "${JOIN_DEADLINE}" "no numbers for the agent" \
+	grep -q "Or compare the numbers: $(sed -n 's/^DECIMALS //p' "${RUN}/other.out")" "${RUN}/verify.out"
+printf 'y\n' >&"${VERIFY_IN_FD}"
+WANT='^VERIFIED' other match
+wait "${PIDS[verify]}" || fail "matrix verify of the other failed"
+unset 'PIDS[verify]'
+
+WANT='^INCALL' other joincall
+wait_for "${CALL_DEADLINE}" "the other does not see the agent" grep -q '^THERE' "${RUN}/other.out"
+# Its sound does arrive in the call: the first caller is spoken to after
+# it, by the same agent, on the same connection.
+before="$(grep -c '^HEARD' "${RUN}/speech.out")"
+printf 'speak %s\n' "${RUN}/hello.wav" >&"${OTHER_IN_FD}"
+sleep 8
+[[ "$(grep -c '^HEARD' "${RUN}/speech.out")" -eq "${before}" ]] ||
+	fail "somebody the agent does not answer was heard"
+peer speak "${RUN}/hello.wav"
+heard_more () {
+	[[ "$(grep -c '^HEARD' "${RUN}/speech.out")" -gt "${before}" ]]
+}
+wait_for "${CALL_DEADLINE}" "the caller is not heard any more" heard_more
+say 'the other was not heard, and the caller still is'
+WANT='^HUNGUP' other hangup
+
+# ── 6. Hanging up ─────────────────────────────────────────────────────
 
 peer hangup
 expect "${CALL_DEADLINE}" '^HUNGUP$'
 wait_for "${CALL_DEADLINE}" "the call did not end" in_status 'Nobody is on a call'
-wait_for "${CALL_DEADLINE}" "the call was not put away" \
-	eval 'ctl session list agent --archived 2>/dev/null | grep -q Call'
+is_put_away () {
+	ctl session list agent --archived | grep -q Call
+}
+wait_for "${CALL_DEADLINE}" "the call was not put away" is_put_away
 peer quit
-wait_for 20 "clawtilla-call is still running" \
-	eval '! pgrep -P "${PIDS[daemon]}" -x clawtilla-call'
+no_helper () {
+	! pgrep -P "${PIDS[daemon]}" -x clawtilla-call
+}
+wait_for 20 "clawtilla-call is still running" no_helper
 echo "${NAME}: ok ($(( SECONDS - STARTED ))s)"
