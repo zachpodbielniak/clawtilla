@@ -141,7 +141,10 @@ Only for the features that use them:
 | ~xorriso~ | ~xorriso~ | ~libisoburn~ | the cloud-init seed that gives a VM a login |
 | ~xorg-x11-server-Xvfb~ | ~xvfb~ | ~xorg-server-xvfb~ | browser sessions (~GSURF=1~) |
 | ~apprise~ | ~apprise~ | ~apprise~ | the ~apprise~ notifier (Fedora's ~python3-apprise~ is the library; ~apprise~ is the CLI) |
-| ~gstreamer1-plugins-good~ | ~gstreamer1.0-plugins-good~ | ~gst-plugins-good~ | Point and Chat's crop and thumbnail (~pngenc~, ~pngdec~) |
+| ~gstreamer1-plugins-good~ | ~gstreamer1.0-plugins-good~ | ~gst-plugins-good~ | Point and Chat's crop and thumbnail (~pngenc~, ~pngdec~); the microphone and speaker of ~clawtilla call~ |
+| ~gstreamer1-plugins-bad-free~ | ~gstreamer1.0-plugins-bad~ | ~gst-plugins-bad~ | taking the speaker's echo out of a call (~webrtcdsp~); ~clawtilla call --echo~ does without |
+
+A call whose speech runs on the daemon's own machine also needs sherpa-onnx, which nobody packages: ~deps/libreclaw/deps/ai-glib/tools/build-sherpa.sh~ builds it, with ~cmake~, ~gcc-c++~ and ~onnxruntime-devel~ (Fedora). At run time it needs ~onnxruntime~, and ~espeak-ng~ for Piper voices ([[file:calls.org][calls.org]]).
 
 ~make install-deps~ installs the qemu that matches ~uname -m~.
 

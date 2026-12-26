@@ -1682,6 +1682,20 @@ refuses ~tools/call~.  A bare ssh entry in that file would hand an
 observe-only agent the ability to type, which is why clawtilla writes the
 entry itself and *removes* it when the grant is revoked.
 
+** Calls
+
+A call ([[file:calls.org][calls.org]]) lets whoever is near a microphone talk to an agent, and may send a voice to another machine. These are the walls:
+
+- *A voice approves nothing.* What is said reaches the agent as a message and no message answers a decision. The action rules, the budgets and the permissions are the ones any message of the operator's meets (=tests/test-call-policy.c=).
+- *Who can call is who has a client.* The owner's socket or a paired device; an agent's socket serves no =call.*= frame. A paired device ends or mutes only its own call.
+- *One token, one connection, once.* The sound comes on a second connection opened with a token that is in one reply, works once and lasts 20 seconds. A wrong one learns nothing about which calls exist, and has one guess to a connection.
+- *Captions go to the caller.* Other clients are told that a call is on, with whom and in which session, and not what is said. The session itself is readable by the clients that can read the agent's other sessions.
+- *A program of its own.* =clawtilla-call= opens models and media other people made. It has an environment made for it and not the daemon's, a private socket to the daemon and no other way in; one that crashes ends one call. The speech keys reach it on that socket, never in an argument or an environment.
+- *A model is checked before it is unpacked.* =clawtilla call models download= takes only the archives whose SHA-256 is in the source.
+- *Where the sound goes is said.* =leaves= in the reply and in every client names the machines. Nothing records sound. A picture is kept in the agent's exchange directory, readable by its owner alone, until the call is over.
+
+What it does not do: know whose voice it is. Anybody in the room is the operator, as anybody at the unlocked keyboard is.
+
 ** Remote view
 
 Remote view ([[file:remote-view.org][remote-view.org]]) is the one feature that hands an agent the operator's *own* screen. While the eye is on, an agent that has been steered by something it read can act on the real machine. These are the walls, and the code each one is in:

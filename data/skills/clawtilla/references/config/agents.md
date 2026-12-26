@@ -2807,6 +2807,45 @@ The session's window width, in pixels.
 
 The session's window height, in pixels.
 
+## `agents.calls`
+
+Calls to this agent. What hears and speaks is the fleet's (calls).
+
+### `agents.calls.enabled`
+
+- Type: boolean
+- Default: `true`
+- Since: 0.107.0
+
+Whether this agent can be called.
+
+### `agents.calls.voice`
+
+- Type: string
+- Default: unset
+- Since: 0.107.0
+
+Its own voice, as calls.speak.service names it. Empty for the one in
+calls.speak.voice.
+
+### `agents.calls.model`
+
+- Type: string
+- Default: unset
+- Since: 0.107.0
+
+The model it answers with on a call, one its provider has. A faster one
+starts to speak sooner. Empty for the one it always uses.
+
+### `agents.calls.effort`
+
+- Type: string
+- Default: unset
+- Since: 0.107.0
+
+Its reasoning effort on a call: low, medium, high, xhigh or max. Empty
+for the one it always uses.
+
 ### `agents.env`
 
 - Type: mapping

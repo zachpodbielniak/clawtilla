@@ -5646,6 +5646,248 @@ How long the operator's client has to answer one remote-view call
 before the agent is told it did not. A client that stops answering
 fails the call; it never holds the agent's turn.
 
+** =calls=
+
+Calls: talking to an agent out loud (clawtilla call AGENT).
+
+What you say is written down by the service under calls.hear and goes
+to the agent as a message; what it answers is read out by the one under
+calls.speak. Neither is set to begin with, and there are no calls until
+both are. No sound is ever kept, only the words.
+See docs/calls.org.
+
+*** =calls.enabled=
+
+- Type :: boolean
+- Default :: =true=
+- Since :: 0.107.0
+
+Whether agents can be called at all. Which ones can is calls.enabled on
+each agent.
+
+** =calls.hear=
+
+What turns a caller's voice into words.
+
+*** =calls.hear.service=
+
+- Type :: enum
+- Values :: none, local, openai, stream, xai
+- Default :: =none=
+- Since :: 0.107.0
+
+local: a model on the daemon's machine; no sound leaves it. Needs
+sherpa-onnx and a model (clawtilla call models). openai: a server with
+OpenAI's audio API, such as whisper.cpp's own, or OpenAI. stream: a
+server with ai-glib's streaming protocol (a ws:// address). xai: xAI's
+speech service. none: nothing, so no calls.
+
+With any but local, a caller's voice is sent to that address. A client
+says so during the call when it is another machine's.
+
+*** =calls.hear.url=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+The service's address, for instance http://127.0.0.1:8080/v1. Not
+needed for local or xai.
+
+*** =calls.hear.model=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+The model to ask the service for. For local, a name from `clawtilla
+call models`, or the directory a model is in.
+
+*** =calls.hear.language=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+The language that is spoken, as a code such as en. Empty leaves it to
+the service.
+
+*** =calls.hear.key=
+
+- Type :: secret reference
+- Default :: unset
+- Since :: 0.107.0
+
+The service's API key, if it wants one. Only the program that carries
+the call is given it; an agent never is.
+
+*** =calls.hear.cost_micros_per_minute=
+
+- Type :: integer
+- Default :: =0=
+- Since :: 0.107.0
+
+What the service charges for a minute of a call, in millionths of a
+dollar. Added to the agent's spending when the call ends. 0 for one
+that costs nothing: clawtilla does not know any service's prices.
+
+** =calls.speak=
+
+What gives an agent its voice.
+
+*** =calls.speak.service=
+
+- Type :: enum
+- Values :: none, local, openai, stream, xai
+- Default :: =none=
+- Since :: 0.107.0
+
+As calls.hear.service. For openai, a server such as Kokoro-FastAPI; for
+stream, an http:// address that answers with sound.
+
+*** =calls.speak.url=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+The service's address. Not needed for local or xai.
+
+*** =calls.speak.model=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+As calls.hear.model.
+
+*** =calls.speak.voice=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+The voice, as the service names it; a local model numbers them from 0.
+An agent can have one of its own (calls.voice on the agent).
+
+*** =calls.speak.language=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+The language to speak, as a code such as en, for a service that asks.
+
+*** =calls.speak.speed=
+
+- Type :: number
+- Default :: =1.0=
+- Since :: 0.107.0
+
+How fast to speak: 1.2 is a fifth faster.
+
+*** =calls.speak.sample_rate=
+
+- Type :: integer
+- Default :: =0=
+- Since :: 0.107.0
+
+The rate the service's sound has, in samples a second, for one that
+sends bare samples at an unusual rate. 0 for the usual one. Speech
+that is too deep and slow, or too high and fast, is this.
+
+*** =calls.speak.key=
+
+- Type :: secret reference
+- Default :: unset
+- Since :: 0.107.0
+
+The service's API key, if it wants one.
+
+*** =calls.speak.cost_micros_per_1000_characters=
+
+- Type :: integer
+- Default :: =0=
+- Since :: 0.107.0
+
+What the service charges to say a thousand characters, in millionths of
+a dollar. As calls.hear.cost_micros_per_minute.
+
+*** =calls.models_dir=
+
+- Type :: path
+- Default :: unset
+- Since :: 0.107.0
+
+Where local speech models are kept. Empty for speech-models in
+daemon.state_dir.
+
+*** =calls.max_minutes=
+
+- Type :: integer
+- Default :: =60=
+- Since :: 0.107.0
+
+The longest a call may be, in minutes; it is ended then. 0 for no
+limit.
+
+*** =calls.pause_ms=
+
+- Type :: integer
+- Default :: =700=
+- Since :: 0.107.0
+
+How long you have to be silent before what you said goes to the agent,
+in thousandths of a second (200 to 5000). Longer if it cuts you off;
+shorter if it is slow to answer.
+
+*** =calls.filler=
+
+- Type :: string
+- Default :: =Let me check.=
+- Since :: 0.107.0
+
+What the agent says when it starts to look something up and has said
+nothing yet. Empty for silence.
+
+*** =calls.filler_ms=
+
+- Type :: integer
+- Default :: =1500=
+- Since :: 0.107.0
+
+How long a tool has to have run before calls.filler is said, in
+thousandths of a second.
+
+*** =calls.greeting=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+What the agent says when the call is connected. Empty and it waits for
+you to speak.
+
+*** =calls.context_messages=
+
+- Type :: integer
+- Default :: =20=
+- Since :: 0.107.0
+
+How many of the last messages of your chat with the agent it is reminded
+of when a call begins. A call is a conversation of its own; without
+these it would not know what you were just talking about.
+
+*** =calls.summary=
+
+- Type :: boolean
+- Default :: =true=
+- Since :: 0.107.0
+
+Whether a call leaves a note in your chat. The agent writes it when you
+hang up, which is one more turn, and is told it with your next message
+there. Everything said is kept in the call's own session either way.
+
 ** =federation=
 
 Federation: this fleet linked with other clawtilla fleets -- yours on
@@ -9377,6 +9619,45 @@ The session's window width, in pixels.
 - Since :: 0.9.0
 
 The session's window height, in pixels.
+
+** =agents.calls=
+
+Calls to this agent. What hears and speaks is the fleet's (calls).
+
+*** =agents.calls.enabled=
+
+- Type :: boolean
+- Default :: =true=
+- Since :: 0.107.0
+
+Whether this agent can be called.
+
+*** =agents.calls.voice=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+Its own voice, as calls.speak.service names it. Empty for the one in
+calls.speak.voice.
+
+*** =agents.calls.model=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+The model it answers with on a call, one its provider has. A faster one
+starts to speak sooner. Empty for the one it always uses.
+
+*** =agents.calls.effort=
+
+- Type :: string
+- Default :: unset
+- Since :: 0.107.0
+
+Its reasoning effort on a call: low, medium, high, xhigh or max. Empty
+for the one it always uses.
 
 *** =agents.env=
 

@@ -126,6 +126,7 @@ xorrisofs,runtime,xorriso,xorriso,libisoburn
 Xvfb,runtime,xorg-x11-server-Xvfb,xvfb,xorg-server-xvfb
 apprise,runtime,apprise,apprise,apprise
 pngenc,runtime,gstreamer1-plugins-good,gstreamer1.0-plugins-good,gst-plugins-good
+webrtcdsp,runtime,gstreamer1-plugins-bad-free,gstreamer1.0-plugins-bad,gst-plugins-bad
 '
 
 usage () {

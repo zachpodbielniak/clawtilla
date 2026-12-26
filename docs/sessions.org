@@ -115,7 +115,9 @@ has ~agent~, ~sid~, ~name~, ~room~, ~last_ts~, ~unread~, ~archived~ and
 
 The CLI is ~clawtilla session list|new|rename|archive|rm|reset <agent>~
 and ~clawtilla chat <agent> --session <sid|name>~.  ~session rm~ needs
-~--yes~ and prints the loss when it is refused.  ~clawtilla session fork
+~--yes~ and prints the loss when it is refused.  ~session list <agent>
+--archived~ (since 0.107.0) lists the archived ones as well, which is where
+every finished call is.  ~clawtilla session fork
 <room> <message-id> [--name <name>]~ forks; ~session list~ has a last
 column, ~room@message~ for a fork and ~-~ otherwise.
 
