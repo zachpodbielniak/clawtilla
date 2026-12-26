@@ -379,6 +379,7 @@ test_realtime_refused(void)
 	g_autoptr(JsonObject) reply = NULL;
 
 	test.by_hand = TRUE;
+	test.warns = TRUE;
 	test_daemon_start(&test, "calls:\n" TEST_CALLS_SPEECH
 		"agents:\n  - id: chief\n    calls:\n      mode: realtime\n");
 	test_agent_open(&test, &test.chief, "chief", TEST_ALL_FEATURES);

@@ -58,6 +58,9 @@ set_up(Fixture *fixture, const gchar *config)
 {
 	memset(fixture, 0, sizeof(*fixture));
 	fixture->test.by_hand = TRUE;
+	fixture->test.warns =
+		g_str_has_suffix(g_test_get_path(), "/unreadable-hours") ||
+		g_str_has_suffix(g_test_get_path(), "/not-an-id");
 	test_daemon_start(&fixture->test, config);
 	fixture->test.daemon->notify_sink = on_buzz;
 	fixture->test.daemon->notify_sink_data = fixture;
