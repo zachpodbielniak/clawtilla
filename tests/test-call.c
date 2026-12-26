@@ -293,6 +293,31 @@ test_stop_word(void)
 	test_daemon_stop(&test);
 }
 
+/* Somebody who says the same thing again and again is not going in circles. */
+static void
+test_says_it_again(void)
+{
+	TestDaemon test = { 0 };
+	guint i;
+
+	get_live(&test, SPEECH_AND_AGENTS, TRUE);
+	for (i = 1; i <= 5; i++) {
+		g_autofree gchar *ask = g_strdup_printf(
+			"{\"kind\":\"ask\",\"turn\":%u,\"text\":\"yes\"}", i);
+		g_autoptr(JsonObject) asked = NULL;
+		g_autoptr(JsonObject) over = NULL;
+
+		test_helper_says(&test, ask);
+		asked = test_agent_asked(&test.chief);
+		g_assert_nonnull(strstr(body_of(asked), "yes"));
+		test_agent_answers(&test.chief, asked, "Good.", TRUE);
+		clawt_test_call_wait((over = test_told(&test, "finished")) != NULL);
+		g_assert_cmpint(json_object_get_int_member(over, "turn"), ==, i);
+		g_assert_false(json_object_has_member(over, "error"));
+	}
+	test_daemon_stop(&test);
+}
+
 /* Tools are told of, a failure is spoken as one, silence is not for ever. */
 static void
 test_turn_ends(void)
@@ -842,6 +867,7 @@ main(gint argc, gchar **argv)
 	                     test_talk_over);
 	g_test_add_func("/call/stop-word", test_stop_word);
 	g_test_add_func("/call/turn-ends", test_turn_ends);
+	g_test_add_func("/call/says-it-again", test_says_it_again);
 	g_test_add_data_func("/call/ends/helper", GINT_TO_POINTER(END_HELPER),
 	                     test_ends);
 	g_test_add_data_func("/call/ends/client", GINT_TO_POINTER(END_CLIENT),

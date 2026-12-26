@@ -218,6 +218,10 @@ follow_show(ClawtVerifyPrompt *prompt, FILE *out)
 	g_autofree gchar *numbers = clawt_verify_prompt_decimals_line(prompt);
 
 	fprintf(out, "%s\n", clawt_verify_prompt_status(prompt));
+	/* Why it will not go on, which "waiting" does not say: Element Web
+	 * verifies in plaintext, and that waited here for ever. */
+	if (clawt_verify_prompt_get_hint(prompt) != NULL)
+		fprintf(out, "Note: %s\n", clawt_verify_prompt_get_hint(prompt));
 
 	if (clawt_verify_prompt_get_stage(prompt) == CLAWT_VERIFY_STAGE_COMPARE &&
 	    clawt_verify_prompt_get_sent(prompt) == NULL) {

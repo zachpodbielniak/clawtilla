@@ -367,6 +367,17 @@ is_user_id(const gchar *id)
 	return TRUE;
 }
 
+/*
+ * What to call @id, which is_user_id(), when nobody says their name: the
+ * part before the server.  The whole of it, once made plain, read as
+ * "youexampleorg".
+ */
+static gchar *
+local_part(const gchar *id)
+{
+	return g_strndup(id + 1, (gsize)(strchr(id, ':') - id - 1));
+}
+
 /* What is asked of an agent for Matrix, beside what any call asks. */
 static gboolean
 may_over_matrix(ClawtDaemon *self, const gchar *id, GError **error)
@@ -434,7 +445,7 @@ take_ring(ClawtDaemon *self, const gchar *agent, JsonObject *payload)
 	leg->ring = g_strdup(ring);
 	leg->room = g_strdup(text_of(payload, "room"));
 	leg->sender = g_strdup(sender);
-	leg->name = g_strdup(*name != '\0' ? name : sender);
+	leg->name = *name != '\0' ? g_strdup(name) : local_part(sender);
 	leg->video = clawt_ipc_payload_boolean(payload, "video", FALSE);
 	leg->group = clawt_ipc_payload_boolean(payload, "group", TRUE);
 	leg->trusted = clawt_ipc_payload_boolean(payload, "trusted", FALSE);
@@ -603,7 +614,7 @@ clawt_daemon_calls_matrix_place(ClawtDaemon *self, const gchar *agent,
 	leg->number = number = ++self->legs->made;
 	leg->agent = g_strdup(agent);
 	leg->sender = g_strdup(user);
-	leg->name = g_strdup(user);
+	leg->name = local_part(user);
 	leg->call = g_strdup(id);
 	leg->placed = TRUE;
 	g_ptr_array_add(self->legs->legs, leg);
