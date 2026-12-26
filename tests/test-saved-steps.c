@@ -784,6 +784,54 @@ test_screen_init(
 	self->title = g_strdup("Report - Editor");
 }
 
+/* What a title read came to. */
+typedef struct {
+	gchar    *title;
+	GError   *error;
+	gboolean  done;
+} TitleAnswer;
+
+static void
+on_title(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	TitleAnswer *answer = user_data;
+
+	answer->title = clawt_observer_read_title_finish(CLAWT_OBSERVER(source),
+		result, &answer->error);
+	answer->done = TRUE;
+}
+
+/*
+ * A backend that gives no title and no reason is still an answered read,
+ * with an error that names it.  It was g_task_return_error(NULL): two GLib
+ * criticals at the start of every turn, and no answer said why.
+ */
+static void
+test_a_title_read_always_has_a_reason(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-title-XXXXXX", NULL);
+	g_autoptr(ClawtObserver) observer = clawt_observer_new(dir, NULL);
+	TestScreen *screen = g_object_new(TEST_TYPE_SCREEN, NULL);
+	TitleAnswer answer = { 0 };
+
+	g_clear_pointer(&screen->title, g_free);
+	clawt_observer_read_title_async(observer, CLAWT_COMPUTER(screen),
+		on_title, &answer);
+	while (!answer.done)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_null(answer.title);
+	g_assert_error(answer.error, CLAWT_ERROR, CLAWT_ERROR_FAILED);
+	g_assert_nonnull(strstr(answer.error->message, "TestScreen"));
+
+	g_clear_error(&answer.error);
+	g_object_unref(screen);
+	clawt_test_remove_tree(dir);
+}
+
 typedef struct {
 	gchar         *dir;
 	GMainContext  *context;
@@ -1081,6 +1129,8 @@ main(
 		test_the_gate_sees_arguments);
 	g_test_add_func("/saved-steps/daemon/frames", test_the_frames);
 	g_test_add_func("/saved-steps/focused-title", test_the_focused_title);
+	g_test_add_func("/saved-steps/title-read-has-a-reason",
+		test_a_title_read_always_has_a_reason);
 	g_test_add_func("/saved-steps/screen-check", test_the_screen_check);
 	g_test_add_func("/saved-steps/daemon/replay-title",
 		test_replay_refuses_a_different_title);

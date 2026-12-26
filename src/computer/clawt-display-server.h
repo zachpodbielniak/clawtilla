@@ -540,8 +540,24 @@ JsonNode *clawt_display_server_list_windows(ClawtDisplayServer *self,
                                             GError            **error);
 
 /**
+ * clawt_display_server_read_focused_title:
+ * @self: a #ClawtDisplayServer
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The title of the window that has the focus.  It asks another program, so
+ * it blocks and is called from a worker thread.
+ *
+ * Returns: (transfer full) (nullable): the title, "" when no window has the
+ *   focus, %NULL with @error set when the screen did not say
+ */
+gchar *clawt_display_server_read_focused_title(ClawtDisplayServer *self,
+                                               GError            **error);
+
+/**
  * clawt_display_server_dup_focused_title:
  * @self: a #ClawtDisplayServer
+ *
+ * clawt_display_server_read_focused_title() without the reason.
  *
  * Returns: (transfer full) (nullable): the focused window's title
  */

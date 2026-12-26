@@ -326,6 +326,48 @@ test_ledger_round_trip(void)
 }
 
 /*
+ * A closed ledger has its rows on disk although somebody still holds it,
+ * and it still answers.  What is recorded afterwards is dropped, and a
+ * flush does not wait for a writer that is gone.
+ */
+static void
+test_ledger_closed_while_held(void)
+{
+	Ledger fixture = { 0 };
+	g_autoptr(ClawtProvenance) held = NULL;
+	g_autoptr(ClawtProvenance) again = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GPtrArray) read = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtProvenanceStep) one = make_row(
+		CLAWT_PROVENANCE_CLASS_FILE, "turn-a", "task-x", "src/a.c", NULL);
+
+	ledger_open(&fixture);
+	held = g_object_ref(fixture.ledger);
+	clawt_provenance_set_flush_interval(held, 60000);
+	clawt_provenance_record(held, one);
+	clawt_provenance_close(held);
+	g_assert_cmpuint(clawt_provenance_get_pending(held), ==, 0);
+
+	again = clawt_provenance_new(fixture.path, &error);
+	g_assert_no_error(error);
+	rows = clawt_provenance_steps_for_turn(again, "turn-a", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(rows->len, ==, 1);
+
+	clawt_provenance_record(held, one);
+	clawt_provenance_flush(held);
+	clawt_provenance_close(held);
+	read = clawt_provenance_steps_for_turn(held, "turn-a", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(read->len, ==, 1);
+
+	g_clear_object(&again);
+	g_clear_object(&held);
+	ledger_close(&fixture);
+}
+
+/*
  * A step id is never handed out twice (VENTURE #829).  `steps` is not
  * AUTOINCREMENT, and a reopen took MAX(id) + 1, so once a prune had
  * taken every row the next step was id 1 again -- and a client paging
@@ -2872,6 +2914,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/provenance/classify", test_classify);
 	g_test_add_func("/provenance/step-from-turn", test_step_from_turn);
 	g_test_add_func("/provenance/ledger/round-trip", test_ledger_round_trip);
+	g_test_add_func("/provenance/ledger/closed-while-held",
+	                test_ledger_closed_while_held);
 	g_test_add_func("/provenance/ledger/pruned-id-not-reused",
 	                test_a_pruned_step_id_is_not_reused);
 	g_test_add_func("/provenance/ledger/commit-record-first-turn-keeps-it",

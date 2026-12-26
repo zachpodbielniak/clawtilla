@@ -2846,7 +2846,13 @@ clawt_daemon_provenance_teardown(ClawtDaemon *self)
 
     self->provenance_bus_handler = 0;
 
-    /* Disposing it drains the queue to disk before the thread ends. */
+    /*
+     * Closed, not only let go of: a turn's commits still being read on a
+     * worker hold the ledger too, and its last rows would wait for them.
+     */
+    if (self->provenance != NULL)
+        clawt_provenance_close(self->provenance);
+
     g_clear_object(&self->provenance);
 
     /* A question still running finds no table and gives nothing back. */

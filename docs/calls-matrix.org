@@ -415,7 +415,7 @@ CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_LIVE_SABOTAGE=no-stranger bash tests/test-ca
 | tuwunel 2.1.1, lk-jwt-service 0.10.1, LiveKit 1.13.11 | passed |
 | called from matrix-glib v0.24.1, which the agent uses | passed |
 | called from matrix-glib v0.14.0, which lattice v0.40.2 uses | passed |
-| Element Web 1.12.38 with its own Element Call, tuwunel 2.1.1 | an agent called and calling: verification with the setting above, speech both ways, its face, answered and declined |
+| Element Web 1.12.38 with its own Element Call, tuwunel 2.1.1 | an agent called and calling: verification with the setting above, speech both ways, its face, Element's camera and shared screen seen by the agent, the agent's own screen shown and taken off again, answered and declined |
 | lattice v0.40.2 in a terminal, tuwunel 2.1.1 | an agent called and calling: verification, speech both ways, its face, lattice's camera and shared screen seen by the agent, answered and declined, hung up and back within the 10 seconds |
 | Element Call on its own, v0.30.1 | not with an agent. matrix-glib held encrypted calls with it both ways on 2026-12-08 (its =docs/rtc/index.org=) |
 | with a real microphone, camera or screen | not tested: the sound and the pictures were made ones |
