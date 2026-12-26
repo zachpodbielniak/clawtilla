@@ -21,6 +21,8 @@
 #include "chat/clawt-message.h"
 #include "chat/clawt-room-manager.h"
 #include "core/clawt-event-bus.h"
+#include "link/clawt-link.h"
+#include "mailbox/clawt-mailbox-item.h"
 #include "memory/clawt-transcript-index.h"
 
 G_BEGIN_DECLS
@@ -420,6 +422,41 @@ typedef gchar *(*ClawtMailboxRouterSessionDirFunc)(ClawtMailboxRouter *router,
                                                    const gchar        *room_id,
                                                    gboolean           *out_pending,
                                                    gpointer            user_data);
+
+/**
+ * ClawtMailboxRouterShapeFunc:
+ * @router: the router
+ * @agent_id: whose turn it will be
+ * @room_id: the room it is in
+ * @item: (nullable): the delivery, or %NULL for several folded into one
+ * @user_data: data given with the function
+ *
+ * Returns: (transfer full) (nullable): how the turn is to be run, or
+ *   %NULL for as any other
+ *
+ * Since: 0.107.0
+ */
+typedef ClawtTurnShape *(*ClawtMailboxRouterShapeFunc)(ClawtMailboxRouter *router,
+                                                       const gchar        *agent_id,
+                                                       const gchar        *room_id,
+                                                       ClawtMailboxItem   *item,
+                                                       gpointer            user_data);
+
+/**
+ * clawt_mailbox_router_set_shape_func:
+ * @self: a #ClawtMailboxRouter
+ * @func: (nullable) (scope forever): asked before each delivery how its
+ *   turn is to be run
+ * @user_data: passed to @func
+ *
+ * Asked at the delivery and kept nowhere: a call's words delivered after
+ * the call has ended are an ordinary message.
+ *
+ * Since: 0.107.0
+ */
+void clawt_mailbox_router_set_shape_func(ClawtMailboxRouter          *self,
+                                         ClawtMailboxRouterShapeFunc  func,
+                                         gpointer                     user_data);
 
 /**
  * clawt_mailbox_router_set_session_dir_func:
