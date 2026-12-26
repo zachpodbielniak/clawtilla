@@ -59,7 +59,8 @@ typedef enum {
     REFRESH_USAGE     = 1 << 4,
     REFRESH_GROK      = 1 << 5,
     REFRESH_NOTICES   = 1 << 6,
-    REFRESH_RELOADED  = 1 << 7
+    REFRESH_RELOADED  = 1 << 7,
+    REFRESH_CALLS     = 1 << 8
 } RefreshKind;
 
 typedef struct {
@@ -73,6 +74,7 @@ typedef struct {
     LrgWidget  *banner_label;
     LrgWidget  *banner_action;
     LrgWidget  *banner_local;   /* Use Local: remembered, never reached */
+    LrgWidget  *calls;          /* a line for each call that is on */
     LrgWidget  *section_tabs[N_PAGES];
     LrgWidget  *page_tabs[N_PAGES];
     LrgWidget  *page_widgets[N_PAGES];
@@ -1089,9 +1091,28 @@ usage_today_payload(void)
     return json_builder_get_root(builder);
 }
 
+static void
+on_calls(ClawtLrgApp *app, JsonNode *reply, const GError *error,
+         gpointer user_data)
+{
+    JsonObject *root = clawt_ipc_reply_object(reply);
+
+    (void)error;
+    (void)user_data;
+
+    /* An older daemon has no calls, which is the same as none. */
+    clawt_lrg_calls_draw(app, shell.calls,
+                         root != NULL && json_object_has_member(root, "calls")
+                         ? json_object_get_array_member(root, "calls")
+                         : NULL);
+    clawt_lrg_app_wake(app);
+}
+
 void
 clawt_lrg_refresh_fleet(ClawtLrgApp *app)
 {
+    clawt_lrg_request(app, "call.status", NULL, CLAWT_LRG_QUIET, on_calls,
+                      NULL, NULL);
     clawt_lrg_request(app, "agent.list", NULL, CLAWT_LRG_QUIET, on_agents,
                       NULL, NULL);
     clawt_lrg_request(app, "room.list", NULL, CLAWT_LRG_QUIET, on_rooms,
@@ -1265,6 +1286,9 @@ on_refresh_due(gpointer user_data)
     if (due & REFRESH_GROK)
         clawt_lrg_request(app, "grok.jobs", NULL, CLAWT_LRG_QUIET,
                           on_grok_jobs, NULL, NULL);
+    if (due & REFRESH_CALLS)
+        clawt_lrg_request(app, "call.status", NULL, CLAWT_LRG_QUIET,
+                          on_calls, NULL, NULL);
     if (due & REFRESH_NOTICES)
         clawt_lrg_alerts_refresh(app);
 
@@ -1350,6 +1374,9 @@ clawt_lrg_window_event(ClawtLrgApp *app, ClawtEvent *event)
 
     if (g_str_has_prefix(kind, "room."))
         refresh_soon(app, REFRESH_ROOMS);
+
+    if (g_strcmp0(kind, "call.changed") == 0)
+        refresh_soon(app, REFRESH_CALLS);
 
     if (g_strcmp0(kind, "turn.step") == 0 ||
         g_strcmp0(kind, "agent.typing") == 0 ||
@@ -1712,6 +1739,11 @@ clawt_lrg_window_build(ClawtLrgApp *app)
     lrg_widget_set_visible(banner, FALSE);
     app->banner = banner;
     clawt_lrg_take(main_column, banner);
+
+    /* the calls that are on, over whatever page is read */
+    shell.calls = clawt_lrg_vbox(6.0f);
+    lrg_widget_set_visible(shell.calls, FALSE);
+    clawt_lrg_take(main_column, shell.calls);
 
     /* the pages */
     lrg_switcher_set_transition(switcher, LRG_SWITCHER_TRANSITION_CROSSFADE);

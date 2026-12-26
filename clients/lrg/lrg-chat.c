@@ -3983,6 +3983,14 @@ adopt_session(ClawtLrgApp *app, const gchar *room, const gchar *sid,
     fill_conversation_bar(app);
 }
 
+void
+clawt_lrg_chat_open_session(ClawtLrgApp *app, const gchar *room,
+                            const gchar *sid, const gchar *name)
+{
+    if (chat.page != NULL)
+        adopt_session(app, room, sid, name);
+}
+
 static void
 leave_session(ClawtLrgApp *app)
 {

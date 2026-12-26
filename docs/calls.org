@@ -3,14 +3,14 @@
 #+authors: clawtilla
 #+categories: clients agents speech security
 #+created: 2026-12-25T22:30:00-05:00
-#+updated: 2026-12-25T22:30:00-05:00
-#+version: 0.107.0
+#+updated: 2026-12-26T03:30:00-05:00
+#+version: 0.108.0
 
 * Calls
 
 You can call an agent and talk to it. What you say is written down and goes to the agent as a message; what it answers is read out to you while it is still writing. It is the same agent, with its own tools, memory and rules, and not a voice assistant standing in for it.
 
-This is VENTURE #1045. Calling from a terminal is in 0.107.0. The desktop client, video, Matrix calls and agents that call you are later parts of it.
+This is VENTURE #1045. Calling from a terminal is in 0.107.0, and from the desktop client, with your camera and your screen, in 0.108.0. Matrix calls and agents that call you are later parts of it.
 
 | Piece | Where |
 |-------+-------|
@@ -23,6 +23,8 @@ This is VENTURE #1045. Calling from a terminal is in 0.107.0. The desktop client
 | The speech services, and trying them | =src/call/clawt-call-speech.[ch]=, =src/call/clawt-call-check.[ch]= |
 | The local models that can be fetched | =src/call/clawt-call-models.[ch]= |
 | ~clawtilla call~ | =clients/cli/call.[ch]= |
+| The desktop client's call | =clients/gtk/gtk-call.c= |
+| The line for a call held elsewhere | ~clawt_call_status_line()~; =clients/gtk/gtk-call.c=, =clients/web/web-calls.c=, =clients/lrg/lrg-calls.c= |
 
 ** Quick start
 
@@ -146,7 +148,48 @@ Measured on 2026-12-26 with clawtilla 0.107.0 and Claude Code 2.1.358, on a desk
 - *Opus and Haiku were within 0.2 seconds of each other* here, for answers that needed no tool and no thought.
 - Not measured: a turn that uses a tool, a long conversation, a real microphone (the questions were a synthetic voice, and some were misheard), a cloud speech service, a slower machine.
 
-** On a call
+** From the desktop client
+
+Choose an agent and press the telephone in the header. A card opens over the page and stays there whatever page or agent you go to: the call goes on while you read something else.
+
+[[file:images/calls/call-speaking.png]]
+
+- *Its face* speaks: the mouth follows the sound that is coming out of your speaker, so it stops when you interrupt it. An agent with a picture has the picture, with a ring around it while it speaks. An agent shown as initials has them, and the ring.
+- *The line under the name* says what it is doing: Listening, Thinking, Speaking, or that your microphone is muted. When part of the call stops working and the rest goes on, that is said here too.
+- *Captions* are what you both say, as it is said. What you are still saying is grey and changes until it is settled.
+- *The buttons*, from the left: mute, your camera, your screen, and *Its screen*. The red one hangs up.
+- *One call at a time* in a window. Closing the window ends its call; so does losing the daemon.
+- The sound is played and heard by your desktop's own default devices, with the echo of your speaker taken out. Choose others in the desktop's sound settings.
+- A line says so when the sound is sent to another machine, and names it.
+
+** What you can show it
+
+[[file:images/calls/call-camera.png]]
+
+*Both are off in every call until you press them*, and off again in the next one.
+
+- *Your camera* is on as soon as you press its button: the desktop does not ask again. It is the first camera the machine has.
+- *Your screen.* The desktop's own picker asks every time which screen or window it is. clawtilla never remembers the choice.
+- *You see what it sees*, small, on the card. When there is no small picture, it sees nothing.
+- *It gets stills, not a film*: one with what you say, and only when the picture has changed since the last. It is told which is which.
+- *It can look again* with ~clawtilla_call_look~, when you have moved or scrolled without saying anything. That shows only what you have turned on at that moment. It has the tool only when it can be called, and it answers only in the conversation that is the call.
+- *Turning one off* makes the helper forget its last picture at once. The stills are files in the agent's exchange directory during the call and are deleted when it ends.
+- *Does its model see pictures?* That is up to the model behind its CLI. One that does not is given the file's path, and will say that it cannot see.
+
+*Its screen* is the other direction: the agent's virtual display or its browser session, as in the Computer tab, on the card. It says so when the agent has neither.
+
+** In the other clients
+
+Your terminal, the web client and the libregnum client show a call that is on in another one, and so does the desktop client:
+
+[[file:images/calls/call-elsewhere.png]]
+
+- *Read along* opens the call's session in the chat, where every message of it is written as it is said.
+- *Hang up* ends it. A paired device can end only its own, and is told so.
+
+The web and libregnum clients cannot hold a call themselves: neither has a way to your microphone. A web page would need one over HTTPS, and to carry the sound past =clawtilla-web=; the media connection is made so that it can be added.
+
+** On a call in a terminal
 
 #+begin_src sh
 clawtilla call chief                 # with the echo of your own speaker taken out
@@ -225,7 +268,12 @@ Begin with =clawtilla call check=, on its own or with an agent's name. It speaks
 | "trying the speech services stopped clawtilla-call" | a local model of another kind than it seems ends the program that opens it. The daemon is not hurt | use one from =call models=; keep the name its directory had |
 | "Local speech needs sherpa-onnx" | the engine is not built, or not the version ai-glib wants | =tools/build-sherpa.sh= in =deps/libreclaw/deps/ai-glib= |
 | "the microphone or the speaker did not open: no element ..." | a GStreamer plugin is missing: =webrtcdsp= is in =gstreamer1-plugins-bad-free=, the rest in =gstreamer1-plugins-good= | install it, or =--echo= to do without =webrtcdsp= |
-| It connects, and hears nothing | the wrong microphone, or a muted one | press =m=; name one with =--input= |
+| It connects, and hears nothing | the wrong microphone, or a muted one | press =m=; name one with =--input=. In the desktop client: the mute button, then the desktop's sound settings |
+| "Choose an agent to call" on a grey telephone | no agent is chosen, or a room is | choose the agent in the sidebar |
+| A grey telephone, "You are on a call with X" | one call at a time | hang up the first |
+| "Your camera is off: ..." or "Your camera did not turn on: ..." | there is no camera, another program has it, or it was pulled out | the words after it say which; the call goes on |
+| "Your screen did not turn on: ..." | the picker was closed, or the desktop has no screen-cast portal | press it again; install =xdg-desktop-portal= and your desktop's part of it |
+| It says it cannot see what you show | its model takes no pictures | =agents.calls.model= with one that does |
 | It cuts you off | you pause for longer than it waits | raise =calls.pause_ms= to 1000 or more |
 | It hears itself, and stops for its own voice | the speaker reaches the microphone past the canceller | headphones; and not =--echo= without them |
 | It is slow to answer: its words are in the terminal seconds before you hear them | the voice; Kokoro on the daemon's own processor is slow | =calls.speak.model: vits-piper-en_US-amy-low= |

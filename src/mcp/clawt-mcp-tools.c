@@ -73,6 +73,7 @@ typedef enum {
     NEEDS_FEDERATION_ADMIN,
     NEEDS_INBOX,
     NEEDS_MATRIX,
+    NEEDS_CALL,
     NEEDS_NEVER
 } ToolRequirement;
 
@@ -120,6 +121,16 @@ typedef struct {
 /* ── Parameter tables ────────────────────────────────────────────── */
 
 static const ClawtParamInfo no_params[] = { { NULL, NULL, NULL, FALSE } };
+
+static const ClawtParamInfo call_look_params[] = {
+    { "source", "string",
+      "Which one: camera or screen. Without it, their screen when they "
+      "share it, else their camera.", FALSE },
+    { "turn_room", "string",
+      "Which of your conversations this call is part of, from the "
+      "[clawtilla] line on the message you are handling. Only needed "
+      "when you are working in more than one at once.", FALSE }
+};
 
 static const ClawtParamInfo get_agent_params[] = {
     { "agent_id", "string", "The agent to look up.", TRUE }
@@ -2510,6 +2521,14 @@ static const ToolDefinition tools[] = {
          "React to a Matrix message, usually with one emoji.",
          NEEDS_MATRIX, matrix_react_params, CLAWT_ACTION_EXTERNAL),
 
+    TOOL("clawtilla_call_look",
+         "On a voice call: see what the caller is showing you at this "
+         "moment, their camera or their screen. What they say already "
+         "comes with a picture when what they show has changed; use this "
+         "when they have moved, scrolled or opened something since. It "
+         "shows nothing they have not turned on.",
+         NEEDS_CALL, call_look_params, CLAWT_ACTION_READ),
+
     TOOL("clawtilla_grok_dispatch",
          "Hand a piece of work to one of the Grok bots listed in your "
          "TOOLS.org and return at once with a job id. Deprecated for one "
@@ -2713,6 +2732,9 @@ struct _ClawtMcpTools {
     ClawtMcpInboxHooks      inbox;
     gpointer                inbox_data;
     GDestroyNotify          inbox_destroy;
+    ClawtMcpCallHooks       call;
+    gpointer                call_data;
+
     ClawtMcpMatrixHooks     matrix;
     gpointer                matrix_data;
     GDestroyNotify          matrix_destroy;
@@ -3164,6 +3186,20 @@ clawt_mcp_tools_set_matrix_hooks(ClawtMcpTools             *self,
 
     self->matrix_data = user_data;
     self->matrix_destroy = destroy;
+}
+
+void
+clawt_mcp_tools_set_call_hooks(ClawtMcpTools           *self,
+                               const ClawtMcpCallHooks *hooks,
+                               gpointer                 user_data)
+{
+    g_return_if_fail(CLAWT_IS_MCP_TOOLS(self));
+
+    if (hooks != NULL)
+        self->call = *hooks;
+    else
+        memset(&self->call, 0, sizeof(self->call));
+    self->call_data = user_data;
 }
 
 void
@@ -5883,6 +5919,12 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
          */
         if (self->inbox.available == NULL ||
             !self->inbox.available(agent_id, self->inbox_data))
+            return FALSE;
+        break;
+
+    case NEEDS_CALL:
+        if (self->call.available == NULL ||
+            !self->call.available(agent_id, self->call_data))
             return FALSE;
         break;
 
@@ -16767,6 +16809,7 @@ clawt_mcp_tools_call_defers_in_room(ClawtMcpTools *self,
         g_strcmp0(tool_name, "clawtilla_grok_dispatch") != 0 &&
         g_strcmp0(tool_name, "clawtilla_grok_jobs") != 0 &&
         g_strcmp0(tool_name, "clawtilla_recall") != 0 &&
+        g_strcmp0(tool_name, "clawtilla_call_look") != 0 &&
         g_strcmp0(tool_name, "clawtilla_routine_test") != 0 &&
         g_strcmp0(tool_name, "clawtilla_why") != 0 &&
         g_strcmp0(tool_name, "clawtilla_fleet_cost") != 0 &&
@@ -17981,6 +18024,8 @@ static JsonNode *
 make_image_response(JsonNode *request_id, GBytes *png, const gchar *text)
 {
     g_autoptr(JsonBuilder) builder = json_builder_new();
+    const gchar *mime = clawt_avatar_sniff_mime_type(
+        g_bytes_get_data(png, NULL), g_bytes_get_size(png));
     g_autofree gchar *encoded = g_base64_encode(g_bytes_get_data(png, NULL),
                                                 g_bytes_get_size(png));
     g_autofree gchar *escaped = response_text(text);
@@ -18002,7 +18047,7 @@ make_image_response(JsonNode *request_id, GBytes *png, const gchar *text)
     json_builder_set_member_name(builder, "data");
     json_builder_add_string_value(builder, encoded);
     json_builder_set_member_name(builder, "mimeType");
-    json_builder_add_string_value(builder, "image/png");
+    json_builder_add_string_value(builder, mime != NULL ? mime : "image/png");
     json_builder_end_object(builder);
     json_builder_begin_object(builder);
     json_builder_set_member_name(builder, "type");
@@ -19866,6 +19911,23 @@ call_async_dispatch(ClawtMcpTools *self, const gchar *agent_id,
         return;
     }
 
+    /* What the caller shows, from the program that carries the call. */
+    if (g_strcmp0(tool, "clawtilla_call_look") == 0) {
+        MediaAsync *look = g_new0(MediaAsync, 1);
+
+        look->outer = outer;
+        look->request_id = request_id != NULL ? json_node_ref(request_id)
+                                              : NULL;
+        if (self->call.look == NULL)
+            on_media_answered("There are no calls here.", NULL, TRUE, look);
+        else
+            self->call.look(agent_id,
+                            call_room(self, agent_id, room_id, arguments),
+                            argument_string(arguments, "source"),
+                            on_media_answered, look, self->call_data);
+        return;
+    }
+
     if (g_strcmp0(tool, "clawtilla_grok_dispatch") == 0) {
         grok_call_start(self, agent_id, room_id, arguments, request_id,
                         outer);
@@ -20667,6 +20729,11 @@ tools_call_run(ClawtMcpTools *self,
         text = g_strdup("clawtilla_grok_jobs is not available to you here.");
         is_error = TRUE;
     }
+    else if (g_strcmp0(tool_name, "clawtilla_call_look") == 0) {
+        /* The same: the picture comes from another program. */
+        text = g_strdup("clawtilla_call_look is not available to you here.");
+        is_error = TRUE;
+    }
     else if (tool_name != NULL && g_str_has_prefix(tool_name, "clawtilla_matrix_")) {
         /*
          * Only reachable when the deferred path declined it -- a refusal
@@ -20873,6 +20940,7 @@ clawt_mcp_tools_dispose(GObject *object)
         self->matrix_data = NULL;
     }
     memset(&self->matrix, 0, sizeof(self->matrix));
+    memset(&self->call, 0, sizeof(self->call));
     memset(&self->grok, 0, sizeof(self->grok));
 
     if (self->policy_destroy != NULL && self->policy_data != NULL) {

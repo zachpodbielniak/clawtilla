@@ -826,6 +826,43 @@ void clawt_mcp_tools_set_matrix_hooks(ClawtMcpTools             *self,
                                       GDestroyNotify             destroy);
 
 /**
+ * ClawtMcpCallHooks:
+ * @available: whether the agent may be called at all, which its settings
+ *   say and no call does: a tool list that changed with every call would
+ *   be read anew by every session
+ * @look: asks for what the caller is showing at this moment, `camera`,
+ *   `screen` or %NULL for either, and answers through the reply exactly
+ *   once, with the picture; refused unless @room is a call of the agent's
+ *   that a turn is running in
+ *
+ * What the daemon supplies so an agent can look while it is on a call.
+ * Unset, `clawtilla_call_look` is offered to nobody.
+ *
+ * Since: 0.108.0
+ */
+typedef struct {
+    gboolean (*available)(const gchar *agent_id, gpointer user_data);
+    void     (*look)(const gchar        *agent_id,
+                     const gchar        *room,
+                     const gchar        *source,
+                     ClawtMcpMediaReply  reply,
+                     gpointer            reply_data,
+                     gpointer            user_data);
+} ClawtMcpCallHooks;
+
+/**
+ * clawt_mcp_tools_set_call_hooks:
+ * @self: a #ClawtMcpTools
+ * @hooks: (nullable): the hooks, copied
+ * @user_data: passed to each hook
+ *
+ * Since: 0.108.0
+ */
+void clawt_mcp_tools_set_call_hooks(ClawtMcpTools           *self,
+                                    const ClawtMcpCallHooks *hooks,
+                                    gpointer                 user_data);
+
+/**
  * ClawtMcpEphemeralHooks:
  * @spawn: makes a helper for the agent and answers what to tell it, with
  *   @is_error set on a refusal (transfer full)

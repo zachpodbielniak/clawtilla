@@ -477,6 +477,7 @@ main(int argc, char *argv[])
     clawt_web_register_extras(router, app);
     clawt_web_register_matrix_verify(router, app);
     clawt_web_register_verify_prompt(router, app);
+    clawt_web_register_calls(router, app);
 
     /*
      * Last, always: "/a/:id/:view" matches everything under an agent, so

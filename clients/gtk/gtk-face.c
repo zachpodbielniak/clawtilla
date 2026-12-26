@@ -46,6 +46,7 @@ struct _ClawtGtkFace {
     gdouble    target_x;
     gdouble    target_y;
     gdouble    blink;
+    gdouble    mouth;         /* how open; below 0, it has none */
 
     gint64     blink_until;   /* ms: keep the clock running until then */
     guint      blink_source;  /* the timeout waiting for the next blink */
@@ -466,6 +467,19 @@ clawt_gtk_face_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
     gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING,
                              &self->eye);
     gsk_path_unref(path);
+
+    /* ── The mouth, while it is on a call ── */
+    if (self->mouth >= 0.0) {
+        ClawtFaceEye mouth;
+
+        clawt_face_mouth(self->shape, &pose, self->mouth, &mouth);
+        builder = gsk_path_builder_new();
+        add_eye(builder, &mouth, cx, cy, scale);
+        path = gsk_path_builder_free_to_path(builder);
+        gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING,
+                                 &self->eye);
+        gsk_path_unref(path);
+    }
 }
 
 static void
@@ -525,6 +539,7 @@ static void
 clawt_gtk_face_init(ClawtGtkFace *self)
 {
     self->size = 32;
+    self->mouth = -1.0;
     apply_color(self, NULL);
 
     if (live_faces == NULL)
@@ -548,6 +563,26 @@ clawt_gtk_face_new(const gchar *agent_id, gint shape, const gchar *color,
     clawt_gtk_face_track(self, GTK_WIDGET(self));
 
     return GTK_WIDGET(self);
+}
+
+void
+clawt_gtk_face_set_mouth(ClawtGtkFace *self, gdouble open)
+{
+    g_return_if_fail(CLAWT_GTK_IS_FACE(self));
+
+    /* Asked every frame, and drawn only when it moved. */
+    if (open == self->mouth)
+        return;
+    self->mouth = open;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+gdouble
+clawt_gtk_face_get_mouth(ClawtGtkFace *self)
+{
+    g_return_val_if_fail(CLAWT_GTK_IS_FACE(self), -1.0);
+
+    return self->mouth;
 }
 
 void

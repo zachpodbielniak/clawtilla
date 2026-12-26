@@ -1955,7 +1955,7 @@ endif # __MIXED
 
 # Explicit integration target: the hermetic suite must never need a display
 # or a running daemon. See docs/ui-usability.org for the isolated fixture.
-.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt test-gtk-drafts test-gtk-lifetimes
+.PHONY: test-gtk-navigation test-gtk-face test-gtk-roster test-gtk-markup test-gtk-measure test-gtk-matrix-sign-in test-gtk-verify-prompt test-gtk-drafts test-gtk-lifetimes test-gtk-call
 ifeq ($(GTK_AVAILABLE),1)
 $(OUTDIR)/test-gtk-navigation: tests/integration/test-gtk-navigation.c $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
 	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) $< \
@@ -2043,7 +2043,20 @@ $(OUTDIR)/test-gtk-lifetimes: tests/integration/test-gtk-lifetimes.c tests/integ
 
 test-gtk-lifetimes: $(OUTDIR)/test-gtk-lifetimes
 	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-lifetimes
+
+# Talking to an agent from the window (#1049): a display; its own daemon in
+# this process, and test sources for microphone, speaker and camera.
+$(OUTDIR)/test-gtk-call: tests/integration/test-gtk-call.c tests/clawt-test-call-daemon.h tests/clawt-test-call.h $(GTK_SOURCES) $(wildcard clients/gtk/*.h) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	$(CC) $(CFLAGS) $(GTK_PKG_CFLAGS) -I$(GTK_SRCDIR) -Itests $< \
+		$(filter-out $(GTK_SRCDIR)/main.c $(GTK_SRCDIR)/gtk-call.c,$(GTK_SOURCES)) \
+		-o $@ $(LIB_STATIC) $(GTK_PKG_LIBS) $(LDFLAGS)
+
+test-gtk-call: $(OUTDIR)/test-gtk-call
+	ASAN_OPTIONS=detect_leaks=0 $(OUTDIR)/test-gtk-call
 else
+test-gtk-call:
+	@echo 'The GTK call test requires gtk4-devel and libadwaita-devel.' >&2
+	@exit 1
 test-gtk-navigation:
 	@echo 'GTK navigation test requires gtk4-devel and libadwaita-devel.' >&2
 	@exit 1

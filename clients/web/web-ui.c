@@ -4079,6 +4079,9 @@ clawt_web_page(ClawtWebApp *app, const gchar *agent_id, ClawtPage view,
         }
     }
 
+    /* A call goes on whatever page is read. */
+    clawt_web_add(content, clawt_web_calls_slot(app, NULL));
+
     if (body != NULL) {
         restore_refused_form(body, request);
         htmx_node_add_child(HTMX_NODE(content), HTMX_NODE(body));

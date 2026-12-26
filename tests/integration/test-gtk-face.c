@@ -272,6 +272,30 @@ test_picker_choice(void)
     g_object_unref(picker);
 }
 
+/*
+ * A face has no mouth anywhere but on a call, and there it opens and
+ * shuts as the voice says, whether or not faces move by themselves: with
+ * the motion off it is still the one sign of who is speaking.
+ */
+static void
+test_mouth(void)
+{
+    GtkWidget *face = g_object_ref_sink(clawt_gtk_face_new("scout", 1,
+                                                           "#22b573", 32));
+    ClawtGtkFace *f = CLAWT_GTK_FACE(face);
+
+    g_assert_cmpfloat(clawt_gtk_face_get_mouth(f), <, 0.0);
+    clawt_gtk_face_set_mouth(f, 0.6);
+    g_assert_cmpfloat(clawt_gtk_face_get_mouth(f), ==, 0.6);
+    clawt_gtk_faces_set_animate(FALSE);
+    clawt_gtk_face_set_mouth(f, 0.2);
+    g_assert_cmpfloat(clawt_gtk_face_get_mouth(f), ==, 0.2);
+    clawt_gtk_faces_set_animate(TRUE);
+    clawt_gtk_face_set_mouth(f, -1.0);
+    g_assert_cmpfloat(clawt_gtk_face_get_mouth(f), <, 0.0);
+    g_object_unref(face);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -290,6 +314,7 @@ main(int argc, char **argv)
     g_test_add_func("/gtk/face/motion-off-settles", test_motion_off_settles);
     g_test_add_func("/gtk/face/build-avatar-choice", test_build_avatar_choice);
     g_test_add_func("/gtk/face/picker-choice", test_picker_choice);
+    g_test_add_func("/gtk/face/mouth", test_mouth);
 
     return g_test_run();
 }

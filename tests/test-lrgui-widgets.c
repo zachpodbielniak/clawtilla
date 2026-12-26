@@ -1291,6 +1291,40 @@ test_verify_prompt(Fixture *fixture, gconstpointer data)
     g_assert_false(shows(app, "Penguin"));
 }
 
+/* A line for each call that is on, and nothing at all when none is. */
+static void
+test_calls_that_are_on(Fixture *fixture, gconstpointer data)
+{
+    ClawtLrgApp *app = fixture->app;
+    g_autoptr(JsonNode) calls = json_from_string(
+        "[{\"call\":\"c1\",\"agent\":\"beta\",\"room\":\"session:beta:c\","
+        "\"sid\":\"c\",\"session\":\"Call 26 Dec\",\"state\":\"live\",\"muted\":true,"
+        "\"started_at\":0},{\"call\":\"c2\",\"agent\":\"gone\","
+        "\"state\":\"ended\"}]", NULL);
+    LrgWidget *box = clawt_lrg_vbox(6.0f);
+    LrgContainer *line;
+
+    clawt_lrg_take(app->root, box);
+    g_assert_cmpuint(clawt_lrg_calls_draw(app, box,
+                                          json_node_get_array(calls)), ==, 1);
+    g_assert_true(lrg_widget_get_visible(box));
+    g_assert_true(shows(app, "On a call with beta (muted)"));
+    g_assert_false(shows(app, "gone"));
+    g_assert_true(shows(app, "Read along"));
+    g_assert_true(shows(app, "Hang up"));
+
+    /* Reading along is the agent's own chat page, on that session. */
+    line = LRG_CONTAINER(lrg_container_get_children(LRG_CONTAINER(box))->data);
+    clawt_lrg_show_page(app, CLAWT_PAGE_TASKS);
+    g_signal_emit_by_name(
+        g_list_nth_data(lrg_container_get_children(line), 1), "clicked");
+    g_assert_cmpint(app->page, ==, CLAWT_PAGE_CHAT);
+    g_assert_cmpstr(app->agent_id, ==, "beta");
+
+    g_assert_cmpuint(clawt_lrg_calls_draw(app, box, NULL), ==, 0);
+    g_assert_false(lrg_widget_get_visible(box));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1339,6 +1373,8 @@ main(int argc, char *argv[])
     g_test_add("/lrgui/widgets/typing-a-slash-stays-quick", Fixture, NULL,
                fixture_set_up, test_typing_a_slash_stays_quick, fixture_tear_down);
 
+    g_test_add("/lrgui/widgets/calls", Fixture, NULL, fixture_set_up,
+               test_calls_that_are_on, fixture_tear_down);
     g_test_add("/lrgui/widgets/flow-switch", Fixture, NULL, fixture_set_up,
                test_the_flow_switch_does_not_crash, fixture_tear_down);
     g_test_add_func("/lrgui/widgets/flow-row-fits-its-height",

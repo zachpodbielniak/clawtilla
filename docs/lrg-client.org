@@ -1472,6 +1472,7 @@ A colour this client reads but the palette leaves out falls back to libadwaita's
 | ~lrg-settings-orchestration.c~ | Orchestration: the acknowledgement check, the tree budget, rounds per room | ~gtk-prefs-orchestration.c~ |
 | ~lrg-settings-integrations.c~ | Integrations, Matrix sign-in | ~gtk-prefs-integrations.c~ |
 | ~lrg-matrix-verify.c~ | A Matrix integration's Device verification: start one, bootstrap cross-signing (the recovery key shown once in ~clawt_lrg_show_text()~), where the key is kept | ~gtk-matrix-verify.c~ |
+| ~lrg-calls.c~ | The line for a call held in another client: read along, hang up ([[file:calls.org][calls.org]]) | ~gtk-call.c~ |
 | ~lrg-verify-prompt.c~ | The Matrix verification prompt: the emoji, the numbers and the offered answers in a modal over any page | ~gtk-verify-prompt.c~ |
 | ~lrg-settings-connectors.c~ | Connectors, device codes | ~gtk-prefs-connectors.c~ |
 | ~lrg-settings-folders.c~ | Shared folders | ~gtk-prefs-folders.c~ |

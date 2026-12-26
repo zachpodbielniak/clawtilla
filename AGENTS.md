@@ -514,6 +514,8 @@ A call (docs/calls.org) is a session, a `clawtilla-call` helper and the notes be
 - **A turn that was dropped must not take new words.** Whether a call's delivery is steered is the call's to say (`ClawtTurnShape::steer`), and never `agents.steer`'s: only the call knows which turn is still heard, and words joined to a turn nobody is listening to are never answered aloud.
 - **Heard is not sent.** `PLAYED` is sent when a sound has come out of the speaker, and is how the agent is told where it was cut off. A new client answers from the completion of the write, as `ClawtCallPhone` does, never on arrival.
 - **An ended call has one more turn**, the summary, and its session is archived after it. What ends a call goes through `clawt_call_end()`, once; the seat is freed in `seat_close()` alone.
+- **A call object's `session` is a name; `sid` is the id.** A client that opened the call's session by the first found nothing, silently.
+- **What a call shows is dropped the moment it is turned off**, in the helper, so nothing asked later can return it. Camera and screen start off in every call, in every client.
 - **A new speech model is a row in `clawt-call-models.c`** with its checksum, and only after somebody has listened to it.
 
 ## Shapes That Keep Recurring

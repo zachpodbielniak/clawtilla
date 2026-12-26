@@ -1311,7 +1311,7 @@ Talking to an agent out loud ([[file:calls.org][calls.org]]). A client asks for 
 | ~call.status~ | any client | | ~enabled~ (a JSON boolean), ~calls~ (array of calls) |
 | ~call.check~ | any client | ~agent~ or nothing | ~speak~ and ~hear~, each ~{ok, ms, text, error, leaves}~ |
 
-A call is ~call~ (its id), ~agent~, ~room~ and ~session~ (the session it is held in, and that session's name), ~state~ (=starting=, =live=, =ended=), ~activity~ (=listening=, =thinking=, =speaking=), ~muted~ (a JSON boolean), ~started_at~ (integer, microseconds; 0 before it is live) and, when there is one, ~trouble~ (something failed and the call goes on), ~reason~ (why it ended) and ~leaves~ (the machines its sound is sent to, separated by commas; missing when it stays on the daemon's).
+A call is ~call~ (its id), ~agent~, ~room~, ~sid~ (since 0.108.0) and ~session~ (the room, id and name of the session it is held in), ~state~ (=starting=, =live=, =ended=), ~activity~ (=listening=, =thinking=, =speaking=), ~muted~ (a JSON boolean), ~started_at~ (integer, microseconds; 0 before it is live) and, when there is one, ~trouble~ (something failed and the call goes on), ~reason~ (why it ended) and ~leaves~ (the machines its sound is sent to, separated by commas; missing when it stays on the daemon's).
 
 - ~call.start~ is refused when calls are off for the fleet or the agent (~permission_denied~), when the agent is not running (~agent_state~), when what hears or speaks is not set up (the message names the key), and when this connection is on a call (~already_exists~).
 - The token opens one media connection, once, within 20 seconds. It is in that reply and nowhere else. A wrong one, a used one and a call that does not exist get the same words, and the connection is closed.

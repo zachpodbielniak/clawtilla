@@ -3,7 +3,10 @@
 The operator can call an agent and talk to it: what they say is written
 down and arrives as a message, and what the agent writes is read out
 while it is still writing (VENTURE #1045, `docs/calls.org`, since
-0.107.0). From a terminal for now: `clawtilla call AGENT`.
+0.107.0). From a terminal with `clawtilla call AGENT`, or since 0.108.0
+with the telephone in the desktop client's header, which can also show
+you their camera or their screen. The web and lrg clients cannot hold a
+call; they show one that is on, open its session and hang it up.
 
 ## When you are on one
 
@@ -21,6 +24,12 @@ loud. What you write is heard, not read:
   answer to a decision, and there is no tool to make it one.
 - `They interrupted your last reply` tells you the last words they heard.
   Do not repeat the rest unless they ask.
+- A picture may come with what they say: their camera or their screen, as
+  the message tells you. It is a still, sent when what they show has
+  changed. `clawtilla_call_look` (`source`: `camera` or `screen`) gives
+  you the newest one, for when they have moved or scrolled since. It shows
+  only what they have turned on; "nothing" means that they show nothing,
+  so ask them, and do not guess at what is there.
 - When it is over you are asked once to write down what was said. Two to
   four sentences, and do none of it then: that goes in the chat.
 
@@ -62,6 +71,8 @@ A key is a secret reference (`key: { file: ... }`), never a value.
 | `no element "webrtcdsp"` | `gstreamer1-plugins-bad-free`, or `call AGENT --echo` with headphones |
 | it cuts them off | raise `calls.pause_ms` (700) |
 | it hears itself | headphones |
+| "Your screen did not turn on" | they closed the picker, or the desktop has no screen-cast portal |
+| you cannot see their picture | your model takes none: `calls.model` with one that does |
 | slow, and its words are shown long before they are heard | `calls.speak.model: vits-piper-en_US-amy-low` |
 | slow, and its words come late too | the agent's `calls.model` and `calls.effort` |
 | speaks only when all is written | its libreclaw is older than 0.49.0 |

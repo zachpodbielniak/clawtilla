@@ -6124,6 +6124,7 @@ clawt_gtk_load_history(ClawtWindow *self)
 {
     /* Every change of conversation comes through here: the eye follows. */
     clawt_gtk_view_sync(self);
+    clawt_gtk_call_sync(self);
 
     g_autoptr(JsonNode) reply = NULL;
     JsonArray *messages;
