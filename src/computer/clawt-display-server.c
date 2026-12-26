@@ -2467,6 +2467,20 @@ clawt_display_server_list_windows(ClawtDisplayServer *self, GError **error)
 }
 
 /*
+ * All a tool printed, without the space around it.  A tool that printed
+ * nothing -- a window with no name -- has NULL for its bytes, and that is
+ * "" here rather than no answer.
+ */
+static gchar *
+tool_text(GBytes *out)
+{
+    gsize length = 0;
+    const gchar *data = g_bytes_get_data(out, &length);
+
+    return g_strstrip(g_strndup(data != NULL ? data : "", length));
+}
+
+/*
  * What X calls the focus, as a title.  With no window manager, or with
  * nothing open, X answers "none" (0) or "wherever the pointer is" (1), and
  * plain `getwindowfocus` then asks window 1 for its name and fails.  That is
@@ -2482,7 +2496,6 @@ x_focused_title(ClawtDisplayServer *self, GError **error)
     g_autoptr(GBytes) focus = NULL;
     g_autoptr(GBytes) name = NULL;
     g_autofree gchar *id = NULL;
-    gchar *title;
 
     if (xdotool == NULL)
         return NULL;
@@ -2494,10 +2507,8 @@ x_focused_title(ClawtDisplayServer *self, GError **error)
     }
     if (focus == NULL)
         return NULL;
-    id = g_strndup(g_bytes_get_size(focus) > 0
-                       ? g_bytes_get_data(focus, NULL) : "",
-                   g_bytes_get_size(focus));
-    if (!g_ascii_isdigit(*g_strstrip(id))) {
+    id = tool_text(focus);
+    if (!g_ascii_isdigit(*id)) {
         g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
                             "xdotool named no focused window");
         return NULL;
@@ -2513,11 +2524,7 @@ x_focused_title(ClawtDisplayServer *self, GError **error)
     }
     if (name == NULL)
         return NULL;
-    /* A window with no name prints nothing, and no bytes are a NULL here. */
-    title = g_strndup(g_bytes_get_size(name) > 0
-                          ? g_bytes_get_data(name, NULL) : "",
-                      g_bytes_get_size(name));
-    return g_strstrip(title);
+    return tool_text(name);
 }
 
 gchar *
