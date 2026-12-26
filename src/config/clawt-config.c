@@ -5332,6 +5332,46 @@ warn_about_triggers(ClawtConfig *self)
 }
 
 /*
+ * What makes a call fail before anybody speaks, said once at load: hours
+ * that cannot be read keep every agent from ringing, a name that is no
+ * Matrix id is rung nowhere, and a voice model that is not set up answers
+ * for nobody.  Each is said again where it bites, which may be at night.
+ */
+static void
+warn_about_calls(ClawtConfig *self)
+{
+	const gchar *quiet = clawt_config_get_string(self, "calls.quiet_hours");
+	const gchar *user = clawt_config_get_string(self, "calls.matrix_user");
+	gint start = 0;
+	gint end = 0;
+	guint i;
+
+	if (quiet != NULL && *quiet != '\0' &&
+	    !clawt_notify_parse_quiet_hours(quiet, &start, &end))
+		g_ptr_array_add(self->warnings, g_strdup_printf(
+			"calls.quiet_hours '%s' cannot be read (it is written as "
+			"22:00-08:00), so no agent may ring you at all", quiet));
+	if (user != NULL && *user != '\0' &&
+	    (*user != '@' || strchr(user, ':') == NULL))
+		g_ptr_array_add(self->warnings, g_strdup_printf(
+			"calls.matrix_user '%s' is no Matrix id (it is written as "
+			"@you:example.org), so nobody is rung there", user));
+	if (clawt_config_get_enum(self, "calls.realtime.service") !=
+	    CLAWT_CALL_REALTIME_SERVICE_NONE)
+		return;
+	for (i = 0; i < self->agents->len; i++) {
+		ClawtAgentConfig *agent = g_ptr_array_index(self->agents, i);
+
+		if (clawt_agent_config_get_enum(agent, "calls.mode") ==
+		    CLAWT_CALL_MODE_REALTIME)
+			g_ptr_array_add(self->warnings, g_strdup_printf(
+				"agent '%s': calls.mode is realtime and "
+				"calls.realtime.service is none, so it cannot be called",
+				clawt_agent_config_get_id(agent)));
+	}
+}
+
+/*
  * A routine that cannot do what it says, said once at load.  A warning:
  * the file loads, and every other routine in it runs.  The daemon refuses
  * the same thing where it is written (clawt_daemon_routine_save()).
@@ -5621,6 +5661,7 @@ config_from_parser(YamlParser *parser, const gchar *path, GError **error)
     warn_about_routines(self);
     reload_triggers(self);
     warn_about_triggers(self);
+    warn_about_calls(self);
 
     return self;
 }

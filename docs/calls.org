@@ -378,6 +378,7 @@ Begin with =clawtilla call check=, on its own or with an agent's name. It speaks
 | "The realtime voice hung up", and the call goes on | the line to the service dropped and is dialled again | nothing; when the call ends with it, =clawtilla call check AGENT= |
 | The voice answers what only the agent can know | a voice model guesses | tell it so in the agent's =SOUL.org=, or =agents.calls.mode: agent= |
 | An agent says that it may not call you | =agents.calls.may_call_me= is off, or it was started before you turned it on | set it, and restart the agent |
+| =clawtilla config validate= warns about =calls.quiet_hours=, =calls.matrix_user= or =agents.calls.mode= | a value that would keep a call from working | what the warning says |
 | "Not rung: ..." | the words after it say what stopped it | the table in [[*When an agent calls you][When an agent calls you]] |
 | It rang and you heard nothing | no client was open | a notifier with the =call= kind, or =calls.matrix_user= |
 | "that call is not ringing any more" | answered elsewhere, or over | the chat says which |
