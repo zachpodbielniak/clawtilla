@@ -33,7 +33,7 @@ deps/libreclaw/deps/ai-glib/tools/build-sherpa.sh
 
 # once: a model that hears and one that speaks
 clawtilla call models download sherpa-onnx-streaming-zipformer-en-2023-06-26
-clawtilla call models download kokoro-int8-en-v0_19
+clawtilla call models download vits-piper-en_US-amy-low
 #+end_src
 
 #+begin_src yaml
@@ -43,7 +43,7 @@ calls:
     model: sherpa-onnx-streaming-zipformer-en-2023-06-26
   speak:
     service: local
-    model: kokoro-int8-en-v0_19
+    model: vits-piper-en_US-amy-low
 #+end_src
 
 #+begin_src sh
@@ -55,12 +55,14 @@ clawtilla call chief
 =call check= answers with what it did and how long each half took:
 
 #+begin_example
-Speaking  ok, 3343 ms; no sound leaves the daemon's machine
-Hearing   ok, 1738 ms; no sound leaves the daemon's machine
+Speaking  ok, 1077 ms; no sound leaves the daemon's machine
+Hearing   ok, 1721 ms; no sound leaves the daemon's machine
           it heard: the quick brown fox jumps over the lazy dog
 #+end_example
 
 The times are for a whole sentence, with the model loaded first. On a call it is loaded once, when the call begins.
+
+This voice needs =espeak-ng= installed. =kokoro-int8-en-v0_19= sounds better and does not, and is much slower to begin: see [[*How soon it answers][How soon it answers]].
 
 ** Choosing what hears and what speaks
 
@@ -127,6 +129,21 @@ agents:
 #+end_src
 
 =agents.calls.model= and =agents.calls.effort= are for the call's turns alone. The agent's chat and its other work go on with the model it always uses.
+
+*** How soon it answers
+
+Measured on 2026-12-26 with clawtilla 0.107.0 and Claude Code 2.1.358, on a desktop with 20 processors: two calls of five short questions, everything but the agent's model on the same machine. The times are averages, in seconds, from the end of the caller's last word.
+
+| Until | opus, Kokoro voice | claude-haiku-5-5, Piper voice |
+|-------+--------------------+-------------------------------|
+| the words go to the agent | 0.8 | 0.8 |
+| its first sentence is written | 1.9 | 1.7 |
+| the first sound | 6.3 (3.9 to 8.3) | 1.9 (1.8 to 2.1) |
+
+- *The local voice decides it, more than the agent does.* The first sentence is made whole before any of it is heard. =kokoro-int8-en-v0_19= took 2.3 to 6.5 seconds over that, the longer the sentence the longer the wait; =vits-piper-en_US-amy-low= took 0.1 to 0.3.
+- *The words go when you have been silent* for =calls.pause_ms= (700), which is most of the first line.
+- *Opus and Haiku were within 0.2 seconds of each other* here, for answers that needed no tool and no thought.
+- Not measured: a turn that uses a tool, a long conversation, a real microphone (the questions were a synthetic voice, and some were misheard), a cloud speech service, a slower machine.
 
 ** On a call
 
@@ -210,7 +227,8 @@ Begin with =clawtilla call check=, on its own or with an agent's name. It speaks
 | It connects, and hears nothing | the wrong microphone, or a muted one | press =m=; name one with =--input= |
 | It cuts you off | you pause for longer than it waits | raise =calls.pause_ms= to 1000 or more |
 | It hears itself, and stops for its own voice | the speaker reaches the microphone past the canceller | headphones; and not =--echo= without them |
-| It is slow to answer | the agent's model, most often, and not the speech | =agents.calls.model= and =agents.calls.effort=; then =calls.pause_ms= down |
+| It is slow to answer: its words are in the terminal seconds before you hear them | the voice; Kokoro on the daemon's own processor is slow | =calls.speak.model: vits-piper-en_US-amy-low= |
+| It is slow to answer: its words come late too | the agent's model, or a tool it uses | =agents.calls.model= and =agents.calls.effort=; then =calls.pause_ms= down |
 | It answers only when it has written everything | this agent's libreclaw is older than 0.49.0 and does not send words as they are written | update it: =make deps=, and restart the agent |
 | Its voice is too deep and slow, or too high and fast | the server's samples have another rate than was thought | =calls.speak.sample_rate= |
 | "lost the daemon" | the connection broke; the call is over | call again: the chat has the line about it |

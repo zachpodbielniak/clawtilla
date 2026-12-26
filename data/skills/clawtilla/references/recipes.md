@@ -184,8 +184,8 @@ Tailnet only, never Funnel; a Funnel turned on later takes the handler down (`se
 
 ## Let the operator call an agent
 
-1. `clawtilla call models`, then `clawtilla call models download sherpa-onnx-streaming-zipformer-en-2023-06-26` and `... kokoro-int8-en-v0_19` (over 400 MB: ask first; run it on the daemon's machine).
-2. In clawtilla.yaml (`clawtilla config edit`, which reloads on save): `calls: {hear: {service: local, model: sherpa-onnx-streaming-zipformer-en-2023-06-26}, speak: {service: local, model: kokoro-int8-en-v0_19}}`.
+1. `clawtilla call models`, then `clawtilla call models download sherpa-onnx-streaming-zipformer-en-2023-06-26` and `... vits-piper-en_US-amy-low` (almost 400 MB: ask first; run it on the daemon's machine; this voice needs `espeak-ng`).
+2. In clawtilla.yaml (`clawtilla config edit`, which reloads on save): `calls: {hear: {service: local, model: sherpa-onnx-streaming-zipformer-en-2023-06-26}, speak: {service: local, model: vits-piper-en_US-amy-low}}`.
 3. `clawtilla call check` until both halves say `ok`.
 4. Quicker answers: `clawtilla agent set <agent> calls.model <a fast model of its provider>`.
 5. The operator runs `clawtilla call <agent>`. See [calls.md](calls.md).

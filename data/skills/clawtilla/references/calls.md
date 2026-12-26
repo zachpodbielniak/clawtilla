@@ -45,8 +45,10 @@ are set.
 4. `clawtilla call check` (or `call check AGENT`, in its own voice). It speaks a sentence and listens to it, and names the setting that is missing.
 
 Each agent, with `clawtilla agent set AGENT KEY VALUE`: `calls.enabled` (on
-by default), `calls.voice`, `calls.model`, `calls.effort`. A faster model for calls is the first thing to try when it
-is slow to answer; it leaves the agent's other work on its usual one.
+by default), `calls.voice`, `calls.model`, `calls.effort`. A faster model for calls helps when
+its words come late, and leaves its other work on its usual one. When the
+words are written seconds before they are heard it is the voice: use
+`vits-piper-en_US-amy-low` (needs `espeak-ng`), not Kokoro.
 
 A key is a secret reference (`key: { file: ... }`), never a value.
 
@@ -60,7 +62,8 @@ A key is a secret reference (`key: { file: ... }`), never a value.
 | `no element "webrtcdsp"` | `gstreamer1-plugins-bad-free`, or `call AGENT --echo` with headphones |
 | it cuts them off | raise `calls.pause_ms` (700) |
 | it hears itself | headphones |
-| slow to answer | the agent's `calls.model` and `calls.effort` |
+| slow, and its words are shown long before they are heard | `calls.speak.model: vits-piper-en_US-amy-low` |
+| slow, and its words come late too | the agent's `calls.model` and `calls.effort` |
 | speaks only when all is written | its libreclaw is older than 0.49.0 |
 
 Everything said is in the call's archived session: `clawtilla session
