@@ -289,6 +289,9 @@ struct _ClawtIpcServer {
 
     ClawtIpcFederationHandler fed_handler;
     gpointer                  fed_handler_data;
+
+    ClawtIpcMediaHandler media_handler;
+    gpointer             media_handler_data;
     GDestroyNotify  handler_destroy;
 
     /*
@@ -1569,6 +1572,60 @@ handle_builtin(ClawtIpcServer *self, Client *client, JsonNode *request,
 }
 
 /*
+ * `call.media`: this connection becomes a call's sound and pictures.
+ *
+ * It has to be fresh.  Something still to be written would land in the
+ * middle of the media, and so would the answer to an earlier request.
+ *
+ * Returns: %FALSE when the connection is no longer the server's
+ */
+static gboolean
+take_media(ClawtIpcServer *self, Client *client, JsonNode *request)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonObject) empty = json_object_new();
+    g_autoptr(JsonNode) accepted = clawt_ipc_response_new(
+        request, json_node_init_object(json_node_alloc(), empty));
+    g_autofree gchar *answer = clawt_ipc_frame_to_line(accepted);
+    JsonNode *refusal;
+
+    if (self->media_handler == NULL)
+        g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_NOT_SUPPORTED,
+                            "this daemon takes no calls");
+    else if (client->writing || client->pending->len > 0 ||
+             client->owed > 0 || client->subscribed ||
+             clawt_line_reader_held(client->inbound) > 0)
+        g_set_error_literal(&error, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                            "call.media is the first and only frame of a "
+                            "connection of its own, and its answer comes "
+                            "before any media");
+    else if (self->media_handler(self, clawt_ipc_frame_get_payload(request),
+                                 client->tls != NULL
+                                     ? client->tls
+                                     : G_IO_STREAM(client->connection),
+                                 client->connection, answer,
+                                 self->media_handler_data, &error)) {
+        /*
+         * Not client_close(): the connection lives on, in other hands.
+         * No read is out, because this one is still being dispatched.
+         */
+        client->closing = TRUE;
+        client_disarm_write_timer(client);
+        client_disarm_hello_timer(client);
+        client->server = NULL;
+        g_ptr_array_remove(self->clients, client);
+        return FALSE;
+    }
+
+    refusal = clawt_ipc_error_new(request, error->code, error->message);
+    client_send(client, refusal);
+    json_node_unref(refusal);
+    /* One guess to a connection. */
+    client_close_when_written(client);
+    return FALSE;
+}
+
+/*
  * One complete frame.
  *
  * Returns: %FALSE when the client was closed and the caller must stop.
@@ -1687,6 +1744,11 @@ dispatch_line(Client *client, const gchar *line, gsize length)
         json_node_unref(reply);
         return TRUE;
     }
+
+    /* It carries a token of its own; no agent or fleet gets this far. */
+    if (client->agent_id == NULL &&
+        g_strcmp0(clawt_ipc_frame_get_kind(request), "call.media") == 0)
+        return take_media(self, client, request);
 
     /*
      * The token is checked before anything is dispatched, including the
@@ -2171,6 +2233,17 @@ clawt_ipc_server_set_federation_handler(ClawtIpcServer            *self,
 
     self->fed_handler = handler;
     self->fed_handler_data = user_data;
+}
+
+void
+clawt_ipc_server_set_media_handler(ClawtIpcServer       *self,
+                                   ClawtIpcMediaHandler  handler,
+                                   gpointer              user_data)
+{
+    g_return_if_fail(CLAWT_IS_IPC_SERVER(self));
+
+    self->media_handler = handler;
+    self->media_handler_data = user_data;
 }
 
 guint

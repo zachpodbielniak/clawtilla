@@ -30,6 +30,7 @@ struct _ClawtCallLine {
 	gboolean              writing;
 	gboolean              leaving;  /* the goodbye is the last frame */
 	gboolean              closed;
+	gboolean              goodbye_heard;
 	gchar                *reason;
 	GSource              *goodbye;
 	guint8                chunk[READ_BYTES];
@@ -112,6 +113,7 @@ take_frames(ClawtCallLine *self)
 			g_autoptr(JsonObject) said =
 				clawt_call_media_parse_json(payload);
 
+			self->goodbye_heard = TRUE;
 			finish(self, said != NULL
 				? json_object_get_string_member_with_default(said,
 					"reason", "hung up")
@@ -336,6 +338,14 @@ clawt_call_line_is_open(ClawtCallLine *self)
 	g_return_val_if_fail(CLAWT_IS_CALL_LINE(self), FALSE);
 
 	return !self->closed && !self->leaving;
+}
+
+gboolean
+clawt_call_line_said_goodbye(ClawtCallLine *self)
+{
+	g_return_val_if_fail(CLAWT_IS_CALL_LINE(self), FALSE);
+
+	return self->goodbye_heard;
 }
 
 ClawtCallLine *

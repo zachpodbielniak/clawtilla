@@ -102,4 +102,15 @@ void clawt_call_line_close(ClawtCallLine *self, const gchar *reason);
  */
 gboolean clawt_call_line_is_open(ClawtCallLine *self);
 
+/**
+ * clawt_call_line_said_goodbye:
+ * @self: a line that has closed
+ *
+ * Returns: whether the other end said that it was leaving, and why; an end
+ *   that crashed did not
+ *
+ * Since: 0.107.0
+ */
+gboolean clawt_call_line_said_goodbye(ClawtCallLine *self);
+
 G_END_DECLS

@@ -2134,6 +2134,200 @@ clawt_client_connect_finish(ClawtClient   *self,
     return g_task_propagate_boolean(G_TASK(result), error);
 }
 
+/* ── A call's media, on a connection of its own ──────────────────── */
+
+/* The answer to call.media is one short line. */
+#define MEDIA_ANSWER_MAX (64 * 1024)
+
+typedef struct {
+    GIOStream  *stream;
+    gchar      *request;   /* the line; it holds the token */
+    GByteArray *got;       /* the answer so far, and what follows it */
+    guint8      chunk[4096];
+} MediaOpen;
+
+static void
+media_open_free(gpointer data)
+{
+    MediaOpen *open = data;
+
+    if (open->stream != NULL) {
+        g_io_stream_close(open->stream, NULL, NULL);
+        g_object_unref(open->stream);
+    }
+    explicit_bzero(open->request, strlen(open->request));
+    g_free(open->request);
+    g_byte_array_unref(open->got);
+    g_free(open);
+}
+
+static void on_media_answer(GObject *source, GAsyncResult *result,
+                            gpointer user_data);
+
+static void
+read_media_answer(GTask *task)
+{
+    MediaOpen *open = g_task_get_task_data(task);
+
+    g_input_stream_read_async(g_io_stream_get_input_stream(open->stream),
+                              open->chunk, sizeof open->chunk,
+                              G_PRIORITY_DEFAULT, g_task_get_cancellable(task),
+                              on_media_answer, task);
+}
+
+static void
+on_media_answer(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    MediaOpen *open = g_task_get_task_data(task);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonNode) answer = NULL;
+    g_autofree gchar *line = NULL;
+    const guint8 *end;
+    gssize got = g_input_stream_read_finish(G_INPUT_STREAM(source), result,
+                                            &error);
+    gsize length;
+
+    if (got <= 0) {
+        if (error == NULL)
+            g_set_error_literal(&error, CLAWT_ERROR,
+                                CLAWT_ERROR_NOT_CONNECTED,
+                                "the daemon closed the call's connection");
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+
+    g_byte_array_append(open->got, open->chunk, (guint)got);
+    end = memchr(open->got->data, '\n', open->got->len);
+    if (end == NULL) {
+        if (open->got->len > MEDIA_ANSWER_MAX)
+            g_task_return_new_error(task, CLAWT_ERROR, CLAWT_ERROR_PROTOCOL,
+                                    "that is not an answer to call.media");
+        else
+            read_media_answer(g_steal_pointer(&task));
+        return;
+    }
+
+    length = (gsize)(end - open->got->data);
+    line = g_strndup((const gchar *)open->got->data, length);
+    answer = clawt_ipc_frame_from_line(line, &error);
+    if (answer != NULL && clawt_ipc_frame_is_error(answer))
+        error = clawt_ipc_frame_to_error(answer);
+    if (error != NULL) {
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+    g_byte_array_remove_range(open->got, 0, (guint)length + 1);
+    g_task_return_pointer(task, g_steal_pointer(&open->stream),
+                          g_object_unref);
+}
+
+static void
+on_media_asked(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    g_autoptr(GError) error = NULL;
+
+    if (!g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), result,
+                                          NULL, &error))
+        g_task_return_error(task, g_steal_pointer(&error));
+    else
+        read_media_answer(g_steal_pointer(&task));
+}
+
+static void
+on_media_connected(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    g_autoptr(GTask) task = user_data;
+    ClawtClient *self = g_task_get_source_object(task);
+    MediaOpen *open = g_task_get_task_data(task);
+    GCancellable *cancellable = g_task_get_cancellable(task);
+    g_autoptr(GError) error = NULL;
+    GSocketConnection *connection = self->socket_path != NULL
+        ? g_socket_client_connect_finish(G_SOCKET_CLIENT(source), result,
+                                         &error)
+        : g_socket_client_connect_to_host_finish(G_SOCKET_CLIENT(source),
+                                                 result, &error);
+
+    if (connection == NULL) {
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+    if (self->socket_path == NULL)
+        arm_keepalive(self, connection);
+
+    open->stream = G_IO_STREAM(connection);
+    g_output_stream_write_all_async(
+        g_io_stream_get_output_stream(open->stream), open->request,
+        strlen(open->request), G_PRIORITY_DEFAULT, cancellable,
+        on_media_asked, g_steal_pointer(&task));
+}
+
+void
+clawt_client_open_media_async(ClawtClient         *self,
+                              const gchar         *call,
+                              const gchar         *token,
+                              GCancellable        *cancellable,
+                              GAsyncReadyCallback  callback,
+                              gpointer             user_data)
+{
+    g_autoptr(GSocketClient) socket_client = NULL;
+    g_autoptr(JsonObject) object = NULL;
+    g_autoptr(JsonNode) request = NULL;
+    MediaOpen *open;
+    GTask *task;
+
+    g_return_if_fail(CLAWT_IS_CLIENT(self));
+    g_return_if_fail(call != NULL && token != NULL);
+
+    object = json_object_new();
+    json_object_set_string_member(object, "call", call);
+    json_object_set_string_member(object, "token", token);
+    request = clawt_ipc_request_new("call.media", "media");
+    clawt_ipc_frame_set_payload(request, json_node_init_object(
+        json_node_alloc(), object));
+
+    open = g_new0(MediaOpen, 1);
+    open->got = g_byte_array_new();
+    open->request = clawt_ipc_frame_to_line(request);
+
+    task = g_task_new(self, cancellable, callback, user_data);
+    g_task_set_source_tag(task, clawt_client_open_media_async);
+    g_task_set_task_data(task, open, media_open_free);
+
+    socket_client = make_socket_client(self);
+    if (self->socket_path != NULL) {
+        g_autoptr(GSocketAddress) address =
+            g_unix_socket_address_new(self->socket_path);
+
+        g_socket_client_connect_async(socket_client,
+                                      G_SOCKET_CONNECTABLE(address),
+                                      cancellable, on_media_connected, task);
+    } else {
+        g_socket_client_connect_to_host_async(socket_client, self->host,
+                                              self->port, cancellable,
+                                              on_media_connected, task);
+    }
+}
+
+GIOStream *
+clawt_client_open_media_finish(ClawtClient   *self,
+                               GAsyncResult  *result,
+                               GBytes       **first,
+                               GError       **error)
+{
+    MediaOpen *open;
+
+    g_return_val_if_fail(CLAWT_IS_CLIENT(self), NULL);
+    g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+    open = g_task_get_task_data(G_TASK(result));
+    if (first != NULL)
+        *first = open->got->len > 0
+            ? g_bytes_new(open->got->data, open->got->len) : NULL;
+    return g_task_propagate_pointer(G_TASK(result), error);
+}
+
 void
 clawt_client_disconnect(ClawtClient *self)
 {

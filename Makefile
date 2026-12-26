@@ -286,6 +286,10 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/call/clawt-call-responder.h \
 	$(SRCDIR)/call/clawt-call-speech.h \
 	$(SRCDIR)/call/clawt-call-engine.h \
+	$(SRCDIR)/call/clawt-call-pipe.h \
+	$(SRCDIR)/call/clawt-call.h \
+	$(SRCDIR)/call/clawt-call-check.h \
+	$(SRCDIR)/call/clawt-call-helper.h \
 	$(SRCDIR)/inbox/clawt-inbox-store.h \
 	$(SRCDIR)/inbox/clawt-inbox-backend.h \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.h \
@@ -670,6 +674,10 @@ LIB_SOURCES = \
 	$(SRCDIR)/call/clawt-call-responder.c \
 	$(SRCDIR)/call/clawt-call-speech.c \
 	$(SRCDIR)/call/clawt-call-engine.c \
+	$(SRCDIR)/call/clawt-call-pipe.c \
+	$(SRCDIR)/call/clawt-call.c \
+	$(SRCDIR)/call/clawt-call-check.c \
+	$(SRCDIR)/call/clawt-call-helper.c \
 	$(SRCDIR)/inbox/clawt-inbox-store.c \
 	$(SRCDIR)/inbox/clawt-inbox-backend.c \
 	$(SRCDIR)/inbox/clawt-inbox-agentmail.c \
@@ -792,7 +800,7 @@ all:
 	@$(MAKE) --no-print-directory all-impl
 
 .PHONY: all-impl  ## @internal
-all-impl: gsurf-bin $(OUTDIR)/clawt-version.h shared static daemon cli mcp-server relay \
+all-impl: gsurf-bin $(OUTDIR)/clawt-version.h shared static daemon cli mcp-server relay call-helper \
           gtk web lrg office $(PROJECT_NAME)-1.0.pc plugins pod-modules gir matrix-peer
 
 # ── gsurf (GSURF=1) ───────────────────────────────────────────────────
@@ -1264,6 +1272,20 @@ $(RELAY_BIN_TARGET): $(RELAY_SOURCES) | $(OUTDIR)
 	$(CC) $(CFLAGS) $(RELAY_SOURCES) -o $@ \
 		$(shell pkg-config --libs gio-unix-2.0)
 
+# clawtilla-call is one call's voice: the daemon starts one for each call
+# and hands it two sockets (docs/calls.org).
+CALL_SRCDIR     = clients/call
+CALL_SOURCES    = $(wildcard $(CALL_SRCDIR)/*.c)
+CALL_BIN_NAME   = clawtilla-call
+CALL_BIN_TARGET = $(OUTDIR)/$(CALL_BIN_NAME)
+
+.PHONY: call-helper  ## Build clawtilla-call only (hears and speaks for an agent on a call)
+call-helper: $(CALL_BIN_TARGET)
+
+$(CALL_BIN_TARGET): $(CALL_SOURCES) $(LIB_STATIC) | $(OUTDIR) $(OUTDIR)/clawt-version.h
+	@echo "Building $(CALL_BIN_NAME)..."
+	$(CC) $(CFLAGS) $(CALL_SOURCES) -o $@ $(LIB_STATIC) $(LDFLAGS)
+
 # CLAWT_BINDIR is baked in so the .mcp.json clawtilla writes for an agent
 # names the binary this build installs, rather than whatever else is on
 # PATH when the agent starts.
@@ -1676,6 +1698,8 @@ $(OUTDIR)/tests/test-sandbox-probe: $(SANDBOX_PROBE)
 $(OUTDIR)/tests/test-backup: $(CLI_BIN_TARGET)
 # The offline validator test exercises argument parsing in the real CLI.
 $(OUTDIR)/tests/test-config-offline: $(CLI_BIN_TARGET)
+# The call connection test starts the real clawtilla-call.
+$(OUTDIR)/tests/test-call-connect: $(CALL_BIN_TARGET)
 # The sentinel test runs the real CLI as the daemon's child.
 $(OUTDIR)/tests/test-sentinel: $(CLI_BIN_TARGET)
 # The policy hook test runs the real CLI's policy-hook against a fake daemon.
@@ -1772,6 +1796,7 @@ install: all
 	install -m 755 $(CLI_BIN_TARGET) $(DESTDIR)$(BINDIR)/
 	install -m 755 $(MCP_BIN_TARGET) $(DESTDIR)$(BINDIR)/
 	install -m 755 $(RELAY_BIN_TARGET) $(DESTDIR)$(BINDIR)/
+	install -m 755 $(CALL_BIN_TARGET) $(DESTDIR)$(BINDIR)/
 	@[ -x $(GTK_BIN_TARGET) ] && install -m 755 $(GTK_BIN_TARGET) $(DESTDIR)$(BINDIR)/ || true
 	@[ -x $(WEB_BIN_TARGET) ] && install -m 755 $(WEB_BIN_TARGET) $(DESTDIR)$(BINDIR)/ || true
 	@[ -x $(LRG_BIN_TARGET) ] && install -m 755 $(LRG_BIN_TARGET) $(DESTDIR)$(BINDIR)/ || true
@@ -1849,6 +1874,7 @@ uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(CLI_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(MCP_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(RELAY_BIN_NAME)
+	rm -f $(DESTDIR)$(BINDIR)/$(CALL_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(GTK_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(WEB_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(LRG_BIN_NAME)

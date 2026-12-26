@@ -167,6 +167,25 @@ clawt_net_address_class_get_type(void)
     return g_define_type_id__volatile;
 }
 
+/* Register ClawtCallState as a GLib enum type */
+GType
+clawt_call_state_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { CLAWT_CALL_STATE_STARTING, "CLAWT_CALL_STATE_STARTING", "starting" },
+            { CLAWT_CALL_STATE_LIVE, "CLAWT_CALL_STATE_LIVE", "live" },
+            { CLAWT_CALL_STATE_ENDED, "CLAWT_CALL_STATE_ENDED", "ended" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("ClawtCallState", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}
+
 /* Register ClawtCallService as a GLib enum type */
 GType
 clawt_call_service_get_type(void)

@@ -465,4 +465,43 @@ guint clawt_client_count_wiped_buffers(void);
  */
 void clawt_client_set_default_timeout(gint timeout_seconds);
 
+/**
+ * clawt_client_open_media_async:
+ * @self: a client
+ * @call: the call
+ * @token: what `call.start` answered
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when the daemon has answered
+ * @user_data: data for @callback
+ *
+ * Opens a second connection to the same daemon, as @self's was opened, for
+ * the sound and pictures of a call.  @self itself is not touched.
+ *
+ * Since: 0.107.0
+ */
+void clawt_client_open_media_async(ClawtClient         *self,
+                                   const gchar         *call,
+                                   const gchar         *token,
+                                   GCancellable        *cancellable,
+                                   GAsyncReadyCallback  callback,
+                                   gpointer             user_data);
+
+/**
+ * clawt_client_open_media_finish:
+ * @self: a client
+ * @result: the result
+ * @first: (out) (transfer full) (nullable): media that has come already,
+ *   for clawt_call_line_start()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: (transfer full): the connection, for clawt_call_line_new(), or
+ *   %NULL on error
+ *
+ * Since: 0.107.0
+ */
+GIOStream *clawt_client_open_media_finish(ClawtClient   *self,
+                                          GAsyncResult  *result,
+                                          GBytes       **first,
+                                          GError       **error);
+
 G_END_DECLS

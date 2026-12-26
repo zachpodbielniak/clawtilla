@@ -317,6 +317,50 @@ void clawt_ipc_server_set_federation_handler(ClawtIpcServer            *self,
                                              gpointer                   user_data);
 
 /**
+ * ClawtIpcMediaHandler:
+ * @server: the server
+ * @payload: (nullable): what the `call.media` frame said
+ * @stream: the connection, or the TLS layer over it
+ * @connection: the connection itself
+ * @answer: the line that tells it that it was accepted
+ * @user_data: data given with the handler
+ * @error: (out) (optional): why it is refused
+ *
+ * Takes a connection that carries a call's media from here on.  A handler
+ * that accepts takes its own references and writes @answer before anything
+ * else; the server forgets the connection without closing it.
+ *
+ * Returns: whether it was accepted
+ *
+ * Since: 0.107.0
+ */
+typedef gboolean (*ClawtIpcMediaHandler)(ClawtIpcServer     *server,
+                                         JsonObject         *payload,
+                                         GIOStream          *stream,
+                                         GSocketConnection  *connection,
+                                         const gchar        *answer,
+                                         gpointer            user_data,
+                                         GError            **error);
+
+/**
+ * clawt_ipc_server_set_media_handler:
+ * @self: a #ClawtIpcServer
+ * @handler: (nullable) (scope forever): takes `call.media` connections;
+ *   %NULL refuses them
+ * @user_data: data for @handler
+ *
+ * `call.media` is the one frame a connection may send before
+ * `control.hello`: the token in it, which `call.start` gave out once, is
+ * what says who it is.  It has to be the first and only frame, and an
+ * agent's socket and another fleet never get here.
+ *
+ * Since: 0.107.0
+ */
+void clawt_ipc_server_set_media_handler(ClawtIpcServer       *self,
+                                        ClawtIpcMediaHandler  handler,
+                                        gpointer              user_data);
+
+/**
  * clawt_ipc_server_push_to_fleet:
  * @self: a #ClawtIpcServer
  * @fleet: a fleet id
