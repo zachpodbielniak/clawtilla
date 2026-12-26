@@ -16,6 +16,8 @@
 #include "../../clients/gtk/gtk-call.c"
 #include "core/daemon-call.h"
 
+#include <gst/gst.h>
+
 #include "clawt-test-call-daemon.h"
 
 typedef struct {
@@ -212,6 +214,14 @@ play(Fixture *f)
 	                     clawt_call_media_sound(++f->number, 24000, sound));
 }
 
+static void
+hang_up(Fixture *f)
+{
+	ClawtGtkCall *call = f->window->call;
+
+	click(gtk_widget_get_last_child(gtk_widget_get_parent(call->mute)));
+}
+
 /* ── The card ────────────────────────────────────────────────────── */
 
 static void
@@ -276,15 +286,42 @@ test_talking(Fixture *f, gconstpointer data)
 	g_assert_cmpstr(gtk_widget_get_tooltip_text(call->button), ==,
 	                "You are on a call with chief");
 
-	{
-		GtkWidget *controls = gtk_widget_get_parent(call->mute);
-
-		click(gtk_widget_get_last_child(controls));
-	}
+	hang_up(f);
 	g_assert_false(card_shown(f));
 	clawt_test_call_wait(test_count_ended(&f->daemon) == 1);
 	g_assert_cmpstr(gtk_widget_get_tooltip_text(call->button), ==,
 	                "Call kudu");
+}
+
+/*
+ * A second call from the same window, with the echo canceller on as it is
+ * for a person.  Every other case turns it off, which is how a canceller
+ * that worked for the first call of a program and never again was shipped.
+ */
+static void
+test_again(Fixture *f, gconstpointer data)
+{
+	guint i;
+
+	(void)data;
+	/* Asked before a call has started GStreamer, it knows no plugin. */
+	gst_init(NULL, NULL);
+	if (gst_element_factory_find("webrtcdsp") == NULL) {
+		g_test_skip("webrtcdsp is not installed");
+		return;
+	}
+	call_echo_cancel = TRUE;
+	for (i = 1; i <= 2; i++) {
+		connect_call(f);
+		clawt_test_call_settle(500);
+		g_assert_true(card_shown(f));
+		hang_up(f);
+		clawt_test_call_wait(test_count_ended(&f->daemon) == i);
+		g_signal_handlers_disconnect_by_data(f->media, f);
+		clawt_call_line_close(f->media, "done");
+		g_clear_object(&f->media);
+		f->sounds = 0;
+	}
 }
 
 /* What is said under what is still being said, and a cough that is none. */
@@ -648,6 +685,7 @@ main(int argc, char **argv)
 	adw_init();
 #define CASE(path, func) g_test_add(path, Fixture, NULL, setup, func, teardown)
 	CASE("/gtk/call/talking", test_talking);
+	CASE("/gtk/call/again", test_again);
 	CASE("/gtk/call/captions", test_captions);
 	CASE("/gtk/call/mute", test_mute);
 	CASE("/gtk/call/camera", test_camera);

@@ -140,6 +140,7 @@ group only a ring that names it. Others in the call are never written down.
 | "is not running, so nobody would answer" | `clawtilla agent start AGENT` |
 | the check says `no:` | the words after it name the setting |
 | "stopped clawtilla-call" | a local model of another kind than its directory's name says |
+| `No echo probe with name webrtcechoprobe0 found` | a desktop client before 0.110.3: only its first call can cancel echo. Update it, or reopen it before each call |
 | `no element "webrtcdsp"` | `gstreamer1-plugins-bad-free`, or `call AGENT --echo` with headphones |
 | `HTTP status 404` | `calls.hear.url` / `calls.speak.url`: the base ending in `/v1`, or the whole address |
 | "there is no voice for it" | `calls.realtime.service`, or `calls.mode agent` |

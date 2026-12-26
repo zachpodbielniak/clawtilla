@@ -360,6 +360,7 @@ Begin with =clawtilla call check=, on its own or with an agent's name. It speaks
 | "trying the speech services stopped clawtilla-call" | a local model of another kind than it seems ends the program that opens it. The daemon is not hurt | use one from =call models=; keep the name its directory had |
 | "Local speech needs sherpa-onnx" | the engine is not built, or not the version ai-glib wants | =tools/build-sherpa.sh= in =deps/libreclaw/deps/ai-glib= |
 | "the microphone or the speaker did not open: no element ..." | a GStreamer plugin is missing: =webrtcdsp= is in =gstreamer1-plugins-bad-free=, the rest in =gstreamer1-plugins-good= | install it, or =--echo= to do without =webrtcdsp= |
+| "the microphone or the speaker stopped: No echo probe with name webrtcechoprobe0 found" | before 0.110.3 the desktop client could cancel echo in one call only, and every later one ended as it began | update the client; until then close and open it again before the next call |
 | It connects, and hears nothing | the wrong microphone, or a muted one | press =m=; name one with =--input=. In the desktop client: the mute button, then the desktop's sound settings |
 | "Choose an agent to call" on a grey telephone | no agent is chosen, or a room is | choose the agent in the sidebar |
 | A grey telephone, "You are on a call with X" | one call at a time | hang up the first |
