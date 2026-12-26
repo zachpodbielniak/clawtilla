@@ -215,7 +215,9 @@ clawt_call_model_download(const ClawtCallModel *model, const gchar *directory,
 
 	g_return_val_if_fail(model != NULL, FALSE);
 
-	message = soup_message_new(SOUP_METHOD_GET, model->uri);
+	/* A release's file is served from another host than its page. */
+	message = clawt_http_message_new(SOUP_METHOD_GET, model->uri,
+	                                 CLAWT_HTTP_NO_CREDENTIALS);
 	if (message == NULL) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
 		            "%s is not an address", model->uri);
