@@ -1008,16 +1008,6 @@ clawt_lrg_settings_connector_payload(const gchar *name,
     return json_builder_get_root(builder);
 }
 
-const gchar *
-clawt_lrg_settings_revoked_text(JsonObject *reply)
-{
-    if (clawt_ipc_payload_boolean(reply, "told_provider", FALSE))
-        return "Revoked, and the provider was told.";
-
-    return "Forgotten here -- withdraw it in the provider's settings to "
-           "finish.";
-}
-
 gchar *
 clawt_lrg_settings_imported_text(gint64 imported)
 {

@@ -876,7 +876,6 @@ test_connector_labels(void)
     g_autoptr(JsonNode) bare = parse("{\"provider\": \"github\"}");
     g_autoptr(JsonNode) cat = parse(
         "{\"id\": \"github\", \"name\": \"GitHub\", \"auth\": \"device\"}");
-    g_autoptr(JsonNode) told = parse("{\"told_provider\": true}");
     g_autofree gchar *a =
         clawt_lrg_settings_connector_subtitle(json_node_get_object(entry));
     g_autofree gchar *b =
@@ -891,11 +890,6 @@ test_connector_labels(void)
     g_assert_cmpstr(c, ==, "GitHub (device)");
     g_assert_cmpstr(one, ==, "Imported 1 connector from the registry.");
     g_assert_cmpstr(many, ==, "Imported 4 connectors from the registry.");
-    g_assert_true(g_str_has_prefix(
-        clawt_lrg_settings_revoked_text(json_node_get_object(told)),
-        "Revoked"));
-    g_assert_true(g_str_has_prefix(clawt_lrg_settings_revoked_text(NULL),
-                                   "Forgotten here"));
 }
 
 /*

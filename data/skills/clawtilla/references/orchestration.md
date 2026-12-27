@@ -109,12 +109,13 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 | a turn producing nothing | watchdog interrupts it (only if `agents.runtime.turn_timeout_seconds` > 0) |
 | a member holding a room | yielded (`rooms.turn_timeout_seconds` > 0) |
 | one turn calling the same tool repeatedly | lives inside the CLI: counted and noted in the thread at `orchestration.repeat_thresholds` (default `5,10,20`, exact hits only; key = tool name + args), interrupted at the highest; `repeat_max_keys` 256 bounds the table. Empty list disables |
-| a task not moving across turns | progress guard: 2 continuations in a row with no successful tool call, or 3 ending in the same error, end the task `stalled` (fixed numbers) |
+| a task not moving across turns | progress guard: 2 continuations in a row with no successful tool call, or 3 ending in the same error (failures that say nothing are not compared), end the task `stalled` (fixed numbers) |
 
 Restarting an ended exchange:
 - Only tasks that run in that room stop: a task's own room (`task:<id>`) if it has one, else the direct room of its delegator and assignee. Not other work either agent holds.
 - Operator: `clawtilla send dm:a:b "..."` (that room, not your own chat with one of them) or `clawtilla task retry <task-id>` of any one of them. Either reopens the room and resumes every task stopped with it, once. Tasks stopped more than about a day ago need a retry each.
 - Agent (delegator, lead): `clawtilla_task_retry`. The conversation stays ended; the task goes on in a room of its own. Do not delegate the same work again.
+- A turn a person started on Matrix or another channel of the agent's counts from zero, whatever else the agent runs (0.110.4 with libreclaw 0.51.0; older ones take the deepest running turn).
 - `max_hops` never refuses a `waiting_on` question or its one answer; the pair and tree budgets end a chain of them.
 
 Watchdog details (`agents.runtime.*`, all off or permissive by default):

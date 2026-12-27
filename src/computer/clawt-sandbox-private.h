@@ -50,7 +50,9 @@ typedef enum {
 	CLAWT_SANDBOX_MUTATE_AGENT_ENV_WINS  = 1 << 8,  /* TMPDIR, HOME, XDG_* from env: kept */
 	CLAWT_SANDBOX_MUTATE_SKIP_LINK_CHECK = 1 << 9,  /* clawt_sandbox_check_links() says yes */
 	CLAWT_SANDBOX_MUTATE_SHARE_ABSTRACT  = 1 << 10, /* no Landlock abstract-socket scope */
-	CLAWT_SANDBOX_MUTATE_UNSORTED_BINDS  = 1 << 11  /* binds in declared order, not general to specific */
+	CLAWT_SANDBOX_MUTATE_UNSORTED_BINDS  = 1 << 11, /* binds in declared order, not general to specific */
+	CLAWT_SANDBOX_MUTATE_SHARE_KEYRINGS  = 1 << 12, /* no system call filter */
+	CLAWT_SANDBOX_MUTATE_SHARE_KEY_NAMES = 1 << 13  /* /proc/keys is the host's */
 } ClawtSandboxMutation;
 
 /**

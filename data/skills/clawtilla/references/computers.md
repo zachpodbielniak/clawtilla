@@ -86,6 +86,13 @@ computer:
     memory_swap: 6g
 ```
 
+**Tasks from inside the container** (`computer.agent_socket: read`, 0.110.4; default `none`): a read-only socket at `/run/clawtilla/daemon.sock` and a small client at `/usr/local/bin/clawtilla`, for a git hook or a script in the container.
+
+- `clawtilla task show ID [--journal] --json`, `clawtilla task list [--history] [--state S] [--agent A] [--limit N] --json`, `clawtilla request KIND [JSON]` for any kind that reads. Same JSON as the host's CLI. Exit 0 answer, 1 refused or unreachable (reason on stderr), 2 wrong usage: do not read 1 as "no such task".
+- Reads only: every acting kind (`tool.rpc`, `policy.check`, ...) is refused. Act with your tools, not from the container.
+- Needs a container of the agent's own (`computer.use` or another type makes it a shadow), root in the container, glibc >= 2.34 (not Alpine), and podman on this machine.
+- Turning it on or off makes the container again at the next `agent restart`: what was installed by hand is lost.
+
 Limits have three levels, most specific wins key by key: the agent's `computer.container.<k>`, its team's `teams[].computer.container.<k>`, the fleet's `defaults.container.<k>` (not `defaults.computer.*`: that is the computer type). `clawtilla agent show A` prints each with its source (`cpus 6 (agent), memory 8g (team forge)`); `clawtilla team set forge computer.container.cpus 4` sets a team's.
 
 - Refused with the key named by `config validate`, `agent set`, `team set` and agent creation: cpus 0 or > host CPUs, cpu_weight outside 1-10000, a cpuset CPU the host lacks, memory < 6m, memory_swap without or below memory (across levels too). A bad value that reaches the daemon anyway is a warning (log, Fleet page, `container_limits.refused`) and that one limit is left out; the agent keeps its computer.

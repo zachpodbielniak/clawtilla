@@ -1559,6 +1559,7 @@ clawt_daemon_handle_connector(
         g_autoptr(ClawtSecretRef) secret_ref = NULL;
         gboolean basic = FALSE;
         gboolean elsewhere = FALSE;
+        gboolean held;
 
         binding = clawt_daemon_connector_binding(self, name, &connector,
                                                  &error);
@@ -1573,6 +1574,10 @@ clawt_daemon_handle_connector(
         token = clawt_daemon_connector_token(
             self, clawt_config_get_integration(self->config, name), &error);
         elsewhere = g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_AUTH);
+        /* One that is there and cannot be read may still be good. */
+        held = token != NULL ||
+               (!g_error_matches(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND) &&
+                !g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT));
         g_clear_error(&error);
 
         /*
@@ -1638,6 +1643,8 @@ clawt_daemon_handle_connector(
         json_builder_add_boolean_value(builder, TRUE);
         json_builder_set_member_name(builder, "told_provider");
         json_builder_add_boolean_value(builder, FALSE);
+        json_builder_set_member_name(builder, "held");
+        json_builder_add_boolean_value(builder, held);
 
         if (token != NULL && revoke_url == NULL)
             clawt_daemon_add_string_member(

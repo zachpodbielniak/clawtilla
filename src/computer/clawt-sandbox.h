@@ -327,7 +327,11 @@ gboolean clawt_sandbox_environment_is_owned(const gchar *name);
  *
  * What bubblewrap cannot do, applied to the calling process: a Landlock
  * domain scoped so that connect() to an abstract unix socket made outside
- * it fails with EPERM.
+ * it fails with EPERM.  And what bubblewrap has to be given: the system
+ * call filter that keeps a box out of the user's kernel keyrings, on the
+ * descriptor wrap_argv() told it to read (0.110.4).  A child that does not
+ * call this gets no box at all: bwrap ends, saying it cannot read the
+ * filter.
  *
  * Abstract sockets live in the network namespace, so any box that keeps
  * the host's network reached all of them -- an X server that trusts the

@@ -72,6 +72,13 @@ struct _ClawtTaskManager {
     GHashTable *notes;    /* task_id -> JsonNode array (owned) */
 
     /*
+     * Threads being read off the loop right now (borrowed NotesFetch).  A
+     * note written meanwhile may or may not be in what comes back, so the
+     * read it overtook is marked and made again (VENTURE #1028).
+     */
+    GPtrArray *notes_reads;
+
+    /*
      * Read ahead by the daemon for the one request it is answering
      * (VENTURE #242), borrowed for that dispatch only: journals by task
      * id, and history pages by clawt_task_query_key().
@@ -100,6 +107,11 @@ struct _ClawtTaskManager {
     ClawtTaskInferredReviewerFunc inferred_reviewer;
     gpointer                      inferred_reviewer_data;
     GDestroyNotify                inferred_reviewer_destroy;
+
+    /* Whether a task is a scheduled or triggered run; NULL: none is. */
+    ClawtTaskRunFunc run;
+    gpointer         run_data;
+    GDestroyNotify   run_destroy;
 };
 
 /*
@@ -189,6 +201,22 @@ clawt_task_manager_set_inferred_reviewer_func(
     self->inferred_reviewer = func;
     self->inferred_reviewer_data = user_data;
     self->inferred_reviewer_destroy = destroy;
+}
+
+void
+clawt_task_manager_set_run_func(ClawtTaskManager *self,
+                                ClawtTaskRunFunc  func,
+                                gpointer          user_data,
+                                GDestroyNotify    destroy)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    if (self->run_destroy != NULL)
+        self->run_destroy(self->run_data);
+
+    self->run = func;
+    self->run_data = user_data;
+    self->run_destroy = destroy;
 }
 
 guint
@@ -353,6 +381,64 @@ adopt(ClawtTaskManager *self, ClawtTask *task)
     index_child(self, task);
 }
 
+/* One read of a task's thread, off the loop.  @job is a FetchJob. */
+typedef struct {
+    gpointer  job;
+    gchar    *task_id;
+    guint     reads;    /* made so far, this one included */
+    gboolean  stale;    /* a note was written since it began */
+} NotesFetch;
+
+/* The reads of @task_id's thread now running, or of any when NULL. */
+static void
+mark_notes_reads_stale(ClawtTaskManager *self, const gchar *task_id)
+{
+    guint i;
+
+    for (i = 0; i < self->notes_reads->len; i++) {
+        NotesFetch *nf = g_ptr_array_index(self->notes_reads, i);
+
+        if (task_id == NULL || g_strcmp0(nf->task_id, task_id) == 0)
+            nf->stale = TRUE;
+    }
+}
+
+/*
+ * The one place a note is written.  A thread read back earlier is
+ * answered from memory, so what is written after has to join it there
+ * too.  Comments did and nothing else, so a task shown once showed no
+ * later progress, result or verdict (VENTURE #1028).
+ */
+static gint64
+write_note(ClawtTaskManager *self, const gchar *task_id, const gchar *author,
+           const gchar *kind, const gchar *body, GError **error)
+{
+    gint64 note_id = clawt_task_store_add_note(self->store, task_id, author,
+                                               kind, body, error);
+    JsonNode *cached;
+    JsonObject *entry;
+
+    if (note_id <= 0)
+        return note_id;
+
+    mark_notes_reads_stale(self, task_id);
+
+    cached = g_hash_table_lookup(self->notes, task_id);
+    if (cached == NULL)
+        return note_id;
+
+    entry = json_object_new();
+    json_object_set_int_member(entry, "id", note_id);
+    json_object_set_int_member(entry, "at", g_get_real_time() / G_USEC_PER_SEC);
+    if (author != NULL)
+        json_object_set_string_member(entry, "author", author);
+    json_object_set_string_member(entry, "kind", kind);
+    json_object_set_string_member(entry, "body", body);
+    json_array_add_object_element(json_node_get_array(cached), entry);
+
+    return note_id;
+}
+
 /*
  * A note in the task's thread, when there is a store to keep it in.
  * Quietly nothing without one: the progress note and the result are
@@ -367,8 +453,8 @@ note(ClawtTaskManager *self, ClawtTask *task, const gchar *author,
     if (self->store == NULL || body == NULL || *body == '\0')
         return;
 
-    if (clawt_task_store_add_note(self->store, clawt_task_get_id(task),
-                                  author, kind, body, &error) == 0)
+    if (write_note(self, clawt_task_get_id(task), author, kind, body,
+                   &error) == 0)
         g_warning("task %s: could not keep a note: %s",
                   clawt_task_get_id(task), error->message);
 }
@@ -573,6 +659,7 @@ clawt_task_manager_rename_agent_moved(ClawtTaskManager *self,
      */
     g_hash_table_remove_all(self->cold);
     g_hash_table_remove_all(self->notes);
+    mark_notes_reads_stale(self, NULL);
 
     if (self->store != NULL)
         clawt_task_store_rename_agent(self->store, from, to, old_workspace,
@@ -624,9 +711,31 @@ is_undecided_attempt(ClawtTaskManager *self, ClawtTask *task)
     return group != NULL && !clawt_task_is_finished(group);
 }
 
+/*
+ * Whether @task stalled and somebody still has to say what becomes of it:
+ * run it again, say it was done, or call it off.  Forgotten after a day it
+ * was in no listing and on no board, and nobody had decided anything
+ * (VENTURE #1027).  A routine's or a trigger's run is nobody's to decide:
+ * its next run is its retry, and one an hour would pile up here.
+ */
+static gboolean
+awaits_a_decision(ClawtTaskManager *self, ClawtTask *task)
+{
+    return clawt_task_get_state(task) == CLAWT_TASK_STALLED &&
+           (self->run == NULL || !self->run(task, self->run_data));
+}
+
 guint
 clawt_task_manager_forget_finished(ClawtTaskManager *self,
                                    gint64            finished_before)
+{
+    return clawt_task_manager_forget_finished_full(self, finished_before, 0);
+}
+
+guint
+clawt_task_manager_forget_finished_full(ClawtTaskManager *self,
+                                        gint64            finished_before,
+                                        gint64            stalled_before)
 {
     g_autoptr(GPtrArray) gone = NULL;
     guint i;
@@ -673,6 +782,10 @@ clawt_task_manager_forget_finished(ClawtTaskManager *self,
         if (is_undecided_attempt(self, task))
             continue;
 
+        if (clawt_task_get_finished_at(task) >= stalled_before &&
+            awaits_a_decision(self, task))
+            continue;
+
         g_ptr_array_add(gone, g_strdup(clawt_task_get_id(task)));
     }
 
@@ -704,6 +817,7 @@ clawt_task_manager_forget_finished(ClawtTaskManager *self,
     /* Whatever was read back on demand goes too; it is all on disk. */
     g_hash_table_remove_all(self->cold);
     g_hash_table_remove_all(self->notes);
+    mark_notes_reads_stale(self, NULL);
 
     return gone->len;
 }
@@ -1069,26 +1183,36 @@ on_fetch_task(GObject *source, GAsyncResult *result, gpointer data)
     fetch_job_step(job);
 }
 
-typedef struct {
-    FetchJob *job;
-    gchar    *task_id;
-} NotesFetch;
+/*
+ * How often one thread is read again because notes kept arriving under
+ * the read.  Past it nothing is cached, and the asker reads for itself.
+ */
+#define CLAWT_TASK_NOTES_READS_MAX (4)
 
 static void
 on_fetch_task_notes(GObject *source, GAsyncResult *result, gpointer data)
 {
     NotesFetch *nf = data;
-    JsonNode *notes = clawt_task_store_notes_finish(CLAWT_TASK_STORE(source),
-                                                    result, NULL);
+    FetchJob *job = nf->job;
+    ClawtTaskManager *self = job->self;
+    g_autoptr(JsonNode) notes = clawt_task_store_notes_finish(
+        CLAWT_TASK_STORE(source), result, NULL);
 
-    if (notes != NULL &&
-        !g_hash_table_contains(nf->job->self->notes, nf->task_id))
-        g_hash_table_insert(nf->job->self->notes, g_strdup(nf->task_id),
-                            notes);
-    else if (notes != NULL)
-        json_node_unref(notes);
+    if (nf->stale && nf->reads < CLAWT_TASK_NOTES_READS_MAX) {
+        nf->stale = FALSE;
+        nf->reads++;
+        clawt_task_store_notes_async(CLAWT_TASK_STORE(source), nf->task_id,
+                                     NULL, on_fetch_task_notes, nf);
+        return;
+    }
 
-    fetch_job_step(nf->job);
+    if (notes != NULL && !nf->stale &&
+        !g_hash_table_contains(self->notes, nf->task_id))
+        g_hash_table_insert(self->notes, g_strdup(nf->task_id),
+                            g_steal_pointer(&notes));
+
+    g_ptr_array_remove_fast(self->notes_reads, nf);
+    fetch_job_step(job);
     g_free(nf->task_id);
     g_free(nf);
 }
@@ -1130,6 +1254,8 @@ clawt_task_manager_fetch_async(ClawtTaskManager    *self,
 
             nf->job = job;
             nf->task_id = g_strdup(task_id);
+            nf->reads = 1;
+            g_ptr_array_add(self->notes_reads, nf);
             job->waiting++;
             clawt_task_store_notes_async(self->store, task_id, NULL,
                                          on_fetch_task_notes, nf);
@@ -2878,27 +3004,7 @@ clawt_task_manager_add_note(ClawtTaskManager  *self,
         return 0;
     }
 
-    {
-        gint64 note_id = clawt_task_store_add_note(self->store, task_id,
-                                                   author, kind, body, error);
-        JsonNode *cached = g_hash_table_lookup(self->notes, task_id);
-
-        /* A list read back earlier stays the whole list. */
-        if (note_id > 0 && cached != NULL) {
-            JsonObject *note = json_object_new();
-
-            json_object_set_int_member(note, "id", note_id);
-            json_object_set_int_member(note, "at",
-                                       g_get_real_time() / G_USEC_PER_SEC);
-            if (author != NULL)
-                json_object_set_string_member(note, "author", author);
-            json_object_set_string_member(note, "kind", kind);
-            json_object_set_string_member(note, "body", body);
-            json_array_add_object_element(json_node_get_array(cached), note);
-        }
-
-        return note_id;
-    }
+    return write_note(self, task_id, author, kind, body, error);
 }
 
 JsonNode *
@@ -3092,6 +3198,94 @@ clawt_task_manager_notes_finish(ClawtTaskManager  *self,
 
 /* ── Review ──────────────────────────────────────────────────────── */
 
+gboolean
+clawt_task_manager_close_stalled(ClawtTaskManager  *self,
+                                 const gchar       *task_id,
+                                 const gchar       *who,
+                                 const gchar       *result,
+                                 GError           **error)
+{
+    ClawtTask *task;
+    g_autofree gchar *what = NULL;
+    gboolean said = (result != NULL && *result != '\0');
+
+    g_return_val_if_fail(CLAWT_IS_TASK_MANAGER(self), FALSE);
+    g_return_val_if_fail(who != NULL, FALSE);
+
+    task = clawt_task_manager_get(self, task_id);
+
+    if (task == NULL) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
+                    "there is no task %s", task_id != NULL ? task_id : "");
+        return FALSE;
+    }
+
+    if (clawt_task_get_state(task) != CLAWT_TASK_STALLED) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is %s, not stalled", task_id,
+                    clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+                                       clawt_task_get_state(task)));
+        return FALSE;
+    }
+
+    /* Ranking finishes those, and it reads results rather than a record. */
+    if (clawt_task_is_best_of_group(task) ||
+        clawt_task_is_best_of_candidate(task)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s is part of a best-of fan-out, which is finished "
+                    "by ranking", task_id);
+        return FALSE;
+    }
+
+    /*
+     * Not the assignee, even when it is the operator's own reviewer: a
+     * limit stopped this agent, and its own word does not lift one.
+     */
+    if (g_strcmp0(who, clawt_task_get_assignee(task)) == 0 ||
+        (g_strcmp0(who, clawt_task_get_origin(task)) != 0 &&
+         g_strcmp0(who, clawt_task_get_reviewer(task)) != 0 &&
+         g_strcmp0(who, "user") != 0)) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "task %s stalled, and whoever delegated it, its "
+                    "reviewer or the operator says what becomes of it, not "
+                    "%s", task_id, who);
+        return FALSE;
+    }
+
+    /*
+     * What it came to is the point of closing it as done: whoever waits
+     * for it reads the result, and the stalled turn's is no answer unless
+     * there is one.
+     */
+    if (!said && (clawt_task_get_result(task) == NULL ||
+                  *clawt_task_get_result(task) == '\0')) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s stalled without a result, so closing it as done "
+                    "needs one: say what was done, and where", task_id);
+        return FALSE;
+    }
+
+    if (said) {
+        clawt_task_set_result(task, result);
+        note(self, task, who, CLAWT_TASK_NOTE_RESULT, result);
+    }
+
+    /* Somebody has read it now; it is no longer a turn's last words. */
+    clawt_task_set_result_inferred(task, FALSE);
+
+    /*
+     * Theirs to have judged, which is also what keeps the settle notice
+     * from telling a delegator what it has just said itself.
+     */
+    clawt_task_set_reviewer(task, who);
+    clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
+
+    what = g_strdup_printf("closed as done by %s, after it stalled", who);
+    emit_changed(self, task, what);
+
+    return TRUE;
+}
+
 ClawtTaskReviewOutcome
 clawt_task_manager_review(ClawtTaskManager  *self,
                           const gchar       *task_id,
@@ -3114,6 +3308,20 @@ clawt_task_manager_review(ClawtTaskManager  *self,
     if (task == NULL) {
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
                     "there is no task %s", task_id != NULL ? task_id : "");
+        return CLAWT_TASK_REVIEW_REFUSED;
+    }
+
+    /* Stopped by a limit, and the work was done all the same (#1026). */
+    if (clawt_task_get_state(task) == CLAWT_TASK_STALLED) {
+        if (accept)
+            return clawt_task_manager_close_stalled(self, task_id, who, notes,
+                                                    error)
+                ? CLAWT_TASK_REVIEW_ACCEPTED : CLAWT_TASK_REVIEW_REFUSED;
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT,
+                    "task %s stalled, so there is no result to send back: "
+                    "retry it to have it worked on again, or accept it with "
+                    "notes saying what was done", task_id);
         return CLAWT_TASK_REVIEW_REFUSED;
     }
 
@@ -3873,10 +4081,12 @@ clawt_task_manager_finalize(GObject *object)
     g_clear_pointer(&self->children, g_hash_table_unref);
     g_clear_pointer(&self->cold, g_hash_table_unref);
     g_clear_pointer(&self->notes, g_hash_table_unref);
+    g_clear_pointer(&self->notes_reads, g_ptr_array_unref);
     g_clear_pointer(&self->tasks, g_hash_table_unref);
     g_clear_object(&self->store);
     clawt_task_manager_set_pending_waits_func(self, NULL, NULL, NULL);
     clawt_task_manager_set_inferred_reviewer_func(self, NULL, NULL, NULL);
+    clawt_task_manager_set_run_func(self, NULL, NULL, NULL);
 
     G_OBJECT_CLASS(clawt_task_manager_parent_class)->finalize(object);
 }
@@ -4001,6 +4211,7 @@ clawt_task_manager_init(ClawtTaskManager *self)
                                          progress_guard_free);
     self->cold = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                        (GDestroyNotify)clawt_task_free);
+    self->notes_reads = g_ptr_array_new();
     self->notes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
                                         (GDestroyNotify)json_node_unref);
     self->children = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,

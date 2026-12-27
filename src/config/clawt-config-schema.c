@@ -5955,6 +5955,28 @@ static const ClawtSchemaEntry schema[] = {
   "agent that should not see what the others are passing around.",
   "0.1.0" },
 
+{ "agents.computer.agent_socket", CLAWT_SCHEMA_ENUM,
+  CLAWT_SCHEMA_FLAG_COMMENTED, "none", clawt_computer_socket_get_type,
+  "Whether programs in the agent's container can ask the daemon about\n"
+  "tasks, decisions and the fleet.\n"
+  "\n"
+  "none puts nothing in the container. The agent's own tools can read a\n"
+  "task, but only the model can call them: a git hook or a script cannot.\n"
+  "\n"
+  "read puts a socket of the agent's own at /run/clawtilla/daemon.sock\n"
+  "and a small client at /usr/local/bin/clawtilla, so `clawtilla task\n"
+  "show ID --json` and `clawtilla task list --history --agent ID --json`\n"
+  "work there. It serves what the agent may read and nothing that changes\n"
+  "anything: no tool call, no answer to a decision, no operator verb.\n"
+  "Every program in the container can use it, so whatever runs there can\n"
+  "read the fleet's tasks.\n"
+  "\n"
+  "Container computers of one agent only. On another type, or on a\n"
+  "machine shared with computer.use, the agent is refused with the\n"
+  "reason. A changed value is a changed mount: the container is made\n"
+  "again at the next start. The agent's own, not the shared machine's.",
+  "0.110.4" },
+
 { "agents.computer.workspace", CLAWT_SCHEMA_BOOLEAN, CLAWT_SCHEMA_FLAG_NONE,
   "true", NULL,
   "Whether the agent's own workspace is mounted into its computer at\n"
@@ -7167,7 +7189,8 @@ static const ClawtSchemaEntry schema[] = {
   "0.110.0" },
 
 { "agents.env", CLAWT_SCHEMA_MAPPING, CLAWT_SCHEMA_FLAG_NONE, NULL, NULL,
-  "Environment variables for this agent's process.\n"
+  "Environment variables for this agent's process, or with an embedded\n"
+  "runtime for its AI CLI alone.\n"
   "\n"
   "Only these and a small fixed set are passed through. The daemon's own\n"
   "environment is not inherited: a stray ANTHROPIC_API_KEY leaking into a\n"

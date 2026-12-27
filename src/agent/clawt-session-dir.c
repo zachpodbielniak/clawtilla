@@ -493,8 +493,8 @@ repository_holds_work(
 	gint64 commits;
 
 	/* Uncommitted: anything status lists, an untracked file included. */
-	if (!clawt_task_checkout_read_git_bounded(repo->top, status, timeout_ms,
-	                                          &out, &local)) {
+	if (!clawt_task_checkout_read_git_borrowing(repo->top, status,
+	                                            timeout_ms, &out, &local)) {
 		*out_why = g_strdup_printf("git could not say whether %s has "
 		                           "uncommitted work: %s", repo->top,
 		                           local->message);
@@ -513,9 +513,9 @@ repository_holds_work(
 	 * a repository with no commits -- and anything else (a timeout, git
 	 * missing) is not knowing.
 	 */
-	has_head = clawt_task_checkout_read_git_bounded(repo->top, head,
-	                                                timeout_ms, NULL,
-	                                                &local);
+	has_head = clawt_task_checkout_read_git_borrowing(repo->top, head,
+	                                                  timeout_ms, NULL,
+	                                                  &local);
 	if (!has_head && !g_error_matches(local, CLAWT_ERROR,
 	                                  CLAWT_ERROR_FAILED)) {
 		*out_why = g_strdup_printf("git could not read %s's HEAD: %s",
@@ -541,7 +541,7 @@ repository_holds_work(
 	g_ptr_array_add(count, (gpointer)"--remotes");
 	g_ptr_array_add(count, NULL);
 
-	if (!clawt_task_checkout_read_git_bounded(repo->top,
+	if (!clawt_task_checkout_read_git_borrowing(repo->top,
 	        (const gchar * const *)count->pdata, timeout_ms, &out, &local)) {
 		*out_why = g_strdup_printf("git could not say whether %s has "
 		                           "unpushed commits: %s", repo->top,

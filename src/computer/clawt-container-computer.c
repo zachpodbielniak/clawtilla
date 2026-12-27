@@ -64,6 +64,13 @@ struct _ClawtContainerComputer {
     /* The host directory bound at /tmp, or NULL; see ..._set_tmp_dir(). */
     gchar          *tmp_dir;
 
+    /* What `computer.agent_socket: read` binds, or NULL. */
+    gchar          *socket_dir;
+
+    /* Where the filter is written, and whether the next create has it. */
+    gchar          *seccomp_path;
+    gboolean        seccomp_ready;
+
     /*
      * @lock guards what a worker thread writes and the main loop reads:
      * the limits (replaced by a refresh while an apply may be running),
@@ -675,6 +682,36 @@ clawt_container_computer_get_tmp_dir(ClawtContainerComputer *self)
     return self->tmp_dir;
 }
 
+void
+clawt_container_computer_set_socket_dir(ClawtContainerComputer *self,
+                                        const gchar            *socket_dir)
+{
+    g_return_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self));
+
+    g_free(self->socket_dir);
+    self->socket_dir = (socket_dir != NULL && *socket_dir != '\0')
+        ? g_strdup(socket_dir) : NULL;
+}
+
+void
+clawt_container_computer_set_seccomp_path(ClawtContainerComputer *self,
+                                          const gchar            *path)
+{
+    g_return_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self));
+
+    g_free(self->seccomp_path);
+    self->seccomp_path = g_strdup(path);
+    self->seccomp_ready = FALSE;
+}
+
+const gchar *
+clawt_container_computer_get_socket_dir(ClawtContainerComputer *self)
+{
+    g_return_val_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self), NULL);
+
+    return self->socket_dir;
+}
+
 /* Whether a mount the agent declared already claims @target. */
 static gboolean
 mounts_claim(GPtrArray *mounts, const gchar *target)
@@ -694,13 +731,67 @@ mounts_claim(GPtrArray *mounts, const gchar *target)
     return FALSE;
 }
 
+/* A read-only bind of clawtilla's own, labelled for the container. */
+static ClawtMount *
+own_bind(const gchar *source, const gchar *target)
+{
+    ClawtMount *mount = clawt_mount_new(source, target);
+
+    clawt_mount_set_mode(mount, CLAWT_MOUNT_MODE_RO);
+    clawt_mount_set_relabel(mount, CLAWT_RELABEL_SHARED);
+    clawt_mount_set_mount_type(mount, CLAWT_MOUNT_BIND);
+
+    return mount;
+}
+
+/*
+ * The mounts this container is made with and compared against: the
+ * computer's, and the daemon's socket and client when the agent has them.
+ *
+ * Those two are not in the computer's own list, because everything there is
+ * somebody's configuration and is refused when it names a socket.  They are
+ * in the comparison, so turning the setting on or off reaches a container
+ * that is kept.  A mount the agent declared at the client's path wins; one
+ * at the socket's would hide it, so there the agent's own is what it gets.
+ */
+static GPtrArray *
+wanted_mounts(ClawtContainerComputer *self)
+{
+    GPtrArray *mounts = clawt_computer_get_mounts(CLAWT_COMPUTER(self));
+    GPtrArray *all =
+        g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
+    guint i;
+
+    for (i = 0; mounts != NULL && i < mounts->len; i++)
+        g_ptr_array_add(all, clawt_mount_copy(g_ptr_array_index(mounts, i)));
+
+    if (self->socket_dir == NULL)
+        return all;
+
+    if (!mounts_claim(mounts, CLAWT_COMPUTER_SOCKET_MOUNT))
+        g_ptr_array_add(all, own_bind(self->socket_dir,
+                                      CLAWT_COMPUTER_SOCKET_MOUNT));
+
+    if (!mounts_claim(mounts, CLAWT_COMPUTER_CLIENT_PATH)) {
+        g_autofree gchar *client = g_build_filename(self->socket_dir,
+                                                    "clawtilla", NULL);
+
+        g_ptr_array_add(all, own_bind(client, CLAWT_COMPUTER_CLIENT_PATH));
+    }
+
+    return all;
+}
+
 GHashTable *
 clawt_container_computer_build_create_params(ClawtContainerComputer *self)
 {
     GHashTable *params;
+    g_autoptr(GPtrArray) all = NULL;
     g_autofree gchar *mounts_json = NULL;
 
     g_return_val_if_fail(CLAWT_IS_CONTAINER_COMPUTER(self), NULL);
+
+    all = wanted_mounts(self);
 
     params = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_insert(params, g_strdup("target"), g_strdup(self->image));
@@ -719,27 +810,16 @@ clawt_container_computer_build_create_params(ClawtContainerComputer *self)
     if (self->tmp_dir != NULL &&
         !mounts_claim(clawt_computer_get_mounts(CLAWT_COMPUTER(self)),
                       "/tmp")) {
-        g_autoptr(GPtrArray) with_tmp =
-            g_ptr_array_new_with_free_func((GDestroyNotify)clawt_mount_free);
-        GPtrArray *mounts = clawt_computer_get_mounts(CLAWT_COMPUTER(self));
         ClawtMount *tmp = clawt_mount_new(self->tmp_dir, "/tmp");
-        guint i;
-
-        for (i = 0; mounts != NULL && i < mounts->len; i++)
-            g_ptr_array_add(with_tmp,
-                            clawt_mount_copy(g_ptr_array_index(mounts, i)));
 
         clawt_mount_set_mode(tmp, CLAWT_MOUNT_MODE_RW);
         clawt_mount_set_create(tmp, TRUE);
         clawt_mount_set_relabel(tmp, CLAWT_RELABEL_SHARED);
         clawt_mount_set_mount_type(tmp, CLAWT_MOUNT_BIND);
-        g_ptr_array_add(with_tmp, tmp);
-
-        mounts_json = clawt_container_computer_build_mount_json(with_tmp);
-    } else {
-        mounts_json = clawt_container_computer_build_mount_json(
-            clawt_computer_get_mounts(CLAWT_COMPUTER(self)));
+        g_ptr_array_add(all, tmp);
     }
+
+    mounts_json = clawt_container_computer_build_mount_json(all);
     g_hash_table_insert(params, g_strdup("mounts"),
                         g_steal_pointer(&mounts_json));
 
@@ -755,6 +835,11 @@ clawt_container_computer_build_create_params(ClawtContainerComputer *self)
     if (self->selinux_level != NULL)
         g_hash_table_insert(params, g_strdup("selinux_level"),
                             g_strdup(self->selinux_level));
+
+    /* An older podomation ignores it, and the filter is podman's. */
+    if (self->seccomp_ready)
+        g_hash_table_insert(params, g_strdup("seccomp_profile"),
+                            g_strdup(self->seccomp_path));
 
     /*
      * Always said, either way, so what was asked for is in the request
@@ -901,7 +986,7 @@ paths_match(const gchar *a, const gchar *b)
 static gchar *
 mounts_changed(ClawtContainerComputer *self, JsonObject *inspected)
 {
-    GPtrArray *mounts = clawt_computer_get_mounts(CLAWT_COMPUTER(self));
+    g_autoptr(GPtrArray) mounts = wanted_mounts(self);
     g_autoptr(GHashTable) have = NULL;
     g_autoptr(GHashTable) wanted = NULL;
     g_autoptr(GString) changes = NULL;
@@ -1317,6 +1402,127 @@ prepare_tmp_dir(ClawtContainerComputer *self, GError **error)
     return FALSE;
 }
 
+/*
+ * The host side of `computer.agent_socket: read`: the directory, and in it
+ * a copy of clawtilla-reader for the container to run as `clawtilla`.
+ *
+ * Here rather than with the socket, which the daemon binds as the agent
+ * starts: podman refuses a bind whose source is missing, and a container is
+ * also started by hand, after a reboot has emptied the runtime directory.
+ * A copy, because the container needs a label on it that a file in /usr/bin
+ * cannot be given; renamed into place, since the old one may be running.
+ */
+static gboolean
+prepare_socket_dir(ClawtContainerComputer *self, GError **error)
+{
+    g_autofree gchar *program = NULL;
+    g_autofree gchar *client = NULL;
+    g_autofree gchar *fresh = NULL;
+    g_autofree gchar *bytes = NULL;
+    g_autofree gchar *have = NULL;
+    g_autoptr(GError) local = NULL;
+    gsize size = 0;
+    gsize had = 0;
+
+    if (self->socket_dir == NULL)
+        return TRUE;
+
+    program = clawt_container_computer_resolve_reader();
+    if (program == NULL) {
+        g_set_error_literal(error, CLAWT_ERROR,
+                            CLAWT_ERROR_COMPUTER_PROVISION,
+                            "computer.agent_socket: read needs the program "
+                            "clawtilla-reader, and it is not beside this "
+                            "program, one directory up or on PATH; install "
+                            "clawtilla again, or set it to none");
+        return FALSE;
+    }
+
+    if (!clawt_ensure_dir(self->socket_dir, 0700, error))
+        return FALSE;
+
+    client = g_build_filename(self->socket_dir, "clawtilla", NULL);
+    fresh = g_strconcat(client, ".new", NULL);
+
+    if (!g_file_get_contents(program, &bytes, &size, &local))
+        goto failed;
+
+    /* The same one already: a running container has it open. */
+    if (g_file_get_contents(client, &have, &had, NULL) && had == size &&
+        memcmp(have, bytes, size) == 0)
+        return TRUE;
+
+    if (!g_file_set_contents_full(fresh, bytes, (gssize)size,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0755,
+                                  &local))
+        goto failed;
+
+    if (g_chmod(fresh, 0755) != 0 || g_rename(fresh, client) != 0) {
+        g_set_error(&local, G_FILE_ERROR, g_file_error_from_errno(errno),
+                    "%s", g_strerror(errno));
+        g_unlink(fresh);
+        goto failed;
+    }
+
+    return TRUE;
+
+failed:
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                "the clawtilla client could not be put at %s for the "
+                "container: %s", client, local->message);
+    return FALSE;
+}
+
+gchar *
+clawt_container_computer_resolve_reader(void)
+{
+    g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+
+    if (exe != NULL) {
+        g_autofree gchar *dir = g_path_get_dirname(exe);
+        g_autofree gchar *beside = g_build_filename(dir, "clawtilla-reader",
+                                                    NULL);
+        g_autofree gchar *above = g_build_filename(dir, "..",
+                                                   "clawtilla-reader", NULL);
+
+        if (g_file_test(beside, G_FILE_TEST_IS_EXECUTABLE))
+            return g_steal_pointer(&beside);
+
+        if (g_file_test(above, G_FILE_TEST_IS_EXECUTABLE))
+            return g_canonicalize_filename(above, NULL);
+    }
+
+    return g_find_program_in_path("clawtilla-reader");
+}
+
+/*
+ * The filter without the kernel's keyrings (VENTURE #1070).  podman's
+ * service opens the file, so only for the one on this machine.
+ */
+static gboolean
+prepare_seccomp(ClawtContainerComputer *self, GError **error)
+{
+    g_autofree gchar *here = clawt_container_computer_default_connection();
+    g_autoptr(GError) local = NULL;
+
+    self->seccomp_ready = FALSE;
+
+    if (self->seccomp_path == NULL ||
+        (g_strcmp0(self->connection, here) != 0 &&
+         g_strcmp0(self->connection, "unix:///run/podman/podman.sock") != 0))
+        return TRUE;
+
+    self->seccomp_ready = clawt_container_seccomp_write(self->seccomp_path,
+                                                        &local);
+    if (local == NULL)
+        return TRUE;
+
+    g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_COMPUTER_PROVISION,
+                "the container's seccomp filter could not be written: %s",
+                local->message);
+    return FALSE;
+}
+
 static gboolean
 container_provision(ClawtComputer *computer, GError **error)
 {
@@ -1348,7 +1554,8 @@ container_provision(ClawtComputer *computer, GError **error)
     clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_PROVISIONING,
                              NULL);
 
-    if (!prepare_tmp_dir(self, error)) {
+    if (!prepare_tmp_dir(self, error) || !prepare_socket_dir(self, error) ||
+        !prepare_seccomp(self, error)) {
         clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
                                  (error != NULL && *error != NULL)
                                  ? (*error)->message : NULL);
@@ -1875,6 +2082,7 @@ container_start(ClawtComputer *computer, GError **error)
      * one and saying nothing would be the quiet version of exactly that.
      */
     if (!prepare_tmp_dir(self, error) ||
+        !prepare_socket_dir(self, error) ||
         !clawt_container_computer_apply_limits(self, error)) {
         clawt_computer_set_state(computer, CLAWT_COMPUTER_STATE_ERROR,
                                  (error != NULL && *error != NULL)
@@ -2262,6 +2470,14 @@ container_describe(ClawtComputer *computer)
 
     clawt_computer_describe_mounts(computer, out);
 
+    if (self->socket_dir != NULL)
+        g_string_append(out,
+            " Programs in it can read tasks, decisions and the fleet with "
+            CLAWT_COMPUTER_CLIENT_PATH " (`clawtilla task show ID --json`, "
+            "`clawtilla task list --history --agent ID --json`); they can "
+            "change nothing there, so anything that acts is still one of "
+            "your own tools.");
+
     return g_string_free(g_steal_pointer(&out), FALSE);
 }
 
@@ -2295,6 +2511,8 @@ clawt_container_computer_finalize(GObject *object)
     g_clear_pointer(&self->command, g_free);
     g_clear_pointer(&self->env, g_free);
     g_clear_pointer(&self->tmp_dir, g_free);
+    g_clear_pointer(&self->socket_dir, g_free);
+    g_clear_pointer(&self->seccomp_path, g_free);
     g_clear_pointer(&self->ports, g_free);
     g_clear_pointer(&self->selinux_level, g_free);
     g_clear_pointer(&self->limits, clawt_container_limits_free);

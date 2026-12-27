@@ -1769,6 +1769,7 @@ GType clawt_mount_type_get_type(void) G_GNUC_CONST;
 GType clawt_mount_mode_get_type(void) G_GNUC_CONST;
 GType clawt_relabel_get_type(void) G_GNUC_CONST;
 GType clawt_computer_start_get_type(void) G_GNUC_CONST;
+GType clawt_computer_socket_get_type(void) G_GNUC_CONST;
 GType clawt_mailbox_state_get_type(void) G_GNUC_CONST;
 GType clawt_priority_get_type(void) G_GNUC_CONST;
 GType clawt_overflow_policy_get_type(void) G_GNUC_CONST;
@@ -1840,6 +1841,7 @@ GType clawt_agent_activity_get_type(void) G_GNUC_CONST;
 #define CLAWT_TYPE_MOUNT_MODE       (clawt_mount_mode_get_type())
 #define CLAWT_TYPE_RELABEL          (clawt_relabel_get_type())
 #define CLAWT_TYPE_COMPUTER_START   (clawt_computer_start_get_type())
+#define CLAWT_TYPE_COMPUTER_SOCKET  (clawt_computer_socket_get_type())
 #define CLAWT_TYPE_MAILBOX_STATE    (clawt_mailbox_state_get_type())
 #define CLAWT_TYPE_PRIORITY         (clawt_priority_get_type())
 #define CLAWT_TYPE_OVERFLOW_POLICY  (clawt_overflow_policy_get_type())
@@ -2009,6 +2011,22 @@ typedef enum {
     CLAWT_COMPUTER_START_ON_AGENT_START = 0,
     CLAWT_COMPUTER_START_ON_FIRST_USE
 } ClawtComputerStart;
+
+/**
+ * ClawtComputerSocket:
+ * @CLAWT_COMPUTER_SOCKET_NONE: programs in the machine cannot reach the
+ *   daemon
+ * @CLAWT_COMPUTER_SOCKET_READ: they can read what the agent may read, and
+ *   change nothing
+ *
+ * What of the daemon a program in an agent's container can reach.
+ *
+ * Since: 0.110.4
+ */
+typedef enum {
+    CLAWT_COMPUTER_SOCKET_NONE = 0,
+    CLAWT_COMPUTER_SOCKET_READ
+} ClawtComputerSocket;
 
 /**
  * clawt_computer_start_count:

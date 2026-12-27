@@ -623,6 +623,8 @@ test_bwrap_wrapping(void)
     gboolean saw_die_with_parent = FALSE;
     gboolean saw_unshare_net = FALSE;
     gboolean saw_separator = FALSE;
+    gboolean saw_filter = FALSE;
+    gboolean saw_key_names = FALSE;
     guint i;
 
     paths_setup(&paths);
@@ -640,7 +642,17 @@ test_bwrap_wrapping(void)
             saw_unshare_net = TRUE;
         if (g_strcmp0(wrapped[i], "--") == 0)
             saw_separator = TRUE;
+        if (g_strcmp0(wrapped[i], "--seccomp") == 0 && !saw_separator)
+            saw_filter = TRUE;
+        if (g_strcmp0(wrapped[i], "/proc/keys") == 0 &&
+            g_strcmp0(wrapped[i - 1], "/dev/null") == 0)
+            saw_key_names = TRUE;
     }
+
+    /* Your kernel keyrings: test-sandbox-probe asks a real box (#1068). */
+    g_assert_true(saw_filter);
+    g_assert_cmpint(saw_key_names, ==,
+                    g_file_test("/proc/keys", G_FILE_TEST_EXISTS));
 
     /* Without this a sandbox outlives a crashed daemon with nothing left to
      * stop it. */

@@ -1255,6 +1255,25 @@ clawt_mount_exposes_sockets(const gchar *path,
     }
 
     /*
+     * And computer-sockets/, beside it: what a container is given there is
+     * the daemon's to place (computer.agent_socket), one agent's in one
+     * container.  Written by hand it could be another agent's.
+     */
+    if (agent_raw != NULL) {
+        g_autofree gchar *beside = g_path_get_dirname(agent_raw);
+        g_autofree gchar *raw = g_build_filename(beside, "computer-sockets",
+                                                 NULL);
+        g_autofree gchar *held = canonical_mount_path(raw);
+
+        if (held != NULL &&
+            (clawt_path_is_within(canon, held) ||
+             clawt_path_is_within(held, canon))) {
+            refuse_exposure(error, path, held, FALSE);
+            return TRUE;
+        }
+    }
+
+    /*
      * vncpasswd is a file under the display directory, one per desktop.
      * Anything inside it is a password or the desktop state beside that
      * password, and the directory and its parents hold all of them.

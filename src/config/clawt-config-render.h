@@ -92,6 +92,37 @@ gchar *clawt_config_agent_socket_path(ClawtConfig *config,
                                       const gchar *agent_id);
 
 /**
+ * clawt_config_computer_socket_dir:
+ * @config: the fleet configuration
+ * @agent_id: the agent
+ *
+ * The directory that `computer.agent_socket: read` puts into an agent's
+ * container: `computer-sockets/<agent>` beside `daemon.socket`.  It holds
+ * the read-only socket, `daemon.sock`, and the client, `clawtilla`, and
+ * nothing of any other agent's.  A directory rather than the socket
+ * itself, so a container that outlived its daemon sees the next one's.
+ *
+ * Returns: (transfer full): the expanded directory path
+ *
+ * Since: 0.110.4
+ */
+gchar *clawt_config_computer_socket_dir(ClawtConfig *config,
+                                        const gchar *agent_id);
+
+/**
+ * clawt_config_is_fleet_matrix_user:
+ * @config: the fleet configuration
+ * @user_id: (nullable): a Matrix user
+ *
+ * Returns: whether @user_id is the Matrix account of one of the fleet's
+ *   agents, and so not a person's
+ *
+ * Since: 0.110.4
+ */
+gboolean clawt_config_is_fleet_matrix_user(ClawtConfig *config,
+                                           const gchar *user_id);
+
+/**
  * clawt_config_display_dir:
  * @config: (nullable): the fleet configuration, or %NULL for the default
  * @agent_id: the agent

@@ -1512,6 +1512,98 @@ test_tmp_mount_at_create_only(
 }
 
 /*
+ * computer.agent_socket: read adds two read-only binds of clawtilla's own,
+ * is a reason to make a kept container again both ways, and is told to the
+ * agent.  Its host side is made before podman is asked for anything.
+ */
+static void
+test_socket_dir_is_a_mount(
+	void
+){
+	g_autoptr(ClawtPodBridge) bridge = NULL;
+	g_autoptr(ClawtComputer) computer = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-keep-XXXXXX", NULL);
+	g_autofree gchar *held = g_build_filename(dir, "sockets", "keeper",
+	                                          NULL);
+	g_autofree gchar *client = g_build_filename(held, "clawtilla", NULL);
+	g_autofree gchar *without = NULL;
+	g_autofree gchar *with = NULL;
+	g_autofree gchar *reason = NULL;
+	g_autofree gchar *silent = NULL;
+	g_autofree gchar *told = NULL;
+	const gchar *image = "registry.fedoraproject.org/fedora:44";
+	const gchar *mounts;
+	Podman *podman = podman_start();
+	ClawtContainerComputer *box;
+	struct stat st;
+
+	computer = fresh_keeper(podman, &bridge, dir);
+	if (computer == NULL)
+		goto out;
+	box = CLAWT_CONTAINER_COMPUTER(computer);
+
+	without = inspect_json(image, "", dir, "/data/source", TRUE);
+	with = g_strdup_printf(
+		"[{\"ImageName\":\"%s\",\"Mounts\":["
+		"{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/data/source\","
+		"\"RW\":true},"
+		"{\"Type\":\"bind\",\"Source\":\"%s\",\"Destination\":\"/run/clawtilla\","
+		"\"RW\":false},"
+		"{\"Type\":\"bind\",\"Source\":\"%s\","
+		"\"Destination\":\"/usr/local/bin/clawtilla\",\"RW\":false}]}]",
+		image, dir, held, client);
+
+	/* Off: nothing in the request, and one that has it is made again. */
+	params = clawt_container_computer_build_create_params(box);
+	g_assert_null(strstr(g_hash_table_lookup(params, "mounts"),
+	                     "/run/clawtilla"));
+	g_clear_pointer(&params, g_hash_table_unref);
+	silent = clawt_computer_describe(computer);
+	g_assert_null(strstr(silent, "/usr/local/bin/clawtilla"));
+	reason = reason_for(computer, without);
+	g_assert_null(reason);
+	reason = reason_for(computer, with);
+	g_assert_nonnull(strstr(reason, "-/run/clawtilla"));
+	g_clear_pointer(&reason, g_free);
+
+	/* On. */
+	clawt_container_computer_set_socket_dir(box, held);
+	params = clawt_container_computer_build_create_params(box);
+	mounts = g_hash_table_lookup(params, "mounts");
+	g_assert_nonnull(strstr(mounts, "\"destination\":\"/run/clawtilla\""));
+	g_assert_nonnull(strstr(mounts,
+	                        "\"destination\":\"/usr/local/bin/clawtilla\""));
+	told = clawt_computer_describe(computer);
+	g_assert_nonnull(strstr(told, "/usr/local/bin/clawtilla"));
+	reason = reason_for(computer, without);
+	g_assert_nonnull(strstr(reason, "+/run/clawtilla"));
+	g_clear_pointer(&reason, g_free);
+	reason = reason_for(computer, with);
+	g_assert_null(reason);
+
+	g_assert_true(clawt_computer_start(computer, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(stat(client, &st), ==, 0);
+	g_assert_cmpuint(st.st_mode & 0777, ==, 0755);
+	g_assert_cmpint(stat(held, &st), ==, 0);
+	g_assert_cmpuint(st.st_mode & 0777, ==, 0700);
+
+	/* The runtime directory is empty after a reboot: put back at a start. */
+	g_assert_true(clawt_computer_stop(computer, &error));
+	g_assert_cmpint(g_unlink(client), ==, 0);
+	g_assert_cmpint(g_rmdir(held), ==, 0);
+	g_assert_true(clawt_computer_start(computer, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_test(client, G_FILE_TEST_IS_EXECUTABLE));
+
+out:
+	podman_stop(podman);
+	clawt_test_remove_tree(dir);
+}
+
+/*
  * The host side of /tmp is in the workspace, which the container writes.
  * A link there is not made into the container's /tmp, neither when the
  * container is made nor when it is started again.
@@ -2107,6 +2199,8 @@ main(
 	g_test_add_func("/container-keep/compare/mounts", test_compare_mounts);
 	g_test_add_func("/container-keep/tmp-mount-at-create-only",
 	                test_tmp_mount_at_create_only);
+	g_test_add_func("/container-keep/socket-dir-is-a-mount",
+	                test_socket_dir_is_a_mount);
 	g_test_add_func("/container-keep/tmp-is-not-a-link",
 	                test_tmp_is_not_a_link);
 	g_test_add_func("/container-keep/compare/level-and-command",

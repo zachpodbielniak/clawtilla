@@ -1801,8 +1801,9 @@ static const ToolDefinition tools[] = {
          "Give your verdict on a result you were asked to review. Accept "
          "it and the task is done -- whoever delegated it is told -- or "
          "send it back with notes saying exactly what to change, and its "
-         "assignee picks it up again. Only for a task in review that is "
-         "yours to review.",
+         "assignee picks it up again. For a task in review that is yours "
+         "to review; accepting a stalled one closes it as done, with your "
+         "notes as its result.",
          NEEDS_NOTHING, task_review_params, CLAWT_ACTION_MESSAGE),
 
     TOOL("clawtilla_task_backlog",
@@ -2081,7 +2082,9 @@ static const ToolDefinition tools[] = {
     TOOL("clawtilla_task_complete",
          "Report that a task assigned to you is done, with its result. Do "
          "this rather than only replying, or whoever delegated it is still "
-         "waiting.",
+         "waiting. Also closes a task you delegated or review that stalled, "
+         "when the work was done all the same: say in result what was done "
+         "and where.",
          NEEDS_NOTHING, task_result_params, CLAWT_ACTION_MESSAGE),
 
     TOOL("clawtilla_task_progress",
@@ -3908,6 +3911,27 @@ state_room(ClawtAgent *agent, const gchar *turn_room)
     return clawt_agent_is_typing_in(agent, turn_room) ? turn_room : NULL;
 }
 
+/*
+ * Whether the call comes from a turn a person started on a channel of
+ * libreclaw's own.
+ *
+ * No delivery of ours began it, so there is nothing to look up: it counts
+ * from the person, works on no task of ours, and nobody in the fleet waits
+ * for it.  Folding over the agent's other turns instead refused a person's
+ * decision for being six hops down a chain it had no part in (VENTURE
+ * #1017).  It is the runtime's word, on its link, and not the room or the
+ * channel the call names -- an agent's own shell can set both -- so a
+ * room with no such turn running answers what naming nothing answers.  A
+ * room where a delivery's turn runs is judged by that.
+ */
+static gboolean
+person_waiting_elsewhere(ClawtAgent *agent, const gchar *turn_room)
+{
+    return agent != NULL && turn_room != NULL &&
+           state_room(agent, turn_room) == NULL &&
+           clawt_agent_has_channel_turn(agent, turn_room);
+}
+
 static gint
 outbound_depth(ClawtMcpTools *self, const gchar *agent_id,
                const gchar *turn_room)
@@ -3915,6 +3939,9 @@ outbound_depth(ClawtMcpTools *self, const gchar *agent_id,
     ClawtAgent *agent = (self->agents != NULL)
                         ? clawt_agent_manager_get(self->agents, agent_id)
                         : NULL;
+
+    if (person_waiting_elsewhere(agent, turn_room))
+        return 1;
 
     return (agent != NULL)
            ? clawt_agent_get_hop_depth_in(agent,
@@ -4021,7 +4048,7 @@ delegating_from_task(ClawtMcpTools *self, const gchar *agent_id,
                         ? clawt_agent_manager_get(self->agents, agent_id)
                         : NULL;
     const gchar *task_id =
-        (agent != NULL)
+        (agent != NULL && !person_waiting_elsewhere(agent, turn_room))
         ? clawt_agent_get_turn_task_id_in(agent, state_room(agent, turn_room))
         : NULL;
     ClawtTask *task;
@@ -6169,8 +6196,13 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
      * on and refused by clawt_loop_guard_check_in_room() anyway.  The
      * guard stays as the backstop for the paths that are not tool calls
      * -- an ordinary reply travelling over the link is one.
+     *
+     * Not while a person's turn runs on a channel of its own: this
+     * question names no room, that turn is at the start of a chain, and
+     * the guard still refuses the deep turn's own call.
      */
-    if (tool != NULL && tool->starts_a_hop && self->guard != NULL) {
+    if (tool != NULL && tool->starts_a_hop && self->guard != NULL &&
+        !clawt_agent_has_channel_turn(agent, NULL)) {
         guint limit = clawt_loop_guard_get_max_hops(self->guard);
 
         if (limit > 0 &&
@@ -6185,6 +6217,7 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
      * that arrives anyway (clawt_loop_guard_check_in_room()).
      */
     if (tool != NULL && tool->starts_a_hop && self->guard != NULL &&
+        !clawt_agent_has_channel_turn(agent, NULL) &&
         turn_tree_exhausted(self, agent))
         return FALSE;
 
@@ -12906,6 +12939,14 @@ task_prompt_summary(ClawtTask *task)
     }
 }
 
+/* What a listing of live tasks holds: not finished, or stopped by a limit. */
+static gboolean
+is_open_or_stalled(ClawtTask *task)
+{
+    return !clawt_task_is_finished(task) ||
+           clawt_task_get_state(task) == CLAWT_TASK_STALLED;
+}
+
 static void
 append_task_line(GString *out, ClawtTask *task, const gchar *counterpart,
                  gint64 now)
@@ -12961,15 +13002,19 @@ tool_task_list(ClawtMcpTools *self, const gchar *agent_id,
     guint delegated_pending = 0;
     guint assigned_n = 0;
     guint below_n = 0;
+    guint stalled_n = 0;
     guint i;
 
     if (self->tasks == NULL)
         return g_strdup("This fleet is not tracking tasks.");
 
-    tasks = clawt_task_manager_list_involving(self->tasks, agent_id,
-                                              include_finished);
-    onward = clawt_task_manager_list_descendants(self->tasks, agent_id,
-                                                 include_finished);
+    /*
+     * Finished ones are asked for either way and left out below, because a
+     * stalled task counts as finished and still waits for somebody to
+     * retry or close it (VENTURE #1027).
+     */
+    tasks = clawt_task_manager_list_involving(self->tasks, agent_id, TRUE);
+    onward = clawt_task_manager_list_descendants(self->tasks, agent_id, TRUE);
 
     for (i = 0; i < tasks->len; i++) {
         ClawtTask *task = g_ptr_array_index(tasks, i);
@@ -12977,8 +13022,14 @@ tool_task_list(ClawtMcpTools *self, const gchar *agent_id,
         const gchar *other = mine ? clawt_task_get_assignee(task)
                                   : clawt_task_get_origin(task);
 
+        if (!include_finished && !is_open_or_stalled(task))
+            continue;
+
         if (peer != NULL && g_strcmp0(other, peer) != 0)
             continue;
+
+        if (clawt_task_get_state(task) == CLAWT_TASK_STALLED)
+            stalled_n++;
 
         if (mine) {
             /*
@@ -13025,6 +13076,9 @@ tool_task_list(ClawtMcpTools *self, const gchar *agent_id,
         ClawtTask *task = g_ptr_array_index(onward, i);
         g_autofree gchar *pair = NULL;
 
+        if (!include_finished && !is_open_or_stalled(task))
+            continue;
+
         if (peer != NULL &&
             g_strcmp0(clawt_task_get_origin(task), peer) != 0 &&
             g_strcmp0(clawt_task_get_assignee(task), peer) != 0)
@@ -13041,7 +13095,8 @@ tool_task_list(ClawtMcpTools *self, const gchar *agent_id,
     if (delegated_n == 0 && assigned_n == 0 && below_n == 0) {
         /*
          * An empty list here is not "nothing was ever delegated": it is
-         * the live set -- open tasks and the last day's -- and saying so
+         * the live set -- open and stalled tasks and the last day's
+         * finished ones -- and saying so
          * is the difference between reporting a fact and reporting a
          * gap.  The same shape as clawtilla_mailbox_list being empty for
          * a running agent.
@@ -13056,9 +13111,9 @@ tool_task_list(ClawtMcpTools *self, const gchar *agent_id,
                 include_finished ? "" : "live ", peer, peer, peer);
 
         return g_strdup_printf(
-            "No %stasks. This lists open tasks and those that finished in "
-            "the last day; an older one is still answerable by id with "
-            "clawtilla_task_status.",
+            "No %stasks. This lists open tasks, stalled ones nobody has "
+            "closed, and those that finished in the last day; an older one "
+            "is still answerable by id with clawtilla_task_status.",
             include_finished ? "" : "live ");
     }
 
@@ -13095,6 +13150,14 @@ tool_task_list(ClawtMcpTools *self, const gchar *agent_id,
                 "\n`pending` means the assignee has not started a turn on "
                 "it yet -- usually because it is stopped or busy. A recent "
                 "one is normal; do not delegate it again. Watch the age.\n");
+
+        if (stalled_n > 0)
+            g_string_append(out,
+                "\n`stalled` means a limit stopped it and nobody is working "
+                "on it. It stays listed until somebody decides: "
+                "clawtilla_task_retry runs it again, clawtilla_task_complete "
+                "with a result closes one you delegated whose work was done, "
+                "and clawtilla_task_cancel calls it off.\n");
 
         if (!include_finished)
             g_string_append(out, "\nFinished tasks are omitted; pass "
@@ -14607,7 +14670,8 @@ peer_waiting(ClawtMcpTools *self, const gchar *agent_id,
 {
     ClawtAgent *me = (self->agents != NULL)
                      ? clawt_agent_manager_get(self->agents, agent_id) : NULL;
-    const gchar *asked_by = (me != NULL)
+    const gchar *asked_by = (me != NULL &&
+                             !person_waiting_elsewhere(me, turn_room))
                             ? clawt_agent_get_turn_origin_in(
                                   me, state_room(me, turn_room))
                             : NULL;
@@ -20514,6 +20578,39 @@ tools_call_run(ClawtMcpTools *self,
                 "Task %s is a best-of group. It is finished by ranking, "
                 "not by clawtilla_task_complete.",
                 task_id);
+        } else if (task != NULL &&
+                   clawt_task_get_state(task) == CLAWT_TASK_STALLED &&
+                   g_strcmp0(clawt_task_get_assignee(task),
+                             agent_id) != 0) {
+            g_autoptr(GError) close_error = NULL;
+
+            /*
+             * Stopped by a limit, so nobody is working on it, and the
+             * delegator knows the work was done anyway (VENTURE #1026).
+             */
+            if (clawt_task_manager_close_stalled(self->tasks, task_id,
+                                                 agent_id, result,
+                                                 &close_error)) {
+                if (phase != CLAWT_TASK_PHASE_NONE)
+                    clawt_task_manager_set_phase(self->tasks, task_id, phase,
+                                                 NULL);
+                text = g_strdup_printf(
+                    "Task %s had stalled and is now completed, with your "
+                    "result. Whatever waited for it is released.", task_id);
+            } else {
+                is_error = TRUE;
+                text = g_strdup_printf("Task %s could not be completed: "
+                                       "%s.", task_id, close_error->message);
+            }
+        } else if (task != NULL &&
+                   clawt_task_get_state(task) == CLAWT_TASK_STALLED) {
+            is_error = TRUE;
+            text = g_strdup_printf(
+                "Task %s was stopped by a limit and is stalled, so you "
+                "cannot complete it yourself. If the work is done, tell "
+                "whoever delegated it what was done and where: they, its "
+                "reviewer or the operator can close it with that as its "
+                "result, or have it retried.", task_id);
         } else if (task != NULL &&
                    g_strcmp0(clawt_task_get_assignee(task),
                              agent_id) != 0) {

@@ -165,6 +165,12 @@ test_current_provider_keys(void)
         "gsk_0123456789abcdefABCDEF0123456789",
         "hf_abcdefghijABCDEFGHIJabcdefghij",
         "npm_0123456789abcdefABCDEF0123456789abcd",
+        /* Matrix, from Synapse and from its authentication service */
+        "syt_" "em9l_AbCdEfGhIjKlMnOpQrSt_0aB1cD",
+        "syr_" "em9l_AbCdEfGhIjKlMnOpQrSt_0aB1cD",
+        "mct_" "AbCdEfGhIjKlMnOpQrStUvWxYz0123_0aB1cD",
+        /* Twilio's API key */
+        "SK" "0123456789abcdef0123456789abcdef",
         "crsr_0123456789abcdefABCDEF0123456789",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",
         /* The rest of the services a fleet is given keys to (#1034). */

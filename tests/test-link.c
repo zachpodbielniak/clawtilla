@@ -1901,6 +1901,70 @@ spoken_shape(void)
 }
 
 static void
+on_channel_turn(ClawtLinkServer *server, const gchar *agent_id,
+                const gchar *turn_id, const gchar *room_id,
+                const gchar *sender, gpointer user_data)
+{
+    (void)server;
+    g_string_append_printf(user_data, "%s/%s/%s/%s;", agent_id, turn_id,
+                           room_id != NULL ? room_id : "over",
+                           sender != NULL ? sender : "-");
+}
+
+static gboolean
+have_an_end(gpointer user_data)
+{
+    return strstr(((GString *)user_data)->str, "/over/") != NULL;
+}
+
+/*
+ * A turn on another channel of the agent's is passed on as it begins and
+ * as it ends; a frame that begins one nowhere, on this link itself or
+ * without a name is not.
+ */
+static void
+test_a_turn_on_another_channel(void)
+{
+    static const gchar *const nothing[] = {
+        "{\"v\":1,\"kind\":\"chat.turn\"}",
+        "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{\"running\":true,"
+        "\"room_id\":\"!a:x\",\"channel\":\"matrix\"}}",
+        "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{\"turn\":\"n\","
+        "\"running\":true,\"channel\":\"matrix\"}}",
+        "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{\"turn\":\"n\","
+        "\"running\":true,\"room_id\":\"dm:a:b\","
+        "\"channel\":\"clawtilla\"}}"
+    };
+    Fixture fixture = { 0 };
+    Capture capture = { 0 };
+    Client client = { 0 };
+    g_autoptr(ClawtTurnShape) shape = spoken_shape();
+    g_autoptr(JsonObject) payload = NULL;
+    g_autoptr(GString) heard = g_string_new(NULL);
+    guint i;
+
+    payload = deliver_shaped("\"reply_deltas\"", &fixture, &capture,
+                             &client, shape);
+    g_signal_connect(fixture.server, "channel-turn",
+                     G_CALLBACK(on_channel_turn), heard);
+
+    for (i = 0; i < G_N_ELEMENTS(nothing); i++)
+        client_send(&client, nothing[i]);
+    client_send(&client, "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{"
+        "\"turn\":\"t-1\",\"running\":true,\"room_id\":\"!a:x\","
+        "\"channel\":\"matrix\",\"sender\":\"@p:x\"}}");
+    client_send(&client, "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{"
+        "\"turn\":\"t-1\",\"running\":false}}");
+    g_assert_true(pump_until(have_an_end, heard, 2000));
+    g_assert_cmpstr(heard->str, ==,
+                    "chief/t-1/!a:x/@p:x;chief/t-1/over/-;");
+
+    client_close(&client);
+    capture_clear(&capture);
+    fixture_teardown(&fixture);
+}
+
+static void
 test_a_shaped_turn(void)
 {
     Fixture fixture = { 0 };
@@ -2042,6 +2106,8 @@ main(int argc, char *argv[])
     g_test_add_func("/link/hello-outlives-deadline",
                     test_a_link_that_said_hello_outlives_the_deadline);
     g_test_add_func("/link/shaped-turn", test_a_shaped_turn);
+    g_test_add_func("/link/turn-on-another-channel",
+                    test_a_turn_on_another_channel);
     g_test_add_func("/link/shaped-turn-needs-features",
                     test_a_shaped_turn_needs_the_features);
     g_test_add_func("/link/real-channel", test_real_channel_talks_to_the_server);

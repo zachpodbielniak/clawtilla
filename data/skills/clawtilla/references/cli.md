@@ -171,7 +171,7 @@ See [teams-and-ephemeral.md](teams-and-ephemeral.md), [tasks-and-projects.md](ta
 | `clawtilla task assign <task> <agent>` | hand a backlog task out; from an agent's shell only to somebody it may delegate to |
 | `clawtilla task comment <task> <text>` | add a note, sent on to the assignee while it works; run in an agent's shell it is that agent's, never the operator's |
 | `clawtilla task link <task> <waits-for>` / `unlink <task> <waits-for>` | dependencies |
-| `clawtilla task review <task> accept` / `review <task> changes "<what>"` | verdict |
+| `clawtilla task review <task> accept ["<what was done>"]` / `review <task> changes "<what>"` | verdict; `accept "<what was done>"` also closes a `stalled` task as done |
 | `clawtilla task diff <task>` | what its checkout changed |
 | `clawtilla task candidates <group>` | the best-of group on `task.show`: attempts, state, model, spend, diffstat |
 | `clawtilla task pick <group> <candidate\|accept\|reject>` | operator verdict (`task.rank`) |

@@ -733,6 +733,20 @@ const gchar *clawt_ipc_server_get_current_device(ClawtIpcServer *self);
 const gchar *clawt_ipc_server_get_current_agent(ClawtIpcServer *self);
 
 /**
+ * clawt_ipc_server_filtering_read_only:
+ * @self: a #ClawtIpcServer
+ *
+ * Whether the request a #ClawtIpcAgentFilter is judging right now came in
+ * on a read-only socket (clawt_ipc_server_adopt_read_socket()).  Only
+ * meaningful from inside the filter.
+ *
+ * Returns: %TRUE when the request may change nothing
+ *
+ * Since: 0.110.4
+ */
+gboolean clawt_ipc_server_filtering_read_only(ClawtIpcServer *self);
+
+/**
  * clawt_ipc_server_set_agent_filter:
  * @self: a #ClawtIpcServer
  * @filter: (nullable) (scope notified) (closure user_data): decides each
@@ -823,6 +837,76 @@ gboolean clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
                                              const gchar     *path,
                                              GSocket         *socket,
                                              GError         **error);
+
+/**
+ * clawt_ipc_read_socket_bind:
+ * @path: where the socket goes
+ * @error: return location for a #GError, or %NULL
+ *
+ * clawt_ipc_agent_socket_bind() for a socket that a container connects
+ * to.  With SELinux on, the socket gets the label that lets it; the
+ * container's own confinement is not changed.
+ *
+ * Returns: (transfer full) (nullable): the listening socket, or %NULL
+ *   with @error set
+ *
+ * Since: 0.110.4
+ */
+GSocket *clawt_ipc_read_socket_bind(const gchar  *path,
+                                    GError      **error);
+
+/**
+ * clawt_ipc_server_has_read_socket:
+ * @self: a #ClawtIpcServer
+ * @agent_id: (nullable): an agent id
+ * @path: (nullable): where it should be listening
+ *
+ * Returns: %TRUE when @agent_id's container already has its read-only
+ *   socket at @path
+ *
+ * Since: 0.110.4
+ */
+gboolean clawt_ipc_server_has_read_socket(ClawtIpcServer *self,
+                                          const gchar    *agent_id,
+                                          const gchar    *path);
+
+/**
+ * clawt_ipc_server_adopt_read_socket:
+ * @self: a #ClawtIpcServer
+ * @agent_id: the agent whose container it is for
+ * @path: where it was bound
+ * @socket: what clawt_ipc_read_socket_bind() returned
+ * @error: return location for a #GError, or %NULL
+ *
+ * Serves @socket as the read-only socket of @agent_id's container, beside
+ * the agent's own socket.  Requests on it go through the same agent
+ * filter, which learns from clawt_ipc_server_filtering_read_only() that
+ * they may change nothing, and their connections are counted apart.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.110.4
+ */
+gboolean clawt_ipc_server_adopt_read_socket(ClawtIpcServer  *self,
+                                            const gchar     *agent_id,
+                                            const gchar     *path,
+                                            GSocket         *socket,
+                                            GError         **error);
+
+/**
+ * clawt_ipc_server_remove_read_socket:
+ * @self: a #ClawtIpcServer
+ * @agent_id: an agent id
+ *
+ * Closes the read-only socket of @agent_id's container and the
+ * connections on it, and unlinks its path.  The agent's own socket stays.
+ *
+ * Returns: how many connections were closed
+ *
+ * Since: 0.110.4
+ */
+guint clawt_ipc_server_remove_read_socket(ClawtIpcServer *self,
+                                          const gchar    *agent_id);
 
 /**
  * clawt_ipc_server_remove_agent_socket:

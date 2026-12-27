@@ -573,18 +573,6 @@ JsonNode *clawt_lrg_settings_connector_payload(const gchar  *name,
                                                GError      **error);
 
 /**
- * clawt_lrg_settings_revoked_text:
- * @reply: (nullable): the `connector.revoke` reply
- *
- * Says which of the two things happened: told the provider, or only
- * forgotten here -- somebody who believes a token is dead and finds it
- * working months later was misled by this sentence.
- *
- * Returns: (transfer none): the toast
- */
-const gchar *clawt_lrg_settings_revoked_text(JsonObject *reply);
-
-/**
  * clawt_lrg_settings_imported_text:
  * @imported: how many `connector.registry_refresh` brought in
  *

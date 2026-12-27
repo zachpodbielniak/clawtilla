@@ -535,6 +535,14 @@ test_start_takes_the_newer(void)
 	fixture_teardown(&f);
 }
 
+/* What the daemon does in the child of every box; bwrap refuses without. */
+static void
+enter_box(
+	gpointer data
+){
+	clawt_sandbox_enter(CLAWT_SANDBOX(data));
+}
+
 /* In a real box: what it plants in its login is not in the live one. */
 static void
 test_integration_real_box(void)
@@ -591,8 +599,9 @@ test_integration_real_box(void)
 		f.live);
 	command[2] = script;
 	argv = clawt_sandbox_wrap_argv(sandbox, command);
-	g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL,
-	                           NULL, &out, NULL, &status, &error));
+	g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
+	                           enter_box, sandbox, &out, NULL, &status,
+	                           &error));
 	g_assert_no_error(error);
 	g_test_message("%s", out);
 	g_assert_nonnull(strstr(out, "settings=mine"));

@@ -35,6 +35,22 @@
  */
 #define PROVENANCE_BUSY_MS (5000)
 
+/* How long after a batch the database refused it is tried again. */
+#define PROVENANCE_RETRY_MS (1000)
+
+/*
+ * How many steps may wait for the database, unless
+ * clawt_provenance_set_pending_max() says: some ten megabytes.  A lock that
+ * never ends must not take the daemon's memory.
+ */
+#define PROVENANCE_PENDING_MAX (20000)
+
+/*
+ * How long clawt_provenance_flush() waits: one attempt that was under way
+ * when it was called, and one whole attempt after it.
+ */
+#define PROVENANCE_FLUSH_WAIT_MS (12000)
+
 /* The longest preview of a tool's argument, as the runtime clips it. */
 #define PROVENANCE_PREVIEW_CHARS (160)
 
@@ -486,7 +502,9 @@ struct _ClawtProvenance {
     GPtrArray *flight;   /* ClawtProvenanceStep* (owned) */
     gint64     next_id;
     guint64    recorded; /* rows ever recorded */
-    guint64    done;     /* rows ever written (or given up on) */
+    guint64    done;     /* of those, the rows no longer waiting */
+    guint      given_up; /* refused at the limit since the last write */
+    guint      pending_max;
     gint       prune_days; /* -1: nothing asked */
     gboolean   flush_now;
     gboolean   stopping;
@@ -533,183 +551,251 @@ exec_sql(sqlite3 *db, const gchar *sql, GError **error)
     return FALSE;
 }
 
-/* Writes one batch in one transaction, then the prune if one was asked. */
-static void
-write_batch(sqlite3 *db, GPtrArray *batch, gint prune_days)
+/*
+ * Whether a row's own content is what the database refused, so that trying
+ * it again can only be refused again.
+ */
+static gboolean
+row_is_refused(int code)
 {
-    g_autoptr(GError) error = NULL;
-    sqlite3_stmt *stmt = NULL;
-    guint i;
-
-    if (batch->len > 0) {
-        if (!exec_sql(db, "BEGIN IMMEDIATE", &error)) {
-            g_warning("%s; %u provenance rows were not written",
-                      error->message, batch->len);
-            return;
-        }
-
-        if (sqlite3_prepare_v2(db,
-                "INSERT OR REPLACE INTO steps (id, turn, agent, task, room, "
-                "  at, tool, class, path, detail, rehearsal_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                -1, &stmt, NULL) != SQLITE_OK) {
-            g_warning("provenance ledger: preparing a row: %s",
-                      sqlite3_errmsg(db));
-            exec_sql(db, "ROLLBACK", NULL);
-            return;
-        }
-
-        for (i = 0; i < batch->len; i++) {
-            ClawtProvenanceStep *row = g_ptr_array_index(batch, i);
-
-            sqlite3_reset(stmt);
-            sqlite3_bind_int64(stmt, 1, row->id);
-            sqlite3_bind_text(stmt, 2, row->turn, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 3, row->agent, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 4, row->task, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 5, row->room, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(stmt, 6, row->at);
-            sqlite3_bind_text(stmt, 7, row->tool, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 8, row->step_class, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 9, row->path, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 10, row->detail, -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 11, row->rehearsal_id, -1, SQLITE_STATIC);
-
-            if (sqlite3_step(stmt) != SQLITE_DONE)
-                g_warning("provenance ledger: writing a row: %s",
-                          sqlite3_errmsg(db));
-        }
-
-        sqlite3_finalize(stmt);
-
-        if (!exec_sql(db, "COMMIT", &error)) {
-            g_warning("%s", error->message);
-            exec_sql(db, "ROLLBACK", NULL);
-        }
-    }
-
-    if (prune_days > 0) {
-        gint64 cutoff = g_get_real_time() -
-                        (gint64)prune_days * 86400 * G_USEC_PER_SEC;
-
-        /* Remembered before the rows that hold it can go. */
-        if (!exec_sql(db,
-                "INSERT INTO counters (name, value) "
-                "SELECT 'steps', MAX(id) FROM steps WHERE 1 "
-                "GROUP BY 1 HAVING MAX(id) IS NOT NULL "
-                "ON CONFLICT(name) DO UPDATE SET "
-                "value = MAX(value, excluded.value)", &error)) {
-            g_warning("%s", error->message);
-            g_clear_error(&error);
-        }
-
-        if (sqlite3_prepare_v2(db, "DELETE FROM steps WHERE at < ?", -1,
-                               &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, cutoff);
-            if (sqlite3_step(stmt) != SQLITE_DONE)
-                g_warning("provenance ledger: pruning: %s",
-                          sqlite3_errmsg(db));
-            sqlite3_finalize(stmt);
-        }
-
-        /* The commit records go with the steps of the same age. */
-        if (sqlite3_prepare_v2(db, "DELETE FROM commits WHERE recorded < ?",
-                               -1, &stmt, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, cutoff);
-            if (sqlite3_step(stmt) != SQLITE_DONE)
-                g_warning("provenance ledger: pruning commits: %s",
-                          sqlite3_errmsg(db));
-            sqlite3_finalize(stmt);
-        }
+    switch (code & 0xff) {
+    case SQLITE_CONSTRAINT:
+    case SQLITE_MISMATCH:
+    case SQLITE_TOOBIG:
+    case SQLITE_RANGE:
+        return TRUE;
+    default:
+        return FALSE;
     }
 }
 
 /*
- * The writer.  Sleeps until there is a row, then lets the batch fill for
- * the flush interval -- unless it is full, a flush was asked for, or the
- * ledger is closing -- and writes it on its own connection.  Nothing
- * here runs on the thread that records, which is the whole point: the
- * daemon's loop never waits on the disk for a step.
+ * Writes @rows in one transaction.  All of them or none: on %FALSE nothing
+ * was committed and the caller still has every row to try again.  Only a
+ * row the database will never take is left out, and said.
+ */
+static gboolean
+write_rows(sqlite3 *db, GPtrArray *rows, GError **error)
+{
+    sqlite3_stmt *stmt = NULL;
+    guint refused = 0;
+    guint i;
+
+    if (!exec_sql(db, "BEGIN IMMEDIATE", error))
+        return FALSE;
+
+    if (sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO steps (id, turn, agent, task, room, "
+            "  at, tool, class, path, detail, rehearsal_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "provenance ledger: preparing a row: %s",
+                    sqlite3_errmsg(db));
+        exec_sql(db, "ROLLBACK", NULL);
+        return FALSE;
+    }
+
+    for (i = 0; i < rows->len; i++) {
+        ClawtProvenanceStep *row = g_ptr_array_index(rows, i);
+        int code;
+
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt, 1, row->id);
+        sqlite3_bind_text(stmt, 2, row->turn, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, row->agent, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 4, row->task, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 5, row->room, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 6, row->at);
+        sqlite3_bind_text(stmt, 7, row->tool, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 8, row->step_class, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 9, row->path, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 10, row->detail, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 11, row->rehearsal_id, -1, SQLITE_STATIC);
+
+        code = sqlite3_step(stmt);
+        if (code == SQLITE_DONE)
+            continue;
+
+        if (row_is_refused(code)) {
+            g_warning("provenance ledger: a row was refused: %s",
+                      sqlite3_errmsg(db));
+            refused++;
+            continue;
+        }
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+                    "provenance ledger: writing a row: %s",
+                    sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        exec_sql(db, "ROLLBACK", NULL);
+        return FALSE;
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (!exec_sql(db, "COMMIT", error)) {
+        exec_sql(db, "ROLLBACK", NULL);
+        return FALSE;
+    }
+
+    if (refused > 0)
+        g_warning("provenance ledger: %u of %u steps were given up: the "
+                  "database does not take them", refused, rows->len);
+
+    return TRUE;
+}
+
+/* Deletes what is older than @prune_days. */
+static void
+prune_rows(sqlite3 *db, gint prune_days)
+{
+    g_autoptr(GError) error = NULL;
+    sqlite3_stmt *stmt = NULL;
+    gint64 cutoff = g_get_real_time() -
+                    (gint64)prune_days * 86400 * G_USEC_PER_SEC;
+
+    /* Remembered before the rows that hold it can go. */
+    if (!exec_sql(db,
+            "INSERT INTO counters (name, value) "
+            "SELECT 'steps', MAX(id) FROM steps WHERE 1 "
+            "GROUP BY 1 HAVING MAX(id) IS NOT NULL "
+            "ON CONFLICT(name) DO UPDATE SET "
+            "value = MAX(value, excluded.value)", &error))
+        g_warning("%s", error->message);
+
+    if (sqlite3_prepare_v2(db, "DELETE FROM steps WHERE at < ?", -1,
+                           &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, cutoff);
+        if (sqlite3_step(stmt) != SQLITE_DONE)
+            g_warning("provenance ledger: pruning: %s", sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+    }
+
+    /* The commit records go with the steps of the same age. */
+    if (sqlite3_prepare_v2(db, "DELETE FROM commits WHERE recorded < ?",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, cutoff);
+        if (sqlite3_step(stmt) != SQLITE_DONE)
+            g_warning("provenance ledger: pruning commits: %s",
+                      sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+    }
+}
+
+/*
+ * Sleeps, with the lock held, until there is something to write.  After a
+ * failed attempt that is a moment later, whatever has arrived meanwhile;
+ * otherwise it is a row, given the flush interval to become a batch.  A
+ * flush and the end of the ledger are both now.
+ */
+static void
+wait_for_work(ClawtProvenance *self, gboolean failed)
+{
+    gint64 deadline;
+
+    while (!failed && !self->stopping && !self->flush_now &&
+           g_queue_is_empty(self->queue) && self->prune_days < 0)
+        g_cond_wait(&self->wake, &self->lock);
+
+    deadline = g_get_monotonic_time() + G_TIME_SPAN_MILLISECOND *
+               (gint64)(failed ? PROVENANCE_RETRY_MS : self->flush_ms);
+
+    while (!self->stopping && !self->flush_now &&
+           (failed ||
+            g_queue_get_length(self->queue) < PROVENANCE_BATCH_ROWS)) {
+        if (!g_cond_wait_until(&self->wake, &self->lock, deadline))
+            break;
+    }
+}
+
+/*
+ * The writer.  Nothing here runs on the thread that records, which is the
+ * whole point: the daemon's loop never waits on the disk for a step.
+ *
+ * What it takes off the queue goes to `flight`, and stays there until it is
+ * on disk.  A batch the database would not take -- another connection held
+ * the lock past the busy timeout, the disk was full -- used to be dropped
+ * and counted as written (VENTURE #1061); now it is tried again, with
+ * whatever was recorded since behind it.  It is given up in two places
+ * only: clawt_provenance_record() at the limit, and here at the end, after
+ * one whole attempt that began when the ledger was already closing.
  */
 static gpointer
 writer_main(gpointer data)
 {
     ClawtProvenance *self = data;
-    g_autoptr(GError) error = NULL;
     sqlite3 *db = NULL;
-
-    if (!open_database(self->path, &db, &error))
-        g_warning("%s; steps will be kept in memory until it closes",
-                  error->message);
+    gboolean failed = FALSE;
 
     g_mutex_lock(&self->lock);
 
     for (;;) {
-        g_autoptr(GPtrArray) batch = NULL;
-        gint prune;
+        g_autoptr(GError) error = NULL;
+        gboolean last;
+        gboolean written;
         guint64 target;
+        guint given_up;
         guint delay;
+        gint prune;
 
-        while (!self->stopping && !self->flush_now &&
-               g_queue_is_empty(self->queue) && self->prune_days < 0)
-            g_cond_wait(&self->wake, &self->lock);
-
-        /* Let the batch fill, unless something wants it now. */
-        if (!self->stopping && !self->flush_now &&
-            g_queue_get_length(self->queue) < PROVENANCE_BATCH_ROWS) {
-            gint64 deadline = g_get_monotonic_time() +
-                              (gint64)self->flush_ms * G_TIME_SPAN_MILLISECOND;
-
-            while (!self->stopping && !self->flush_now &&
-                   g_queue_get_length(self->queue) < PROVENANCE_BATCH_ROWS) {
-                if (!g_cond_wait_until(&self->wake, &self->lock, deadline))
-                    break;
-            }
-        }
-
-        batch = g_ptr_array_new_with_free_func(
-            (GDestroyNotify)clawt_provenance_step_free);
+        wait_for_work(self, failed);
 
         while (!g_queue_is_empty(self->queue))
-            g_ptr_array_add(batch, g_queue_pop_head(self->queue));
-
-        /* Visible to readers while it is being written. */
-        {
-            guint i;
-
-            for (i = 0; i < batch->len; i++)
-                g_ptr_array_add(self->flight, clawt_provenance_step_copy(
-                    g_ptr_array_index(batch, i)));
-        }
+            g_ptr_array_add(self->flight, g_queue_pop_head(self->queue));
 
         prune = self->prune_days;
         self->prune_days = -1;
         self->flush_now = FALSE;
+        last = self->stopping;
         target = self->recorded;
         delay = self->write_delay_ms;
 
         g_mutex_unlock(&self->lock);
 
         /* The test hook: a disk that takes this long per batch. */
-        if (delay > 0 && batch->len > 0)
+        if (delay > 0 && self->flight->len > 0)
             g_usleep((gulong)delay * 1000);
 
-        if (db != NULL)
-            write_batch(db, batch, prune);
+        /*
+         * `flight` is read here without the lock: only this thread changes
+         * it, and a reader only looks.
+         */
+        written = db != NULL || open_database(self->path, &db, &error);
+        if (written && self->flight->len > 0)
+            written = write_rows(db, self->flight, &error);
+        if (written && prune > 0)
+            prune_rows(db, prune);
 
         g_mutex_lock(&self->lock);
 
-        /*
-         * Without a database the rows stay in `flight` so a read still
-         * finds them; with one they are on disk now.
-         */
-        if (db != NULL)
+        if (written) {
+            given_up = self->given_up;
+            self->given_up = 0;
             g_ptr_array_set_size(self->flight, 0);
+            self->done = target;
 
-        self->done = target;
+            if (failed)
+                g_message("provenance ledger: written again; %u steps were "
+                          "given up meanwhile", given_up);
+        } else {
+            if (self->prune_days < 0)
+                self->prune_days = prune;
+
+            if (last)
+                g_warning("%s; %u steps were given up at the end",
+                          error->message,
+                          (guint)(self->recorded - self->done) +
+                          self->given_up);
+            else if (!failed)
+                g_warning("%s; %u steps wait and are tried again",
+                          error->message, self->flight->len);
+        }
+
+        failed = !written;
         g_cond_broadcast(&self->written);
 
-        if (self->stopping && g_queue_is_empty(self->queue))
+        if (last)
             break;
     }
 
@@ -802,6 +888,16 @@ clawt_provenance_set_write_delay(ClawtProvenance *self, guint milliseconds)
 }
 
 void
+clawt_provenance_set_pending_max(ClawtProvenance *self, guint rows)
+{
+    g_return_if_fail(CLAWT_IS_PROVENANCE(self));
+
+    g_mutex_lock(&self->lock);
+    self->pending_max = MAX(rows, 1);
+    g_mutex_unlock(&self->lock);
+}
+
+void
 clawt_provenance_record(ClawtProvenance           *self,
                         const ClawtProvenanceStep *step)
 {
@@ -848,6 +944,20 @@ clawt_provenance_record(ClawtProvenance           *self,
         return;
     }
 
+    /* Said once for each lockout; the count is said when it ends. */
+    if (self->recorded - self->done >= self->pending_max) {
+        gboolean first = self->given_up++ == 0;
+        guint waiting = (guint)(self->recorded - self->done);
+
+        g_mutex_unlock(&self->lock);
+        clawt_provenance_step_free(row);
+        if (first)
+            g_warning("provenance ledger: %u steps wait for the database, "
+                      "which is the most it keeps; new ones are given up",
+                      waiting);
+        return;
+    }
+
     row->id = self->next_id++;
     g_queue_push_tail(self->queue, row);
     self->recorded++;
@@ -860,23 +970,38 @@ clawt_provenance_record(ClawtProvenance           *self,
     g_mutex_unlock(&self->lock);
 }
 
-void
+gboolean
 clawt_provenance_flush(ClawtProvenance *self)
 {
+    gint64 deadline;
     guint64 target;
+    gboolean written;
 
-    g_return_if_fail(CLAWT_IS_PROVENANCE(self));
+    g_return_val_if_fail(CLAWT_IS_PROVENANCE(self), FALSE);
+
+    deadline = g_get_monotonic_time() +
+               PROVENANCE_FLUSH_WAIT_MS * G_TIME_SPAN_MILLISECOND;
 
     g_mutex_lock(&self->lock);
     target = self->recorded;
 
-    while (self->done < target && self->thread != NULL) {
+    /*
+     * Asked once: the writer takes everything queued at its next attempt,
+     * and one that fails is tried again on its own.
+     */
+    if (self->done < target) {
         self->flush_now = TRUE;
         g_cond_signal(&self->wake);
-        g_cond_wait(&self->written, &self->lock);
     }
 
+    while (self->done < target && self->thread != NULL)
+        if (!g_cond_wait_until(&self->written, &self->lock, deadline))
+            break;
+
+    written = self->done >= target;
     g_mutex_unlock(&self->lock);
+
+    return written;
 }
 
 void
@@ -892,7 +1017,10 @@ clawt_provenance_close(ClawtProvenance *self)
     g_cond_signal(&self->wake);
     g_mutex_unlock(&self->lock);
 
-    /* The writer drains what is queued before it ends. */
+    /*
+     * The writer tries what is queued once more before it ends, so this is
+     * at most two busy timeouts however long a lock lasts.
+     */
     if (thread != NULL)
         g_thread_join(thread);
 }
@@ -1313,5 +1441,6 @@ clawt_provenance_init(ClawtProvenance *self)
         (GDestroyNotify)clawt_provenance_step_free);
     self->prune_days = -1;
     self->flush_ms = PROVENANCE_FLUSH_MS;
+    self->pending_max = PROVENANCE_PENDING_MAX;
     self->next_id = 1;
 }

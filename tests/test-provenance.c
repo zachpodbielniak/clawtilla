@@ -19,6 +19,7 @@
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
+#include <sqlite3.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -500,6 +501,166 @@ test_ledger_never_blocks_the_loop(void)
 	g_assert_cmpuint(rows->len, ==, clock.recorded);
 
 	ledger_close(&fixture);
+}
+
+/* The steps on disk, asked of @db: the ledger's own reads search memory too. */
+static guint
+count_steps_on_disk(sqlite3 *db)
+{
+	sqlite3_stmt *stmt = NULL;
+	guint count;
+
+	g_assert_cmpint(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM steps", -1,
+	                                   &stmt, NULL), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_step(stmt), ==, SQLITE_ROW);
+	count = (guint)sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+
+	return count;
+}
+
+/*
+ * Records steps while another connection holds the write lock, and
+ * expects every one on disk once the lock is gone.  The lock goes when
+ * the ledger says nothing is pending -- it gave the batch up -- or after
+ * @longest_lock_ms, which is how it ends for a ledger that keeps the
+ * batch.  It goes before the flush, which may wait for the lock.
+ */
+static void
+assert_steps_survive_a_lock(guint longest_lock_ms)
+{
+	const guint recorded_steps = 5;
+	Ledger fixture = { 0 };
+	sqlite3 *other = NULL;
+	GLogLevelFlags fatal;
+	guint missing_steps;
+	gint64 deadline;
+	guint i;
+
+	ledger_open(&fixture);
+	/* Long enough for the steps to go out as one batch. */
+	clawt_provenance_set_flush_interval(fixture.ledger, 100);
+
+	g_assert_cmpint(sqlite3_open(fixture.path, &other), ==, SQLITE_OK);
+	g_assert_cmpint(sqlite3_exec(other, "BEGIN IMMEDIATE", NULL, NULL, NULL),
+	                ==, SQLITE_OK);
+
+	/* A ledger may warn that it is locked out; the count is the verdict. */
+	fatal = g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR);
+
+	for (i = 0; i < recorded_steps; i++) {
+		g_autoptr(ClawtProvenanceStep) row = make_row(
+			CLAWT_PROVENANCE_CLASS_FILE, "turn-locked", "task-locked",
+			"src/x.c", "src/x.c");
+
+		clawt_provenance_record(fixture.ledger, row);
+	}
+
+	deadline = g_get_monotonic_time() +
+	           (gint64)longest_lock_ms * G_TIME_SPAN_MILLISECOND;
+	while (clawt_provenance_get_pending(fixture.ledger) > 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_usleep(20 * 1000);
+
+	/* The lock did keep the ledger out. */
+	g_assert_cmpuint(count_steps_on_disk(other), ==, 0);
+	g_assert_cmpint(sqlite3_exec(other, "COMMIT", NULL, NULL, NULL), ==,
+	                SQLITE_OK);
+
+	clawt_provenance_flush(fixture.ledger);
+	g_log_set_always_fatal(fatal);
+
+	missing_steps = recorded_steps - count_steps_on_disk(other);
+	g_assert_cmpuint(missing_steps, ==, 0);
+
+	sqlite3_close_v2(other);
+	ledger_close(&fixture);
+}
+
+/* Well inside the 5 s the ledger waits for a locked database. */
+static void
+test_ledger_keeps_steps_through_a_short_lock(void)
+{
+	assert_steps_survive_a_lock(1000);
+}
+
+/* Well past those 5 s, on a loaded machine too. */
+static void
+test_ledger_keeps_steps_through_a_long_lock(void)
+{
+	assert_steps_survive_a_lock(15000);
+}
+
+/* What the ledger warned of, for the test that wants to read it. */
+static GLogWriterOutput
+keep_warnings(GLogLevelFlags level, const GLogField *fields, gsize n_fields,
+              gpointer user_data)
+{
+	GString *said = user_data;
+	gsize i;
+
+	for (i = 0; i < n_fields; i++)
+		if (level == G_LOG_LEVEL_WARNING &&
+		    g_strcmp0(fields[i].key, "MESSAGE") == 0)
+			g_string_append_printf(said, "%s\n",
+			                       (const gchar *)fields[i].value);
+
+	return G_LOG_WRITER_HANDLED;
+}
+
+/*
+ * A lock that does not end costs neither the memory nor the shutdown: past
+ * the limit a new step is given up, and closing takes an attempt and not
+ * for ever.  Both say how many.
+ */
+static void
+test_ledger_gives_up_with_a_count(void)
+{
+	if (g_test_subprocess()) {
+		Ledger fixture = { 0 };
+		g_autoptr(GString) said = g_string_new(NULL);
+		sqlite3 *other = NULL;
+		gint64 began;
+		guint i;
+
+		g_log_set_writer_func(keep_warnings, said, NULL);
+		g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR);
+		ledger_open(&fixture);
+		clawt_provenance_set_flush_interval(fixture.ledger, 60000);
+		clawt_provenance_set_pending_max(fixture.ledger, 3);
+
+		g_assert_cmpint(sqlite3_open(fixture.path, &other), ==, SQLITE_OK);
+		g_assert_cmpint(sqlite3_exec(other, "BEGIN IMMEDIATE", NULL, NULL,
+		                             NULL), ==, SQLITE_OK);
+
+		for (i = 0; i < 5; i++) {
+			g_autoptr(ClawtProvenanceStep) row = make_row(
+				CLAWT_PROVENANCE_CLASS_FILE, "turn-full", "task-full",
+				"src/x.c", "src/x.c");
+
+			clawt_provenance_record(fixture.ledger, row);
+		}
+		g_assert_cmpuint(clawt_provenance_get_pending(fixture.ledger), ==,
+		                 3);
+
+		began = g_get_monotonic_time();
+		clawt_provenance_close(fixture.ledger);
+		g_assert_cmpint(g_get_monotonic_time() - began, <,
+		                30 * G_TIME_SPAN_SECOND);
+
+		g_assert_nonnull(strstr(said->str, "3 steps wait for the database"));
+		g_assert_nonnull(strstr(said->str, "5 steps were given up at the "
+		                                   "end"));
+		g_assert_cmpuint(count_steps_on_disk(other), ==, 0);
+
+		sqlite3_close_v2(other);
+		ledger_close(&fixture);
+		return;
+	}
+
+	g_test_trap_subprocess(NULL, 60 * G_TIME_SPAN_SECOND,
+	                       G_TEST_SUBPROCESS_INHERIT_STDERR);
+	g_test_trap_assert_passed();
 }
 
 /* A file's bytes contain @needle. */
@@ -2924,6 +3085,12 @@ main(int argc, char *argv[])
 	                test_commits_between_leaves_other_branches_out);
 	g_test_add_func("/provenance/ledger/never-blocks-the-loop",
 	                test_ledger_never_blocks_the_loop);
+	g_test_add_func("/provenance/ledger/keeps-steps-through-a-short-lock",
+	                test_ledger_keeps_steps_through_a_short_lock);
+	g_test_add_func("/provenance/ledger/keeps-steps-through-a-long-lock",
+	                test_ledger_keeps_steps_through_a_long_lock);
+	g_test_add_func("/provenance/ledger/gives-up-with-a-count",
+	                test_ledger_gives_up_with_a_count);
 	g_test_add_func("/provenance/ledger/redacts", test_ledger_redacts);
 	g_test_add_func("/provenance/ledger/secret-tools-record-nothing",
 	                test_secret_tools_record_nothing);

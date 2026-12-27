@@ -132,6 +132,21 @@ clawt_config_agent_socket_path(ClawtConfig *config, const gchar *agent_id)
 }
 
 gchar *
+clawt_config_computer_socket_dir(ClawtConfig *config, const gchar *agent_id)
+{
+    g_autofree gchar *daemon_socket = NULL;
+    g_autofree gchar *dir = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_CONFIG(config), NULL);
+    g_return_val_if_fail(agent_id != NULL, NULL);
+
+    daemon_socket = clawt_config_daemon_socket_path(config);
+    dir = g_path_get_dirname(daemon_socket);
+
+    return g_build_filename(dir, "computer-sockets", agent_id, NULL);
+}
+
+gchar *
 clawt_config_display_dir(ClawtConfig *config, const gchar *agent_id)
 {
     g_autofree gchar *state_dir = NULL;
@@ -275,9 +290,9 @@ is_git_variable(const gchar *name)
  * ai.environment, which libreclaw starts every CLI of the agent with: for
  * the CLIs that do not have their environment from the agent's process.
  *
- * With confined tools, what their git is told
- * (clawt_agent_launch_git_environment()); the one that matters to is an
- * embedded agent's, which has the daemon's.  And a CLI in tmux is a child
+ * An embedded agent's CLI has the daemon's, so all of the agent's env: is
+ * here: it reached nothing.  With confined tools, what their git is told
+ * (clawt_agent_launch_git_environment()).  And a CLI in tmux is a child
  * of a server all agents share: ai-glib keeps every GIT_* of that away
  * from it, so the ones the operator gave this agent are named here too.
  * They may hold a credential, and the file is 0600.
@@ -289,9 +304,11 @@ append_cli_environment(GString *out, ClawtAgentConfig *agent,
     g_autoptr(GHashTable) variables =
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_autoptr(GList) names = NULL;
+    gboolean embedded = (ClawtRuntimeType)clawt_agent_config_get_enum(
+        agent, "runtime.type") == CLAWT_RUNTIME_EMBEDDED;
     GList *at;
 
-    if (runs_in_tmux(agent)) {
+    if (embedded || runs_in_tmux(agent)) {
         g_autoptr(GHashTable) env = clawt_agent_config_get_env(agent);
         GHashTableIter iter;
         gpointer key;
@@ -299,7 +316,7 @@ append_cli_environment(GString *out, ClawtAgentConfig *agent,
 
         g_hash_table_iter_init(&iter, env);
         while (g_hash_table_iter_next(&iter, &key, &value)) {
-            if (is_git_variable(key) && value != NULL)
+            if (value != NULL && (embedded || is_git_variable(key)))
                 g_hash_table_replace(variables, g_strdup(key),
                                      g_strdup(value));
         }
@@ -672,6 +689,20 @@ fleet_matrix_users(ClawtConfig *config, const gchar *own)
     g_ptr_array_add(users, NULL);
 
     return (GStrv)g_ptr_array_free(g_steal_pointer(&users), FALSE);
+}
+
+gboolean
+clawt_config_is_fleet_matrix_user(ClawtConfig *config, const gchar *user_id)
+{
+    g_auto(GStrv) users = NULL;
+
+    g_return_val_if_fail(config != NULL, FALSE);
+
+    if (user_id == NULL)
+        return FALSE;
+
+    users = fleet_matrix_users(config, NULL);
+    return g_strv_contains((const gchar *const *)users, user_id);
 }
 
 /*

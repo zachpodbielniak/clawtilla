@@ -1254,6 +1254,32 @@ On by default, because otherwise every pair of agents that wants to
 hand a file across needs its own hand-wired mount. Turn it off for an
 agent that should not see what the others are passing around.
 
+### `agents.computer.agent_socket`
+
+- Type: enum
+- Values: none, read
+- Default: `none`
+- Since: 0.110.4
+
+Whether programs in the agent's container can ask the daemon about
+tasks, decisions and the fleet.
+
+none puts nothing in the container. The agent's own tools can read a
+task, but only the model can call them: a git hook or a script cannot.
+
+read puts a socket of the agent's own at /run/clawtilla/daemon.sock
+and a small client at /usr/local/bin/clawtilla, so `clawtilla task
+show ID --json` and `clawtilla task list --history --agent ID --json`
+work there. It serves what the agent may read and nothing that changes
+anything: no tool call, no answer to a decision, no operator verb.
+Every program in the container can use it, so whatever runs there can
+read the fleet's tasks.
+
+Container computers of one agent only. On another type, or on a
+machine shared with computer.use, the agent is refused with the
+reason. A changed value is a changed mount: the container is made
+again at the next start. The agent's own, not the shared machine's.
+
 ### `agents.computer.workspace`
 
 - Type: boolean
@@ -2889,7 +2915,8 @@ that before you answer, and a call you do not take becomes a message.
 - Default: unset
 - Since: 0.1.0
 
-Environment variables for this agent's process.
+Environment variables for this agent's process, or with an embedded
+runtime for its AI CLI alone.
 
 Only these and a small fixed set are passed through. The daemon's own
 environment is not inherited: a stray ANTHROPIC_API_KEY leaking into a

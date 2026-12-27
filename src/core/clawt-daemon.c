@@ -610,6 +610,35 @@ react_for_tools(const gchar  *agent_id,
 }
 
 /*
+ * A turn began or ended on a channel the daemon does not carry.
+ *
+ * One another agent of this fleet started there is not noted: the hops
+ * between two of our own on Matrix are not counted by anybody, and calling
+ * each of them a person's first word would let the pair use Matrix to
+ * leave the hop limit behind.  Its calls are judged as before, by the
+ * other turns the agent has.
+ */
+static void
+on_link_channel_turn(ClawtLinkServer *server, const gchar *agent_id,
+                     const gchar *turn_id, const gchar *room_id,
+                     const gchar *sender, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    (void)server;
+
+    if (agent == NULL)
+        return;
+
+    if (room_id != NULL &&
+        clawt_config_is_fleet_matrix_user(self->config, sender))
+        return;
+
+    clawt_agent_note_channel_turn(agent, turn_id, room_id);
+}
+
+/*
  * An agent's own reaction from its libreclaw (chat.reaction): a plugin or
  * a podomation rule reacting through lc_channel_react().  The same door
  * as clawtilla_react (Since 0.83.0).
@@ -733,6 +762,7 @@ on_link_removed(ClawtLinkServer *server, const gchar *agent_id,
      */
     if (agent != NULL) {
         clawt_agent_set_failover(agent, NULL);
+        clawt_agent_forget_channel_turns(agent);
         clawt_daemon_held_changed(self, agent);
     }
 
@@ -1829,6 +1859,44 @@ report_routine_refusal(
 	                              ? (*error)->message : "it did not start");
 }
 
+const ClawtUsageOrigin *
+clawt_daemon_task_run_source(
+	ClawtDaemon *self,
+	const gchar *task_id
+){
+	ClawtTask *task;
+
+	if (self->task_sources == NULL || task_id == NULL)
+		return NULL;
+
+	/*
+	 * A run is a root.  An entry on a task with a parent was written by
+	 * task_source() so the run pays for it, and reading that as "this is
+	 * the run" made retrying a delegated task run the whole routine
+	 * (VENTURE #1040).
+	 */
+	task = (self->tasks != NULL)
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+	if (task != NULL && clawt_task_get_parent_id(task) != NULL)
+		return NULL;
+
+	return clawt_task_sources_lookup(self->task_sources, task_id);
+}
+
+/* The task manager's ClawtTaskRunFunc. */
+static gboolean
+task_is_a_run(
+	ClawtTask *task,
+	gpointer   user_data
+){
+	const gchar *origin = clawt_task_get_origin(task);
+
+	return g_strcmp0(origin, "routine") == 0 ||
+	       g_strcmp0(origin, "trigger") == 0 ||
+	       clawt_daemon_task_run_source(user_data,
+	                                    clawt_task_get_id(task)) != NULL;
+}
+
 /*
  * Which routine a task is a run of -- the task itself, not its
  * ancestors.  task_source() walks up the chain because a routine pays
@@ -1841,12 +1909,8 @@ incident_routine_of(
 	gpointer     user_data
 ){
 	ClawtDaemon *self = user_data;
-	const ClawtUsageOrigin *source;
-
-	if (self->task_sources == NULL || task_id == NULL)
-		return NULL;
-
-	source = clawt_task_sources_lookup(self->task_sources, task_id);
+	const ClawtUsageOrigin *source =
+		clawt_daemon_task_run_source(self, task_id);
 
 	if (source == NULL || source->kind != CLAWT_USAGE_ORIGIN_ROUTINE)
 		return NULL;
@@ -2847,6 +2911,7 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
     const gchar *task_id = clawt_task_get_id(task);
     ClawtTask *parent;
     gboolean person_may_wait;
+    gboolean closed_for_it;
 
     if (target == NULL || self->router == NULL || self->rooms == NULL)
         return;
@@ -2932,6 +2997,10 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
         if (result != NULL)
             g_string_append_printf(body, "The result:\n%s\n\n", result);
 
+        /* A limit had stopped it, and somebody else said it was done. */
+        closed_for_it = clawt_task_get_stopped_by(task) != NULL &&
+                        clawt_task_get_reviewer(task) != NULL;
+
         /*
          * "They said so" and "they stopped talking" need different
          * follow-ups, so the notice says which this is rather than
@@ -2943,6 +3012,12 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
                 "turn ended and its last words became it. If they read "
                 "like an interim note rather than an answer, the work may "
                 "not be finished -- check before passing them on.\n\n");
+        else if (closed_for_it)
+            g_string_append_printf(body,
+                "It had stalled, and %s closed it as done with that "
+                "result; the assignee did not report it.\n\n",
+                g_strcmp0(clawt_task_get_reviewer(task), "user") == 0
+                    ? "the operator" : clawt_task_get_reviewer(task));
         else
             g_string_append(body,
                 "The assignee reported it done itself.\n\n");
@@ -3015,7 +3090,28 @@ best_of_settled:
         clawt_agent_manager_get(self->agents,
                                 clawt_task_get_origin(parent)) == NULL;
 
-    if (parent != NULL && !clawt_task_is_finished(parent))
+    /*
+     * Delegated from a turn on work that is somebody else's: the parent
+     * is not the receiver's to report on, and told it was, an agent went
+     * to finish a task its assignee was still doing (VENTURE #1063).
+     */
+    if (parent != NULL && !clawt_task_is_finished(parent) &&
+        g_strcmp0(clawt_task_get_assignee(parent),
+                  clawt_agent_get_id(target)) != 0)
+        g_string_append_printf(body,
+            "This work is part of task %s, which is '%s''s and is %s: it is "
+            "not yours to finish. '%s' has not been told of this outcome. "
+            "If it needs it, send it with clawtilla_message_agent and "
+            "task_id %s; otherwise end your turn.",
+            clawt_task_get_id(parent),
+            clawt_task_get_assignee(parent) != NULL
+                ? clawt_task_get_assignee(parent) : "nobody",
+            clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+                               clawt_task_get_state(parent)),
+            clawt_task_get_assignee(parent) != NULL
+                ? clawt_task_get_assignee(parent) : "nobody",
+            clawt_task_get_id(parent));
+    else if (parent != NULL && !clawt_task_is_finished(parent))
         g_string_append_printf(body,
             "This work belongs to your own task %s for '%s'. Fold the "
             "outcome in: clawtilla_task_progress to keep yours open, or "
@@ -3250,10 +3346,8 @@ on_task_changed(ClawtTaskManager *manager,
      * (`notify_result`, VENTURE #246): all of it, the gist, or nothing.
      */
     {
-        const ClawtUsageOrigin *origin = (self->task_sources != NULL)
-            ? clawt_task_sources_lookup(self->task_sources,
-                                        clawt_task_get_id(task))
-            : NULL;
+        const ClawtUsageOrigin *origin =
+            clawt_daemon_task_run_source(self, clawt_task_get_id(task));
         ClawtRoutine *routine = (origin != NULL &&
                                  origin->kind == CLAWT_USAGE_ORIGIN_ROUTINE)
             ? routine_by_id(self, origin->id) : NULL;
@@ -5993,6 +6087,8 @@ struct _ClawtAgentPurge {
     gchar              *store_root;
     GPtrArray          *kept;             /* the rest that goes by its id */
     gchar              *kept_root;        /* the daemon's state directory */
+    gchar              *exchange_dir;     /* what it handed others */
+    gchar              *exchange_root;
     ClawtBrowser       *browser;          /* its own, when it had one */
     gchar              *libreclaw;        /* configured, or NULL to find it */
     gchar              *what_workspace;   /* logged when set; else kept */
@@ -6047,6 +6143,8 @@ clawt_agent_purge_free(gpointer data)
     g_free(purge->store_root);
     g_clear_pointer(&purge->kept, g_ptr_array_unref);
     g_free(purge->kept_root);
+    g_free(purge->exchange_dir);
+    g_free(purge->exchange_root);
     g_clear_object(&purge->browser);
     g_free(purge->libreclaw);
     g_free(purge->what_workspace);
@@ -6407,6 +6505,14 @@ purge_trees_job(gpointer data)
     }
 
     /*
+     * What it handed the others, or the next agent of this id has it as
+     * its own.  They read it there: nothing of it was theirs to keep.
+     */
+    if (!purge_one_tree(purge, purge->exchange_dir, purge->exchange_root,
+                        NULL))
+        purge->ok = FALSE;
+
+    /*
      * A linked workspace loses the link only.  Asked here, before the
      * link is removed: the caller reports it.
      */
@@ -6536,6 +6642,13 @@ purge_arm(ClawtDaemon *self, ClawtAgentPurge *purge)
         for (i = 0; (path = clawt_daemon_dup_agent_kept_path(
                          self, i, purge->agent_id)) != NULL; i++)
             g_ptr_array_add(purge->kept, path);
+    }
+
+    if (purge->exchange_dir == NULL && self->exchange != NULL) {
+        purge->exchange_root = g_strdup(
+            clawt_exchange_get_root(self->exchange));
+        purge->exchange_dir = g_build_filename(purge->exchange_root,
+                                               purge->agent_id, NULL);
     }
 
     if (purge->browser == NULL && self->browsers != NULL) {
@@ -7450,6 +7563,7 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 		g_strcmp0(clawt_task_get_thread_room(about), target) == 0)
 		? clawt_task_get_assignee(about) : target;
 	const gchar *guessed_id = NULL;
+	const gchar *answers_wait = NULL;
 
 	/*
 	 * An agent answering what the assignee of its only open task asked is
@@ -7596,6 +7710,22 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 	 * closing text goes nowhere.  Anything the agent sends the asker
 	 * after that is a request of its own.
 	 */
+	/*
+	 * Sent about the task that waits on it, the answer goes to the task's
+	 * room and is still the answer: left unspent, the turn's closing line
+	 * reached the assignee as a second one (VENTURE #1029).
+	 */
+	if (about != NULL && task_id != NULL && !one_way && !consult &&
+		clawt_task_get_state(about) == CLAWT_TASK_BLOCKED &&
+		g_strcmp0(clawt_task_get_waiting_on(about), from_agent) == 0 &&
+		g_strcmp0(clawt_task_get_asked_by(about), answer_to) == 0) {
+		answers_wait = request_being_answered(self, sender, answer_to,
+			turn_room);
+
+		if (answers_wait != NULL)
+			clawt_message_set_invites_reply(message, FALSE);
+	}
+
 	if (task_id == NULL && !one_way && !consult) {
 		answered_room = request_being_answered(self, sender, target,
 			turn_room);
@@ -7649,6 +7779,9 @@ deliver_for_tools(const gchar *from_agent, const gchar *target,
 	if (clawt_mailbox_router_send(self->router, message, error) < 0)
 		return FALSE;
 
+	if (answers_wait != NULL)
+		clawt_agent_close_turn_exchange(sender, answers_wait);
+
 	clawt_daemon_note_answer_sent(self, from_agent, answer_to, turn_room);
 
 	/*
@@ -7701,6 +7834,11 @@ typedef struct {
     GSocket             *socket;
     GError              *socket_error;
 
+    /* The read-only one in its container; NULL when it has none. */
+    gchar               *read_path;
+    GSocket             *read_socket;
+    GError              *read_error;
+
     ClawtExchange       *exchange;        /* NULL: nothing to prepare */
     GError              *exchange_error;
 
@@ -7725,9 +7863,16 @@ start_probes_free(StartProbes *probes)
         g_unlink(probes->socket_path);
         g_object_unref(probes->socket);
     }
+    if (probes->read_socket != NULL) {
+        g_socket_close(probes->read_socket, NULL);
+        g_unlink(probes->read_path);
+        g_object_unref(probes->read_socket);
+    }
     g_free(probes->agent_id);
     g_free(probes->socket_path);
     g_clear_error(&probes->socket_error);
+    g_free(probes->read_path);
+    g_clear_error(&probes->read_error);
     g_clear_object(&probes->exchange);
     g_clear_error(&probes->exchange_error);
     g_clear_object(&probes->sandbox);
@@ -7746,6 +7891,10 @@ start_probes_run(StartProbes *probes)
     if (probes->socket_path != NULL)
         probes->socket = clawt_ipc_agent_socket_bind(probes->socket_path,
                                                      &probes->socket_error);
+
+    if (probes->read_path != NULL)
+        probes->read_socket = clawt_ipc_read_socket_bind(probes->read_path,
+                                                         &probes->read_error);
 
     if (probes->exchange != NULL)
         clawt_exchange_prepare(probes->exchange, probes->agent_id,
@@ -8771,6 +8920,24 @@ start_agent_prepare(ClawtDaemon    *self,
         if (!clawt_ipc_server_has_agent_socket(self->ipc_server, agent_id,
                                                socket_path))
             probes->socket_path = clawt_expand_path(socket_path);
+
+        /*
+         * And the read-only one its container is given, or that one gone
+         * now that the setting is.  By the same claim as the first.
+         */
+        if (clawt_agent_config_get_enum(config, "computer.agent_socket") ==
+            CLAWT_COMPUTER_SOCKET_READ) {
+            g_autofree gchar *dir =
+                clawt_config_computer_socket_dir(self->config, agent_id);
+            g_autofree gchar *read_path = g_build_filename(dir, "daemon.sock",
+                                                           NULL);
+
+            if (!clawt_ipc_server_has_read_socket(self->ipc_server, agent_id,
+                                                  read_path))
+                probes->read_path = clawt_expand_path(read_path);
+        } else {
+            clawt_ipc_server_remove_read_socket(self->ipc_server, agent_id);
+        }
     }
 
     /*
@@ -8999,6 +9166,43 @@ start_agent_prepare(ClawtDaemon    *self,
     return TRUE;
 }
 
+/* Serves the socket a start bound for its agent's container, if any. */
+static gboolean
+serve_read_socket(ClawtDaemon *self, StartProbes *probes, GError **error)
+{
+    gboolean ok;
+
+    if (probes->read_path == NULL)
+        return TRUE;
+
+    if (probes->read_socket == NULL) {
+        g_set_error(error, CLAWT_ERROR,
+                    probes->read_error != NULL ? probes->read_error->code
+                                               : CLAWT_ERROR_FAILED,
+                    "agent %s: the socket for its container "
+                    "(computer.agent_socket): %s", probes->agent_id,
+                    probes->read_error != NULL ? probes->read_error->message
+                                               : "it could not be bound");
+        return FALSE;
+    }
+
+    if (self->ipc_server == NULL)
+        return TRUE;
+
+    ok = clawt_ipc_server_adopt_read_socket(self->ipc_server,
+                                            probes->agent_id,
+                                            probes->read_path,
+                                            probes->read_socket, error);
+    if (!ok)
+        g_prefix_error(error, "agent %s: the socket for its container: ",
+                       probes->agent_id);
+
+    /* Served and unlinked by the server from here, or already unlinked. */
+    g_clear_object(&probes->read_socket);
+
+    return ok;
+}
+
 /*
  * Back on the main context with what the start probes found: the
  * socket served, the computer described into the plan, and the persona
@@ -9060,6 +9264,9 @@ start_probes_apply(ClawtDaemon    *self,
             g_clear_object(&probes->socket);
         }
     }
+
+    if (!serve_read_socket(self, probes, error))
+        return FALSE;
 
     if (probes->exchange_error != NULL)
         g_warning("agent %s: the exchange is unavailable: %s", agent_id,
@@ -10330,6 +10537,9 @@ start_agent_on_probed(GObject *source, GAsyncResult *result,
                 g_warning("agent %s: its own daemon socket: %s",
                           job->agent_id, error->message);
             g_clear_object(&probes->socket);
+
+            if (!serve_read_socket(self, probes, &error))
+                g_warning("%s", error->message);
         }
         g_task_return_boolean(task, TRUE);
         return;
@@ -10447,7 +10657,7 @@ daemon_start_agent_async(ClawtDaemon             *self,
      * The probes' socket bind is this start's until they come back:
      * another start of the same agent meanwhile leaves it alone.
      */
-    if (probes->socket_path != NULL) {
+    if (probes->socket_path != NULL || probes->read_path != NULL) {
         if (self->agent_socket_binds == NULL)
             self->agent_socket_binds = g_hash_table_new_full(
                 g_str_hash, g_str_equal, g_free, NULL);
@@ -15266,15 +15476,7 @@ daemon_start(ClawtDaemon *self, GError **error)
             self->routines, clawt_daemon_condition_disable, self);
         clawt_routine_runner_set_fired_func(
             self->routines, clawt_daemon_condition_fired, self);
-
-        /*
-         * Before the tick starts, so a routine whose time passed while
-         * the daemon was down is dealt with once rather than found by
-         * the first tick and treated as due right now.  Conditional
-         * routines are not caught up: a check is not a model wake.
-         */
-        clawt_routine_runner_catch_up(self->routines);
-        clawt_routine_runner_start(self->routines, self->main_context);
+        /* Caught up and started below, once the tasks are reconciled. */
     }
     clawt_daemon_updates_start(self);
     clawt_daemon_triggers_start(self);
@@ -15338,6 +15540,7 @@ daemon_start(ClawtDaemon *self, GError **error)
     g_signal_connect(self->tasks, "review-requested",
                      G_CALLBACK(clawt_daemon_tasks_on_review_requested), self);
     /* VENTURE #491: an inferred result goes to its delegator for review. */
+    clawt_task_manager_set_run_func(self->tasks, task_is_a_run, self, NULL);
     clawt_task_manager_set_inferred_reviewer_func(
         self->tasks, clawt_daemon_tasks_inferred_reviewer, self, NULL);
 
@@ -15582,6 +15785,8 @@ daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(on_link_step), self);
     g_signal_connect(self->link_server, "failover",
                      G_CALLBACK(on_link_failover), self);
+    g_signal_connect(self->link_server, "channel-turn",
+                     G_CALLBACK(on_link_channel_turn), self);
     g_signal_connect(self->link_server, "steered",
                      G_CALLBACK(on_link_steered), self);
     g_signal_connect(self->link_server, "delta",
@@ -16010,6 +16215,19 @@ daemon_start(ClawtDaemon *self, GError **error)
      */
     clawt_daemon_tasks_reconcile(self);
     clawt_daemon_tasks_start_pruning(self);
+
+    /*
+     * Caught up before the tick starts, so a routine whose time passed
+     * while the daemon was down is dealt with once rather than found by
+     * the first tick and treated as due right now.  Conditional routines
+     * are not caught up: a check is not a model wake.
+     *
+     * And after the reconcile, which fails every task nothing carries.  A
+     * run made before it, of an agent the daemon had not opened yet, was
+     * such a task: caught up and failed in the same start (VENTURE #1043).
+     */
+    clawt_routine_runner_catch_up(self->routines);
+    clawt_routine_runner_start(self->routines, self->main_context);
 
     /*
      * The session-directory sweep (VENTURE #213), once the restart's task

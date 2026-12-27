@@ -826,10 +826,37 @@ test_no_answer_is_not_no_sign_in(
 	fixture_teardown(&fixture);
 }
 
+/* What each answer of connector.revoke is told a person as. */
+static void
+test_what_a_revocation_says(
+	void
+){
+	static const struct {
+		const gchar *reply;
+		const gchar *says;
+	} cases[] = {
+		{ "{\"told_provider\":true}", "the provider was told" },
+		{ "{\"told_provider\":false,\"held\":false}", "nothing to withdraw" },
+		{ "{\"told_provider\":false,\"held\":true,"
+		  "\"note\":\"it said no\"}", "Forgotten here: it said no." },
+		/* an older daemon's */
+		{ "{\"told_provider\":false}", "withdraw it in the provider" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(JsonNode) reply = json_from_string(cases[i].reply, NULL);
+		g_autofree gchar *said = clawt_connector_revoked_text(reply);
+
+		g_assert_nonnull(strstr(said, cases[i].says));
+	}
+}
+
 /* connector.revoke for "plain"; whether the reply says the provider knows. */
 static gboolean
 revoke_plain(
-	Fixture *fixture
+	Fixture  *fixture,
+	gboolean *held
 ){
 	g_autofree gchar *socket_path = g_build_filename(fixture->dir, "d.sock",
 	                                                 NULL);
@@ -846,6 +873,9 @@ revoke_plain(
 	g_assert_no_error(error);
 	told = json_object_get_boolean_member(json_node_get_object(reply),
 	                                      "told_provider");
+	if (held != NULL)
+		*held = json_object_get_boolean_member_with_default(
+			json_node_get_object(reply), "held", TRUE);
 	clawt_client_disconnect(client);
 	return told;
 }
@@ -859,11 +889,18 @@ static void
 test_a_revocation_is_the_whole_grant(
 	void
 ){
+	gboolean held = TRUE;
 	Fixture fixture = { 0 };
 
 	fixture_setup(&fixture);
+
+	/* Nobody has signed in: nothing is left for a person to withdraw. */
+	g_assert_false(revoke_plain(&fixture, &held));
+	g_assert_false(held);
+
 	give_plain_a_grant(&fixture);
-	g_assert_true(revoke_plain(&fixture));
+	g_assert_true(revoke_plain(&fixture, &held));
+	g_assert_true(held);
 	g_assert_cmpuint(fixture.revocations->len, ==, 2);
 	g_assert_nonnull(strstr(g_ptr_array_index(fixture.revocations, 0),
 	                        "token=rt-old"));
@@ -873,7 +910,7 @@ test_a_revocation_is_the_whole_grant(
 	give_plain_a_grant(&fixture);
 	fixture.revoke_status = 400;
 	fixture.revoke_body = "{\"error\":\"unsupported_token_type\"}";
-	g_assert_false(revoke_plain(&fixture));
+	g_assert_false(revoke_plain(&fixture, NULL));
 
 	fixture_teardown(&fixture);
 }
@@ -936,6 +973,8 @@ main(
 	                test_no_answer_is_not_no_sign_in);
 	g_test_add_func("/connector-sign-in/a-revocation-is-the-whole-grant",
 	                test_a_revocation_is_the_whole_grant);
+	g_test_add_func("/connector-sign-in/what-a-revocation-says",
+	                test_what_a_revocation_says);
 	g_test_add_func("/connector-sign-in/a-revocation-can-use-basic",
 	                test_a_revocation_can_use_basic);
 

@@ -489,12 +489,21 @@ clawt_daemon_note_step(ClawtDaemon *self, ClawtTurnStep *step)
 			 * kept by its text so three identical ones can be seen.
 			 */
 			if (failed) {
-				g_autofree gchar *error = g_strdup_printf("%s: %s",
-					tool != NULL ? tool : "a tool",
-					(detail != NULL && *detail != '\0') ? detail
-						: (text != NULL ? text : "failed"));
-				g_autofree gchar *clipped = clawt_utf8_truncate(error, 200,
-					FALSE);
+				const gchar *why = (detail != NULL && *detail != '\0')
+					? detail : text;
+				g_autofree gchar *error = NULL;
+				g_autofree gchar *clipped = NULL;
+
+				/*
+				 * One that says nothing about itself is no error to
+				 * compare: three different calls would read as the same
+				 * failure, and end work that was moving (VENTURE #1036).
+				 */
+				if (why != NULL && *why != '\0') {
+					error = g_strdup_printf("%s: %s",
+						tool != NULL ? tool : "a tool", why);
+					clipped = clawt_utf8_truncate(error, 200, FALSE);
+				}
 
 				clawt_agent_note_turn_work(agent, room_id, FALSE, clipped);
 			} else {

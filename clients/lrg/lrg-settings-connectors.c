@@ -349,9 +349,11 @@ static void
 on_revoked(ClawtLrgApp *app, JsonNode *reply, const GError *error,
            gpointer user_data)
 {
-    if (reply != NULL)
-        clawt_lrg_toast(app, clawt_lrg_settings_revoked_text(
-                                 clawt_ipc_reply_object(reply)));
+    if (reply != NULL) {
+        g_autofree gchar *said = clawt_connector_revoked_text(reply);
+
+        clawt_lrg_toast(app, said);
+    }
 
     refresh(app);
 }

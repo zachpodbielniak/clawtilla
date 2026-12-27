@@ -27,7 +27,7 @@ This page is the reference for the work model. How tasks fit into delegation, cr
 | ~chosen~      | a best-of attempt the pick kept                               | yes      | no          | no        |
 | ~not-chosen~  | a best-of attempt the pick did not keep                       | yes      | no          | no        |
 | ~failed~      | it broke, or the agent or daemon went away under it           | yes      | no          | yes       |
-| ~stalled~     | a limit stopped it; ~stopped_by~ says whose                   | yes      | yes         | yes       |
+| ~stalled~     | a limit stopped it; ~stopped_by~ says whose.  Listed until somebody retries, closes or cancels it ([[*A stalled task waits for a decision][below]]) | yes      | yes         | yes       |
 | ~cancelled~   | somebody cancelled it                                         | yes      | no          | no        |
 
 Code asks the library instead of comparing states: =clawt_task_state_is_finished()=, =clawt_task_state_is_active()= (~pending~ and ~running~: what a turn timeout, an agent crash, the idle guard and the restart reconcile are about), =clawt_task_state_is_cancellable()= and =clawt_task_state_is_retryable()=. A stalled task is finished and can still be cancelled (VENTURE #921): clawtilla stopped it, nobody finished it, and its delegator may retry it or call it off. The three waiting states (~unassigned~, ~blocked~, ~review~) were appended to the enum in 0.36.0, so a stored or wire value means what it always did. ~ranking~, ~awaiting-pick~, ~chosen~ and ~not-chosen~ (0.82.0) are best-of only: the first two wait, so a restart does not fail them, and the last two are finished. ~not-chosen~ is info, not the neutral tone of ~pending~, so a finished attempt never paints as still waiting. Every predicate switch names each state and has no =default:=.
@@ -42,6 +42,18 @@ Code asks the library instead of comparing states: =clawt_task_state_is_finished
                                                        └──── review ◄──────┘ (has a reviewer)
                      any unfinished state ──► cancelled        running ──► failed / stalled (retry: back to pending)
 #+end_example
+
+* A stalled task waits for a decision
+
+A limit ended the work, not a person: the turn watchdog, a room's budget, the loop guard or the progress guard.  Nobody is working on it, and only somebody else can say what becomes of it (0.110.4, VENTURE #1026 and #1027).  There are three answers:
+
+- *Run it again*: ~clawtilla task retry TASK~, or =clawtilla_task_retry=.
+- *It was done all the same*: ~clawtilla task review TASK accept "what was done"~, or =clawtilla_task_complete= with a ~result~ from the agent that delegated it, or =clawtilla_task_review= with ~accept~ and ~notes~ from its reviewer.  The words become its result, what waited for it is released, and its incident is resolved.  Without them it is refused unless the task already had a result, because whoever waits for it reads the result.
+- *It is not wanted*: ~clawtilla task cancel TASK~, or =clawtilla_task_cancel=.
+
+Its own assignee cannot close it, not even when it is its own reviewer: a limit stopped that agent, and its word does not lift the limit.  The refusal tells it to say what was done, and where, to whoever delegated the work.  Sending it back with changes is refused as well, since there is no result to send back; retry it.  A best-of group is finished by ranking and not this way.
+
+Until one of the three happens the task stays in ~task.list~, in =clawtilla_task_list= and on the agent board, however long ago it stalled and across restarts.  It used to leave after a day like finished work, so a task nobody had decided about was in no list.  A routine's or a trigger's run is the exception and leaves after a day: its next run is its retry.
 
 * Best-of groups (0.82.0)
 
@@ -59,6 +71,8 @@ An assignee that cannot go on until somebody else acts says so with ~clawtilla_t
 
 - An agent named is sent the question once, in its direct room with the assignee, so its reply reaches the assignee as an ordinary message.  Saying the same again sends nothing more.
 - *Its answer ends the wait.*  The first message from that agent queued for the assignee in their direct room resumes every task of the assignee's waiting on it, and the assignee is woken in the task's own room when it has one (~thread: new~), else in the room it was delegated from ("no longer waits on chief -- chief answered you in your direct room"), in a turn that is the task's, so that turn's end completes it as usual.  Before, only ~task unblock~, ~task_progress~ or ~task_complete~ ended a wait: an assignee that read the answer and ended its turn without a task tool left the task ~blocked~ for good.  Any message from the agent in that room counts, a clarifying question included; the assignee can say it waits again.
+- *An answer in the task's own room counts too* (0.110.4, VENTURE #1029).  An agent that answers with =clawtilla_message_agent= and the ~task_id~ writes into the task's room, and that ends the wait of that one task.  Before, only the direct room was looked at: the assignee read the answer and the task stayed ~blocked~.
+- *One turn gets the answer* (0.110.4, VENTURE #1054).  For a task with a room of its own, an answer given in the direct room is delivered in the task's room, to the session that does the work.  It used to start a turn in the direct room and the notice another in the task's room, so two sessions worked on one task and only one of them had read the answer.  The transcript keeps the answer where it was said.  When the same answer ends the waits of several tasks, the others get it inside their notice.
 - *A comment on the task from the party it waits on ends the wait too* (since 0.103.0, VENTURE #1013), whoever that is: the operator's =clawtilla task comment=, a comment in a graphical client, or one on the mirrored VENTURE ticket.  The assignee is woken once, in the task's own room, by the notice that the wait is over, which carries the comment.  A comment too long for a message ends the wait as well; the notice then says to read it on the task.  Somebody else's comment is said to the assignee and the task goes on waiting.  Setting the mirrored ticket to =done= while the task waits completes the task.  A task held by ~after~ waits on work and not on a person: it still only keeps its comments, and its ticket's =done= changes nothing.  Before, a blocked task kept every comment to itself, so one waiting on the operator stayed ~blocked~ after the operator had answered.
 - *Handed on while it waits* (~clawtilla_handoff~), the task goes on waiting, and its new owner is told on whom and what was asked.  The answer still comes to the agent that asked, whom the task remembers (~asked_by~): it ends the wait, and is kept as the party's comment on the task and told to the new owner in the notice that the wait is over (VENTURE #1020).  A new question by the new owner is its own.  Handed to the very agent it waits on, it waits on nobody and is ~pending~.
 - *A question that cannot be sent does not block the task.*  If the router refuses it (a daily or message budget, a stalled room) or there is no room to send it in, the wait is undone, a note on the task says why, and the tool answers with an error saying the question was not sent.  The note is kept as ordinary progress, so the task stays open past the turn.
@@ -378,7 +392,7 @@ The reasons for ~blocked~, any number at once, each with its wire spelling (=cla
 | Reason           | When                                                                                                                         |
 |------------------+------------------------------------------------------------------------------------------------------------------------------|
 | ~failed~         | the task itself ~failed~ inside the window                                                                                   |
-| ~stalled~        | the task itself ~stalled~ (a limit stopped it) inside the window                                                             |
+| ~stalled~        | the task itself ~stalled~ (a limit stopped it) and nobody has retried, closed or cancelled it, however long ago              |
 | ~child_failed~   | a child ~failed~, and the card's assignee has not reported progress or a phase since it did                                  |
 | ~child_stalled~  | the same for a ~stalled~ child                                                                                               |
 | ~decision~       | an operator decision is open on the card or one of its children, or a child waits on =operator=                             |
@@ -555,7 +569,7 @@ clawtilla task assign <task-id> <agent>
 clawtilla task comment <task-id> "<text>"
 clawtilla task link <task-id> <task it waits for>
 clawtilla task unlink <task-id> <task it waits for>
-clawtilla task review <task-id> accept
+clawtilla task review <task-id> accept ["<what was done>"]
 clawtilla task review <task-id> changes "<what to change>"
 clawtilla task diff <task-id>
 clawtilla task checkout-remove <task-id> [--force]
@@ -578,12 +592,12 @@ What each agent may call is decided by the ~tools/list~ gate; the =# BEGIN clawt
 | ~clawtilla_task_status~    | one task, with the last five comments; a finished one opens with the first lines of its result, and its last progress note is labelled as from before it finished |
 | ~clawtilla_task_result~    | a finished task's result                                                 |
 | ~clawtilla_task_cancel~    | cancels a task it delegated, stalled or not, with everything under it; an error when there was nothing to cancel |
-| ~clawtilla_task_complete~  | reports its own task done (to ~review~ when it has a reviewer); optional ~phase~ for the board's timeline |
+| ~clawtilla_task_complete~  | reports its own task done (to ~review~ when it has a reviewer); optional ~phase~ for the board's timeline.  Also closes a ~stalled~ task it delegated or reviews, with what was done as ~result~ |
 | ~clawtilla_task_progress~  | says the work is not finished, so ending the turn does not close it; with ~waiting_on~ and ~question~, that it is blocked on somebody; with ~phase~, where the board draws it |
 | ~clawtilla_task_retry~     | sends a failed or stalled run round again                                |
 | ~clawtilla_task_link~      | adds or takes away a blocker on a task it delegated that is still ~blocked~ |
 | ~clawtilla_task_backlog~   | writes work down on the operator's backlog: an ~unassigned~ task, its origin the calling agent, started by nobody until it is assigned (since 0.90.0; how a Point and Chat work item is logged, [[file:point.org][point.org]]) |
-| ~clawtilla_task_review~    | the reviewer's verdict: ~accept~, or changes with ~notes~                |
+| ~clawtilla_task_review~    | the reviewer's verdict: ~accept~, or changes with ~notes~.  Accepting a ~stalled~ task closes it as done, with the notes as its result |
 
 ** Configuration
 
@@ -654,6 +668,7 @@ A chief of staff calls ~clawtilla_delegate~ with ~agent: builder~, ~repo: /home/
 | "the change is made and in use, but it is not saved yet"         | The disk refuses writes to ~tasks.db~, usually because it is full. Free the space; clawtilla saves the change by itself within 15 seconds and says so. Do not repeat the command and do not restart first. |
 | ~after~ or ~task.link~ is refused                                | No task store (see above), a cycle, a self-link, or the task is already with its assignee.           |
 | A ~blocked~ task never starts                                    | Only ~completed~, or a best-of winner in ~chosen~, releases it. ~clawtilla task show --journal~ on each blocker: retry the failed one, or ~clawtilla task unlink~ it. |
+| A task sits in ~stalled~                                         | A limit stopped it and nobody has said what becomes of it. ~clawtilla task retry~ runs it again, ~clawtilla task review <task-id> accept "what was done"~ closes it as done, ~clawtilla task cancel~ calls it off. |
 | A task sits in ~review~                                          | Its reviewer has not answered, or ~review_rounds~ ran out and it is in the operator's inbox. Its reviewer is the task's own ~reviewer~ (on the wire, and in the journal's "with X for review"), not the project's. Decide it with ~clawtilla task review~. |
 | A task with ~repo~ is refused                                    | Its assignee is on an ssh host or another podman connection, or the path, base or destination is wrong; the refusal quotes git. |
 | ~checkout-remove~ is refused                                     | The task is still pending or running, or the checkout has uncommitted work or commits that are nowhere else: commit them on the task's branch, or ~--force~. |

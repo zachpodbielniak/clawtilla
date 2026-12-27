@@ -1237,6 +1237,7 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     gint64 before = 0;
     gint64 now = g_get_real_time() / G_USEC_PER_SEC;
     gboolean backwards = FALSE;
+    gint64 left_out = 0;
     gsize size = 0;
     guint i;
     /*
@@ -1294,8 +1295,10 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
 
         for (i = 0; open != NULL && i < open->len; i++)
             if (may_see_decision(viewer, g_ptr_array_index(open, i)) &&
-                !decision_fits(self, out, &size, g_ptr_array_index(open, i), now))
-                break;
+                (left_out > 0 ||
+                 !decision_fits(self, out, &size, g_ptr_array_index(open, i),
+                                now)))
+                left_out++;
 
         /* One more than asked for says whether there is a next page. */
         if (!open_only)
@@ -1350,6 +1353,18 @@ handle_decision_list(ClawtDaemon *self, JsonNode *request, JsonObject *payload)
     if (next != NULL) {
         json_builder_set_member_name(builder, "next");
         json_builder_add_string_value(builder, next);
+    }
+
+    /*
+     * The open ones this answer had no room for: they come once some of
+     * those shown are settled, and are asked for by id until then.  They
+     * were left out without a word.
+     */
+    if (left_out > 0) {
+        json_builder_set_member_name(builder, "open_left_out");
+        json_builder_add_int_value(builder, left_out);
+        g_warning("%" G_GINT64_FORMAT " open question%s did not fit in one "
+                  "answer to a client", left_out, left_out == 1 ? "" : "s");
     }
 
     json_builder_end_object(builder);

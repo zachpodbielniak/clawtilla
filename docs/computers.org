@@ -834,6 +834,52 @@ The mount list is the same for a VM, where the entries become virtiofs
 devices rather than bind mounts.  You write source, target and mode; the
 right kind is filled in from the backend.
 
+*** Reading tasks from inside the container
+:PROPERTIES:
+:CUSTOM_ID: container-agent-socket
+:END:
+
+Since 0.110.4 (VENTURE #1042).  A program in the container, a git hook that checks a task before a push for example, can ask the daemon about tasks:
+
+#+begin_src yaml
+agents:
+  - id: builder
+    computer:
+      type: container
+      agent_socket: read          # none (the default) | read
+#+end_src
+
+#+begin_src bash
+clawtilla agent set builder computer.agent_socket read
+clawtilla agent restart builder
+clawtilla computer exec builder -- clawtilla task show task-01abc --json
+#+end_src
+
+The container is made again at that start, because podman mounts a folder only when it creates one; what was installed in it by hand is gone.  Two things are then in it, both read-only:
+
+| Path | What it is |
+|------+------------|
+| ~/run/clawtilla/daemon.sock~ | a socket of this agent's own that only reads |
+| ~/usr/local/bin/clawtilla~ | a small client for it, not the full CLI |
+
+The client knows three commands, and prints JSON as the host's CLI does with ~--json~:
+
+#+begin_src bash
+clawtilla task show TASK [--journal] --json
+clawtilla task list [--history] [--state STATE] [--agent AGENT] [--origin AGENT] [--limit N] [--before CURSOR] --json
+clawtilla request wait.list '{"agent":"builder"}'      # any kind that reads
+#+end_src
+
+It exits 0 with an answer, 1 when the daemon refused or could not be reached (the reason is on stderr), and 2 when it was called wrongly.  A hook should let a push through or stop it on 1 by its own choice, and not take 1 for "no such task".
+
+- *It reads and does nothing else.*  Every kind that acts is refused there, ~tool.rpc~ and ~policy.check~ included: "'tool.rpc' is not served in the container".  An agent acts through its tools, which do not run in the container.  What it can read is what the agent can read on the host: see [[file:security.org::*A socket for the container, to read and nothing else][security.org]].
+- *Only an agent's own container.*  With ~computer.use~ a machine has several agents and the socket has one, so that agent becomes a shadow with the reason; so does one whose ~computer.type~ is not ~container~.
+- *As root in the container*, which is the default user and stands for you on the host.  Another user there cannot open the socket.
+- *The client needs glibc 2.34 or newer*, which Fedora 35, Debian 12, Ubuntu 22.04 and Enterprise Linux 9 have.  Alpine has musl: speak to the socket yourself, one JSON object to a line, or install ~gcompat~.
+- *The container has to be on this machine.*  A socket does not cross to a podman reached over ssh or tcp.
+- *It survives a daemon restart.*  The folder is mounted, not the socket, so a container that kept running finds the new one.
+- *Turning it off* takes the socket away at the agent's next start and makes the container again without the two mounts.  Removing the agent removes them.
+
 *** SELinux levels: one folder, several containers
 :PROPERTIES:
 :CUSTOM_ID: selinux-level

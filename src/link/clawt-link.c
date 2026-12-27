@@ -61,6 +61,7 @@ enum {
     SIGNAL_TYPING,
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
+    SIGNAL_CHANNEL_TURN,
     SIGNAL_STEERED,
     SIGNAL_DELTA,
     SIGNAL_CANCELLED,
@@ -933,6 +934,48 @@ handle_failover(ClawtLink *self, JsonObject *payload)
 }
 
 /*
+ * A turn somebody started on a channel of libreclaw's own, Matrix say,
+ * began or ended.
+ *
+ * The daemon sees none of that conversation, so this is the only word it
+ * has that a call from the room is a person's and not the tail of a chain
+ * (VENTURE #1017).  A frame that names no turn is dropped, and so is one
+ * that begins a turn nowhere or on the link itself: those have typing.
+ */
+static void
+handle_channel_turn(ClawtLink *self, JsonObject *payload)
+{
+    const gchar *turn_id;
+    const gchar *room_id;
+    const gchar *channel;
+    const gchar *sender;
+    gboolean running;
+
+    if (payload == NULL || self->agent_id == NULL)
+        return;
+
+    turn_id = json_object_get_string_member_with_default(payload, "turn",
+                                                         NULL);
+    room_id = json_object_get_string_member_with_default(payload, "room_id",
+                                                         NULL);
+    channel = json_object_get_string_member_with_default(payload, "channel",
+                                                         NULL);
+    sender = json_object_get_string_member_with_default(payload, "sender",
+                                                        NULL);
+    if (turn_id == NULL)
+        return;
+
+    running = json_object_get_boolean_member_with_default(payload, "running",
+                                                          FALSE);
+    if (running && (room_id == NULL || channel == NULL ||
+                    g_strcmp0(channel, "clawtilla") == 0))
+        return;
+
+    g_signal_emit(self, signals[SIGNAL_CHANNEL_TURN], 0, turn_id,
+                  running ? room_id : NULL, sender);
+}
+
+/*
  * What became of a message the daemon asked the agent to steer.
  *
  * Read as telemetry about a message already delivered, like a step: no
@@ -1320,6 +1363,10 @@ handle_frame(ClawtLink *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_AGENT_FAILOVER:
         handle_failover(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_TURN:
+        handle_channel_turn(self, frame->payload);
         break;
 
     case LC_BRIDGE_FRAME_CHAT_STEERED:
@@ -2595,6 +2642,23 @@ clawt_link_class_init(ClawtLinkClass *klass)
     signals[SIGNAL_FAILOVER] =
         g_signal_new("failover", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
                      NULL, NULL, NULL, G_TYPE_NONE, 1, JSON_TYPE_OBJECT);
+
+    /**
+     * ClawtLink::channel-turn:
+     * @self: the link
+     * @turn_id: the agent's own name for the turn
+     * @room_id: (nullable): the room it runs in, or %NULL when it is over
+     * @sender: (nullable): who wrote the message it answers
+     *
+     * A turn started on another channel of the agent's, such as Matrix,
+     * began or ended.  Repeated after a reconnect while it runs.
+     *
+     * Since: 0.110.4
+     */
+    signals[SIGNAL_CHANNEL_TURN] =
+        g_signal_new("channel-turn", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
+                     NULL, NULL, NULL, G_TYPE_NONE, 3, G_TYPE_STRING,
+                     G_TYPE_STRING, G_TYPE_STRING);
 
     /**
      * ClawtLink::steered:

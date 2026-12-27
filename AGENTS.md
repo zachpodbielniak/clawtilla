@@ -186,6 +186,7 @@ and builds `GSURF_DIR` when its binary is missing; building that needs
 | `clawtilla-gtk` | the GTK4 client |
 | `clawtilla-mcp-server` | serves the orchestration tools to an agent's CLI |
 | `clawtilla-relay` | runs inside a gated agent's bwrap box; bridges its loopback to the egress gate and broker |
+| `clawtilla-reader` | the `clawtilla` a container is given (`computer.agent_socket: read`): libc only, reads tasks over the read-only socket |
 | `clawtilla-call` | one call's ears and voice: the daemon starts one for each call, and speech engines and GStreamer run in it and not in the daemon |
 | `clawtilla-web` | the htmx web client |
 | `clawtilla-lrg` | the libregnum client (`LRG_BACKEND=1` only) |
@@ -1088,6 +1089,10 @@ critical fired.
   children as each is added: sixty skills made a key cost 2.6 s, which
   is a hung window. Twelve one-line rows and a count of the rest: 4 ms.
   `/lrgui/widgets/typing-a-slash-stays-quick` times it.
+- **A page is built between `clawt_lrg_build_begin()` and `_end()`.**  A box
+  lays out and re-measures every child on each `add_child`, so the agent
+  page took seconds of a core to draw until its boxes waited for the end
+  (0.110.4).  Count it with `perf stat -e instructions:u`, not a clock.
 - **One request per event is a request per frame on a busy fleet.**  The
   shell's lists are marked by events and fetched by one 250 ms timer
   (`refresh_soon()` in `lrg-window.c`), never per event.
@@ -1556,6 +1561,12 @@ Other VM facts:
   trusting the local user among them. `clawt_sandbox_enter()` (Landlock
   scope) must run in the child setup of whatever spawns `wrap_argv()`'s
   output, after `wrap_argv()`.
+- **The kernel's keyrings have no namespace.** Every bwrap box gets a
+  system call filter (`filter_native`/`filter_compat` in
+  `clawt-sandbox.c`): the key calls, AF_ALG and io_uring, in the 32-bit
+  tables too. `wrap_argv()` tells bwrap to read it from a descriptor that
+  `clawt_sandbox_enter()` makes in the child, so a spawner that forgets the
+  child setup gets no box rather than one without the filter.
 - **A connector's relay runs in the box, so its credential has to be
   there -- and a file bind is frozen.** The CLI starts `clawtilla connector
   relay` from `.mcp.json`, inside the box; nothing used to bind

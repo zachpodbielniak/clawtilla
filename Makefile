@@ -228,6 +228,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/computer/clawt-container-computer.h \
 	$(SRCDIR)/computer/clawt-distrobox-computer.h \
 	$(SRCDIR)/computer/clawt-container-limits.h \
+	$(SRCDIR)/computer/clawt-container-seccomp.h \
 	$(SRCDIR)/computer/clawt-container-usage.h \
 	$(SRCDIR)/computer/clawt-selinux-level.h \
 	$(SRCDIR)/computer/clawt-wake.h \
@@ -617,6 +618,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/computer/clawt-container-computer.c \
 	$(SRCDIR)/computer/clawt-distrobox-computer.c \
 	$(SRCDIR)/computer/clawt-container-limits.c \
+	$(SRCDIR)/computer/clawt-container-seccomp.c \
 	$(SRCDIR)/computer/clawt-container-usage.c \
 	$(SRCDIR)/computer/clawt-selinux-level.c \
 	$(SRCDIR)/computer/clawt-wake.c \
@@ -815,7 +817,7 @@ all:
 	@$(MAKE) --no-print-directory all-impl
 
 .PHONY: all-impl  ## @internal
-all-impl: gsurf-bin $(OUTDIR)/clawt-version.h shared static daemon cli mcp-server relay call-helper \
+all-impl: gsurf-bin $(OUTDIR)/clawt-version.h shared static daemon cli mcp-server relay reader call-helper \
           gtk web lrg office $(PROJECT_NAME)-1.0.pc plugins pod-modules gir matrix-peer
 
 # ── gsurf (GSURF=1) ───────────────────────────────────────────────────
@@ -1304,6 +1306,21 @@ $(RELAY_BIN_TARGET): $(RELAY_SOURCES) | $(OUTDIR)
 	$(CC) $(CFLAGS) $(RELAY_SOURCES) -o $@ \
 		$(shell pkg-config --libs gio-unix-2.0)
 
+# clawtilla-reader is the `clawtilla` a container is given with
+# computer.agent_socket: read.  libc and nothing else, because it runs in
+# an image clawtilla has never seen (docs/computers.org).
+READER_SRCDIR     = clients/reader
+READER_SOURCES    = $(wildcard $(READER_SRCDIR)/*.c)
+READER_BIN_NAME   = clawtilla-reader
+READER_BIN_TARGET = $(OUTDIR)/$(READER_BIN_NAME)
+
+.PHONY: reader  ## Build clawtilla-reader only (what a container asks the daemon with)
+reader: $(READER_BIN_TARGET)
+
+$(READER_BIN_TARGET): $(READER_SOURCES) | $(OUTDIR)
+	@echo "Building $(READER_BIN_NAME)..."
+	$(CC) $(filter-out -fsanitize=%,$(CFLAGS)) $(READER_SOURCES) -o $@
+
 # clawtilla-call is one call's voice: the daemon starts one for each call
 # and hands it two sockets (docs/calls.org).
 CALL_SRCDIR     = clients/call
@@ -1734,6 +1751,8 @@ $(OUTDIR)/tests/test-config-offline: $(CLI_BIN_TARGET)
 $(OUTDIR)/tests/test-call-connect: $(CALL_BIN_TARGET)
 # And this one the CLI, which asks the daemon to start it too.
 $(OUTDIR)/tests/test-call-cli: $(CLI_BIN_TARGET) $(CALL_BIN_TARGET)
+# The agent socket test asks with the CLI and with a container's client.
+$(OUTDIR)/tests/test-agent-socket: $(CLI_BIN_TARGET) $(READER_BIN_TARGET)
 # The sentinel test runs the real CLI as the daemon's child.
 $(OUTDIR)/tests/test-sentinel: $(CLI_BIN_TARGET)
 # The policy hook test runs the real CLI's policy-hook against a fake daemon.
@@ -1830,6 +1849,7 @@ install: all
 	install -m 755 $(CLI_BIN_TARGET) $(DESTDIR)$(BINDIR)/
 	install -m 755 $(MCP_BIN_TARGET) $(DESTDIR)$(BINDIR)/
 	install -m 755 $(RELAY_BIN_TARGET) $(DESTDIR)$(BINDIR)/
+	install -m 755 $(READER_BIN_TARGET) $(DESTDIR)$(BINDIR)/
 	install -m 755 $(CALL_BIN_TARGET) $(DESTDIR)$(BINDIR)/
 	@[ -x $(GTK_BIN_TARGET) ] && install -m 755 $(GTK_BIN_TARGET) $(DESTDIR)$(BINDIR)/ || true
 	@[ -x $(WEB_BIN_TARGET) ] && install -m 755 $(WEB_BIN_TARGET) $(DESTDIR)$(BINDIR)/ || true
@@ -1908,6 +1928,7 @@ uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(CLI_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(MCP_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(RELAY_BIN_NAME)
+	rm -f $(DESTDIR)$(BINDIR)/$(READER_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(CALL_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(GTK_BIN_NAME)
 	rm -f $(DESTDIR)$(BINDIR)/$(WEB_BIN_NAME)

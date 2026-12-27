@@ -460,6 +460,36 @@ gboolean clawt_task_checkout_read_git_bounded(const gchar         *directory,
                                               GError             **error);
 
 /**
+ * clawt_task_checkout_read_git_borrowing: (skip)
+ * @directory: a work tree an agent may have written
+ * @args: (array zero-terminated=1): git's arguments, after `-C @directory`
+ * @timeout_ms: how long the run may take, 0 for no limit
+ * @out_stdout: (out) (optional): what git printed
+ * @error: (out) (optional): return location for a #GError
+ *
+ * clawt_task_checkout_read_git_bounded(), which may also read the objects
+ * the repository borrows: a `git clone --shared` has none of its own, and
+ * a confined git that cannot open the others calls them corrupt (VENTURE
+ * #1053).
+ *
+ * Whose objects those are is written in the repository, where the agent
+ * can write it.  So only the object store of a repository is opened, and
+ * this is for a question whose answer is a yes or a count and stays with
+ * the daemon; never hand an agent what it printed.  An entry that names
+ * anything else fails with %CLAWT_ERROR_PERMISSION_DENIED, saying which.
+ *
+ * Returns: %TRUE when git ran and exited 0
+ *
+ * Since: 0.110.4
+ */
+gboolean clawt_task_checkout_read_git_borrowing(
+	const gchar         *directory,
+	const gchar * const *args,
+	guint                timeout_ms,
+	gchar              **out_stdout,
+	GError             **error);
+
+/**
  * clawt_task_checkout_mode_for:
  * @config: the assignee's configuration
  * @error: (out) (optional): return location for a #GError

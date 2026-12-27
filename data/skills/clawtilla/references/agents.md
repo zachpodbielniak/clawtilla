@@ -127,7 +127,7 @@ Scaffolded on first start (or on `agent files`/`edit`); existing files are never
 
 ```bash
 clawtilla agent files researcher
-clawtilla agent edit researcher [TOOLS.org]   # $VISUAL/$EDITOR, local terminal; plain filenames only
+clawtilla agent edit researcher [TOOLS.org]   # $VISUAL/$EDITOR, local terminal; plain filenames only; a file that is a link is refused unless --follow-links
 clawtilla agent show researcher | grep identity
 ```
 

@@ -45,6 +45,12 @@ them ([mcp-tools.md](mcp-tools.md)); these are the operator's spellings.
 
 Or `clawtilla agent new --ai "reads my notes and answers questions"` to have it designed.
 
+## Let a git hook in a container check a task
+
+1. `clawtilla agent set <agent> computer.agent_socket read`, then `clawtilla agent restart <agent>` (the container is made again).
+2. In the hook: `clawtilla task show "$TASK" --json`. Exit 1 means refused or unreachable, not "no such task": decide what the hook does then.
+3. Check from the host: `clawtilla computer exec <agent> -- clawtilla task list --json`. See [computers.md](computers.md), "container".
+
 ## Confine an agent's own tools to its computer
 
 For a coder or reviewer that must not touch the host (VENTURE #431).

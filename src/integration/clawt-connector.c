@@ -1350,6 +1350,32 @@ clawt_connector_row_subtitle(const gchar *provider, const gchar *account)
 }
 
 gchar *
+clawt_connector_revoked_text(JsonNode *reply)
+{
+    JsonObject *root = (reply != NULL && JSON_NODE_HOLDS_OBJECT(reply))
+        ? json_node_get_object(reply) : NULL;
+    const gchar *note = clawt_ipc_payload_string(root, "note");
+
+    if (clawt_ipc_payload_boolean(root, "told_provider", FALSE))
+        return g_strdup("Revoked, and the provider was told.");
+
+    /* An older daemon does not say, and then there may have been one. */
+    if (!clawt_ipc_payload_boolean(root, "held", TRUE))
+        return g_strdup("No credential was kept for it, so there was "
+                        "nothing to withdraw.");
+
+    /*
+     * Somebody who believes a token is dead and finds it working months
+     * later was misled, and the step that is left is only theirs to take.
+     */
+    if (note != NULL)
+        return g_strdup_printf("Forgotten here: %s.", note);
+
+    return g_strdup("Forgotten here -- withdraw it in the provider's "
+                    "settings to finish.");
+}
+
+gchar *
 clawt_connector_no_sign_in_note(JsonNode *reply)
 {
     JsonObject *root = (reply != NULL && JSON_NODE_HOLDS_OBJECT(reply))

@@ -2036,7 +2036,11 @@ clawt_gtk_keep_draft(ClawtWindow *self, const gchar *connection,
 void
 clawt_gtk_drop_attachments(ClawtWindow *self);
 
-/* Puts back the files a refused message to @id returned, if any. */
+/* Takes the composer's files out of it, to wait for @id to be opened again. */
+void
+clawt_gtk_keep_attachments(ClawtWindow *self, const gchar *id);
+
+/* Puts back the files that wait for @id, if any. */
 void
 clawt_gtk_reclaim_attachments(ClawtWindow *self, const gchar *id);
 

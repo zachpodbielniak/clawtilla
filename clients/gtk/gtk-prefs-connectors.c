@@ -323,22 +323,9 @@ on_connector_revoke(GtkButton *button, gpointer user_data)
                                                       NULL));
 
     if (reply != NULL) {
-        JsonObject *root = json_node_get_object(reply);
+        g_autofree gchar *said = clawt_connector_revoked_text(reply);
 
-        /*
-         * Says which of the two things happened.  Somebody who believes
-         * a token is dead and finds it working months later has been
-         * misled by this message, and the remaining step is on a page
-         * only they can reach.
-         */
-        if (json_object_get_boolean_member_with_default(root, "told_provider",
-                                                         FALSE))
-            clawt_window_toast(action->window,
-                               "Revoked, and the provider was told.");
-        else
-            clawt_window_toast(action->window,
-                               "Forgotten here -- withdraw it in the "
-                               "provider's settings to finish.");
+        clawt_window_toast(action->window, said);
     }
 
     clawt_gtk_refresh_settings_connectors(action->window);

@@ -25,6 +25,7 @@ One unit of work: origin (who asked), assignee, prompt, title, state, result, `p
 | `not-chosen` | best-of attempt the pick passed over (tone info, not pending's neutral) | yes | no | no |
 
 - Code asks predicates, never compares states: `clawt_task_state_is_finished()`, `_is_active()` (pending, running), `_is_cancellable()` (not finished, or stalled), `_is_retryable()`. Waiting states (`unassigned`, `blocked`, `review`) are not active: turn timeouts, crash handling and restart reconcile ignore them.
+- **A `stalled` task waits for a decision** and stays in every list and on the board until it gets one (0.110.4; a routine's or trigger's run leaves after a day): `clawtilla_task_retry`; or, when the work was done all the same, `clawtilla_task_complete` with `result` from its delegator or reviewer (operator: `clawtilla task review <id> accept "what was done"`); or `clawtilla_task_cancel`. Its own assignee cannot close it: tell the delegator what was done and where.
 - Badge colour: `clawt_task_state_tone()` (completed green, failed/cancelled red, stalled amber, running blue, pending grey).
 - There is no `orphaned`: stopping an agent fails its tasks ("the agent handling this stopped before finishing").
 - `pending` does NOT mean nobody picked it up yet in the sense of "delegate again": check `clawtilla_task_list` before re-delegating.
@@ -78,6 +79,7 @@ An assigned operator task is sent as `user` with the task contract. A comment on
 
 - Reviewer resolved once at creation (`clawt_task_resolve_reviewer()`), in precedence: the delegation's/task's `review`, then the project's `review_by`, then the assignee's `agents.review_by`. Values: `lead` (team lead, or chief if none), `delegator`, `operator`, an agent id, empty/`none`. Never the assignee (self-landing means no review; naming the assignee outright refuses the task). A reviewer that is removed is replaced by the operator.
 - Finishing moves it to `review`; `review-requested` fires once per result. If the reviewer is the assignee at that moment, the reviewer becomes the operator before the signal and the inbox decision is posted. Agent reviewer is notified; the operator gets inbox decision `review-<task id>`.
+- An agent named in `waiting_on` ends the wait by answering in the direct room or in the task's own room (`clawtilla_message_agent` with `task_id`, 0.110.4). A task with its own room gets the answer there, in one turn.
 - A task blocked with `waiting_on` runs again when that party comments on it: `task comment` (the operator's, for `waiting_on: operator`) or a comment on its mirrored VENTURE ticket. The assignee gets one notice with the comment in it. Anybody else's comment is delivered and the wait stands. Setting the ticket to `done` while it waits completes the task. A task held by `after` only keeps comments. `task unblock` ends a wait with nothing to say.
 - The CLI in an agent's shell acts as that agent, not as the operator (VENTURE #919; `CLAWTILLA_AGENT_ID`): `task comment` is worded and stamped as yours, `task review`/`task pick` is refused unless you are the reviewer, `cancel`/`assign`/`retry`/`unblock` name you. A label, not a credential.
 - `clawtilla task create` in an agent's shell makes *your* task, not the operator's (0.101.0, VENTURE #974). Without `--agent`: an unassigned backlog item, like `clawtilla_task_backlog`. With `--agent`: your `clawtilla_delegate` -- child of the task your turn is on, result back to you, and refused wherever the tool is (team rule, hops, budgets, action rules). `task assign` is held to the same team rule. Reviewer: `--review` if given; else, where one is needed by `lead`/`delegator` or an inferred ending, *your* lead (or chief), or the operator when you have none or the lead is the assignee.
@@ -195,6 +197,7 @@ clawtilla history restore <id>                              # goes through the e
 |---|---|
 | failed "the daemon restarted while this ran" | `clawtilla task retry <id>` |
 | `blocked` never starts | `clawtilla task show <blocker> --journal`; retry or `task unlink` |
+| stuck in `stalled` | nobody decided: `clawtilla task retry <id>`, `clawtilla task review <id> accept "what was done"`, or `clawtilla task cancel <id>` |
 | stuck in `review` | reviewer silent or rounds exhausted: `clawtilla task review <id> accept|changes "..."` |
 | `repo` refused | ssh/remote-podman assignee, or bad path/base; refusal quotes git |
 | project work refused `LOOP_LIMIT` | hard stop hit: raise `monthly_budget_usd` or wait for the month |

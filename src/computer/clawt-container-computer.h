@@ -495,6 +495,78 @@ void clawt_container_computer_set_tmp_dir(ClawtContainerComputer *self,
 const gchar *clawt_container_computer_get_tmp_dir(ClawtContainerComputer *self);
 
 /**
+ * CLAWT_COMPUTER_SOCKET_MOUNT:
+ *
+ * Where a container has the directory with its read-only daemon socket.
+ *
+ * Since: 0.110.4
+ */
+#define CLAWT_COMPUTER_SOCKET_MOUNT "/run/clawtilla"
+
+/**
+ * CLAWT_COMPUTER_CLIENT_PATH:
+ *
+ * Where a container has the client for that socket.
+ *
+ * Since: 0.110.4
+ */
+#define CLAWT_COMPUTER_CLIENT_PATH "/usr/local/bin/clawtilla"
+
+/**
+ * clawt_container_computer_set_socket_dir:
+ * @self: a #ClawtContainerComputer
+ * @socket_dir: (nullable): the host directory with this agent's read-only
+ *   socket (clawt_config_computer_socket_dir()), or %NULL for none
+ *
+ * Binds @socket_dir read-only at %CLAWT_COMPUTER_SOCKET_MOUNT and the
+ * client in it at %CLAWT_COMPUTER_CLIENT_PATH.  The directory and the
+ * client are made before the container is; the socket is the daemon's.
+ * Setting or clearing it is a changed mount, so a kept container is made
+ * again at its next start.
+ *
+ * Since: 0.110.4
+ */
+void clawt_container_computer_set_socket_dir(ClawtContainerComputer *self,
+                                             const gchar            *socket_dir);
+
+/**
+ * clawt_container_computer_get_socket_dir:
+ * @self: a #ClawtContainerComputer
+ *
+ * Returns: (transfer none) (nullable): the directory, or %NULL
+ *
+ * Since: 0.110.4
+ */
+const gchar *clawt_container_computer_get_socket_dir(ClawtContainerComputer *self);
+
+/**
+ * clawt_container_computer_set_seccomp_path:
+ * @self: a #ClawtContainerComputer
+ * @path: (nullable): where to keep the filter, or %NULL for podman's own
+ *
+ * The container is made with podman's filter less the kernel's keyrings
+ * (clawt_container_seccomp_write()), written to @path as it is made.  Only
+ * on this machine's podman, which reads the file; a kept container has it
+ * from its next rebuild.
+ *
+ * Since: 0.110.4
+ */
+void clawt_container_computer_set_seccomp_path(ClawtContainerComputer *self,
+                                               const gchar            *path);
+
+/**
+ * clawt_container_computer_resolve_reader:
+ *
+ * Finds clawtilla-reader, the client a container is given: beside the
+ * running program, one directory up, then on PATH.
+ *
+ * Returns: (transfer full) (nullable): its path, or %NULL
+ *
+ * Since: 0.110.4
+ */
+gchar *clawt_container_computer_resolve_reader(void);
+
+/**
  * clawt_container_computer_build_create_params:
  * @self: a #ClawtContainerComputer
  *

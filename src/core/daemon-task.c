@@ -354,6 +354,8 @@ typedef struct {
 	const gchar *task_id;
 	const gchar *body;
 	gboolean     told;
+	/* The answer itself is in the task's room, so no notice follows it. */
+	gboolean     delivered;
 } WaitAnswer;
 
 /*
@@ -486,7 +488,7 @@ clawt_daemon_task_comment(
 			                  agent != NULL ? "" : "The ",
 			                  agent != NULL ? author : "operator", task_id,
 			                  quoted);
-		WaitAnswer answer = { task_id, body, FALSE };
+		WaitAnswer answer = { task_id, body, FALSE, FALSE };
 
 		/* ::task-resumed is emitted, and handled, inside the call. */
 		self->wait_answer = &answer;
@@ -734,6 +736,9 @@ typedef struct {
     ClawtDaemon *daemon;    /* a reference */
     gchar       *assignee;
     gchar       *party;
+    gchar       *room;         /* where it was said */
+    gchar       *carried_by;   /* the task whose room has it, or NULL */
+    gboolean     one_task;     /* said in that room, so about no other */
 } Answered;
 
 static void
@@ -744,6 +749,8 @@ answered_free(gpointer data)
     g_object_unref(answered->daemon);
     g_free(answered->assignee);
     g_free(answered->party);
+    g_free(answered->room);
+    g_free(answered->carried_by);
     g_free(answered);
 }
 
@@ -783,6 +790,26 @@ pair_key(const gchar *assignee, const gchar *party)
     return g_strconcat(assignee, "\n", party, NULL);
 }
 
+/* An answer on its way: from @party to @assignee, in @room. */
+static gchar *
+due_key(const gchar *assignee, const gchar *party, const gchar *room)
+{
+    return g_strjoin("\n", assignee, party, room, NULL);
+}
+
+/*
+ * Whether what @task's asker is told in @room is heard by the session
+ * working on it: its own room, while it is still that agent's.
+ */
+static gboolean
+works_in(ClawtTask *task, const gchar *room)
+{
+    return clawt_task_get_thread_room(task) != NULL &&
+           g_strcmp0(clawt_task_get_thread_room(task), room) == 0 &&
+           g_strcmp0(clawt_task_get_assignee(task),
+                     clawt_task_get_asked_by(task)) == 0;
+}
+
 static ClawtPairAnswer *answer_between(ClawtDaemon *self,
                                        const gchar *assignee,
                                        const gchar *party);
@@ -798,7 +825,8 @@ on_answer_idle(gpointer user_data)
     guint i;
 
     if (self->answers_due != NULL) {
-        g_autofree gchar *key = pair_key(answered->assignee, answered->party);
+        g_autofree gchar *key = due_key(answered->assignee, answered->party,
+                                        answered->room);
 
         g_hash_table_remove(self->answers_due, key);
     }
@@ -806,12 +834,17 @@ on_answer_idle(gpointer user_data)
     waiting = tasks_waiting_for(self, answered->assignee, answered->party);
 
     /* Ids first: resuming emits signals that may change the list. */
-    for (i = 0; i < waiting->len; i++)
-        g_ptr_array_add(ids, g_strdup(clawt_task_get_id(
-            g_ptr_array_index(waiting, i))));
+    for (i = 0; i < waiting->len; i++) {
+        const gchar *id = clawt_task_get_id(g_ptr_array_index(waiting, i));
 
-    by = g_strdup_printf("%s answered you in your direct room",
-                         answered->party);
+        /* Said in one task's room, it is about that task alone. */
+        if (!answered->one_task || g_strcmp0(id, answered->carried_by) == 0)
+            g_ptr_array_add(ids, g_strdup(id));
+    }
+
+    by = g_strdup_printf("%s answered you in %s", answered->party,
+                         answered->one_task ? "the task's room"
+                                            : "your direct room");
 
     for (i = 0; i < ids->len; i++) {
         const gchar *id = g_ptr_array_index(ids, i);
@@ -819,6 +852,8 @@ on_answer_idle(gpointer user_data)
         ClawtPairAnswer *answer = answer_between(self, answered->assignee,
                                                  answered->party);
         g_autofree gchar *handed = NULL;
+        g_autofree gchar *said = NULL;
+        WaitAnswer told = { id, NULL, FALSE, FALSE };
 
         /*
          * Handed on since it was asked: its owner was never sent the
@@ -837,8 +872,27 @@ on_answer_idle(gpointer user_data)
                                       answered->assignee) != 0)
             handed = g_strdup_printf("%s answered %s, who asked",
                                      answered->party, answered->assignee);
+
+        /*
+         * The task whose room took the answer needs no notice beside it;
+         * another that waited for the same party has not seen it, and is
+         * given it in its notice (VENTURE #1054).
+         */
+        told.delivered = g_strcmp0(id, answered->carried_by) == 0;
+        if (!told.delivered && answered->carried_by != NULL &&
+            answer != NULL && answer->text != NULL) {
+            g_autofree gchar *quoted = clawt_preamble_escape(answer->text);
+
+            said = g_strdup_printf("%s's answer:\n\n%s", answered->party,
+                                   quoted);
+            told.body = said;
+        }
+
+        self->wait_answer = (told.delivered || told.body != NULL)
+            ? &told : NULL;
         clawt_task_manager_resume(self->tasks, id, answered->party,
                                   handed != NULL ? handed : by);
+        self->wait_answer = NULL;
     }
 
     return G_SOURCE_REMOVE;
@@ -868,8 +922,8 @@ began_before_the_answer(const ClawtPairAnswer *answer, gint64 started)
            started < answer->answered_at;
 }
 
-static gchar *
-newest_body_from(ClawtAgent *assignee, const gchar *party,
+static ClawtMailboxItem *
+newest_item_from(ClawtAgent *assignee, const gchar *party,
                  const gchar *room_id)
 {
     ClawtMailboxFilter every_item = { -1, 0, TRUE };
@@ -886,7 +940,7 @@ newest_body_from(ClawtAgent *assignee, const gchar *party,
 
         if (g_strcmp0(clawt_mailbox_item_get_from(item), party) == 0 &&
             g_strcmp0(clawt_mailbox_item_get_room(item), room_id) == 0)
-            return g_strdup(clawt_mailbox_item_get_body(item));
+            return clawt_mailbox_item_copy(item);
     }
 
     return NULL;
@@ -898,12 +952,14 @@ remember_answer(ClawtDaemon *self, const gchar *assignee, const gchar *party,
 {
     ClawtAgent *answerer = clawt_agent_manager_get(self->agents, party);
     ClawtPairAnswer *answer;
+    g_autoptr(ClawtMailboxItem) item = newest_item_from(
+        clawt_agent_manager_get(self->agents, assignee), party, room_id);
     gint64 started;
     guint i;
 
     answer = g_new0(ClawtPairAnswer, 1);
-    answer->text = newest_body_from(
-        clawt_agent_manager_get(self->agents, assignee), party, room_id);
+    answer->text = (item != NULL)
+        ? g_strdup(clawt_mailbox_item_get_body(item)) : NULL;
     answer->answered_at = g_get_real_time();
     answer->asked_at = answer->answered_at;
     answer->told_turns = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -990,6 +1046,51 @@ clawt_daemon_refuse_stale_answer(ClawtDaemon *self, const gchar *party,
         assignee);
 }
 
+/*
+ * Puts an answer given in the pair's direct room into the room of a task
+ * that waits for it, and answers which task took it.
+ *
+ * Left where it was said, it began a turn beside the work, and the notice
+ * that the wait was over began another in the task's room without the
+ * answer: two sessions on one task, and the one that had it did not know
+ * what was said (VENTURE #1054).  Done here, before the router drains the
+ * mailbox, so there is one delivery.  The transcript keeps the answer
+ * where it was said.
+ */
+static gchar *
+carry_answer_to_the_work(ClawtDaemon *self, const gchar *assignee,
+                         const gchar *party, const gchar *direct,
+                         GPtrArray *waiting)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, assignee);
+    guint i;
+
+    for (i = 0; agent != NULL && i < waiting->len; i++) {
+        ClawtTask *task = g_ptr_array_index(waiting, i);
+        g_autoptr(ClawtMailboxItem) item = NULL;
+        g_autoptr(GError) error = NULL;
+
+        if (!works_in(task, clawt_task_get_thread_room(task)))
+            continue;
+
+        item = newest_item_from(agent, party, direct);
+        if (item == NULL)
+            return NULL;
+
+        if (clawt_mailbox_move_item(clawt_agent_get_mailbox(agent),
+                                    clawt_mailbox_item_get_id(item),
+                                    clawt_task_get_thread_room(task),
+                                    clawt_task_get_id(task), &error))
+            return g_strdup(clawt_task_get_id(task));
+
+        g_message("daemon: %s's answer stays out of the room of task %s: %s",
+                  party, clawt_task_get_id(task), error->message);
+        return NULL;
+    }
+
+    return NULL;
+}
+
 static void
 on_answer_queued(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
 {
@@ -998,9 +1099,12 @@ on_answer_queued(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
     const gchar *party;
     const gchar *room;
     g_autofree gchar *direct = NULL;
+    g_autofree gchar *carried_by = NULL;
     g_autoptr(GPtrArray) waiting = NULL;
+    gboolean in_direct;
     Answered *answered;
     GSource *source;
+    guint i;
 
     (void)bus;
 
@@ -1016,25 +1120,36 @@ on_answer_queued(ClawtEventBus *bus, ClawtEvent *event, gpointer user_data)
         clawt_agent_manager_get(self->agents, party) == NULL)
         return;
 
-    /* Their direct room: where the question was asked, so where it is answered. */
+    /*
+     * Their direct room, where the question was asked, answers whatever
+     * waits; the room of a task that waits answers that one (#1029).
+     */
     direct = clawt_room_manager_direct_id(assignee, party);
-    if (g_strcmp0(direct, room) != 0)
-        return;
+    in_direct = g_strcmp0(direct, room) == 0;
 
     /* Checked now so that ordinary mail does not schedule anything. */
     waiting = tasks_waiting_for(self, assignee, party);
+    for (i = waiting->len; !in_direct && i > 0; i--)
+        if (!works_in(g_ptr_array_index(waiting, i - 1), room))
+            g_ptr_array_remove_index(waiting, i - 1);
     if (waiting->len == 0)
         return;
 
     remember_answer(self, assignee, party, room, waiting);
+    carried_by = in_direct
+        ? carry_answer_to_the_work(self, assignee, party, direct, waiting)
+        : g_strdup(clawt_task_get_id(g_ptr_array_index(waiting, 0)));
 
     /* This is the answer; a second message is not, wherever the wait is. */
     if (self->answers_due == NULL)
         self->answers_due = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                   g_free, NULL);
-    g_hash_table_add(self->answers_due, pair_key(assignee, party));
+    g_hash_table_add(self->answers_due, due_key(assignee, party, room));
 
     answered = g_new0(Answered, 1);
+    answered->room = g_strdup(room);
+    answered->carried_by = g_steal_pointer(&carried_by);
+    answered->one_task = !in_direct;
     answered->daemon = g_object_ref(self);
     answered->assignee = g_strdup(assignee);
     answered->party = g_strdup(party);
@@ -1066,6 +1181,8 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
 
     if (answer != NULL && g_strcmp0(answer->task_id, task_id) != 0)
         answer = NULL;
+    if (answer != NULL && answer->delivered)
+        return;
 
     if (task == NULL || self->router == NULL || self->rooms == NULL)
         return;
@@ -1152,8 +1269,8 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
  *
  * Read from the tasks, not from the message alone.  The question is the
  * daemon's own and names a wait its sender's task records.  The answer is
- * whatever the waited-on agent says in the direct room it was asked in
- * while that wait stands -- a reply carries nothing that says so -- and
+ * whatever the waited-on agent says in the direct room it was asked in,
+ * or in the task's own room, while that wait stands -- a reply carries nothing that says so -- and
  * only the first: once it is queued the wait is over, though it is lifted
  * from an idle a moment later.
  */
@@ -1186,13 +1303,13 @@ carries_wait(ClawtMessage *message, gpointer user_data)
             continue;
 
         direct = clawt_room_manager_direct_id(assignee, party);
-        if (g_strcmp0(direct, room) != 0)
+        if (g_strcmp0(direct, room) != 0 && (asks || !works_in(task, room)))
             continue;
 
         if (asks)
             return TRUE;
 
-        key = pair_key(assignee, party);
+        key = due_key(assignee, party, room);
         if (clawt_task_get_state(task) == CLAWT_TASK_BLOCKED &&
             (self->answers_due == NULL ||
              !g_hash_table_contains(self->answers_due, key)))
@@ -5699,14 +5816,16 @@ on_task_prune_tick(
 	gint64 now = g_get_real_time() / G_USEC_PER_SEC;
 	gint64 days;
 
-	clawt_task_manager_forget_finished(self->tasks,
-	                                   now - CLAWT_DAEMON_TASK_LIVE_SECONDS);
+	days = clawt_config_get_int(self->config,
+	                            "orchestration.task_retention_days");
+
+	/* A stalled task stays until it is decided, or until its row goes. */
+	clawt_task_manager_forget_finished_full(self->tasks,
+		now - CLAWT_DAEMON_TASK_LIVE_SECONDS,
+		days > 0 ? now - days * 24 * 60 * 60 : 0);
 
 	clawt_daemon_tasks_sweep_checkouts(self, now);
 	clawt_daemon_computers_sweep_tmp(self, now);
-
-	days = clawt_config_get_int(self->config,
-	                            "orchestration.task_retention_days");
 
 	/* On the store's thread (VENTURE #242): a prune is a long delete. */
 	if (self->task_store != NULL && days > 0)
@@ -6716,13 +6835,11 @@ clawt_daemon_tasks_inferred_reviewer(
 ){
 	ClawtDaemon *self = user_data;
 	const gchar *origin = clawt_task_get_origin(task);
-	const ClawtUsageOrigin *source = NULL;
+	const ClawtUsageOrigin *source;
 
 	g_return_val_if_fail(CLAWT_IS_DAEMON(self), NULL);
 
-	if (self->task_sources != NULL)
-		source = clawt_task_sources_lookup(self->task_sources,
-		                                   clawt_task_get_id(task));
+	source = clawt_daemon_task_run_source(self, clawt_task_get_id(task));
 	if (source != NULL && (source->kind == CLAWT_USAGE_ORIGIN_ROUTINE ||
 	                       source->kind == CLAWT_USAGE_ORIGIN_TRIGGER))
 		return NULL;

@@ -1012,10 +1012,17 @@ on_remove_walk(ClawtWalk *walk, ClawtWalkEvent event, gint dir,
 		return CLAWT_WALK_NEXT;
 	}
 
-	below = shown_below(walk, remove->shown, name);
-	set_errno(remove->error, errnum, "remove", below);
+	/*
+	 * What stands beside it goes all the same: a file nobody may remove
+	 * kept a deleted agent's keys on disk for as long as it stood there.
+	 */
+	remove->left++;
+	if (remove->why == NULL) {
+		below = shown_below(walk, remove->shown, name);
+		set_errno(&remove->why, errnum, "remove", below);
+	}
 
-	return CLAWT_WALK_STOP;
+	return CLAWT_WALK_NEXT;
 }
 
 gboolean

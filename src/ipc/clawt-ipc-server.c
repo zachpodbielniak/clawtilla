@@ -17,7 +17,9 @@
 #include <glib/gstdio.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 
 /*
  * How much a slow client may have queued before it is disconnected.
@@ -150,6 +152,9 @@ typedef struct {
      */
     gchar            *agent_id;
 
+    /* On the read-only socket put in @agent_id's container. */
+    gboolean          read_only;
+
     /*
      * The fleet this connection proved it is with `fed.hello`, or NULL.
      * A peer connection may send fed.* frames and nothing else, and is
@@ -251,6 +256,7 @@ typedef struct {
     gchar          *agent_id;
     gchar          *path;
     GSocketService *service;
+    gboolean        read_only;     /* its container's; see read_sockets */
     gboolean        warned_crowd;  /* once per crowd, as the server's */
 } AgentSocket;
 
@@ -300,6 +306,14 @@ struct _ClawtIpcServer {
      * agent socket serves nothing: failing closed is the point of it.
      */
     GHashTable          *agent_sockets;
+    /*
+     * Agent id to the AgentSocket its container reads from (VENTURE
+     * #1042).  Not the same table: an agent can have both, and closing
+     * one leaves the other.
+     */
+    GHashTable          *read_sockets;
+    gboolean             filtering_read_only;  /* while the filter runs */
+
     ClawtIpcAgentFilter  agent_filter;
     gpointer             agent_filter_data;
     GDestroyNotify       agent_filter_destroy;
@@ -479,6 +493,14 @@ clawt_ipc_server_get_current_device(ClawtIpcServer *self)
     g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), NULL);
 
     return (self->current != NULL) ? self->current->device_id : NULL;
+}
+
+gboolean
+clawt_ipc_server_filtering_read_only(ClawtIpcServer *self)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+
+    return self->filtering_read_only;
 }
 
 const gchar *
@@ -1679,9 +1701,12 @@ dispatch_line(Client *client, const gchar *line, gsize length)
         g_autoptr(GError) refusal = NULL;
         gboolean served = FALSE;
 
-        if (self->agent_filter != NULL)
+        if (self->agent_filter != NULL) {
+            self->filtering_read_only = client->read_only;
             served = self->agent_filter(self, client->agent_id, request,
                                         &refusal, self->agent_filter_data);
+            self->filtering_read_only = FALSE;
+        }
 
         if (!served) {
             reply = clawt_ipc_error_new(
@@ -1942,11 +1967,11 @@ count_unproven(ClawtIpcServer *self, Client **oldest)
 /*
  * Takes one accepted connection on.  @agent_id is the agent whose own
  * socket it arrived on, or %NULL for the operator socket and the network
- * listeners.
+ * listeners; @read_only says that socket is the one in its container.
  */
 static void
 accept_client(ClawtIpcServer *self, GSocketConnection *connection,
-              const gchar *agent_id)
+              const gchar *agent_id, gboolean read_only)
 {
     Client *client;
     gboolean is_unix;
@@ -1964,6 +1989,7 @@ accept_client(ClawtIpcServer *self, GSocketConnection *connection,
         : g_main_context_ref_thread_default();
     client->io_cancel = g_cancellable_new();
     client->agent_id = g_strdup(agent_id);
+    client->read_only = read_only;
 
     /*
      * A TCP connection speaks TLS when the daemon has a certificate.  The
@@ -2096,20 +2122,22 @@ on_incoming(GSocketService *service, GSocketConnection *connection,
         return TRUE;
     }
 
-    accept_client(self, connection, NULL);
+    accept_client(self, connection, NULL, FALSE);
 
     return TRUE;
 }
 
 /*
- * How many connections are on @agent_id's own socket, and which of them
- * has been quiet for longest.  One that is owed an answer is quiet
+ * How many connections are on @agent_id's own socket, or on the one in
+ * its container, and which of them has been quiet for longest.  The two
+ * are counted apart, so what runs in the container cannot push out the
+ * agent's own tools.  One that is owed an answer is quiet
  * because it is waiting for it -- a tool call may take an hour, or wait
  * for a person to allow it -- so it goes only when they all are.
  */
 static guint
 count_agent_clients(ClawtIpcServer *self, const gchar *agent_id,
-                    Client **quietest)
+                    gboolean read_only, Client **quietest)
 {
     guint count = 0;
     guint i;
@@ -2120,6 +2148,7 @@ count_agent_clients(ClawtIpcServer *self, const gchar *agent_id,
         Client *client = g_ptr_array_index(self->clients, i);
 
         if (client->closing || client->draining ||
+            client->read_only != read_only ||
             g_strcmp0(client->agent_id, agent_id) != 0)
             continue;
 
@@ -2157,7 +2186,8 @@ on_agent_incoming(GSocketService *service, GSocketConnection *connection,
      * #1023).  The one quiet for longest goes, not the new one: what is
      * left behind by a process that forgot it is what fills the table.
      */
-    count = count_agent_clients(self, agent_socket->agent_id, &quietest);
+    count = count_agent_clients(self, agent_socket->agent_id,
+                                agent_socket->read_only, &quietest);
 
     if (count >= self->max_agent_clients && quietest != NULL) {
         if (!agent_socket->warned_crowd)
@@ -2170,7 +2200,8 @@ on_agent_incoming(GSocketService *service, GSocketConnection *connection,
         agent_socket->warned_crowd = FALSE;
     }
 
-    accept_client(agent_socket->server, connection, agent_socket->agent_id);
+    accept_client(agent_socket->server, connection, agent_socket->agent_id,
+                  agent_socket->read_only);
 
     return TRUE;
 }
@@ -2729,8 +2760,75 @@ clawt_ipc_server_set_agent_filter(ClawtIpcServer      *self,
     self->agent_filter_destroy = destroy;
 }
 
+/*
+ * Makes the sockets this thread creates next ones that a container may
+ * connect to, or (@label false) ordinary ones again.
+ *
+ * SELinux judges a connect() by the label of the *listening* socket, which
+ * is the daemon's own, and a container may not connect to that one however
+ * its file is labelled: the bind mount is there, the mode is right, and the
+ * answer is "permission denied".  A socket labelled container_t is what one
+ * container may say to another, so the container's own confinement is left
+ * exactly as it is.  Per thread, and undone before anything else is made.
+ *
+ * Nothing to do without SELinux.  A policy that does not allow the label is
+ * said, since the only other sign is a refusal inside the container.
+ */
+static void
+label_next_socket(gboolean label, const gchar *path)
+{
+    static const gchar attribute[] = "/proc/thread-self/attr/sockcreate";
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *wanted = NULL;
+    gint fd;
+
+    if (label) {
+        g_auto(GStrv) parts = NULL;
+
+        if (!g_file_test("/sys/fs/selinux/enforce", G_FILE_TEST_EXISTS) ||
+            !g_file_get_contents("/proc/thread-self/attr/current", &own,
+                                 NULL, NULL))
+            return;
+
+        /* user:role:type:level; the level may hold colons of its own */
+        parts = g_strsplit(own, ":", 4);
+        if (g_strv_length(parts) < 4)
+            return;
+
+        wanted = g_strdup_printf("%s:%s:container_t:s0", parts[0], parts[1]);
+    }
+
+    fd = open(attribute, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+
+    /* An empty write is how the kernel takes "the default again". */
+    if (write(fd, wanted != NULL ? wanted : "",
+              wanted != NULL ? strlen(wanted) : 0) < 0 && label)
+        g_warning("ipc: SELinux does not let the daemon label %s for a "
+                  "container (%s): programs in the container cannot connect "
+                  "to it", path, g_strerror(errno));
+
+    close(fd);
+}
+
+static GSocket *socket_bind(const gchar *path, gboolean for_container,
+                            GError **error);
+
 GSocket *
 clawt_ipc_agent_socket_bind(const gchar *path, GError **error)
+{
+    return socket_bind(path, FALSE, error);
+}
+
+GSocket *
+clawt_ipc_read_socket_bind(const gchar *path, GError **error)
+{
+    return socket_bind(path, TRUE, error);
+}
+
+static GSocket *
+socket_bind(const gchar *path, gboolean for_container, GError **error)
 {
     g_autoptr(GSocketAddress) address = NULL;
     g_autoptr(GSocket) socket = NULL;
@@ -2762,8 +2860,13 @@ clawt_ipc_agent_socket_bind(const gchar *path, GError **error)
     if (!clear_stale_socket(expanded, error))
         return NULL;
 
+    if (for_container)
+        label_next_socket(TRUE, expanded);
     socket = g_socket_new(G_SOCKET_FAMILY_UNIX, G_SOCKET_TYPE_STREAM,
                           G_SOCKET_PROTOCOL_DEFAULT, error);
+    if (for_container)
+        label_next_socket(FALSE, expanded);
+
     if (socket == NULL) {
         g_prefix_error(error, "listening on %s: ", expanded);
         return NULL;
@@ -2796,20 +2899,17 @@ clawt_ipc_agent_socket_bind(const gchar *path, GError **error)
     return g_steal_pointer(&socket);
 }
 
-gboolean
-clawt_ipc_server_has_agent_socket(ClawtIpcServer *self,
-                                  const gchar    *agent_id,
-                                  const gchar    *path)
+/* Whether @table has @agent_id listening at @path. */
+static gboolean
+table_has_socket(GHashTable *table, const gchar *agent_id, const gchar *path)
 {
     g_autofree gchar *expanded = NULL;
     AgentSocket *existing;
 
-    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
-
     if (agent_id == NULL || path == NULL)
         return FALSE;
 
-    existing = g_hash_table_lookup(self->agent_sockets, agent_id);
+    existing = g_hash_table_lookup(table, agent_id);
     if (existing == NULL)
         return FALSE;
 
@@ -2819,20 +2919,37 @@ clawt_ipc_server_has_agent_socket(ClawtIpcServer *self,
 }
 
 gboolean
-clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
-                                    const gchar     *agent_id,
-                                    const gchar     *path,
-                                    GSocket         *socket,
-                                    GError         **error)
+clawt_ipc_server_has_agent_socket(ClawtIpcServer *self,
+                                  const gchar    *agent_id,
+                                  const gchar    *path)
 {
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+
+    return table_has_socket(self->agent_sockets, agent_id, path);
+}
+
+gboolean
+clawt_ipc_server_has_read_socket(ClawtIpcServer *self,
+                                 const gchar    *agent_id,
+                                 const gchar    *path)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+
+    return table_has_socket(self->read_sockets, agent_id, path);
+}
+
+static guint remove_socket(ClawtIpcServer *self, const gchar *agent_id,
+                           gboolean read_only);
+
+/* The two adopt functions, which differ in the table alone. */
+static gboolean
+adopt_socket(ClawtIpcServer *self, const gchar *agent_id, const gchar *path,
+             GSocket *socket, gboolean read_only, GError **error)
+{
+    GHashTable *table = read_only ? self->read_sockets : self->agent_sockets;
     g_autofree gchar *expanded = NULL;
     AgentSocket *agent_socket;
     AgentSocket *existing;
-
-    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
-    g_return_val_if_fail(agent_id != NULL && *agent_id != '\0', FALSE);
-    g_return_val_if_fail(path != NULL, FALSE);
-    g_return_val_if_fail(G_IS_SOCKET(socket), FALSE);
 
     expanded = clawt_expand_path(path);
 
@@ -2841,17 +2958,18 @@ clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
      * path it is the stale listener whose file this socket replaced, so
      * it is dropped without unlinking -- the path is the new socket's.
      */
-    existing = g_hash_table_lookup(self->agent_sockets, agent_id);
+    existing = g_hash_table_lookup(table, agent_id);
 
     if (existing != NULL) {
         if (g_strcmp0(existing->path, expanded) == 0)
             g_clear_pointer(&existing->path, g_free);
-        clawt_ipc_server_remove_agent_socket(self, agent_id);
+        remove_socket(self, agent_id, read_only);
     }
 
     agent_socket = g_new0(AgentSocket, 1);
     agent_socket->server = self;
     agent_socket->agent_id = g_strdup(agent_id);
+    agent_socket->read_only = read_only;
     agent_socket->service = clawt_accept_service_new();
 
     /* The path is ours to unlink from here on, whatever happens next. */
@@ -2868,10 +2986,39 @@ clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
                      G_CALLBACK(on_agent_incoming), agent_socket);
     clawt_accept_start(agent_socket->service, TRUE);
 
-    g_hash_table_insert(self->agent_sockets, g_strdup(agent_id),
-                        agent_socket);
+    g_hash_table_insert(table, g_strdup(agent_id), agent_socket);
 
     return TRUE;
+}
+
+gboolean
+clawt_ipc_server_adopt_agent_socket(ClawtIpcServer  *self,
+                                    const gchar     *agent_id,
+                                    const gchar     *path,
+                                    GSocket         *socket,
+                                    GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+    g_return_val_if_fail(agent_id != NULL && *agent_id != '\0', FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(G_IS_SOCKET(socket), FALSE);
+
+    return adopt_socket(self, agent_id, path, socket, FALSE, error);
+}
+
+gboolean
+clawt_ipc_server_adopt_read_socket(ClawtIpcServer  *self,
+                                   const gchar     *agent_id,
+                                   const gchar     *path,
+                                   GSocket         *socket,
+                                   GError         **error)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), FALSE);
+    g_return_val_if_fail(agent_id != NULL && *agent_id != '\0', FALSE);
+    g_return_val_if_fail(path != NULL, FALSE);
+    g_return_val_if_fail(G_IS_SOCKET(socket), FALSE);
+
+    return adopt_socket(self, agent_id, path, socket, TRUE, error);
 }
 
 gboolean
@@ -2908,14 +3055,11 @@ clawt_ipc_server_add_agent_socket(ClawtIpcServer  *self,
                                                error);
 }
 
-guint
-clawt_ipc_server_remove_agent_socket(ClawtIpcServer *self,
-                                     const gchar    *agent_id)
+static guint
+remove_socket(ClawtIpcServer *self, const gchar *agent_id, gboolean read_only)
 {
     guint closed = 0;
     guint i;
-
-    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), 0);
 
     if (agent_id == NULL)
         return 0;
@@ -2928,16 +3072,36 @@ clawt_ipc_server_remove_agent_socket(ClawtIpcServer *self,
     for (i = self->clients->len; i > 0; i--) {
         Client *client = g_ptr_array_index(self->clients, i - 1);
 
-        if (g_strcmp0(client->agent_id, agent_id) != 0)
+        if (client->read_only != read_only ||
+            g_strcmp0(client->agent_id, agent_id) != 0)
             continue;
 
         client_close(client);
         closed++;
     }
 
-    g_hash_table_remove(self->agent_sockets, agent_id);
+    g_hash_table_remove(read_only ? self->read_sockets : self->agent_sockets,
+                        agent_id);
 
     return closed;
+}
+
+guint
+clawt_ipc_server_remove_agent_socket(ClawtIpcServer *self,
+                                     const gchar    *agent_id)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), 0);
+
+    return remove_socket(self, agent_id, FALSE);
+}
+
+guint
+clawt_ipc_server_remove_read_socket(ClawtIpcServer *self,
+                                    const gchar    *agent_id)
+{
+    g_return_val_if_fail(CLAWT_IS_IPC_SERVER(self), 0);
+
+    return remove_socket(self, agent_id, TRUE);
 }
 
 const gchar *
@@ -2978,6 +3142,8 @@ clawt_ipc_server_stop(ClawtIpcServer *self)
     /* Every agent's socket goes with it: each is unlinked as it closes. */
     if (self->agent_sockets != NULL)
         g_hash_table_remove_all(self->agent_sockets);
+    if (self->read_sockets != NULL)
+        g_hash_table_remove_all(self->read_sockets);
 }
 
 static void
@@ -3024,6 +3190,7 @@ clawt_ipc_server_finalize(GObject *object)
 
     g_clear_pointer(&self->clients, g_ptr_array_unref);
     g_clear_pointer(&self->agent_sockets, g_hash_table_unref);
+    g_clear_pointer(&self->read_sockets, g_hash_table_unref);
     g_free(self->socket_path);
     g_clear_pointer(&self->listeners, g_ptr_array_unref);
     g_free(self->tcp_token);
@@ -3072,4 +3239,6 @@ clawt_ipc_server_init(ClawtIpcServer *self)
     self->max_agent_clients = AGENT_SOCKET_CLIENTS;
     self->agent_sockets = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, agent_socket_free);
+    self->read_sockets = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, agent_socket_free);
 }

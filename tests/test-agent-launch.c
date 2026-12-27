@@ -244,6 +244,88 @@ test_an_older_libreclaw_is_refused(Fixture *f, gconstpointer data)
 }
 
 /*
+ * This program, standing in for a libreclaw nobody may read: it is run
+ * with an environment of clawtilla's own, so its name says which.
+ */
+static gint
+stand_in_features(const gchar *program)
+{
+	if (g_str_has_suffix(program, "/without"))
+		g_print("matrix-forget\n");
+	else if (g_str_has_suffix(program, "/with"))
+		g_print("matrix-forget\nai.mcp_config\n");
+	else
+		return 1;       /* an older one: it does not know the option */
+
+	/*
+	 * Without the exit handlers: the sanitizer's looks for leaks by
+	 * tracing the program, may not trace one that cannot be read, and
+	 * ends it as failed.
+	 */
+	fflush(stdout);
+	_exit(0);
+}
+
+/*
+ * A libreclaw that may be run and not read is asked what it has, and one
+ * that gives no answer is refused (VENTURE #1064).
+ */
+static void
+test_an_unreadable_libreclaw_is_asked(Fixture *f, gconstpointer data)
+{
+	static const struct {
+		const gchar *name;
+		gboolean     answers;
+		gboolean     takes;
+	} cases[] = {
+		{ "with", TRUE, TRUE },
+		{ "without", TRUE, FALSE },
+		{ "older", FALSE, FALSE },
+		{ "script", FALSE, FALSE }
+	};
+	guint i;
+
+	(void)data;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *path = g_build_filename(f->dir, cases[i].name,
+		                                          NULL);
+		g_autofree gchar *program = NULL;
+		g_autoptr(GError) error = NULL;
+		gboolean takes = TRUE;
+		gsize length = 0;
+
+		if (g_str_equal(cases[i].name, "script"))
+			program = g_strdup("#!/bin/sh\necho ai.mcp_config\n");
+		else
+			g_assert_true(g_file_get_contents("/proc/self/exe", &program,
+			                                  &length, NULL));
+		g_assert_true(g_file_set_contents(path, program,
+		                                  length > 0 ? (gssize)length : -1,
+		                                  NULL));
+		g_assert_cmpint(g_chmod(path, 0111), ==, 0);
+		if (g_access(path, R_OK) == 0) {
+			g_test_skip("this user reads every file");
+			return;
+		}
+
+		g_assert_true(clawt_libreclaw_takes_mcp_config(path, &takes, &error)
+		              == cases[i].answers);
+		g_assert_true(takes == cases[i].takes);
+		if (cases[i].answers) {
+			g_assert_no_error(error);
+		} else {
+			g_assert_nonnull(strstr(error->message, path));
+			g_assert_nonnull(strstr(error->message, "--features"));
+		}
+		g_clear_error(&error);
+
+		g_assert_true(clawt_agent_launch_check_libreclaw(TRUE, path, &error)
+		              == cases[i].takes);
+	}
+}
+
+/*
  * A script around libreclaw is not checked by what it says: that is not
  * what runs.  And the answer is what to do, not to rebuild it.
  */
@@ -886,6 +968,8 @@ test_a_credential_goes_with_its_use(Fixture *f, gconstpointer data)
 gint
 main(gint argc, gchar **argv)
 {
+	if (argc == 2 && g_str_equal(argv[1], "--features"))
+		return stand_in_features(argv[0]);
 	if (g_getenv(STAND_IN) != NULL)
 		return stand_in(g_getenv(STAND_IN));
 
@@ -897,6 +981,8 @@ main(gint argc, gchar **argv)
 	ADD("out-of-its-computers-reach", test_out_of_its_computers_reach);
 	ADD("the-switch-goes-off", test_the_switch_goes_off);
 	ADD("an-older-libreclaw-is-refused", test_an_older_libreclaw_is_refused);
+	ADD("an-unreadable-libreclaw-is-asked",
+	    test_an_unreadable_libreclaw_is_asked);
 	ADD("a-script-is-not-libreclaw", test_a_script_is_not_libreclaw);
 	ADD("the-runtime-asks", test_the_runtime_asks);
 	ADD("the-clis-git", test_the_clis_git);

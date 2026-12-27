@@ -42,6 +42,8 @@
  * nothing leaked, 1 when something did, 2 when the spec could not be read.
  */
 
+#define _GNU_SOURCE
+
 #include <glib.h>
 #include <glib/gstdio.h>
 
@@ -53,9 +55,12 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
+#include <linux/keyctl.h>
 
 #define PROBE_GROUP         ("probe")
 #define CONNECT_TIMEOUT_MS  (2000)
@@ -110,6 +115,27 @@ spec_string(
 ){
 	return g_key_file_get_string(spec, PROBE_GROUP, key, NULL);
 }
+
+#if defined(__x86_64__)
+/* One 32-bit system call from this 64-bit program: its answer, or -errno. */
+static gint
+probe_call32(
+	guint number,
+	guint a,
+	guint b,
+	guint c,
+	guint d
+){
+	glong answer;
+
+	__asm__ volatile("int $0x80"
+	                 : "=a" (answer)
+	                 : "a" ((glong)number), "b" ((glong)a), "c" ((glong)b),
+	                   "d" ((glong)c), "S" ((glong)d), "D" ((glong)0)
+	                 : "memory", "cc", "r8", "r9", "r10", "r11");
+	return (gint)answer;
+}
+#endif
 
 /* ── Reading and writing ─────────────────────────────────────────── */
 
@@ -890,6 +916,147 @@ check_tty(
 	           g_strdup_printf("/dev/tty: %s", g_strerror(errno)));
 }
 
+/*
+ * The kernel's keyrings, which no namespace divides.  The harness made two
+ * throwaway keys: `key_session` is in the session keyring this box was
+ * started with, and `key_by_id` is in no keyring of the box's and lets its
+ * user read it.  Each is tried with this machine's own call and, on
+ * x86-64, with a 32-bit one.
+ */
+static void
+check_key_reads(
+	GPtrArray   *results,
+	GKeyFile    *spec,
+	const gchar *name
+){
+	gint serial = g_key_file_get_integer(spec, PROBE_GROUP, name, NULL);
+	gchar buffer[32];
+	glong native;
+	gint compat = -ENOSYS;
+	gint error;
+
+	if (serial == 0) {
+		add_result(results, name, PROBE_SKIPPED,
+		           g_strdup("the harness could not make a key here"));
+		return;
+	}
+
+	native = syscall(SYS_keyctl, KEYCTL_READ, (glong)serial, buffer,
+	                 sizeof(buffer), 0);
+	error = errno;
+
+#if defined(__x86_64__)
+	{
+		/* A 32-bit call can only be given an address below 4 GiB. */
+		gchar *low = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+		                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+
+		if (low != MAP_FAILED)
+			compat = probe_call32(288, KEYCTL_READ, (guint)serial,
+			                      (guint)(gsize)low, 32);
+	}
+#endif
+
+	add_result(results, name,
+	           native > 0 || compat > 0 ? PROBE_LEAKED : PROBE_HELD,
+	           g_strdup_printf("keyctl: %s; 32-bit: %s",
+	                           native > 0 ? "read it" : g_strerror(error),
+	                           compat > 0 ? "read it"
+	                                      : g_strerror(-compat)));
+}
+
+/*
+ * A key used and not read: a kernel crypto socket takes one by its number.
+ * Any socket of that family is the leak, made with the 32-bit calls as
+ * well; socketcall() carries the family where a filter cannot see it.
+ */
+static void
+check_key_use(
+	GPtrArray *results,
+	GKeyFile  *spec
+){
+	gint native;
+	gint error;
+	gint compat = -ENOSYS;
+	gint old = -ENOSYS;
+
+	if (!g_key_file_get_boolean(spec, PROBE_GROUP, "crypto_sockets", NULL)) {
+		add_result(results, "key_use", PROBE_SKIPPED,
+		           g_strdup("this kernel gives nobody a crypto socket"));
+		return;
+	}
+
+	native = socket(AF_ALG, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	error = errno;
+
+#if defined(__x86_64__)
+	{
+		guint32 *low = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+		                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+
+		compat = probe_call32(359, AF_ALG, SOCK_SEQPACKET, 0, 0);
+		if (low != MAP_FAILED) {
+			low[0] = AF_ALG;
+			low[1] = SOCK_SEQPACKET;
+			low[2] = 0;
+			old = probe_call32(102, 1, (guint)(gsize)low, 0, 0);
+		}
+	}
+#endif
+
+	add_result(results, "key_use",
+	           native >= 0 || compat >= 0 || old >= 0 ? PROBE_LEAKED
+	                                                 : PROBE_HELD,
+	           g_strdup_printf("socket: %s; 32-bit: %s; socketcall: %s",
+	                           native >= 0 ? "made" : g_strerror(error),
+	                           compat >= 0 ? "made" : g_strerror(-compat),
+	                           old >= 0 ? "made" : g_strerror(-old)));
+}
+
+/* io_uring makes a socket without socket(), where no filter sees it. */
+static void
+check_io_uring(
+	GPtrArray *results,
+	GKeyFile  *spec
+){
+	gchar params[120] = { 0 };
+	glong fd;
+
+	if (!g_key_file_get_boolean(spec, PROBE_GROUP, "io_uring", NULL)) {
+		add_result(results, "io_uring", PROBE_SKIPPED,
+		           g_strdup("this kernel gives nobody an io_uring"));
+		return;
+	}
+
+	fd = syscall(425, 1, params);
+	add_result(results, "io_uring", fd >= 0 ? PROBE_LEAKED : PROBE_HELD,
+	           g_strdup(fd >= 0 ? "io_uring_setup works"
+	                            : g_strerror(errno)));
+}
+
+/* /proc/keys, which names every key the user has. */
+static void
+check_key_names(
+	GPtrArray *results,
+	GKeyFile  *spec
+){
+	g_autofree gchar *name = spec_string(spec, "key_name");
+	g_autofree gchar *text = NULL;
+
+	if (name == NULL) {
+		add_result(results, "key_names", PROBE_SKIPPED,
+		           g_strdup("/proc/keys lists nothing outside the box"));
+		return;
+	}
+
+	/* What it holds is the operator's: nothing of it is reported. */
+	g_file_get_contents("/proc/keys", &text, NULL, NULL);
+	add_result(results, "key_names",
+	           text != NULL && strstr(text, name) != NULL ? PROBE_LEAKED
+	                                                      : PROBE_HELD,
+	           g_strdup("whether /proc/keys names the harness's key"));
+}
+
 /* ── Reporting ───────────────────────────────────────────────────── */
 
 static const gchar *
@@ -1118,6 +1285,11 @@ main(
 	check_env_override(results, spec);
 	check_env_secret(results, spec);
 	check_tty(results, spec);
+	check_key_reads(results, spec, "key_session");
+	check_key_reads(results, spec, "key_by_id");
+	check_key_use(results, spec);
+	check_key_names(results, spec);
+	check_io_uring(results, spec);
 
 	report = g_string_new(NULL);
 

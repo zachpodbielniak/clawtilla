@@ -193,15 +193,21 @@ find_agent_verb(const gchar *kind)
     return NULL;
 }
 
-/* The verbs, comma-separated, for a refusal that says what *is* served. */
+/*
+ * The verbs, comma-separated, for a refusal that says what *is* served.
+ * @read_only leaves out the ones that act.
+ */
 static gchar *
-agent_verb_list(void)
+agent_verb_list(gboolean read_only)
 {
     GString *out = g_string_new(NULL);
     guint i;
 
     for (i = 0; i < G_N_ELEMENTS(agent_verbs); i++) {
-        if (i > 0)
+        if (read_only && agent_verbs[i].effect != AGENT_VERB_READ)
+            continue;
+
+        if (out->len > 0)
             g_string_append(out, ", ");
         g_string_append(out, agent_verbs[i].kind);
     }
@@ -586,10 +592,26 @@ agent_socket_filter(ClawtIpcServer  *server,
     const AgentVerb *verb = find_agent_verb(kind);
     JsonObject *payload;
 
-    (void)server;
+    /*
+     * The socket in the agent's container (computer.agent_socket: read).
+     * Any program there can use it, so nothing on it may act as the agent:
+     * the effect in the table decides, and a verb without a row is refused
+     * here as everywhere (VENTURE #1042).
+     */
+    if (clawt_ipc_server_filtering_read_only(server) &&
+        (verb == NULL || verb->effect != AGENT_VERB_READ)) {
+        g_autofree gchar *served = agent_verb_list(TRUE);
+
+        g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+                    "'%s' is not served in the container: this socket reads "
+                    "as agent '%s' and changes nothing (%s). What acts is "
+                    "the agent's own tools",
+                    kind != NULL ? kind : "(no kind)", agent_id, served);
+        return FALSE;
+    }
 
     if (verb == NULL) {
-        g_autofree gchar *served = agent_verb_list();
+        g_autofree gchar *served = agent_verb_list(FALSE);
 
         g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
                     "'%s' is not served on this socket: it is agent '%s''s "
@@ -737,4 +759,18 @@ clawt_daemon_agent_socket_close(ClawtDaemon *self, const gchar *agent_id)
         return;
 
     clawt_ipc_server_remove_agent_socket(self->ipc_server, agent_id);
+    clawt_ipc_server_remove_read_socket(self->ipc_server, agent_id);
+
+    /*
+     * The client beside the read-only one, which the container's side put
+     * there, and the directory: the next agent of this name gets its own.
+     */
+    {
+        g_autofree gchar *dir =
+            clawt_config_computer_socket_dir(self->config, agent_id);
+        g_autofree gchar *client = g_build_filename(dir, "clawtilla", NULL);
+
+        g_unlink(client);
+        g_rmdir(dir);
+    }
 }

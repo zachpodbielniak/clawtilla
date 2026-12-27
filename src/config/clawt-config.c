@@ -905,6 +905,35 @@ agent_validate(ClawtAgentConfig *self)
     }
 
     /*
+     * A socket that answers as this agent goes only where this agent is
+     * alone, and only where a socket can go: a VM's share carries none, a
+     * host command has the agent's own, and on a shared machine everybody
+     * else would read as this agent (VENTURE #1042).
+     */
+    if (clawt_agent_config_get_enum(self, "computer.agent_socket") ==
+        CLAWT_COMPUTER_SOCKET_READ) {
+        const gchar *use = lookup_string(self->node, "computer.use");
+        gint type = clawt_agent_config_get_enum(self, "computer.type");
+
+        if (use != NULL && *use != '\0') {
+            agent_mark_shadow(self, "computer.agent_socket: read answers as "
+                              "this agent, and '%s' is a machine other agents "
+                              "use too; give the agent a container of its "
+                              "own, or set it to none", use);
+            return;
+        }
+
+        if (type != CLAWT_COMPUTER_CONTAINER) {
+            agent_mark_shadow(self, "computer.agent_socket: read needs "
+                              "computer.type: container, and this agent's is "
+                              "%s; set it to none",
+                              clawt_enum_to_nick(CLAWT_TYPE_COMPUTER_TYPE,
+                                                 type));
+            return;
+        }
+    }
+
+    /*
      * Confined tools fail closed (VENTURE #431).  An agent that asked for
      * its CLI's own tools to be taken away and cannot have that -- its
      * provider or a fallback cannot be confined, or its computer is none
@@ -1491,11 +1520,13 @@ agent_node_for_key(ClawtAgentConfig *self, const gchar *key, const gchar **out_k
     /*
      * computer.confine_tools stays the agent's own as well: it is about
      * the agent's CLI, not the machine, and one agent on a shared box
-     * being confined says nothing about the others.
+     * being confined says nothing about the others.  computer.agent_socket
+     * is whose socket goes in, which is one agent's by definition.
      */
     if (AGENT_OWNER(self) == NULL || key == NULL || !g_str_has_prefix(key, "computer.") ||
         g_strcmp0(key, "computer.use") == 0 ||
-        g_strcmp0(key, "computer.confine_tools") == 0)
+        g_strcmp0(key, "computer.confine_tools") == 0 ||
+        g_strcmp0(key, "computer.agent_socket") == 0)
         return self->node;
 
     entry = computer_entry(AGENT_OWNER(self), lookup_string(self->node, "computer.use"));

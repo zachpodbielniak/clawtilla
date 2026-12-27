@@ -21,6 +21,7 @@
  *   - the bounds, the agent and team filters, libreclaw crons;
  *   - routine.upcoming agreeing with routine.list's next_run, in the
  *     library and over the daemon's own frames;
+ *   - a time missed while a real daemon was down, over its next start;
  *   - collapse grouping, and the .ics export's folding and stable UIDs.
  */
 
@@ -1245,7 +1246,7 @@ typedef struct {
 } DaemonFixture;
 
 static void
-daemon_setup(
+daemon_configure(
 	DaemonFixture *fixture,
 	const gchar   *extra
 ){
@@ -1263,6 +1264,14 @@ daemon_setup(
 	g_assert_true(g_file_set_contents(path, yaml, -1, &error));
 	fixture->context = g_main_context_new();
 	fixture->daemon = clawt_daemon_new(path, fixture->context);
+}
+
+static void
+daemon_setup(
+	DaemonFixture *fixture,
+	const gchar   *extra
+){
+	daemon_configure(fixture, extra);
 	g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
 }
 
@@ -1513,6 +1522,192 @@ test_the_zone_is_the_one_in_force(void)
 	}
 }
 
+/* ── A time that passed while the daemon was down ────────────────── */
+
+#define MISSED_DAILY \
+	"agents:\n" \
+	"  - id: watcher\n" \
+	"    model:\n      provider: claude-code\n" \
+	"    runtime:\n      autostart: false\n" \
+	"routines:\n" \
+	"  - id: brief\n    agent: watcher\n    instructions: \"Summarise.\"\n" \
+	"    schedule: daily\n    at: \"%s\"\n    catch_up: %s\n"
+
+/*
+ * Starts a daemon whose daily routine was due an hour ago and last ran
+ * an hour before that.  Returns the missed time, as a Unix time.
+ */
+static gint64
+start_after_a_missed_slot(
+	DaemonFixture *fixture,
+	const gchar   *catch_up
+){
+	g_autoptr(GDateTime) now = g_date_time_new_now_local();
+	g_autoptr(GDateTime) hour_ago = g_date_time_add_hours(now, -1);
+	g_autofree gchar *at = g_date_time_format(hour_ago, "%H:%M");
+	g_autofree gchar *yaml = g_strdup_printf(MISSED_DAILY, at, catch_up);
+	gint64 slot = g_date_time_to_unix(hour_ago) / 60 * 60;
+	g_autofree gchar *state = g_strdup_printf(
+		"brief:\n  last_run: %" G_GINT64_FORMAT "\n  state: ok\n",
+		slot - 3600);
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *state_path = NULL;
+	GLogLevelFlags fatal;
+
+	daemon_configure(fixture, yaml);
+	state_dir = g_build_filename(fixture->dir, "state", NULL);
+	state_path = g_build_filename(state_dir, "routines.yaml", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(state_dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(state_path, state, -1, NULL));
+
+	/* The run is judged by what became of it, not by the first critical. */
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+	g_log_set_always_fatal(fatal);
+
+	return slot;
+}
+
+static guint
+queued_for_task(
+	DaemonFixture *fixture,
+	const gchar   *task_id
+){
+	ClawtAgent *agent = clawt_agent_manager_get(fixture->daemon->agents,
+	                                            "watcher");
+	g_autoptr(GPtrArray) items = clawt_mailbox_list(
+		clawt_agent_get_mailbox(agent), NULL);
+	guint count = 0;
+	guint i;
+
+	for (i = 0; i < items->len; i++)
+		if (g_strcmp0(clawt_mailbox_item_get_task_id(
+				g_ptr_array_index(items, i)), task_id) == 0)
+			count++;
+
+	return count;
+}
+
+static void
+say_what_became_of_it(
+	DaemonFixture *fixture,
+	GPtrArray     *tasks,
+	GPtrArray     *history,
+	gint64         slot
+){
+	g_autoptr(JsonNode) list = request(fixture, "routine.list", NULL);
+	g_autoptr(JsonNode) calendar = request(fixture, "routine.occurrences",
+		clawt_ipc_payload_new("agent", "watcher", NULL));
+	g_autofree gchar *listed = json_to_string(list, FALSE);
+	g_autofree gchar *drawn = json_to_string(calendar, FALSE);
+	guint i;
+
+	for (i = 0; i < tasks->len; i++) {
+		ClawtTask *task = g_ptr_array_index(tasks, i);
+
+		g_test_message("task %u: state %s, reason: %s, queued %u", i,
+		               clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+		                                  clawt_task_get_state(task)),
+		               clawt_task_get_reason(task),
+		               queued_for_task(fixture, clawt_task_get_id(task)));
+	}
+
+	for (i = 0; i < history->len; i++) {
+		ClawtRunEntry *entry = g_ptr_array_index(history, i);
+
+		g_test_message("history %u: outcome %s, for the missed time: %s, "
+		               "detail: %s", i,
+		               clawt_enum_to_nick(CLAWT_TYPE_RUN_OUTCOME,
+		                                  entry->outcome),
+		               entry->slot == slot ? "yes" : "no", entry->detail);
+	}
+
+	g_test_message("routine.list: %s", listed);
+	g_test_message("routine.occurrences: %s", drawn);
+}
+
+/*
+ * catch_up: true, and the time passed while the daemon was down: the
+ * start runs it once, for that time, and the agent has the message.  The
+ * first tick finds nothing left to run.
+ */
+static void
+test_a_missed_slot_is_caught_up_at_start(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) tasks = NULL;
+	g_autoptr(GPtrArray) history = NULL;
+	ClawtRunEntry *run;
+	ClawtTask *task;
+	gint64 slot = start_after_a_missed_slot(&fixture, "true");
+
+	clawt_routine_runner_tick(fixture.daemon->routines);
+
+	tasks = clawt_task_manager_list(fixture.daemon->tasks, "watcher", TRUE);
+	history = clawt_routine_runner_get_history(fixture.daemon->routines,
+	                                           "brief", 0, G_MAXINT64);
+	say_what_became_of_it(&fixture, tasks, history, slot);
+
+	g_assert_cmpuint(tasks->len, ==, 1);
+	task = g_ptr_array_index(tasks, 0);
+	g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_FAILED);
+	g_assert_cmpuint(queued_for_task(&fixture, clawt_task_get_id(task)), ==,
+	                 1);
+
+	g_assert_cmpuint(history->len, ==, 1);
+	run = g_ptr_array_index(history, 0);
+	g_assert_cmpint(run->outcome, ==, CLAWT_RUN_OUTCOME_STARTED);
+	g_assert_cmpint(run->slot, ==, slot);
+
+	daemon_teardown(&fixture);
+}
+
+/* The same routine after the same start, run by hand: it is delivered. */
+static void
+test_run_now_after_a_missed_slot(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) ran = NULL;
+	const gchar *task_id;
+
+	start_after_a_missed_slot(&fixture, "true");
+
+	ran = request(&fixture, "routine.run",
+	              clawt_ipc_payload_new("id", "brief", NULL));
+	task_id = text_of(reply_payload(ran), "task");
+	g_assert_nonnull(task_id);
+	g_assert_cmpint(clawt_task_get_state(clawt_task_manager_get(
+		fixture.daemon->tasks, task_id)), !=, CLAWT_TASK_FAILED);
+	g_assert_cmpuint(queued_for_task(&fixture, task_id), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/* catch_up: false: no run at the start, and the time is kept as missed. */
+static void
+test_a_missed_slot_without_catch_up(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) tasks = NULL;
+	g_autoptr(GPtrArray) history = NULL;
+	ClawtRunEntry *missed;
+	gint64 slot = start_after_a_missed_slot(&fixture, "false");
+
+	clawt_routine_runner_tick(fixture.daemon->routines);
+
+	tasks = clawt_task_manager_list(fixture.daemon->tasks, "watcher", TRUE);
+	g_assert_cmpuint(tasks->len, ==, 0);
+
+	history = clawt_routine_runner_get_history(fixture.daemon->routines,
+	                                           "brief", 0, G_MAXINT64);
+	g_assert_cmpuint(history->len, ==, 1);
+	missed = g_ptr_array_index(history, 0);
+	g_assert_cmpint(missed->outcome, ==, CLAWT_RUN_OUTCOME_MISSED);
+	g_assert_cmpint(missed->slot, ==, slot);
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -1548,6 +1743,13 @@ main(
 	g_test_add_func("/calendar/frames/upcoming-is-next-run",
 	                test_frames_upcoming_matches_list);
 	g_test_add_func("/calendar/frames/occurrences", test_frames_occurrences);
+
+	g_test_add_func("/calendar/missed/caught-up-at-start",
+	                test_a_missed_slot_is_caught_up_at_start);
+	g_test_add_func("/calendar/missed/run-now-after-the-start",
+	                test_run_now_after_a_missed_slot);
+	g_test_add_func("/calendar/missed/without-catch-up",
+	                test_a_missed_slot_without_catch_up);
 
 	g_test_add_func("/routine-calendar/ics-two-agents-jobs",
 	                test_ics_tells_two_agents_jobs_apart);

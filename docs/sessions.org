@@ -312,7 +312,7 @@ Only one operation runs at a time for each room.  A release asked for while the 
 
 =clawt_session_dir_holds_work()= walks the directory without following links.  It looks for git repositories: a ~.git~ directory, or a ~.git~ file such as a worktree or submodule has.  Each repository is asked two questions:
 
-- *Uncommitted work*: does ~git status --porcelain --ignore-submodules=none~ print anything?  An untracked file counts.
+- *Uncommitted work*: does ~git status --porcelain --ignore-submodules=none~ print anything?  An untracked file counts.  A clone that borrows its objects (=git clone --shared= or =--reference=) is judged like any other since 0.110.4 (VENTURE #1053): the confined git may read the object stores it borrows from, when each is the object store of a repository.  An entry that names anything else is an error, and the session is kept.
 - *Unpushed commits*: is there any commit that no remote-tracking ref reaches (~git rev-list --count ... --not --remotes~)?  For a worktree (a ~.git~ file), only its HEAD is checked.  The branches it can see belong to its repository, not to it, and stay in that repository when the directory goes.  For a repository whose ~.git~ is a directory, HEAD and every local branch are checked, because all of them go with the directory.  So a repository with no remote at all keeps any commit it has, because there is nowhere it was pushed to.  A repository with no commits has nothing to lose.
 
 Anything the check cannot answer counts as work, and the directory is kept:

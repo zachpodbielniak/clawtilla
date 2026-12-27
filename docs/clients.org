@@ -97,7 +97,7 @@ typed, dashes and all.
 | ~agent set <id> <key> <value>~ | e.g. ~model.effort high~ |
 | ~agent files <id>~ | the workspace's org files, and which reach the prompt |
 | ~agent mount list/add/rm <id>~ | folders shared with its computer |
-| ~agent edit <id> [FILE...]~ | open them in ~$EDITOR~ |
+| ~agent edit <id> [FILE...] [--follow-links]~ | open them in ~$EDITOR~; a file that is a link only with the flag |
 | ~agent discover~ | agents on disk that the config does not know about |
 | ~account list/add/rm/login~ | separate logins for an agent CLI; ~login~ runs the CLI's own login against the account's directory |
 | ~agent import <id> [--from DIR \vert{} --link DIR \vert{} --git URL] [--keep-git]~ | adopt one, keeping its state; it is not started, and an id with nothing on disk is refused |
@@ -3020,7 +3020,7 @@ URL alongside it, so taking both would be worse than taking either.
 The paperclip, or ~/attach~, picks files. Queued files appear as chips
 above the entry and can be dropped before sending; nothing is written
 anywhere until the message is actually sent, so an abandoned draft
-leaves nothing behind for the agent to find.  In GTK, a message the daemon refuses gives its text and its files back to the composer.
+leaves nothing behind for the agent to find.  In GTK, a message the daemon refuses gives its text and its files back to the composer.  Files queued there and not sent stay with that conversation when you open another one, as its draft does (since 0.110.4): they are in the composer again when you come back, and never go to somebody else.
 
 On send, each one goes to the daemon over ~attachment.put~, which writes
 it into that agent's exchange directory under a name nothing there has:

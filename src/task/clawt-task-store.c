@@ -756,6 +756,10 @@ db_load_live(ClawtTaskStore  *self,
      * And every attempt of a best-of group still undecided: the group is
      * ranked from its attempts, and one that finished two days before the
      * last was not among them after a restart (#1034).
+     *
+     * And every stalled one, which waits for somebody to retry or close
+     * it (#1027).  The manager forgets those that are nobody's to decide,
+     * such as an old routine run, on its first prune.
      */
     if (sqlite3_prepare_v2(self->db,
             "WITH RECURSIVE up(id) AS ("
@@ -766,6 +770,7 @@ db_load_live(ClawtTaskStore  *self,
             "   WHERE t.parent_id IS NOT NULL) "
             "SELECT id, data FROM tasks "
             "WHERE finished_at = 0 OR finished_at >= ?1 "
+            "   OR state = ?2 "
             "   OR id IN (SELECT id FROM up) "
             "   OR id IN (SELECT l.blocker FROM task_links l"
             "              JOIN tasks b ON b.id = l.blocked"
@@ -778,6 +783,7 @@ db_load_live(ClawtTaskStore  *self,
     }
 
     sqlite3_bind_int64(stmt, 1, finished_since);
+    sqlite3_bind_int(stmt, 2, CLAWT_TASK_STALLED);
     tasks = collect_tasks(stmt);
     sqlite3_finalize(stmt);
 

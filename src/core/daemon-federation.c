@@ -8376,6 +8376,22 @@ receive_task_state(
                                   detail != NULL ? detail : "cancelled by the fleet doing it", who);
         return;
     }
+    /*
+     * Tried again there after it had failed or stalled: the proxy is open
+     * again too, or it stayed failed and the answer the second attempt
+     * found reached nobody.  Only for an attempt past the ones this proxy
+     * knows of, so news that arrives late opens nothing.
+     */
+    if (clawt_task_state_is_retryable(clawt_task_get_state(proxy))
+        && g_strcmp0(state, "cancelled") != 0
+        && clawt_ipc_payload_int(o, "retries", 0) > (gint64)clawt_task_get_retries(proxy)) {
+        g_autoptr(GError) retry_error = NULL;
+        g_autofree gchar *fleet = g_strdup_printf("fleet:%s", peer->alias);
+
+        if (!clawt_task_manager_retry(self->tasks, proxy_id, fleet, &retry_error))
+            g_info("federation: %s tries %s again, and it stays as it is here: %s",
+                   peer->alias, proxy_id, retry_error->message);
+    }
     if (clawt_task_state_is_finished(clawt_task_get_state(proxy)))
         return;
     audit(self, "in", peer->alias, "task.state", state, NULL);
@@ -8521,6 +8537,9 @@ on_fed_task_changed(
             return;
         json_object_set_string_member(o, "task", clawt_task_get_remote_task(task));
         json_object_set_string_member(o, "state", nick);
+        /* Which attempt this is of: a retried one opens the proxy again. */
+        if (clawt_task_get_retries(task) > 0)
+            json_object_set_int_member(o, "retries", clawt_task_get_retries(task));
         if (state == CLAWT_TASK_COMPLETED && clawt_task_get_result(task) != NULL)
             json_object_set_string_member(o, "result", clawt_task_get_result(task));
         /*

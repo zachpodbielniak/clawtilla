@@ -364,6 +364,91 @@ checkout_filters(
 	return g_steal_pointer(&names);
 }
 
+/* git's own limit on how far one repository's alternates lead. */
+#define BORROWED_DEPTH     (5)
+#define BORROWED_MAX_BYTES (65536)
+
+/*
+ * Whether @path, resolved, is a repository's object store: a directory
+ * called objects beside a HEAD and a refs directory.  Alternates are the
+ * agent's to write, and one naming any other directory opens nothing.
+ */
+static gboolean
+is_an_object_store(
+	const gchar *path
+){
+	g_autofree gchar *name = g_path_get_basename(path);
+	g_autofree gchar *git = g_path_get_dirname(path);
+	g_autofree gchar *head = g_build_filename(git, "HEAD", NULL);
+	g_autofree gchar *refs = g_build_filename(git, "refs", NULL);
+
+	return g_strcmp0(name, "objects") == 0 &&
+	       g_file_test(path, G_FILE_TEST_IS_DIR) &&
+	       g_file_test(head, G_FILE_TEST_IS_REGULAR) &&
+	       g_file_test(refs, G_FILE_TEST_IS_DIR);
+}
+
+/* The object stores that @objects borrows from, added to @stores. */
+static gboolean
+add_borrowed(
+	const gchar  *objects,
+	guint         depth,
+	GPtrArray    *stores,
+	GError      **error
+){
+	g_autofree gchar *file = g_build_filename(objects, "info", "alternates",
+	                                          NULL);
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) lines = NULL;
+	GStatBuf info;
+	guint i;
+
+	if (g_lstat(file, &info) != 0)
+		return TRUE;
+
+	if (!S_ISREG(info.st_mode) || info.st_size > BORROWED_MAX_BYTES ||
+	    depth >= BORROWED_DEPTH ||
+	    !g_file_get_contents(file, &text, NULL, NULL)) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+		            "%s, which says whose objects it borrows, cannot be "
+		            "followed", file);
+		return FALSE;
+	}
+
+	lines = g_strsplit(text, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		const gchar *entry = g_strstrip(lines[i]);
+		g_autofree gchar *path = NULL;
+		gchar *real;
+		gboolean ok;
+
+		if (*entry == '\0' || *entry == '#')
+			continue;
+
+		path = g_path_is_absolute(entry) ? g_strdup(entry)
+			: g_build_filename(objects, entry, NULL);
+		real = realpath(path, NULL);
+		ok = real != NULL && is_an_object_store(real);
+
+		if (!ok)
+			g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED,
+			            "it borrows its objects from %s, which is not the "
+			            "object store of a repository, so it was not opened",
+			            entry);
+		else if (!g_ptr_array_find_with_equal_func(stores, real,
+		                                           g_str_equal, NULL)) {
+			g_ptr_array_add(stores, g_strdup(real));
+			ok = add_borrowed(real, depth + 1, stores, error);
+		}
+
+		free(real);
+		if (!ok)
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
 /*
  * The Landlock ruleset for a reading run in @directory: read beneath it
  * and beneath its git common directory (a worktree's lives in the
@@ -480,13 +565,15 @@ operator_git_file(
 /*
  * The argv and launcher for one git command in @directory.  A
  * CHECKOUT_READ run is hardened as above: the configuration, the filter
- * overrides and, where possible, the confinement; @out_confine keeps that ruleset alive until
- * the process has been spawned.
+ * overrides and, where possible, the confinement; @out_confine keeps that
+ * ruleset alive until the process has been spawned.  @borrowed is the
+ * object stores it may read beside the repository's own, or %NULL.
  */
 static GSubprocessLauncher *
 prepare_git(
 	const gchar          *directory,
 	CheckoutRun           how,
+	GPtrArray            *borrowed,
 	const gchar * const  *args,
 	GSubprocessFlags      flags,
 	GPtrArray            *argv,
@@ -553,6 +640,7 @@ prepare_git(
 		g_autofree gchar *attributes = operator_git_file(
 			"core.attributesFile", "attributes", deadline);
 		const gchar *reads[3] = { NULL, NULL, NULL };
+		g_autoptr(GPtrArray) reads_all = NULL;
 		guint n = 0;
 
 		g_ptr_array_add(config, g_strdup("core.excludesFile"));
@@ -565,9 +653,16 @@ prepare_git(
 			reads[n++] = excludes;
 		if (attributes != NULL)
 			reads[n++] = attributes;
+		reads_all = g_ptr_array_new();
+		for (i = 0; i < n; i++)
+			g_ptr_array_add(reads_all, (gpointer)reads[i]);
+		for (i = 0; borrowed != NULL && i < borrowed->len; i++)
+			g_ptr_array_add(reads_all, g_ptr_array_index(borrowed, i));
+		g_ptr_array_add(reads_all, NULL);
 
 		*out_confine = checkout_confine(directory,
-		                                (const gchar * const *)reads,
+		                                (const gchar * const *)
+		                                reads_all->pdata,
 		                                how == CHECKOUT_WRITE, deadline);
 		if (*out_confine != NULL) {
 			/* The operator's global configuration is outside the box. */
@@ -594,6 +689,7 @@ static gboolean
 run_git_how(
 	const gchar         *directory,
 	CheckoutRun          how,
+	GPtrArray           *borrowed,
 	const gchar * const *args,
 	gint64               deadline,
 	gchar              **out_stdout,
@@ -606,7 +702,7 @@ run_git_how(
 	g_autofree gchar *out = NULL;
 	g_autofree gchar *err = NULL;
 
-	launcher = prepare_git(directory, how, args,
+	launcher = prepare_git(directory, how, borrowed, args,
 	                       G_SUBPROCESS_FLAGS_STDOUT_PIPE |
 	                       G_SUBPROCESS_FLAGS_STDERR_PIPE,
 	                       argv, deadline, &confine, error);
@@ -645,7 +741,7 @@ run_git(
 	gchar              **out_stdout,
 	GError             **error
 ){
-	return run_git_how(directory, CHECKOUT_PLAIN, args, 0, out_stdout,
+	return run_git_how(directory, CHECKOUT_PLAIN, NULL, args, 0, out_stdout,
 	                   error);
 }
 
@@ -657,7 +753,7 @@ read_git(
 	gchar              **out_stdout,
 	GError             **error
 ){
-	return run_git_how(directory, CHECKOUT_READ, args, 0, out_stdout,
+	return run_git_how(directory, CHECKOUT_READ, NULL, args, 0, out_stdout,
 	                   error);
 }
 
@@ -745,7 +841,7 @@ run_git_stream(
 	if (hard_bytes < keep_bytes)
 		hard_bytes = keep_bytes;
 
-	launcher = prepare_git(directory, CHECKOUT_READ, args,
+	launcher = prepare_git(directory, CHECKOUT_READ, NULL, args,
 	                       G_SUBPROCESS_FLAGS_STDOUT_PIPE |
 	                       G_SUBPROCESS_FLAGS_STDERR_PIPE,
 	                       argv, 0, &confine, error);
@@ -1596,7 +1692,7 @@ write_git(
 	gchar              **out_stdout,
 	GError             **error
 ){
-	return run_git_how(directory, CHECKOUT_WRITE, args, 0, out_stdout,
+	return run_git_how(directory, CHECKOUT_WRITE, NULL, args, 0, out_stdout,
 	                   error);
 }
 
@@ -1947,7 +2043,41 @@ clawt_task_checkout_read_git_bounded(
 	if (timeout_ms > 0)
 		deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
 
-	return run_git_how(directory, CHECKOUT_READ, args, deadline,
+	return run_git_how(directory, CHECKOUT_READ, NULL, args, deadline,
+	                   out_stdout, error);
+}
+
+gboolean
+clawt_task_checkout_read_git_borrowing(
+	const gchar         *directory,
+	const gchar * const *args,
+	guint                timeout_ms,
+	gchar              **out_stdout,
+	GError             **error
+){
+	const gchar *common_args[] = { "rev-parse", "--path-format=absolute",
+	                               "--git-common-dir", NULL };
+	g_autoptr(GPtrArray) stores = g_ptr_array_new_with_free_func(g_free);
+	g_autofree gchar *common = NULL;
+	gint64 deadline = 0;
+
+	g_return_val_if_fail(directory != NULL, FALSE);
+	g_return_val_if_fail(args != NULL && args[0] != NULL, FALSE);
+
+	if (timeout_ms > 0)
+		deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
+
+	/* Without an answer git says what is wrong with the repository. */
+	common = ask_git(directory, common_args, deadline);
+	if (common != NULL && *g_strstrip(common) == '/') {
+		g_autofree gchar *objects = g_build_filename(common, "objects",
+		                                             NULL);
+
+		if (!add_borrowed(objects, 0, stores, error))
+			return FALSE;
+	}
+
+	return run_git_how(directory, CHECKOUT_READ, stores, args, deadline,
 	                   out_stdout, error);
 }
 

@@ -38,6 +38,9 @@ each agent's own, ~agent-sockets/<id>.sock~, served by the same
 protocol, so they need it -- but they are the agent, not the operator.
 On its own socket a connection is that agent, and only the agent verbs
 are served (see [[file:security.org::*The agent socket][security.org]]).
+An agent with ~computer.agent_socket: read~ has a second one,
+~computer-sockets/<id>/daemon.sock~, mounted in its container: the same
+server with the acting verbs taken away.
 
 ** The rule everything else follows
 

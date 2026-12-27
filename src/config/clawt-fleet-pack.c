@@ -550,6 +550,7 @@ static const struct {
 	{ "agents.runtime.network", "none gated open" },
 	{ "agents.computer.type", "none" },
 	{ "agents.computer.confine_tools", "true false" },
+	{ "agents.computer.agent_socket", "none read" },
 	{ "agents.computer.exchange", "false true" },
 	{ "agents.computer.default_mounts", "false true" },
 	{ "agents.computer.host.confirm_host_control", "false true" },

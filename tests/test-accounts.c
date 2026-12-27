@@ -86,6 +86,35 @@ test_account_renders_and_round_trips(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * An embedded agent's CLI has the daemon's environment, so its env: is in
+ * its configuration, for libreclaw to give the CLI; it reached nothing.
+ */
+static void
+test_embedded_agent_gets_its_env(void)
+{
+    static const gchar *const kinds[] = { "embedded", "process" };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        g_autofree gchar *yaml = g_strdup_printf(
+            "  - id: a\n"
+            "    runtime:\n"
+            "      type: %s\n"
+            "    env:\n"
+            "      HOUSE_COLOR: \"red: #1\"\n", kinds[i]);
+        g_autoptr(ClawtConfig) config = load(yaml);
+        g_autoptr(GError) error = NULL;
+        g_autofree gchar *rendered = clawt_config_render_agent(
+            config, first_agent(config), "/tmp/s.sock", "/tmp/state", &error);
+        const gchar *line = "  environment:\n    HOUSE_COLOR: \"red: #1\"\n";
+
+        g_assert_no_error(error);
+        /* a process has it in its own environment */
+        g_assert_cmpint(strstr(rendered, line) != NULL, ==, i == 0);
+    }
+}
+
 /* ~ is expanded, so the CLI is not handed a literal tilde. */
 static void
 test_account_expands_home(void)
@@ -153,6 +182,8 @@ main(gint argc, gchar *argv[])
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/accounts/renders-and-round-trips", test_account_renders_and_round_trips);
+    g_test_add_func("/accounts/embedded-agent-gets-its-env",
+                    test_embedded_agent_gets_its_env);
     g_test_add_func("/accounts/expands-home", test_account_expands_home);
     g_test_add_func("/accounts/none-renders-nothing", test_no_account_renders_nothing);
     g_test_add_func("/accounts/unknown-is-shadow", test_unknown_account_is_shadow);

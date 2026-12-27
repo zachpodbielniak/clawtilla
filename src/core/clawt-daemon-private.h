@@ -6804,6 +6804,19 @@ void clawt_daemon_note_task_source(ClawtDaemon          *self,
                                    ClawtUsageOriginKind  kind,
                                    const gchar          *id);
 
+/*
+ * clawt_daemon_task_run_source:
+ * @self: the daemon
+ * @task_id: a task
+ *
+ * The routine or trigger @task_id itself is a run of.  Not one it was
+ * delegated under, which is a question about who pays.
+ *
+ * Returns: (transfer none) (nullable): the run's source, or %NULL
+ */
+const ClawtUsageOrigin *clawt_daemon_task_run_source(ClawtDaemon *self,
+                                                     const gchar *task_id);
+
 /* daemon-federation.c */
 JsonNode *clawt_daemon_handle_federation(ClawtDaemon *self, const gchar *kind,
                                          JsonNode *request, JsonObject *payload,

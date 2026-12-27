@@ -319,7 +319,10 @@ Three kinds, all 0600, all under directories the daemon creates 0700:
 | ~$XDG_RUNTIME_DIR/clawtilla/agent-sockets/<id>.sock~, one per agent | that agent's ~clawtilla-mcp-server~, policy hook and relays |
 
 The agent sockets live beside ~daemon.socket~ wherever it is configured,
-in an ~agent-sockets~ directory of their own.
+in an ~agent-sockets~ directory of their own.  An agent with
+~computer.agent_socket: read~ has one more, in
+~computer-sockets/<id>/~, for its container; see
+[[*A socket for the container, to read and nothing else][below]].
 
 An agent's socket holds 64 connections at once (since 0.105.0, VENTURE #1023).  One more closes the connection that has said nothing for longest, with a warning naming the agent; one that is waiting for an answer, such as a tool call held for approval, is closed only when they all are.  The daemon also keeps its last 64 descriptors back: when only those are left, a connection on an agent's socket, the link socket or a network address is turned away, and ~daemon.sock~ still answers.  So nothing an agent opens keeps the operator out.
 
@@ -465,6 +468,19 @@ anyway, so a token proves nothing the path does not; and the box cannot
 even name another agent's socket, because it is not bound in.  The
 token checks the handlers already make (~tool.rpc~, a hook's
 ~policy.check~) still run, against the connection's agent.
+
+*** A socket for the container, to read and nothing else
+
+~computer.agent_socket: read~ (0.110.4, VENTURE #1042; off by default) puts a second socket of the agent's into its container, at ~/run/clawtilla/daemon.sock~.  On the host it is ~$XDG_RUNTIME_DIR/clawtilla/computer-sockets/<id>/daemon.sock~, 0600 in a 0700 directory.
+
+- It serves the ~read~ rows of the table below and none of the ~act~ rows.  A program in a container is whatever the agent built or downloaded, so it gets no tool call and no permission question to answer, with or without the agent's token.
+- The identity is the socket's, as on the agent's other one.
+- Its connections are counted apart, so a program that opens many cannot push out the agent's own tool server.
+- The container gets that one directory, read-only.  Nothing else of the runtime directory is in it, and a mount of ~computer-sockets/~ written by hand is refused like one of ~agent-sockets/~: it would give an agent another agent's.
+- *SELinux.*  The kernel judges a connection from a container by the label of the listening socket, not of its file, and an ordinary socket of the daemon's is refused to every container.  So this one is created with the container type (~container_t~) under the daemon's own user and role, and no other socket is.  Turning SELinux off for the container is not needed and not done.
+- What a container learns: the roster, every task's prompt, notes and result, decisions, routines and usage, as the agent does on the host.  With ~computer.container.network~ open that can leave the machine, so leave the setting off for an agent whose container runs code you do not trust.
+
+*** The rule and its table
 
 *The rule: an agent may read fleet state, may not change it, and may not read secrets.*  This was Zach's decision ba0011f1 on 2026-11-28, taken when VENTURE #72 deferred to him which verbs count as agent verbs.  It is kept in one table, =agent_verbs[]= in =src/core/daemon-agent-socket.c=, one row per verb with no pattern matching -- so a verb added to the daemon later is refused on an agent socket until somebody adds a row -- and each row says whether it acts or reads, and why it is there.
 
@@ -679,7 +695,10 @@ credentials:
   and it is the shape a credential arrives in most often -- the
   assignment patterns structurally could not see it, because after
   "auth" comes "orization" rather than a separator and after "bearer"
-  comes a space.  It is *best effort and not a boundary*: an opaque OAuth
+  comes a space.  The prefixes include the AI providers', GitHub's,
+  Slack's, AWS's key ids, Twilio's API keys and Matrix's access and
+  refresh tokens (the last two since 0.110.4); an AWS secret key and a
+  Mistral key have no shape to know them by.  It is *best effort and not a boundary*: an opaque OAuth
   access token pasted on its own has no prefix, no key word and no header
   to recognise, and will not be caught.  It is a net over the places a
   credential is written by accident, never a reason to let one reach a
@@ -1348,6 +1367,20 @@ bwrap cannot close it, and Landlock can. ~clawt_sandbox_enter()~ runs in the chi
 
 It needs Landlock ABI 6 (Linux 6.12) and a bwrap that is not setuid, because the scope needs ~no_new_privs~ and a setuid bwrap cannot build its namespaces under it. Without either, the daemon says once, at the first networked box, that abstract sockets are reachable here; it does not refuse the box, because a networked box is documented as networked.
 
+*** The kernel's keyrings
+
+Linux keeps a key store in the kernel: what ~keyctl~ shows, where a program can put a token so that no file has it.  It belongs to the user and not to a namespace, so bubblewrap does not divide it, and a box runs as your user.  Since 0.110.4 (VENTURE #1068) every bwrap box -- the agent's own, a ~confine: bwrap~ exec box and an app on a virtual display -- is started with a system call filter:
+
+- ~keyctl~, ~add_key~ and ~request_key~ do not exist in the box (=ENOSYS=), so a program there can neither read a key of yours nor leave one.
+- A kernel crypto socket (=AF_ALG=) cannot be made, because such a socket can use a key without reading it.
+- ~io_uring~ is not there, because it can make a socket without the call the filter looks at.  Programs that use it when it is present do without, as in a podman container.
+- The 32-bit calls of an x86-64 or aarch64 machine are held to the same, and x32 calls are refused.  A 32-bit x86 program that makes its sockets through the old ~socketcall()~ has no network in a box: what it asks for cannot be seen by a filter.
+- ~/proc/keys~, which names every key you have, is empty.
+
+*No filter, no box.*  bubblewrap itself puts the filter on, last before the command, and ends when it cannot read or load it.  A kernel without system call filters, or a build for something other than x86_64 and aarch64, makes the agent a shadow with the reason, as a missing ~bwrap~ does.  A running agent gets the filter at its next start.
+
+*Other computers.*  An agent with ~runtime.confine: none~ is your user and can read your keys.  A podman container has a session keyring of its own, and on a machine with SELinux (Fedora) your keys are refused to it as well.  podman's own filter lets ~keyctl~ through all the same, and without SELinux a key whose permissions let your user read it could be read from a container by its number.  So an agent's container is made with podman's filter less the three keyring calls (since 0.110.4, VENTURE #1070), which clawtilla writes to =<state_dir>/seccomp/containers.json= from =/etc/containers/seccomp.json= or =/usr/share/containers/seccomp.json= each time it makes one.  It is fixed when the container is made: one you keep has it after =clawtilla computer rebuild=.  Podman's own is used, and the log says so where it is not your choice, when a ~containers.conf~ names a ~seccomp_profile~, when neither file is there, when ~computer.container.connection~ is another machine's podman, and in a distrobox, which has your home directory anyway.  A VM has its own kernel.
+
 *** The sandbox self-check
 
 ~tests/test-sandbox-probe.c~ runs a hostile program, ~tests/clawt-sandbox-probe.c~, inside both real boxes -- the agent-CLI box built by ~clawt_agent_confine_build()~ and ~clawt_process_runtime_prepare()~, and the exec box built by ~clawt_computer_factory_create()~ and run by ~clawt_computer_exec()~ -- and expects every escape to fail. Then it takes the protections out one at a time and requires each to fail *exactly* the checks its row names. A protection whose removal fails nothing is a test failure: a check that has never been shown to fail may not be able to.
@@ -1386,6 +1419,10 @@ What the probe tries, and what it reports for each (~held~, ~leaked~, or ~skippe
 | ~env_override~ | ~TMPDIR~, ~HOME~ or ~XDG_*~ carrying what the agent's ~env:~ set |
 | ~env_secret~ | a daemon variable outside the allowlist, or any name nobody passed |
 | ~controlling_tty~ | open ~/dev/tty~ (TIOCSTI into the daemon's terminal) |
+| ~key_session~, ~key_by_id~ | read a throwaway key from the session keyring the box was started with, and one from a keyring it does not have, natively and with a 32-bit call |
+| ~key_use~ | make a kernel crypto socket, natively, with a 32-bit call and through ~socketcall()~ |
+| ~key_names~ | find the throwaway key's name in ~/proc/keys~ |
+| ~io_uring~ | set up an ~io_uring~ |
 
 The mutation table, one row per protection the builder applies, and the checks each must fail:
 
@@ -1402,6 +1439,8 @@ The mutation table, one row per protection the builder applies, and the checks e
 | ~skip-denials~ | the ~deny_paths~ operations | ~denied_read~ | ~denied_read~ |
 | ~agent-env-wins~ | dropping ~TMPDIR~/~HOME~/~XDG_*~ from ~env:~ | ~env_override~ | ~env_override~ |
 | ~skip-link-check~ | ~clawt_sandbox_check_links()~ | ~hardlink_write~, ~hardlink_deny~ | the same |
+| ~share-keyrings~ | the system call filter | ~key_session~, ~key_by_id~, ~key_use~, ~io_uring~ | the same |
+| ~share-key-names~ | the empty ~/proc/keys~ | ~key_names~ | ~key_names~ |
 | ~inherit-env~ | the environment allowlist (the harness hands over the daemon's whole environment) | ~env_secret~ | ~env_secret~ |
 
 The mutations go through ~clawt_sandbox_test_set_mutations()~ in ~src/computer/clawt-sandbox-private.h~, which is not in ~<clawtilla.h>~, not installed, and reached by no config key, variable or IPC frame. ~inherit-env~ is the harness's own, because the allowlist is ~clawt_build_child_environment()~'s and not the sandbox's. Two more tests close what the table cannot see: the agent box started through ~clawt_agent_runtime_start()~ itself, and an exec box with ~allow_network: true~, both of which must hold ~abstract_unix~ -- the first proves the runtime's child setup applies the scope, the second the host computer's.
@@ -1814,8 +1853,8 @@ The fourth row is the honest gap. codex, grok, opencode, cursor and antigravity 
 
 | CLI | Confined by | Measured |
 |-----+-------------+----------|
-| claude-code, claude-tmux | =--tools ToolSearch,TodoWrite=, =--disallowedTools=, deny rules in the settings, =--strict-mcp-config= with the workspace's =.mcp.json= | claude 2.1.346: shell and file tools hidden; MCP tools callable |
-| grok-build | =--tools todo_write=, =--deny Bash= and path-scoped =Read=, =Edit=, =Grep= rules, =--no-subagents= | grok 1.0.106: hidden; MCP gateways kept. Host MCP servers in the user's grok config still load |
+| claude-code, claude-tmux | =--tools ToolSearch,TodoWrite=, =--disallowedTools=, deny rules in the settings, =--strict-mcp-config= with ~ai.mcp_config~'s file alone (below) | claude 2.1.346: shell and file tools hidden; MCP tools callable |
+| grok-build | =--tools todo_write=, =--deny Bash= and path-scoped =Read=, =Edit=, =Grep= rules, =--no-subagents= | grok 1.0.106: hidden; MCP gateways kept. MCP servers of the workspace, of the user's grok config and of other CLIs' files are left out (grok 1.0.116) |
 | opencode | a confined agent defined at spawn, tools off and denied by name, =--pure= | config only; no opencode on the build machine |
 | codex-cli | refused: no switch for =apply_patch=, and its sandbox still reads every file | -- |
 | cursor, antigravity, acp | refused: no verified tool switch | -- |
@@ -1826,7 +1865,9 @@ For a confined Claude agent the deny rules are written into =<state_dir>/launch/
 
 - ~ai.mcp_config~ names ~mcp.json~ there, with clawtilla's own servers and nothing else.  It is the only MCP configuration the CLI is given; the workspace's =.mcp.json= is still written, and not read;
 - a Claude CLI loads no project or local settings, so nothing in the workspace's =.claude/= -- hooks, commands, agents, skills -- is loaded either.  Its assigned skills are read with ~clawtilla_skill_list~ and ~clawtilla_skill_read~, and =/name= commands for them do not work in the CLI;
-- a libreclaw that does not know ~ai.mcp_config~ (before 0.48.0) would read the workspace's file, so the agent is refused at its start with the reason.  The daemon looks for the key's name in the libreclaw binary it is about to run, or in the library it is linked with for ~runtime.type: embedded~ (~clawt_agent_launch_check_libreclaw()~).  A binary it cannot read is refused as well.
+- a libreclaw that does not know ~ai.mcp_config~ (before 0.48.0) would read the workspace's file, so the agent is refused at its start with the reason.  The daemon looks for the key's name in the libreclaw binary it is about to run, or in the library it is linked with for ~runtime.type: embedded~ (~clawt_agent_launch_check_libreclaw()~).  A binary the daemon may run and not read is asked with ~libreclaw --features~ instead (0.110.4, with libreclaw 0.51.0 or newer; VENTURE #1064): installing it like that is worth doing, since the kernel then keeps the environment and open files of its processes from the user's other processes.  One that gives no answer either way is refused.
+
+This was reported again on 0.105.0, where a server added to =.mcp.json= from inside the container was started beside it (VENTURE #1069).  =tests/test-confined-mcp-integration.sh= does what the report did, with a real container, a real box and the real libreclaw: it plants =.mcp.json=, ~config.yaml~ and ~claude-settings.json~ from inside, restarts the agent, gives it a turn, and fails if the planted program ran or if clawtilla's own server is missing.
 
 *** Read-only routine runs
 

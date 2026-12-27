@@ -273,6 +273,19 @@ void clawt_provenance_set_flush_interval(ClawtProvenance *self,
                                          guint            milliseconds);
 
 /**
+ * clawt_provenance_set_pending_max:
+ * @self: a #ClawtProvenance
+ * @rows: how many rows may wait for the database; at least 1
+ *
+ * What clawt_provenance_record() gives a new step up at, with a warning, so
+ * that a lock that never ends does not take the memory.  20000 unless set.
+ *
+ * Since: 0.110.4
+ */
+void clawt_provenance_set_pending_max(ClawtProvenance *self,
+                                      guint            rows);
+
+/**
  * clawt_provenance_record:
  * @self: a #ClawtProvenance
  * @step: the row; copied
@@ -293,16 +306,23 @@ void clawt_provenance_record(ClawtProvenance           *self,
  * clawt_provenance_flush:
  * @self: a #ClawtProvenance
  *
- * Waits until every row queued before the call is on disk.  Blocks:
- * for shutdown and tests, never for a turn.
+ * Waits until every row queued before the call is on disk, for as long as
+ * two attempts at a locked database take.  Blocks: for tests, never for a
+ * turn.
+ *
+ * Returns: %TRUE when they are, %FALSE when some still wait (0.110.4; it
+ *   returned nothing before, and waited without a limit)
  */
-void clawt_provenance_flush(ClawtProvenance *self);
+gboolean clawt_provenance_flush(ClawtProvenance *self);
 
 /**
  * clawt_provenance_close:
  * @self: a #ClawtProvenance
  *
- * Writes every row that is queued and ends the writer, for shutdown.
+ * Writes every row that is queued and ends the writer, for shutdown.  A
+ * database that is still locked is given one whole attempt, some ten
+ * seconds at most; what it did not take is given up and counted in a
+ * warning (VENTURE #1061).
  * Letting go of the ledger does the same, but only with the last
  * reference: a job that was still reading a turn's commits held one, and
  * the last rows waited for it (VENTURE #1058).
@@ -316,6 +336,9 @@ void clawt_provenance_close(ClawtProvenance *self);
 /**
  * clawt_provenance_get_pending:
  * @self: a #ClawtProvenance
+ *
+ * Counts a row until it is on disk, one the database refused included: it
+ * is kept and tried again.
  *
  * Returns: how many rows are queued and not yet written
  */

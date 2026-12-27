@@ -72,6 +72,7 @@ enum {
     SIGNAL_TYPING,
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
+    SIGNAL_CHANNEL_TURN,
     SIGNAL_STEERED,
     SIGNAL_DELTA,
     SIGNAL_CANCELLED,
@@ -201,6 +202,19 @@ on_link_failover(ClawtLink  *link,
 
     g_signal_emit(self, signals[SIGNAL_FAILOVER], 0,
                   clawt_link_get_agent_id(link), payload);
+}
+
+static void
+on_link_channel_turn(ClawtLink   *link,
+                     const gchar *turn_id,
+                     const gchar *room_id,
+                     const gchar *sender,
+                     gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_CHANNEL_TURN], 0,
+                  clawt_link_get_agent_id(link), turn_id, room_id, sender);
 }
 
 /* Relays what became of a steer, with the agent the link belongs to. */
@@ -645,6 +659,8 @@ on_incoming(GSocketService    *service,
     g_signal_connect(link, "typing", G_CALLBACK(on_link_typing), self);
     g_signal_connect(link, "step", G_CALLBACK(on_link_step), self);
     g_signal_connect(link, "failover", G_CALLBACK(on_link_failover), self);
+    g_signal_connect(link, "channel-turn", G_CALLBACK(on_link_channel_turn),
+                     self);
     g_signal_connect(link, "steered", G_CALLBACK(on_link_steered), self);
     g_signal_connect(link, "delta", G_CALLBACK(on_link_delta), self);
     g_signal_connect(link, "cancelled", G_CALLBACK(on_link_cancelled), self);
@@ -1122,6 +1138,25 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
         g_signal_new("failover", CLAWT_TYPE_LINK_SERVER, G_SIGNAL_RUN_LAST,
                      0, NULL, NULL, NULL, G_TYPE_NONE, 2,
                      G_TYPE_STRING, JSON_TYPE_OBJECT);
+
+    /**
+     * ClawtLinkServer::channel-turn:
+     * @self: the server
+     * @agent_id: the agent
+     * @turn_id: the agent's own name for the turn
+     * @room_id: (nullable): the room it runs in, or %NULL when it is over
+     * @sender: (nullable): who wrote the message it answers
+     *
+     * A turn started on another channel of the agent's began or ended
+     * (see #ClawtLink::channel-turn).
+     *
+     * Since: 0.110.4
+     */
+    signals[SIGNAL_CHANNEL_TURN] =
+        g_signal_new("channel-turn", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 4,
+                     G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+                     G_TYPE_STRING);
 
     /**
      * ClawtLinkServer::steered:

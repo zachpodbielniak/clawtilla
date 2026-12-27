@@ -228,6 +228,50 @@ gboolean          clawt_agent_is_withheld(ClawtAgent *self, gint64 now);
 gint64            clawt_agent_get_held_until(ClawtAgent *self);
 
 /**
+ * clawt_agent_note_channel_turn:
+ * @self: a #ClawtAgent
+ * @turn_id: the agent's own name for the turn
+ * @room_id: (nullable): the room it runs in, or %NULL when it is over
+ *
+ * Records that a turn a person started on another channel of the agent's,
+ * such as Matrix, began or ended (libreclaw's `chat.turn`).  Kept apart
+ * from the turns clawt_agent_note_typing() counts: the daemon delivered
+ * nothing for one of these, so it has no depth, no task and nobody
+ * waiting in the fleet, and what it does not have is what a call made
+ * from it must be judged by (VENTURE #1017).
+ *
+ * Since: 0.110.4
+ */
+void              clawt_agent_note_channel_turn(ClawtAgent  *self,
+                                                const gchar *turn_id,
+                                                const gchar *room_id);
+
+/**
+ * clawt_agent_has_channel_turn:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): a room, or %NULL for any
+ *
+ * Returns: whether a turn clawt_agent_note_channel_turn() was told of is
+ *   running, in @room_id when that is given
+ *
+ * Since: 0.110.4
+ */
+gboolean          clawt_agent_has_channel_turn(ClawtAgent  *self,
+                                               const gchar *room_id);
+
+/**
+ * clawt_agent_forget_channel_turns:
+ * @self: a #ClawtAgent
+ *
+ * Forgets every turn clawt_agent_note_channel_turn() was told of, when
+ * the link that told of them is gone.  An agent that only lost its link
+ * tells of the ones still running again.
+ *
+ * Since: 0.110.4
+ */
+void              clawt_agent_forget_channel_turns(ClawtAgent *self);
+
+/**
  * clawt_agent_get_failover:
  * @self: a #ClawtAgent
  *

@@ -3118,6 +3118,9 @@ clawt_daemon_handle_agent(
             for (i = 0; (kept = clawt_daemon_dup_agent_kept_path(
                              self, (guint)i, agent_id)) != NULL; i++)
                 g_ptr_array_add(all, kept);
+            if (self->exchange != NULL)
+                g_ptr_array_add(all, g_build_filename(
+                    clawt_exchange_get_root(self->exchange), agent_id, NULL));
 
             paths = (const gchar *const *)all->pdata;
             suffix = discarded_suffix(paths, all->len);

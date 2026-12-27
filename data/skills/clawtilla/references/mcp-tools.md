@@ -184,14 +184,14 @@ See [mailboxes-and-rooms.md](mailboxes-and-rooms.md).
 | `clawtilla_task_retry` *hop* | re-queue a failed or stalled run (two retries per incident); not a best-of group | incident_id or task_id, reason, turn_room | retry | message |
 | `clawtilla_task_link` | change what a waiting task is held `after` | task_id*, after*, remove | assign | message |
 | `clawtilla_task_backlog` | write work on the operator's backlog without starting it (unassigned; origin is the caller) -- how a Point and Chat work item is logged when VENTURE is not | title*, details* | always | write |
-| `clawtilla_task_review` | accept a result or send it back with notes | task_id*, accept*, notes | none | message |
-| `clawtilla_task_list` | every task you delegated or hold, and their subtrees | agent_id, include_finished | none | read |
+| `clawtilla_task_review` | accept a result or send it back with notes; accepting a `stalled` task closes it as done, with the notes as its result | task_id*, accept*, notes | none | message |
+| `clawtilla_task_list` | every task you delegated or hold, and their subtrees; a `stalled` one stays listed until somebody decides | agent_id, include_finished | none | read |
 | `clawtilla_task_status` | how one delegated task is going; only tasks you gave, were given or review -- a scope, not a permission (any agent's `clawtilla task show` reads any task, decision ba0011f1) | task_id* | none | read |
 | `clawtilla_task_result` | result of a finished task; same scope; a result in review is withheld from its delegator until accepted | task_id* | none | read |
 | `clawtilla_why` | who wrote a line and why: commit, task, turn, agent, edit step, delegation chain, request (only your own tasks' checkouts or `provenance.agent_repos`; tasks, steps and request text from rooms you are not in are withheld) | path*, line*, line_end, repo, task | none | read |
 | `clawtilla_rehearse` | run work against throwaway copies: reads real, outward calls stubbed, delegation reaches copies; returns the id, the report arrives as a message ([rehearsals.md](rehearsals.md)) | agent_id, brief, routine_id, trigger_id, payload, task_id, agents, budget_usd, max_turns | fleet admin | fleet_admin, **asks by default** |
 | `clawtilla_task_cancel` | cancel a task you delegated and all it spawned, stalled ones too; an error naming the state when there is nothing to cancel | task_id* | none | delete |
-| `clawtilla_task_complete` | report your assigned task done, with its result. Refused on a best-of group: ranking finishes it. While an inferred result of yours waits in `review` (0.95.1) it completes the task -- or, with a reviewer of the task's own, puts your report in front of them | task_id*, result* | none | message |
+| `clawtilla_task_complete` | report your assigned task done, with its result. Refused on a best-of group: ranking finishes it. While an inferred result of yours waits in `review` (0.95.1) it completes the task -- or, with a reviewer of the task's own, puts your report in front of them. On a `stalled` task you delegated or review (never your own) it closes it as done: say in result what was done and where | task_id*, result* | none | message |
 | `clawtilla_task_progress` | keep your task open one more turn, with a note. Refused on a best-of group; report it on an attempt | task_id*, note* | none | message |
 | `clawtilla_fleet_cost` | spend per agent and in total, and the per-task cap | -- | none | read |
 

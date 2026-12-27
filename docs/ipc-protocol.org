@@ -404,7 +404,9 @@ The id is checked by =clawt_attachment_path()= before any file is opened: ~../x.
 *** decision.*
 
 ~decision.list~ takes ~open~ (default true) and answers with
-~decisions~ and an ~open~ count.  With ~open: false~ the settled ones
+~decisions~ and an ~open~ count.  ~open_left_out~ (since 0.110.4) is how
+many open ones did not fit in this answer; it is there only when some did
+not, and they are listed once some of the others are settled.  With ~open: false~ the settled ones
 follow the open ones, newest first and a page at a time (since 0.105.0,
 VENTURE #1024): ~limit~ is how many (200 unless said, at most 1000),
 ~next~ is there when there are more, and passing it as ~before~ gives the
@@ -2450,6 +2452,8 @@ and its ~directory~, ~max_result_bytes~ and ~show_apps~ are set with
 that is one; anything else is refused rather than read as 0, and
 ~max_result_bytes~ below -1 is refused).
 
+~connector.revoke~ answers with ~forgotten~, ~told_provider~ (the provider accepted the revocation), ~held~ (there was a credential to take back; since 0.110.4) and ~note~, all of it one sentence through =clawt_connector_revoked_text()=.
+
 Each ~connector.list~ entry carries ~max_result_bytes~ (the connector's
 own, -1 when it sets none), ~effective_max_result_bytes~ (resolved with
 the fleet's by ~clawt_mcp_result_budget_resolve()~, 0 for none),
@@ -3749,6 +3753,20 @@ them it already has.
 
 Over the unix socket: none.  The socket is 0600, so connecting at all
 proves you are the owner.
+
+*** The socket in a container
+
+~computer-sockets/<id>/daemon.sock~, mounted at ~/run/clawtilla/~ in the
+container of an agent with ~computer.agent_socket: read~ (0.110.4).  An
+agent socket that serves the reads listed below and no act; ~control.hello~
+is served and not needed.  A refusal has the code =permission-denied= and
+says "is not served in the container".  One request and its answer, with
+nothing but ~socat~:
+
+#+begin_src bash
+echo '{"v":1,"id":"1","kind":"task.show","payload":{"task":"task-01abc"}}' |
+    socat -t 5 - UNIX-CONNECT:/run/clawtilla/daemon.sock
+#+end_src
 
 *** Agent sockets
 

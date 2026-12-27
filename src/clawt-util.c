@@ -1654,7 +1654,11 @@ redact_shapes(void)
         "ya29\\.[A-Za-z0-9_.-]{20,}",
         "GOCSPX-[A-Za-z0-9_-]{20,}",
         "A(?:KIA|SIA)[A-Z0-9]{16}",
-        "syt_[A-Za-z0-9_]{10,}",
+        /* Matrix: Synapse's own, and its authentication service's */
+        "sy[trl]_[A-Za-z0-9_]{10,}",
+        "m(?:at|ar|ct|cr)_[A-Za-z0-9]{24,}_[A-Za-z0-9]{6}(?![A-Za-z0-9])",
+        /* Twilio's API key; its account token has no shape of its own */
+        "SK[0-9a-f]{32}(?![0-9A-Za-z])",
         "SG\\.[A-Za-z0-9_-]{16,32}\\.[A-Za-z0-9_-]{16,}",
         "do[opr]_v1_[0-9a-f]{40,}",
         "shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32,}",

@@ -309,6 +309,51 @@ bytes_contain(const gchar *data, gsize length, const gchar *needle)
 	return FALSE;
 }
 
+/* It prints a list and is done; one that takes longer is not answering. */
+#define FEATURES_SECONDS 5
+
+/*
+ * Asks a libreclaw that may be run and not read whether it has @marker.
+ *
+ * Installed like that on purpose: the kernel then keeps the environment
+ * and the open files of its processes from the user's other processes, so
+ * one agent's command cannot look into another agent (VENTURE #1064).
+ * Its `--features` names what it has, a line each.  Anything else -- an
+ * older one, which does not know the option, a script, which cannot be
+ * run without being read -- gives no answer, and no answer is an error.
+ */
+static gboolean
+ask_for_feature(
+	const gchar  *libreclaw,
+	const gchar  *marker,
+	const gchar  *feature,
+	gboolean     *out_has,
+	GError      **error
+){
+	const gchar *argv[] = { NULL, "--features", NULL };
+	g_autofree gchar *printed = NULL;
+	g_auto(GStrv) lines = NULL;
+	g_autoptr(GError) local = NULL;
+	gint status = -1;
+
+	argv[0] = libreclaw;
+	if (!clawt_run_argv_bounded(argv, FEATURES_SECONDS, &status, &printed,
+	                            NULL, &local) || status != 0 ||
+	    printed == NULL) {
+		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
+		            "%s cannot be read to see whether it has %s, and it "
+		            "does not say so itself: `%s --features` %s. Make it "
+		            "readable, or use libreclaw 0.51.0 or newer",
+		            libreclaw, feature, libreclaw,
+		            local != NULL ? local->message : "failed");
+		return FALSE;
+	}
+
+	lines = g_strsplit(printed, "\n", -1);
+	*out_has = g_strv_contains((const gchar *const *)lines, marker);
+	return TRUE;
+}
+
 gboolean
 clawt_libreclaw_contains(
 	const gchar  *libreclaw,
@@ -354,15 +399,20 @@ clawt_libreclaw_contains(
 	G_UNLOCK(probes);
 
 	mapped = g_mapped_file_new(libreclaw, FALSE, &local);
-	if (mapped == NULL) {
+	if (mapped == NULL &&
+	    g_error_matches(local, G_FILE_ERROR, G_FILE_ERROR_ACCES)) {
+		if (!ask_for_feature(libreclaw, marker, feature, out_has, error))
+			return FALSE;
+	} else if (mapped == NULL) {
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_FAILED,
 		            "cannot read %s to see whether it has %s: %s",
 		            libreclaw, feature, local->message);
 		return FALSE;
+	} else {
+		*out_has = bytes_contain(g_mapped_file_get_contents(mapped),
+		                         g_mapped_file_get_length(mapped),
+		                         marker);
 	}
-
-	*out_has = bytes_contain(g_mapped_file_get_contents(mapped),
-	                         g_mapped_file_get_length(mapped), marker);
 
 	G_LOCK(probes);
 	if (probes == NULL)
@@ -392,6 +442,10 @@ is_program(
 
 	if (fd < 0) {
 		gint saved = errno;
+
+		/* One that cannot be read is asked, which a script cannot be. */
+		if (saved == EACCES)
+			return TRUE;
 
 		g_set_error(error, CLAWT_ERROR, CLAWT_ERROR_NOT_FOUND,
 		            "cannot read %s to see whether it has ai.mcp_config: %s",

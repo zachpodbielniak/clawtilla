@@ -923,6 +923,41 @@ void clawt_task_manager_set_inferred_reviewer_func(
     GDestroyNotify                 destroy);
 
 /**
+ * ClawtTaskRunFunc:
+ * @task: a task
+ * @user_data: the data given to clawt_task_manager_set_run_func()
+ *
+ * Whether @task is a run a routine or a trigger started, which nobody
+ * waits on, rather than work somebody delegated.
+ *
+ * Since: 0.110.4
+ *
+ * Returns: %TRUE for a run
+ */
+typedef gboolean (*ClawtTaskRunFunc)(ClawtTask *task,
+                                     gpointer   user_data);
+
+/**
+ * clawt_task_manager_set_run_func:
+ * @self: a #ClawtTaskManager
+ * @func: (nullable) (scope notified) (closure user_data): tells a run from
+ *   delegated work, or %NULL when nothing is a run
+ * @user_data: passed to @func
+ * @destroy: (nullable): frees @user_data when @func is replaced or the
+ *   manager is finalized
+ *
+ * Sets how clawt_task_manager_forget_finished() knows a stalled run from a
+ * stalled task.  A task waits in the live list for somebody to decide about
+ * it; a run's next one is its retry, so it leaves with the finished work.
+ *
+ * Since: 0.110.4
+ */
+void clawt_task_manager_set_run_func(ClawtTaskManager *self,
+                                     ClawtTaskRunFunc  func,
+                                     gpointer          user_data,
+                                     GDestroyNotify    destroy);
+
+/**
  * clawt_task_manager_set_amend_minutes:
  * @self: a #ClawtTaskManager
  * @minutes: how long after a task was closed by its assignee's turn
@@ -1112,13 +1147,31 @@ guint clawt_task_manager_rename_agent_moved(ClawtTaskManager *self,
  * clawt_task_manager_get() still answers for them and
  * clawt_task_manager_list_history() still lists them; they only leave
  * the live listings.  A finished task with a child still running stays,
- * and so does one an unfinished task waits for.
+ * and so does one an unfinished task waits for, and one that stalled until
+ * somebody retries, closes or cancels it.
  * Does nothing without a store, where forgetting would lose the task.
  *
  * Returns: how many were dropped from memory
  */
 guint clawt_task_manager_forget_finished(ClawtTaskManager *self,
                                          gint64            finished_before);
+
+/**
+ * clawt_task_manager_forget_finished_full:
+ * @self: a #ClawtTaskManager
+ * @finished_before: drop tasks that finished before this Unix time
+ * @stalled_before: drop even a stalled task nobody has decided about when
+ *   it stalled before this Unix time; 0 to keep each until it is decided
+ *
+ * clawt_task_manager_forget_finished() with an end to how long a stalled
+ * task is kept, for a store that deletes old tasks: one still listed after
+ * its row was gone would be a task nobody could open.
+ *
+ * Returns: how many were dropped from memory
+ */
+guint clawt_task_manager_forget_finished_full(ClawtTaskManager *self,
+                                              gint64            finished_before,
+                                              gint64            stalled_before);
 
 /**
  * clawt_task_manager_list_history:
@@ -1284,9 +1337,31 @@ typedef enum {
 } ClawtTaskReviewOutcome;
 
 /**
+ * clawt_task_manager_close_stalled:
+ * @self: a #ClawtTaskManager
+ * @task_id: a stalled task
+ * @who: its delegator, its reviewer, or `user`; never its assignee
+ * @result: (nullable): what the work came to.  Required unless the task
+ *   already has a result
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Completes a task a limit had stopped, because the work was done all the
+ * same: its assignee had finished it, or somebody else did.  Retrying it
+ * would run finished work again, and cancelling it records that it was not
+ * wanted.  @who is recorded as its reviewer.
+ *
+ * Returns: %TRUE when it was completed
+ */
+gboolean clawt_task_manager_close_stalled(ClawtTaskManager  *self,
+                                          const gchar       *task_id,
+                                          const gchar       *who,
+                                          const gchar       *result,
+                                          GError           **error);
+
+/**
  * clawt_task_manager_review:
  * @self: a #ClawtTaskManager
- * @task_id: a task in review
+ * @task_id: a task in review, or a stalled one to accept
  * @who: the reviewer, or `user`.  The operator may decide work that is
  *   not theirs.  The assignee never may, including when the assignee
  *   is the operator.
@@ -1300,6 +1375,9 @@ typedef enum {
  * Asking for changes sends it back to its assignee as `pending` with the
  * notes in its thread; the @max_rounds'th time hands the decision to the
  * operator instead.  Handing the notes to the assignee is the caller's.
+ *
+ * Accepting a stalled task is clawt_task_manager_close_stalled() with
+ * @notes as its result; changes cannot be asked for on one.
  *
  * Returns: what happened
  */

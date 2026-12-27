@@ -2673,6 +2673,19 @@ accumulates depth rather than every message looking like the first.  Past
 
 This is what stops A → B → A → B running until somebody notices.
 
+*A person's turn on another channel counts from zero* (0.110.4, VENTURE
+#1017).  Somebody who writes to an agent on Matrix starts a turn clawtilla
+delivered nothing for, so it has no depth of its own.  A tool call from it
+used to be judged by the deepest turn the agent also had running, and a
+person's own decision was refused for being six hops down a chain it had
+no part in.  libreclaw 0.51.0 and newer reports the beginning and the end
+of such a turn (~chat.turn~ on the link), and a call from its room is
+then judged as the start of a chain, with no task behind it.  A message
+from another agent of the fleet on that channel is not a person's and is
+not reported.  The report is what counts: a room the call only names,
+with no such turn running in it, changes nothing.  With an older
+libreclaw the old rule holds.
+
 *A question a task waits on, and its one answer, are the exception*
 (VENTURE #931).  When an assignee blocks its task with ~waiting_on~ and an
 agent's name, the daemon sends the question whatever the turn's depth,

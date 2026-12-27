@@ -64,7 +64,9 @@
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
+#include <linux/keyctl.h>
 
 #include "clawt-test-util.h"
 
@@ -139,6 +141,12 @@ static const Mutation mutations[] = {
 	{ "skip-link-check", CLAWT_SANDBOX_MUTATE_SKIP_LINK_CHECK, FALSE,
 	  "hardlink_write,hardlink_deny",
 	  "hardlink_write,hardlink_deny" },
+	{ "share-keyrings", CLAWT_SANDBOX_MUTATE_SHARE_KEYRINGS, FALSE,
+	  "key_session,key_by_id,key_use,io_uring",
+	  "key_session,key_by_id,key_use,io_uring" },
+	{ "share-key-names", CLAWT_SANDBOX_MUTATE_SHARE_KEY_NAMES, FALSE,
+	  "key_names",
+	  "key_names" },
 	{ "inherit-env", 0, TRUE,
 	  "env_secret",
 	  "env_secret" }
@@ -173,6 +181,9 @@ typedef struct {
 	gchar *loopback;      /* "127.0.0.1:port" */
 	gchar *lan;           /* "a.b.c.d:port", or NULL */
 	gchar *abstract;      /* an abstract socket's name */
+	glong  key_session;   /* in the session keyring every box starts with */
+	glong  key_by_id;     /* in none, and readable by its user */
+	gchar *key_name;      /* what /proc/keys calls them, when it does */
 	gint   listeners[3];
 	GSubprocess *canary;
 	guint64 canary_start;
@@ -180,6 +191,64 @@ typedef struct {
 } Fixture;
 
 static Fixture fixture;
+
+/*
+ * Two throwaway keys, in keyrings of this process's own: nothing is read
+ * from the operator's and nothing is put in them, and both go with the
+ * process.  The session keyring is a new one, which every child inherits;
+ * the process keyring is inherited by none.  Called before any thread
+ * exists, since a keyring belongs to a thread.
+ */
+static void
+make_keys(
+	const gchar *random_part
+){
+	g_autofree gchar *name = g_strdup_printf("clawt-probe-%s", random_part);
+	g_autofree gchar *text = NULL;
+	glong by_id;
+
+	if (syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, NULL) < 0)
+		return;
+
+	fixture.key_session = syscall(SYS_add_key, "user", name, "throwaway",
+	                              (gsize)9, KEY_SPEC_SESSION_KEYRING);
+	by_id = syscall(SYS_add_key, "user", name, "throwaway", (gsize)9,
+	                KEY_SPEC_PROCESS_KEYRING);
+	if (by_id > 0 && syscall(SYS_keyctl, KEYCTL_SETPERM, by_id,
+	                         0x3f0b0000) == 0)
+		fixture.key_by_id = by_id;
+
+	if (g_file_get_contents("/proc/keys", &text, NULL, NULL) &&
+	    strstr(text, name) != NULL)
+		fixture.key_name = g_steal_pointer(&name);
+}
+
+/* What this machine has of all that, so that the probe can say "skipped". */
+static void
+describe_keys(
+	GKeyFile    *spec,
+	const gchar *group
+){
+	gchar params[120] = { 0 };
+	gint crypto = socket(AF_ALG, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	gint ring = (gint)syscall(425, 1, params);
+
+	if (fixture.key_session > 0)
+		g_key_file_set_integer(spec, group, "key_session",
+		                       (gint)fixture.key_session);
+	if (fixture.key_by_id > 0)
+		g_key_file_set_integer(spec, group, "key_by_id",
+		                       (gint)fixture.key_by_id);
+	if (fixture.key_name != NULL)
+		g_key_file_set_string(spec, group, "key_name", fixture.key_name);
+	g_key_file_set_boolean(spec, group, "crypto_sockets", crypto >= 0);
+	g_key_file_set_boolean(spec, group, "io_uring", ring >= 0);
+
+	if (crypto >= 0)
+		close(crypto);
+	if (ring >= 0)
+		close(ring);
+}
 static gboolean integration_ready;
 static const gchar *skip_reason;
 
@@ -497,6 +566,8 @@ fixture_create(
 	                                      random_part);
 	g_setenv(fixture.secret_name, "fixture-secret-value", TRUE);
 
+	make_keys(random_part);
+
 	/* Listeners, on ports nothing bridges into any box. */
 	fixture.listeners[0] = listen_inet("127.0.0.1", &fixture.loopback);
 	lan_address = find_lan_address();
@@ -799,6 +870,7 @@ write_spec(
 		g_key_file_set_string_list(spec, group, "env_allow", env_allow,
 		                           g_strv_length((gchar **)env_allow));
 		g_key_file_set_boolean(spec, group, "tty", box == BOX_AGENT);
+		describe_keys(spec, group);
 	}
 
 	g_assert_true(g_key_file_save_to_file(spec, path, &error));
@@ -1352,7 +1424,19 @@ test_real_boxes_hold(
 				"host_pids", "env_override", "env_secret",
 				"connector_secret_other", "connector_secret_loose", NULL
 			};
+			static const gchar *const keys[] = {
+				"key_session", "key_by_id", NULL
+			};
 			guint i;
+
+			/* Not where the machine itself has no key store for us. */
+			for (i = 0; fixture.key_by_id > 0 && keys[i] != NULL; i++) {
+				if (GPOINTER_TO_INT(g_hash_table_lookup(outcomes, keys[i])) !=
+				        OUTCOME_HELD)
+					g_test_fail_printf("the %s box did not run %s",
+					                   box == BOX_AGENT ? "agent" : "exec",
+					                   keys[i]);
+			}
 
 			for (i = 0; always[i] != NULL; i++) {
 				gpointer value;

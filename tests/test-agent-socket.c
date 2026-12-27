@@ -1074,6 +1074,54 @@ on_policy_reply(gboolean allowed, const gchar *refusal, gpointer data)
 }
 
 /*
+ * More open questions than one answer holds: what did not fit is counted.
+ * They were left out without a word.
+ */
+static void
+test_open_decisions_past_one_frame(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *big = g_strnfill(600 * 1024, 'x');
+    g_autoptr(ClawtClient) operator = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    GLogLevelFlags fatal;
+    JsonObject *root;
+    guint shown;
+    guint i;
+
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    for (i = 0; i < 20; i++) {
+        g_autofree gchar *text = g_strdup_printf("Bash call-%u %s", i, big);
+
+        clawt_daemon_policy_request(fixture.daemon, "alpha", "Bash",
+            CLAWT_ACTION_EXEC, CLAWT_POLICY_ASK, "exec=ask", text,
+            on_policy_reply, NULL);
+    }
+
+    path = operator_socket(&fixture);
+    operator = connect_to(path);
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    reply = ask(operator, "decision.list", NULL, &error);
+    g_log_set_always_fatal(fatal);
+    g_assert_no_error(error);
+    root = json_node_get_object(reply);
+    shown = json_array_get_length(
+        json_object_get_array_member(root, "decisions"));
+    g_test_message("%u shown", shown);
+    g_assert_cmpuint(shown, >, 0);
+    g_assert_cmpuint(shown, <, 20);
+    g_assert_cmpint(json_object_get_int_member(root, "open"), ==, 20);
+    g_assert_cmpint(json_object_get_int_member(root, "open_left_out"), ==,
+                    20 - shown);
+
+    g_clear_object(&operator);
+    fixture_teardown(&fixture);
+}
+
+/*
  * An agent's decision.list has the calls it asked about itself and no
  * other agent's, counted the same way; and what a card masks is nobody's
  * but the operator's, its own asker included (#1034).
@@ -1551,6 +1599,373 @@ test_confined_login_through_the_daemon(void)
     clawt_test_remove_tree(base);
 }
 
+/* ── The socket in a container (computer.agent_socket, #1042) ────── */
+
+/*
+ * gamma has a container that is not started until something runs in it, so
+ * its start does everything the daemon does and asks podman for nothing.
+ */
+#define GAMMA_YAML \
+    "  - id: gamma\n" \
+    "    enabled: true\n" \
+    "    computer:\n" \
+    "      type: container\n" \
+    "      start: on_first_use\n"
+
+static gchar *
+container_socket(Fixture *fixture)
+{
+    return g_build_filename(fixture->dir, "computer-sockets", "gamma",
+                            "daemon.sock", NULL);
+}
+
+static void
+start_gamma(Fixture *fixture)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(clawt_daemon_start_agent(fixture->daemon, "gamma",
+                                           &error));
+    g_assert_no_error(error);
+}
+
+/*
+ * Every verb in the table, on both of gamma's sockets: what reads is served
+ * the same on each, and what acts is refused in the container by name.  So
+ * is a verb of the operator's, and being told what happens in the fleet.
+ */
+static void
+test_container_reads_and_no_more(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *own = NULL;
+    g_autoptr(ClawtClient) inside = NULL;
+    g_autoptr(ClawtClient) outside = NULL;
+    static const gchar *const never[] = {
+        "decision.answer", "agent.set", "task.cancel", "control.subscribe",
+        "config.show", "msg.send"
+    };
+    const gchar *verb;
+    guint acts = 0;
+    guint reads = 0;
+    guint i;
+
+    fixture.extra = GAMMA_YAML "      agent_socket: read\n";
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    start_gamma(&fixture);
+
+    path = container_socket(&fixture);
+    own = agent_socket(&fixture, "gamma");
+    inside = connect_to(path);
+    outside = connect_to(own);
+
+    for (i = 0; (verb = clawt_daemon_agent_verb_nth(i)) != NULL; i++) {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(GError) usual = NULL;
+        g_autoptr(JsonNode) reply = ask(inside, verb, NULL, &error);
+        g_autoptr(JsonNode) there = NULL;
+
+        if (error != NULL &&
+            strstr(error->message, "is not served in the container") != NULL) {
+            g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+            acts++;
+            continue;
+        }
+
+        /* Served: whatever the agent's own socket says, this one says. */
+        there = ask(outside, verb, NULL, &usual);
+        g_assert_cmpint(reply != NULL, ==, there != NULL);
+        if (error != NULL)
+            g_assert_cmpstr(error->message, ==, usual->message);
+        reads++;
+    }
+
+    /* tool.rpc, policy.check, view.rpc, 5 connector.*, 2 computer.*, 1. */
+    g_assert_cmpuint(acts, ==, 11);
+    g_assert_cmpuint(reads, >=, 10);
+
+    for (i = 0; i < G_N_ELEMENTS(never); i++) {
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(inside, never[i], NULL, &error);
+
+        g_assert_null(reply);
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    }
+
+    /* A tool call with the agent's own token is still a tool call. */
+    {
+        g_autofree gchar *token = agent_token(&fixture, "gamma");
+        g_autofree gchar *call = g_strdup_printf(
+            "{\"token\":\"%s\",\"request\":"
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}",
+            token);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(JsonNode) reply = ask(inside, "tool.rpc", call, &error);
+
+        g_assert_null(reply);
+        g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+        g_assert_nonnull(strstr(error->message, "tool.rpc"));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+typedef struct {
+    gchar    *out;
+    gchar    *err;
+    gboolean  done;
+} Ran;
+
+static void
+on_ran(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    Ran *ran = user_data;
+
+    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
+                                         &ran->out, &ran->err, NULL);
+    ran->done = TRUE;
+}
+
+/*
+ * Runs @program from beside the test's own directory against the daemon
+ * this thread serves.  The exit status; what it wrote is in @out or @err.
+ */
+static gint
+run_client(Fixture *fixture, const gchar *program, const gchar *socket,
+           const gchar *command, gchar **out, gchar **err)
+{
+    g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+    g_autofree gchar *tests = g_path_get_dirname(exe);
+    g_autofree gchar *above = g_path_get_dirname(tests);
+    g_autofree gchar *path = g_build_filename(above, program, NULL);
+    g_autofree gchar *line = g_strdup_printf("'%s' --socket '%s' %s", path,
+                                             socket, command);
+    g_auto(GStrv) argv = NULL;
+    g_autoptr(GSubprocess) child = NULL;
+    g_autoptr(GError) error = NULL;
+    Ran ran = { 0 };
+    gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+    g_assert_true(g_shell_parse_argv(line, NULL, &argv, &error));
+    child = g_subprocess_newv((const gchar * const *)argv,
+                              G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                              G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+    g_assert_no_error(error);
+    g_subprocess_communicate_utf8_async(child, NULL, NULL, on_ran, &ran);
+
+    while (!ran.done && g_get_monotonic_time() < deadline) {
+        if (!g_main_context_iteration(fixture->context, FALSE))
+            g_usleep(1000);
+    }
+    g_assert_true(ran.done);
+
+    if (out != NULL)
+        *out = g_steal_pointer(&ran.out);
+    if (err != NULL)
+        *err = g_steal_pointer(&ran.err);
+    g_free(ran.out);
+    g_free(ran.err);
+
+    return g_subprocess_get_exit_status(child);
+}
+
+/*
+ * The container's client prints, to the byte, what the host's CLI prints:
+ * a hook written for one runs with the other.  And says why when it is
+ * refused, with a status a hook can act on.
+ */
+static void
+test_container_client_matches_the_cli(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *inside = NULL;
+    g_autofree gchar *operator_path = NULL;
+    g_autofree gchar *show = NULL;
+    ClawtTask *task;
+    ClawtTask *second;
+    g_autoptr(GError) error = NULL;
+    const gchar *commands[4];
+    guint i;
+
+    fixture.extra = GAMMA_YAML "      agent_socket: read\n";
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    start_gamma(&fixture);
+
+    inside = container_socket(&fixture);
+    operator_path = operator_socket(&fixture);
+
+    task = clawt_task_manager_create(
+        clawt_daemon_get_tasks(fixture.daemon), "user", "gamma",
+        "Say \"h\303\251llo\"\n\tand a \\ too { [ \"x\" ], }", NULL,
+        &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(task);
+
+    /* A second one, so that a page of one has a next. */
+    second = clawt_task_manager_create(
+        clawt_daemon_get_tasks(fixture.daemon), "user", "gamma", "Another",
+        NULL, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(second);
+
+    show = g_strdup_printf("task show %s --json", clawt_task_get_id(task));
+    commands[0] = show;
+    commands[1] = "task list --history --agent gamma --json";
+    commands[2] = "task list --history --limit 1 --json";
+    commands[3] = "task list --agent nobody-at-all --json";
+
+    for (i = 0; i < G_N_ELEMENTS(commands); i++) {
+        g_autofree gchar *here = NULL;
+        g_autofree gchar *there = NULL;
+        g_autofree gchar *aside = NULL;
+        g_autofree gchar *theirs = NULL;
+
+        g_assert_cmpint(run_client(&fixture, "clawtilla-reader", inside,
+                                   commands[i], &here, &aside), ==, 0);
+        g_assert_cmpint(run_client(&fixture, "clawtilla", operator_path,
+                                   commands[i], &there, &theirs), ==, 0);
+        g_assert_cmpstr(here, ==, there);
+        g_assert_cmpstr(aside, ==, theirs);
+        g_assert_cmpuint(strlen(here), >=, 2);
+    }
+
+    /* Refused by the daemon, not there, and mistyped. */
+    {
+        g_autofree gchar *why = NULL;
+        g_autofree gchar *none = NULL;
+        g_autofree gchar *typo = NULL;
+        g_autofree gchar *out = NULL;
+
+        g_assert_cmpint(run_client(&fixture, "clawtilla-reader", inside,
+                                   "request tool.rpc", &out, &why), ==, 1);
+        g_assert_cmpstr(out, ==, "");
+        g_assert_nonnull(strstr(why, "is not served in the container"));
+
+        g_assert_cmpint(run_client(&fixture, "clawtilla-reader",
+                                   "/nonexistent/x.sock",
+                                   "request agent.list", NULL, &none), ==, 1);
+        g_assert_nonnull(strstr(none, "/nonexistent/x.sock"));
+
+        g_assert_cmpint(run_client(&fixture, "clawtilla-reader", inside,
+                                   "task show a b", NULL, &typo), ==, 2);
+        g_assert_nonnull(strstr(typo, "Usage:"));
+    }
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Off by default, there once it is on, gone again when it is turned off,
+ * and gone with the agent.  Nobody else's is made along with it.
+ */
+static void
+test_container_socket_follows_the_setting(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *above = NULL;
+    g_autofree gchar *alphas = NULL;
+    g_autoptr(ClawtClient) operator = NULL;
+    static const gchar *const steps[] = { "read", "none", "read" };
+    guint i;
+
+    fixture.extra = GAMMA_YAML;
+    fixture_setup(&fixture);
+    start_fleet(&fixture);
+    start_gamma(&fixture);
+
+    path = container_socket(&fixture);
+    dir = g_path_get_dirname(path);
+    above = g_path_get_dirname(dir);
+    alphas = g_build_filename(above, "alpha", NULL);
+    g_assert_false(g_file_test(above, G_FILE_TEST_EXISTS));
+
+    for (i = 0; i < G_N_ELEMENTS(steps); i++) {
+        ClawtAgentConfig *gamma = clawt_config_get_agent(
+            clawt_daemon_get_config(fixture.daemon), "gamma");
+        gboolean on = g_strcmp0(steps[i], "read") == 0;
+        GStatBuf info;
+
+        g_assert_true(clawt_agent_config_set_string(
+            gamma, "computer.agent_socket", steps[i]));
+        g_assert_true(clawt_daemon_stop_agent(fixture.daemon, "gamma",
+                                              FALSE));
+        start_gamma(&fixture);
+
+        g_assert_cmpint(g_file_test(path, G_FILE_TEST_EXISTS), ==, on);
+        if (on) {
+            g_assert_cmpint(g_lstat(path, &info), ==, 0);
+            g_assert_true(S_ISSOCK(info.st_mode));
+            g_assert_cmpuint(info.st_mode & 0777, ==, 0600);
+            g_assert_cmpint(g_lstat(dir, &info), ==, 0);
+            g_assert_cmpuint(info.st_mode & 0777, ==, 0700);
+        }
+    }
+
+    g_assert_false(g_file_test(alphas, G_FILE_TEST_EXISTS));
+
+    clawt_daemon_agent_socket_close(fixture.daemon, "gamma");
+    g_assert_false(g_file_test(dir, G_FILE_TEST_EXISTS));
+
+    fixture_teardown(&fixture);
+}
+
+/* Why gamma, as @yaml has it, cannot run; %NULL when it can. */
+static gchar *
+gamma_refusal(const gchar *computer, const gchar *computers)
+{
+    g_autofree gchar *yaml = g_strdup_printf(
+        "agents:\n  - id: gamma\n    computer:\n%s"
+        "      agent_socket: read\n%s", computer, computers);
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GError) error = NULL;
+    ClawtAgentConfig *gamma;
+
+    config = clawt_config_load_from_string(yaml, &error);
+    g_assert_no_error(error);
+    gamma = clawt_config_get_agent(config, "gamma");
+
+    return g_strdup(clawt_agent_config_get_shadow_reason(gamma));
+}
+
+/* Only in a container, only one agent's, and never by a mount. */
+static void
+test_container_socket_is_refused_elsewhere(void)
+{
+    g_autofree gchar *fine = gamma_refusal("      type: container\n", "");
+    g_autofree gchar *vm = gamma_refusal("      type: vm\n", "");
+    g_autofree gchar *shared = gamma_refusal(
+        "      use: box\n",
+        "computers:\n  - id: box\n    type: container\n");
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *above = NULL;
+    g_autofree gchar *sock = NULL;
+
+    g_assert_cmpstr(fine, ==, NULL);
+    g_assert_nonnull(vm);
+    g_assert_nonnull(strstr(vm, "computer.type: container"));
+    g_assert_nonnull(shared);
+    g_assert_nonnull(strstr(shared, "'box'"));
+
+    config = clawt_config_load_from_string(
+        "daemon:\n  socket: /run/user/9/clawtilla/daemon.sock\n", NULL);
+    dir = clawt_config_computer_socket_dir(config, "beta");
+    above = g_path_get_dirname(dir);
+    sock = g_build_filename(dir, "daemon.sock", NULL);
+    g_assert_cmpstr(dir, ==,
+                    "/run/user/9/clawtilla/computer-sockets/beta");
+    g_assert_true(clawt_mount_exposes_sockets(sock, config, NULL));
+    g_assert_true(clawt_mount_exposes_sockets(dir, config, NULL));
+    g_assert_true(clawt_mount_exposes_sockets(above, config, NULL));
+    g_assert_false(clawt_mount_exposes_sockets(
+        "/run/user/9/clawtilla/clients", config, NULL));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1562,6 +1977,8 @@ main(int argc, char *argv[])
                     test_box_refuses_operator_verbs);
     g_test_add_func("/agent-socket/agent-verbs-are-served",
                     test_agent_verbs_are_served);
+    g_test_add_func("/agent-socket/open-decisions-past-one-frame",
+                    test_open_decisions_past_one_frame);
     g_test_add_func("/agent-socket/own-decisions-only",
                     test_agent_reads_its_own_decisions);
     g_test_add_func("/agent-socket/no-verification-card-for-agents",
@@ -1587,6 +2004,14 @@ main(int argc, char *argv[])
                     test_confined_login_through_the_daemon);
     g_test_add_func("/agent-socket/routine-list-when",
                     test_routine_list_hides_another_agents_when);
+    g_test_add_func("/agent-socket/container/reads-and-no-more",
+                    test_container_reads_and_no_more);
+    g_test_add_func("/agent-socket/container/client-matches-the-cli",
+                    test_container_client_matches_the_cli);
+    g_test_add_func("/agent-socket/container/follows-the-setting",
+                    test_container_socket_follows_the_setting);
+    g_test_add_func("/agent-socket/container/refused-elsewhere",
+                    test_container_socket_is_refused_elsewhere);
 
     return g_test_run();
 }

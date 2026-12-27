@@ -26,6 +26,7 @@
 
 #include "clawt-test-util.h"
 
+#include "clawt-store-writer.h"
 #include "core/clawt-daemon-private.h"
 
 typedef struct {
@@ -1113,6 +1114,428 @@ test_retry_checks_the_task_state(
 	fixture_teardown(&fixture);
 }
 
+/* ── Work a routine's run gave somebody else ─────────────────────── */
+
+static const gchar *NIGHTLY_YAML =
+	"routines:\n"
+	"  - id: nightly\n"
+	"    agent: boss\n"
+	"    instructions: \"check the numbers\"\n"
+	"    schedule: manual\n"
+	"    isolate: true\n";
+
+typedef gboolean (*FixtureCheck)(Fixture *fixture);
+
+static void
+wait_until(
+	Fixture      *fixture,
+	FixtureCheck  holds
+){
+	gint64 deadline = g_get_monotonic_time() + 120 * G_USEC_PER_SEC;
+
+	while (!holds(fixture)) {
+		if (g_get_monotonic_time() > deadline)
+			g_error("what the test waits for did not happen in 120 seconds");
+		if (!g_main_context_iteration(fixture->context, FALSE))
+			g_usleep(5000);
+	}
+}
+
+static JsonNode *
+ask_daemon(
+	Fixture     *fixture,
+	const gchar *kind,
+	const gchar *payload_json
+){
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new(kind, "t1");
+
+	clawt_ipc_frame_set_payload(frame, json_from_string(payload_json, NULL));
+
+	return clawt_daemon_handle_request(fixture->daemon, frame);
+}
+
+/* The agent's oldest item delivered, and its turn on it begun. */
+static ClawtMailboxItem *
+begin_turn_on_waiting_work(
+	Fixture     *fixture,
+	const gchar *agent_id
+){
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), agent_id);
+	ClawtMailboxItem *item = clawt_mailbox_lease(
+		clawt_agent_get_mailbox(agent), 0);
+
+	g_assert_nonnull(item);
+	clawt_agent_deliver_item(agent, item, TRUE);
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture->daemon),
+	                      "typing", agent_id,
+	                      clawt_mailbox_item_get_room(item), TRUE);
+
+	return item;
+}
+
+static void
+end_turn_saying(
+	Fixture     *fixture,
+	const gchar *agent_id,
+	const gchar *room,
+	ClawtTask   *task,
+	const gchar *said
+){
+	ClawtLinkServer *links = clawt_daemon_get_link_server(fixture->daemon);
+
+	g_signal_emit_by_name(links, "typing", agent_id, room, FALSE);
+	g_signal_emit_by_name(links, "message", agent_id, room, said,
+	                      clawt_task_get_id(task));
+}
+
+static ClawtTask *
+run_nightly(
+	Fixture *fixture
+){
+	g_autoptr(JsonNode) ran = ask_daemon(fixture, "routine.run",
+	                                     "{\"id\":\"nightly\"}");
+	ClawtTask *run;
+
+	g_assert_false(clawt_ipc_frame_is_error(ran));
+	run = clawt_task_manager_get(tasks(fixture), clawt_ipc_payload_string(
+		clawt_ipc_frame_get_payload(ran), "task"));
+	g_assert_nonnull(run);
+
+	return run;
+}
+
+static guint
+count_tasks_of(
+	Fixture     *fixture,
+	const gchar *assignee
+){
+	g_autoptr(GPtrArray) all = clawt_task_manager_list(tasks(fixture),
+	                                                   assignee, TRUE);
+
+	return all->len;
+}
+
+static gchar *
+make_repository(
+	Fixture *fixture
+){
+	gchar *repo = g_build_filename(fixture->dir, "src", "proj", NULL);
+	g_autofree gchar *command = g_strdup_printf(
+		"sh -c 'cd \"%s\" && export GIT_CONFIG_GLOBAL=/dev/null "
+		"GIT_CONFIG_NOSYSTEM=1 && git -c init.defaultBranch=main init -q && "
+		"echo one > README && git add README && git -c user.name=t "
+		"-c user.email=t@example.org -c commit.gpgsign=false commit -q "
+		"-m first'", repo);
+	gint status = 1;
+
+	g_assert_cmpint(g_mkdir_with_parents(repo, 0700), ==, 0);
+	g_assert_true(g_spawn_command_line_sync(command, NULL, NULL, &status,
+	                                        NULL));
+	g_assert_cmpint(status, ==, 0);
+
+	return repo;
+}
+
+static gboolean
+reader_has_mail(
+	Fixture *fixture
+){
+	g_autoptr(GPtrArray) items = mailbox_of(fixture, "reader");
+
+	return items->len > 0;
+}
+
+/*
+ * boss, in the turn of the routine's run, gives reader a task with a
+ * checkout and a room of its own.
+ */
+static ClawtTask *
+delegate_from_the_run(
+	Fixture   *fixture,
+	ClawtTask *run
+){
+	g_autofree gchar *repo = make_repository(fixture);
+	g_autofree gchar *args = g_strdup_printf(
+		"{\"agent_id\":\"reader\",\"task\":\"count the rows\","
+		"\"thread\":\"new\",\"repo\":\"%s\"}", repo);
+	g_autoptr(ClawtMailboxItem) turn = begin_turn_on_waiting_work(fixture,
+	                                                             "boss");
+	g_autofree gchar *said = NULL;
+	g_autoptr(GPtrArray) given = NULL;
+	ClawtTask *child;
+	gboolean is_error = TRUE;
+
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(turn), ==,
+	                clawt_task_get_id(run));
+	said = call_tool(fixture, "boss", "clawtilla_delegate", args, &is_error);
+	if (is_error)
+		g_error("not delegated: %s", said);
+	wait_until(fixture, reader_has_mail);
+
+	given = clawt_task_manager_list(tasks(fixture), "reader", TRUE);
+	g_assert_cmpuint(given->len, ==, 1);
+	child = g_ptr_array_index(given, 0);
+	g_assert_cmpstr(clawt_task_get_parent_id(child), ==,
+	                clawt_task_get_id(run));
+	g_assert_nonnull(clawt_task_get_thread_room(child));
+	g_assert_nonnull(clawt_task_get_checkout_path(child));
+	g_assert_nonnull(clawt_task_get_checkout_branch(child));
+
+	return child;
+}
+
+/* One priced turn, written where libreclaw writes the reader's own. */
+static void
+record_a_priced_turn_of_reader(
+	Fixture     *fixture,
+	const gchar *room
+){
+	g_autofree gchar *state_dir = clawt_config_agent_state_dir(
+		fixture->daemon->config, "reader");
+	g_autofree gchar *db_path = clawt_usage_database_path(state_dir);
+	g_autofree gchar *sessions = g_path_get_dirname(db_path);
+	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+
+	/* The baseline, read on the store writer, must not hold this row. */
+	clawt_store_writer_flush();
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+	g_assert_true(lc_database_open(db, db_path, &error));
+	g_assert_true(lc_database_add_token_usage(db, "s", "clawtilla", room,
+		"model", "model", 1, 1, 750000,
+		g_get_real_time() / G_USEC_PER_SEC, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+}
+
+static gboolean
+reader_is_charged_to_the_routine(
+	Fixture *fixture
+){
+	g_autoptr(JsonNode) reply = ask_daemon(fixture, "usage.ledger",
+		"{\"by\":\"origin\",\"agent\":\"reader\"}");
+	JsonArray *groups;
+	guint i;
+
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	groups = json_object_get_array_member(
+		clawt_ipc_frame_get_payload(reply), "groups");
+
+	for (i = 0; i < json_array_get_length(groups); i++) {
+		JsonObject *group = json_array_get_object_element(groups, i);
+
+		if (g_strcmp0(json_object_get_string_member(group, "key"),
+		              "routine:nightly") == 0 &&
+		    json_object_get_int_member(group, "cost_micros") == 750000)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * reader's first turn on the task ends with work left, and its usage is
+ * drained: the daemon itself traces the spend to the routine.
+ */
+static void
+reader_takes_a_charged_turn(
+	Fixture   *fixture,
+	ClawtTask *child
+){
+	g_autoptr(ClawtMailboxItem) turn = begin_turn_on_waiting_work(fixture,
+	                                                             "reader");
+	g_autofree gchar *args = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"half of them counted\"}",
+		clawt_task_get_id(child));
+	g_autofree gchar *said = NULL;
+	gboolean is_error = TRUE;
+
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(turn), ==,
+	                clawt_task_get_id(child));
+	record_a_priced_turn_of_reader(fixture,
+	                               clawt_mailbox_item_get_room(turn));
+	said = call_tool(fixture, "reader", "clawtilla_task_progress", args,
+	                 &is_error);
+	g_assert_false(is_error);
+	end_turn_saying(fixture, "reader", clawt_mailbox_item_get_room(turn),
+	                child, "back shortly");
+	wait_until(fixture, reader_is_charged_to_the_routine);
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_RUNNING);
+}
+
+static void
+stall(
+	Fixture   *fixture,
+	ClawtTask *task
+){
+	clawt_task_manager_stall(tasks(fixture), clawt_task_get_id(task),
+	                         "no progress twice in a row");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_STALLED);
+}
+
+typedef enum {
+	RETRY_BY_THE_OPERATOR,
+	RETRY_BY_THE_DELEGATOR
+} RetryBy;
+
+typedef struct {
+	const gchar *path;
+	gboolean     child_had_a_charged_turn;
+	RetryBy      retry_by;
+} DelegatedRetryCase;
+
+static const DelegatedRetryCase delegated_retry_cases[] = {
+	{ "/incidents/routine-child/operator-retries-the-child", TRUE,
+	  RETRY_BY_THE_OPERATOR },
+	{ "/incidents/routine-child/delegator-retries-the-child", TRUE,
+	  RETRY_BY_THE_DELEGATOR },
+	{ "/incidents/routine-child/retry-before-its-first-turn", FALSE,
+	  RETRY_BY_THE_OPERATOR }
+};
+
+/*
+ * A stalled task that a routine's run delegated is retried by its id:
+ * that task is queued for its assignee again, in its room and with its
+ * checkout, and the routine does not run a second time.
+ */
+static void
+test_retry_of_a_routines_child_retries_the_child(
+	gconstpointer data
+){
+	const DelegatedRetryCase *retry_case = data;
+	Fixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *checkout = NULL;
+	g_autofree gchar *branch = NULL;
+	ClawtTask *run;
+	ClawtTask *child;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	fixture_setup(&fixture, NIGHTLY_YAML);
+	run = run_nightly(&fixture);
+	child = delegate_from_the_run(&fixture, run);
+	if (retry_case->child_had_a_charged_turn)
+		reader_takes_a_charged_turn(&fixture, child);
+
+	room = g_strdup(clawt_task_get_thread_room(child));
+	checkout = g_strdup(clawt_task_get_checkout_path(child));
+	branch = g_strdup(clawt_task_get_checkout_branch(child));
+	stall(&fixture, child);
+
+	if (retry_case->retry_by == RETRY_BY_THE_OPERATOR) {
+		g_autoptr(JsonNode) reply = NULL;
+		JsonObject *answer;
+
+		args = g_strdup_printf("{\"task\":\"%s\"}",
+		                       clawt_task_get_id(child));
+		reply = ask_daemon(&fixture, "task.retry", args);
+		g_assert_false(clawt_ipc_frame_is_error(reply));
+		answer = clawt_ipc_frame_get_payload(reply);
+		g_test_message("task.retry: rerun=%d, the delegated task's state is %d",
+			json_object_get_boolean_member(answer, "rerun"),
+			clawt_task_get_state(child));
+		g_assert_cmpstr(json_object_get_string_member(answer, "task"), ==,
+		                clawt_task_get_id(child));
+		g_assert_false(json_object_get_boolean_member(answer, "rerun"));
+	} else {
+		g_autofree gchar *said = NULL;
+		gboolean is_error = TRUE;
+
+		args = g_strdup_printf("{\"task_id\":\"%s\"}",
+		                       clawt_task_get_id(child));
+		said = call_tool(&fixture, "boss", "clawtilla_task_retry", args,
+		                 &is_error);
+		g_test_message("the delegated task's state is %d; the tool said: %s",
+			clawt_task_get_state(child), said);
+		g_assert_false(is_error);
+		g_assert_nonnull(strstr(said, clawt_task_get_id(child)));
+	}
+
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_PENDING);
+	g_assert_cmpuint(clawt_task_get_retries(child), ==, 1);
+	g_assert_cmpuint(count_tasks_of(&fixture, "boss"), ==, 1);
+	g_assert_cmpstr(clawt_task_get_thread_room(child), ==, room);
+	g_assert_cmpstr(clawt_task_get_checkout_path(child), ==, checkout);
+	g_assert_cmpstr(clawt_task_get_checkout_branch(child), ==, branch);
+	g_assert_true(g_file_test(checkout, G_FILE_TEST_IS_DIR));
+
+	fixture_teardown(&fixture);
+}
+
+/* The routine's own run, stopped and retried, is a new run. */
+static void
+test_retry_of_a_routines_own_run_runs_it_again(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *args = NULL;
+	g_autoptr(JsonNode) reply = NULL;
+	JsonObject *answer;
+	ClawtTask *run;
+	ClawtTask *again;
+
+	fixture_setup(&fixture, NIGHTLY_YAML);
+	run = run_nightly(&fixture);
+	stall(&fixture, run);
+
+	args = g_strdup_printf("{\"task\":\"%s\"}", clawt_task_get_id(run));
+	reply = ask_daemon(&fixture, "task.retry", args);
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	answer = clawt_ipc_frame_get_payload(reply);
+	g_assert_true(json_object_get_boolean_member(answer, "rerun"));
+
+	again = clawt_task_manager_get(tasks(&fixture),
+		json_object_get_string_member(answer, "task"));
+	g_assert_nonnull(again);
+	g_assert_true(again != run);
+	g_assert_cmpstr(clawt_task_get_assignee(again), ==, "boss");
+	g_assert_cmpint(clawt_task_get_state(again), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpint(clawt_task_get_state(run), ==, CLAWT_TASK_STALLED);
+	g_assert_cmpuint(count_tasks_of(&fixture, "boss"), ==, 2);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * reader ends a later turn on the task without reporting it done.  The
+ * last words are unconfirmed, so boss, who delegated it, judges them.
+ */
+static void
+test_unconfirmed_result_of_a_routines_child_is_reviewed(
+	void
+){
+	Fixture fixture = { 0 };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	ClawtTask *child;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	fixture_setup(&fixture, NIGHTLY_YAML);
+	child = delegate_from_the_run(&fixture, run_nightly(&fixture));
+	reader_takes_a_charged_turn(&fixture, child);
+
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+	                      "typing", "reader",
+	                      clawt_task_get_thread_room(child), TRUE);
+	end_turn_saying(&fixture, "reader", clawt_task_get_thread_room(child),
+	                child, "I counted 42 rows");
+
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_reviewer(child), ==, "boss");
+
+	fixture_teardown(&fixture);
+}
+
 /* The three recipient settings, walked rather than named. */
 static void
 test_recipient_settings_enumerate(
@@ -1144,6 +1567,8 @@ main(
 	int   argc,
 	char *argv[]
 ){
+	guint i;
+
 	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/incidents/failed-goes-to-the-lead",
@@ -1178,6 +1603,14 @@ main(
 	                test_the_retry_limit_is_the_tasks_own);
 	g_test_add_func("/incidents/retry-checks-state",
 	                test_retry_checks_the_task_state);
+	for (i = 0; i < G_N_ELEMENTS(delegated_retry_cases); i++)
+		g_test_add_data_func(delegated_retry_cases[i].path,
+		                     &delegated_retry_cases[i],
+		                     test_retry_of_a_routines_child_retries_the_child);
+	g_test_add_func("/incidents/routine-run/retry-runs-it-again",
+	                test_retry_of_a_routines_own_run_runs_it_again);
+	g_test_add_func("/incidents/routine-child/unconfirmed-result-is-reviewed",
+	                test_unconfirmed_result_of_a_routines_child_is_reviewed);
 	g_test_add_func("/incidents/retry-replaces-what-waits",
 	                test_a_retry_replaces_what_still_waits);
 	g_test_add_func("/incidents/recipients-enumerate",

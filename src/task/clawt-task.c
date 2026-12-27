@@ -876,6 +876,14 @@ clawt_task_set_state(ClawtTask *self, ClawtTaskState state)
     g_return_if_fail(self != NULL);
 
     changed = (self->state != state);
+
+    /*
+     * Closed as done after it stalled: that is when it finished, and what
+     * lists the last day's work reads (VENTURE #1026).
+     */
+    if (self->state == CLAWT_TASK_STALLED && state == CLAWT_TASK_COMPLETED)
+        self->finished_at = 0;
+
     self->state = state;
 
     /*

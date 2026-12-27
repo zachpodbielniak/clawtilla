@@ -1638,7 +1638,9 @@ an agent holding a working credential until the network comes back.
 Where the provider offers a revocation endpoint, clawtilla calls it -- with the refresh token first and then the access token, and with the client's own credentials the way the provider's token endpoint takes them, in the body or as HTTP Basic -- and says so only when the provider accepted both.  A refusal (a 400 that is not ~invalid_token~, which means it was dead already) is reported as one: the provider may still honour the credential.  Where it does not, clawtilla says *that*, because deleting our
 copy is not revocation: a token you forgot still works for anybody who
 has it, for as long as the provider says, which for a refresh token can
-be months.  Finishing the job means withdrawing it in their settings.
+be months.  Finishing the job means withdrawing it in their settings.  A
+connector that never signed in held nothing, and is said to have held
+nothing (since 0.110.4).
 
 ** What the agent is told
 

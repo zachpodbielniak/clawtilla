@@ -4663,6 +4663,180 @@ test_a_channel_turn_starts_from_zero(void)
     fixture_teardown(&fixture);
 }
 
+#define DEEP_ROOM "\"room\":\"dm:alpha:gamma\",\"channel\":\"clawtilla\""
+#define MATRIX_ROOM "\"room\":\"!person:example.org\",\"channel\":\"matrix\"," \
+                    "\"peer\":\"@person:example.org\""
+
+/* Whether alpha's message to beta is refused, sent from a turn in @room. */
+static gboolean
+message_from_turn_is_refused(Fixture *fixture, const gchar *room)
+{
+    static guint said = 0;      /* the same words twice are refused as such */
+    g_autofree gchar *token = NULL;
+    g_autofree gchar *token_path = NULL;
+    g_autofree gchar *call = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+
+    clawt_daemon_render_flush(fixture->daemon);
+    token_path = g_build_filename(fixture->dir, "state", "agents", "alpha",
+                                  "token", NULL);
+    g_assert_true(g_file_get_contents(token_path, &token, NULL, NULL));
+    g_strstrip(token);
+
+    call = g_strdup_printf(
+        "{\"agent\":\"alpha\",\"token\":\"%s\",%s,\"request\":"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"clawtilla_message_agent\","
+        "\"arguments\":{\"agent_id\":\"beta\",\"body\":\"hello %u\"}}}}",
+        token, room, ++said);
+    reply = request(fixture, "tool.rpc", call);
+    g_assert_false(clawt_ipc_frame_is_error(reply));
+
+    return json_object_get_boolean_member_with_default(
+        json_object_get_object_member(
+            json_object_get_object_member(payload_of(reply), "response"),
+            "result"),
+        "isError", FALSE);
+}
+
+/* alpha, one hop short of max_hops, in a turn gamma started. */
+static ClawtAgent *
+start_deep_turn(Fixture *fixture)
+{
+    ClawtAgent *alpha;
+
+    fixture_setup(fixture,
+                  "orchestration:\n"
+                  "  max_hops: 6\n"
+                  "agents:\n  - id: alpha\n  - id: beta\n  - id: gamma\n");
+    g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+
+    alpha = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
+                                    "alpha");
+    clawt_agent_deliver_turn(alpha, "dm:alpha:gamma", 5, TRUE, "gamma", NULL);
+    clawt_agent_note_typing(alpha, "dm:alpha:gamma", TRUE);
+
+    return alpha;
+}
+
+/* What alpha's libreclaw says of a turn on Matrix, @sender's if it begins. */
+static void
+matrix_turn(Fixture *fixture, const gchar *turn, const gchar *sender)
+{
+    g_signal_emit_by_name(clawt_daemon_get_link_server(fixture->daemon),
+                          "channel-turn", "alpha", turn,
+                          sender != NULL ? "!person:example.org" : NULL,
+                          sender);
+}
+
+/*
+ * A person's turn on Matrix counts from the person, not from the turn
+ * running beside it.  The daemon gets no typing frame for a Matrix room,
+ * so that turn is not among the running ones; its libreclaw says that it
+ * runs.  The deep turn's own call is still refused, and so is one that
+ * only names the room when nothing said a turn runs there.
+ */
+static void
+test_a_matrix_turn_beside_a_deep_one_starts_from_zero(void)
+{
+    Fixture fixture = { 0 };
+
+    start_deep_turn(&fixture);
+
+    g_assert_true(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+
+    matrix_turn(&fixture, "t-1", "@person:example.org");
+    matrix_turn(&fixture, "t-2", "@person:example.org");
+    g_assert_true(message_from_turn_is_refused(&fixture, DEEP_ROOM));
+    g_assert_false(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+
+    /* Two at once, and one of them is over. */
+    matrix_turn(&fixture, "t-1", NULL);
+    g_assert_false(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+    matrix_turn(&fixture, "t-2", NULL);
+    g_assert_true(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Past the limit altogether, where the deep turn is not even offered the
+ * tools that reach another agent, the person's turn has them; and a link
+ * that is lost takes what it said with it.
+ */
+static void
+test_a_matrix_turn_beside_one_at_the_limit(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgent *alpha = start_deep_turn(&fixture);
+
+    clawt_agent_deliver_turn(alpha, "dm:alpha:beta", 6, TRUE, "beta", NULL);
+    clawt_agent_note_typing(alpha, "dm:alpha:beta", TRUE);
+    g_assert_true(message_from_turn_is_refused(&fixture, DEEP_ROOM));
+
+    matrix_turn(&fixture, "t-1", "@person:example.org");
+    g_assert_true(message_from_turn_is_refused(&fixture, DEEP_ROOM));
+    g_assert_false(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+
+    clawt_agent_forget_channel_turns(alpha);
+    g_assert_true(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * One of our own agents writing on Matrix is not a person: between two of
+ * them nobody counts the hops there, so it buys no fresh start.
+ */
+static void
+test_a_fleet_agents_matrix_turn_is_no_persons(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgent *alpha;
+
+    g_setenv("CLAWT_TEST_FAKE_TOKEN", "FAKE", TRUE);
+    fixture_setup(&fixture,
+                  "orchestration:\n"
+                  "  max_hops: 6\n"
+                  "agents:\n  - id: alpha\n  - id: gamma\n"
+                  "  - id: beta\n"
+                  "    integrations:\n"
+                  "      matrix:\n"
+                  "        enabled: true\n"
+                  "        homeserver: https://example.org\n"
+                  "        user_id: \"@beta:example.org\"\n"
+                  "        access_token: {env: CLAWT_TEST_FAKE_TOKEN}\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+    alpha = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+                                    "alpha");
+    clawt_agent_deliver_turn(alpha, "dm:alpha:gamma", 5, TRUE, "gamma", NULL);
+    clawt_agent_note_typing(alpha, "dm:alpha:gamma", TRUE);
+
+    matrix_turn(&fixture, "t-1", "@beta:example.org");
+    g_assert_false(clawt_agent_has_channel_turn(alpha, NULL));
+    g_assert_true(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+
+    matrix_turn(&fixture, "t-2", "@person:example.org");
+    g_assert_true(clawt_agent_has_channel_turn(alpha, NULL));
+
+    fixture_teardown(&fixture);
+}
+
+/* Nor from the last turn that ended, when none is running. */
+static void
+test_a_matrix_turn_after_a_deep_one_starts_from_zero(void)
+{
+    Fixture fixture = { 0 };
+    ClawtAgent *alpha = start_deep_turn(&fixture);
+
+    clawt_agent_note_typing(alpha, "dm:alpha:gamma", FALSE);
+
+    matrix_turn(&fixture, "t-1", "@person:example.org");
+    g_assert_false(message_from_turn_is_refused(&fixture, MATRIX_ROOM));
+
+    fixture_teardown(&fixture);
+}
+
 /*
  * Clearing the depth at the end of a turn does not soften the limit.
  *
@@ -6460,6 +6634,8 @@ test_removing_an_agent_can_take_its_files(void)
         { "saved-steps/", ".yaml" }
     };
     Fixture fixture = { 0 };
+    g_autofree gchar *handed = NULL;
+    g_autofree gchar *near_handed = NULL;
     guint i;
     g_autoptr(JsonNode) created = NULL;
     g_autoptr(JsonNode) removed = NULL;
@@ -6498,6 +6674,17 @@ test_removing_an_agent_can_take_its_files(void)
         g_assert_true(g_file_set_contents(other, "FAKE", -1, NULL));
     }
 
+    /* And what it handed the others, in the shared folder (#1044). */
+    {
+        const gchar *root = clawt_exchange_get_root(
+            clawt_daemon_get_exchange(fixture.daemon));
+
+        handed = g_build_filename(root, "throwaway", NULL);
+        near_handed = g_build_filename(root, "throwaway2", NULL);
+        g_assert_cmpint(g_mkdir_with_parents(handed, 0700), ==, 0);
+        g_assert_cmpint(g_mkdir_with_parents(near_handed, 0700), ==, 0);
+    }
+
     removed = request(&fixture, "agent.remove",
                       "{\"agent\":\"throwaway\",\"remove_files\":true}");
     g_assert_false(clawt_ipc_frame_is_error(removed));
@@ -6522,6 +6709,8 @@ test_removing_an_agent_can_take_its_files(void)
             g_error("%s outlived its agent", name);
         g_assert_true(g_file_test(other, G_FILE_TEST_EXISTS));
     }
+    g_assert_false(g_file_test(handed, G_FILE_TEST_EXISTS));
+    g_assert_true(g_file_test(near_handed, G_FILE_TEST_EXISTS));
 
     fixture_teardown(&fixture);
 }
@@ -8046,8 +8235,9 @@ request_context_link(ClawtAgent *agent)
 
 /* Call the installed daemon hook, so the test covers real delivery. */
 static gchar *
-request_context_tool(Fixture *fixture, const gchar *room_id,
-	const gchar *tool_name, const gchar *arguments, gboolean *is_error)
+request_context_tool_in(Fixture *fixture, const gchar *agent_id,
+	const gchar *room_id, const gchar *tool_name, const gchar *arguments,
+	gboolean *is_error)
 {
 	g_autoptr(JsonParser) parser = json_parser_new();
 	g_autoptr(JsonNode) response = NULL;
@@ -8060,12 +8250,20 @@ request_context_tool(Fixture *fixture, const gchar *room_id,
 		"\"params\":{\"name\":\"%s\",\"arguments\":%s}}", tool_name, arguments);
 	g_assert_true(json_parser_load_from_data(parser, wire, -1, NULL));
 	response = clawt_mcp_tools_call(fixture->daemon->mcp_tools,
-		"chief", room_id, json_parser_get_root(parser));
+		agent_id, room_id, json_parser_get_root(parser));
 	result = json_object_get_object_member(json_node_get_object(response), "result");
 	*is_error = json_object_get_boolean_member(result, "isError");
 	content = json_object_get_array_member(result, "content");
 	return g_strdup(json_object_get_string_member(
 		json_array_get_object_element(content, 0), "text"));
+}
+
+static gchar *
+request_context_tool(Fixture *fixture, const gchar *room_id,
+	const gchar *tool_name, const gchar *arguments, gboolean *is_error)
+{
+	return request_context_tool_in(fixture, "chief", room_id, tool_name,
+	                               arguments, is_error);
 }
 
 /*
@@ -16058,6 +16256,208 @@ test_the_delegator_cancels_a_stalled_task(void)
 }
 
 /*
+ * Ends @task_id as chief with @result, through the verbs an agent has for
+ * it: the completion, then the reviewer's accept.  Whichever takes is
+ * enough; what they answered is in the log when neither does.
+ */
+static void
+chief_finishes_task(Fixture *fixture, const gchar *task_id,
+                    const gchar *result)
+{
+    static const gchar *const verbs[] = {
+        "clawtilla_task_complete", "clawtilla_task_review"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+        g_autofree gchar *args = NULL;
+        g_autofree gchar *reply = NULL;
+        gboolean is_error = FALSE;
+
+        args = (i == 0)
+            ? g_strdup_printf("{\"task_id\":\"%s\",\"result\":\"%s\"}",
+                              task_id, result)
+            : g_strdup_printf("{\"task_id\":\"%s\",\"accept\":true,"
+                              "\"notes\":\"%s\"}", task_id, result);
+        reply = request_context_tool(fixture, NULL, verbs[i], args,
+                                     &is_error);
+        g_test_message("%s: %s", verbs[i], reply);
+
+        if (!is_error)
+            return;
+    }
+}
+
+/*
+ * The work a stalled task asked for is often done all the same: its
+ * assignee had finished it, or somebody else did.  Its delegator can say
+ * so, with a result.  Retrying runs finished work again, and cancelling
+ * records that it was not wanted.
+ */
+static void
+test_the_delegator_completes_a_stalled_task(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTask *task;
+    const gchar *id;
+    guint i;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    task = running_task(&fixture, "chief", "worker", "merge the daemon PR");
+    id = clawt_task_get_id(task);
+
+    /* The progress guard's own way there: one error, three turns running. */
+    for (i = 0; i < 3; i++)
+        clawt_task_manager_note_continuation(fixture.daemon->tasks, id,
+            "worker", TRUE, 1, "Bash: permission denied");
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_STALLED);
+
+    chief_finishes_task(&fixture, id, "merged by hand as 1a2b3c");
+
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+    g_assert_nonnull(clawt_task_get_result(task));
+    g_assert_nonnull(strstr(clawt_task_get_result(task),
+                            "merged by hand as 1a2b3c"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * Its assignee cannot: a limit stopped it, and its own word does not lift
+ * one.  Nor can an agent that has nothing to do with it, and closing it as
+ * done says what was done.
+ */
+static void
+test_who_may_not_complete_a_stalled_task(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *args = NULL;
+    g_autofree gchar *reply = NULL;
+    g_autofree gchar *heard = NULL;
+    gboolean is_error = FALSE;
+    ClawtTask *task;
+    const gchar *id;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n  - id: other\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    task = running_task(&fixture, "chief", "worker", "merge the daemon PR");
+    id = clawt_task_get_id(task);
+    g_assert_true(clawt_task_manager_stall(fixture.daemon->tasks, id,
+                                           "the turn ran out"));
+
+    g_assert_false(clawt_task_manager_close_stalled(fixture.daemon->tasks,
+        id, "worker", "it is merged", &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+    g_assert_false(clawt_task_manager_close_stalled(fixture.daemon->tasks,
+        id, "other", "it is merged", &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+    g_clear_error(&error);
+    g_assert_false(clawt_task_manager_close_stalled(fixture.daemon->tasks,
+        id, "chief", NULL, &error));
+    g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_INVALID_ARGUMENT);
+    g_clear_error(&error);
+
+    /* The assignee is told who can. */
+    args = g_strdup_printf("{\"task_id\":\"%s\",\"result\":\"done\"}", id);
+    reply = request_context_tool_in(&fixture, "worker", NULL,
+                                    "clawtilla_task_complete", args,
+                                    &is_error);
+    g_assert_true(is_error);
+    g_assert_nonnull(strstr(reply, "whoever delegated it"));
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_STALLED);
+
+    /* Closed by the operator, its delegator hears who closed it. */
+    g_assert_true(clawt_task_manager_close_stalled(fixture.daemon->tasks,
+        id, "user", "merged by hand", &error));
+    g_assert_no_error(error);
+    heard = queued_bodies(&fixture, "chief");
+    g_assert_nonnull(strstr(heard, "the operator closed it as done"));
+    g_assert_null(strstr(heard, "reported it done itself"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
+ * What an agent delegated from a turn on somebody else's task ends: the
+ * notice says whose the parent is, and not that it is the receiver's.
+ */
+static void
+test_a_settle_notice_says_whose_the_parent_is(void)
+{
+    Fixture fixture = { 0 };
+    g_autofree gchar *chief = NULL;
+    g_autofree gchar *worker = NULL;
+    ClawtTask *parent;
+    ClawtTask *theirs;
+    ClawtTask *own;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: worker\n  - id: other\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    parent = running_task(&fixture, "chief", "worker", "ship the release");
+    theirs = clawt_task_manager_create(fixture.daemon->tasks, "chief",
+        "other", "check the links", clawt_task_get_id(parent), NULL);
+    own = clawt_task_manager_create(fixture.daemon->tasks, "worker",
+        "other", "build the packages", clawt_task_get_id(parent), NULL);
+    g_assert_nonnull(theirs);
+    g_assert_nonnull(own);
+
+    clawt_task_manager_complete(fixture.daemon->tasks,
+                                clawt_task_get_id(theirs), "all good");
+    clawt_task_manager_complete(fixture.daemon->tasks,
+                                clawt_task_get_id(own), "built");
+
+    chief = queued_bodies(&fixture, "chief");
+    g_assert_nonnull(strstr(chief, "which is 'worker''s and is running"));
+    g_assert_null(strstr(chief, "your own task"));
+
+    worker = queued_bodies(&fixture, "worker");
+    g_assert_nonnull(strstr(worker, "belongs to your own task"));
+
+    fixture_teardown(&fixture);
+}
+
+/* And so can the reviewer it was given, who is not its delegator. */
+static void
+test_the_reviewer_completes_a_stalled_task(void)
+{
+    Fixture fixture = { 0 };
+    ClawtTask *task;
+    const gchar *id;
+
+    fixture_setup(&fixture,
+        "agents:\n  - id: chief\n    chief_of_staff: true\n"
+        "  - id: lead\n  - id: worker\n");
+    g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
+
+    task = running_task(&fixture, "lead", "worker", "merge the daemon PR");
+    id = clawt_task_get_id(task);
+    clawt_task_set_reviewer(task, "chief");
+    g_assert_true(clawt_task_manager_stall(fixture.daemon->tasks, id,
+                                           "the turn ran out"));
+
+    chief_finishes_task(&fixture, id, "merged by hand as 1a2b3c");
+
+    g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+    g_assert_nonnull(clawt_task_get_result(task));
+    g_assert_nonnull(strstr(clawt_task_get_result(task),
+                            "merged by hand as 1a2b3c"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * Cancelling a stalled task ends it and everything it handed on, and
  * from the operator's socket as from the tool.  A cancel with nothing
  * left to stop is an error naming the state, at both doors: "Cancelled 0
@@ -22313,6 +22713,14 @@ main(int argc, char *argv[])
                     test_an_agents_retry_gets_a_room_of_its_own);
     g_test_add_func("/daemon/task/delegator-cancels-a-stalled-task",
                     test_the_delegator_cancels_a_stalled_task);
+    g_test_add_func("/daemon/task/delegator-completes-a-stalled-task",
+                    test_the_delegator_completes_a_stalled_task);
+    g_test_add_func("/daemon/task/who-may-not-complete-a-stalled-task",
+                    test_who_may_not_complete_a_stalled_task);
+    g_test_add_func("/daemon/task/settle-notice-names-the-parents-assignee",
+                    test_a_settle_notice_says_whose_the_parent_is);
+    g_test_add_func("/daemon/task/reviewer-completes-a-stalled-task",
+                    test_the_reviewer_completes_a_stalled_task);
     g_test_add_func("/daemon/task/a-cancel-that-stops-nothing-is-an-error",
                     test_a_cancel_that_stops_nothing_is_an_error);
     g_test_add_func("/daemon/task/waiting-question-carries-depth",
@@ -22610,6 +23018,14 @@ main(int argc, char *argv[])
                     test_a_roomless_reply_follows_the_last_turn);
     g_test_add_func("/daemon/hop-depth/channel-turn-starts-fresh",
                     test_a_channel_turn_starts_from_zero);
+    g_test_add_func("/daemon/a-matrix-turn-beside-a-deep-one-starts-from-zero",
+                    test_a_matrix_turn_beside_a_deep_one_starts_from_zero);
+    g_test_add_func("/daemon/a-matrix-turn-after-a-deep-one-starts-from-zero",
+                    test_a_matrix_turn_after_a_deep_one_starts_from_zero);
+    g_test_add_func("/daemon/a-matrix-turn-beside-one-at-the-limit",
+                    test_a_matrix_turn_beside_one_at_the_limit);
+    g_test_add_func("/daemon/a-fleet-agents-matrix-turn-is-no-persons",
+                    test_a_fleet_agents_matrix_turn_is_no_persons);
     g_test_add_func("/daemon/attachment-cannot-escape",
                     test_an_attachment_cannot_escape_its_directory);
     g_test_add_func("/daemon/attachment/kept-by-id",

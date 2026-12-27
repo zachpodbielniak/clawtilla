@@ -772,6 +772,7 @@ see security.md).
 | `agents.computer.confine_tools` | boolean |  |  | Take the agent's own shell and file tools away, so it works only inside its computer. |
 | `agents.computer.start` | enum | `on_agent_start` |  | When the machine is started: with the agent, or the first time something runs in it. |
 | `agents.computer.exchange` | boolean | `true` |  | Whether the shared exchange directory is visible to this agent. |
+| `agents.computer.agent_socket` | enum | `none` |  | Whether programs in the agent's container can ask the daemon about tasks, decisions and the fleet. |
 | `agents.computer.workspace` | boolean | `true` |  | Whether the agent's own workspace is mounted into its computer at /mnt/clawtilla/workspace. |
 | `agents.computer.tmp_keep_days` | integer | `2` |  | How long scratch in the computer's /tmp is kept, in days. |
 | `agents.computer.tmp_warn_gb` | integer | `20` |  | Past this many GiB in its /tmp, an agent's computer status warns. |
@@ -888,7 +889,7 @@ see security.md).
 | `agents.calls.model` | string |  |  | The model it answers with on a call, one its provider has. |
 | `agents.calls.effort` | string |  |  | Its reasoning effort on a call: low, medium, high, xhigh or max. |
 | `agents.calls.may_call_me` | boolean | `false` |  | **D** Whether it may ring you by itself (clawtilla_call_user), within calls.quiet_hours and calls.rings_per_hour. |
-| `agents.env` | mapping |  |  | Environment variables for this agent's process. |
+| `agents.env` | mapping |  |  | Environment variables for this agent's process, or with an embedded runtime for its AI CLI alone. |
 | `agents.credentials` | mapping |  |  | Secret references for this agent, written to credential files at 0600. |
 | `agents.integrations` | section |  |  | Channels this agent reaches the outside world through. |
 | `agents.integrations.matrix` | section |  |  | Matrix. |

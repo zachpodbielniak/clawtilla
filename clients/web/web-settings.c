@@ -4804,26 +4804,6 @@ on_inbox_check(HtmxRequest *request, GHashTable *params, gpointer user_data)
                              failure != NULL);
 }
 
-/*
- * What a revocation did, in the daemon's own words where it has some:
- * told the provider, or only forgotten here -- somebody who believes a
- * token is dead and finds it working months later was misled by this.
- */
-static gchar *
-revoked_text(JsonNode *reply)
-{
-    JsonObject *root = clawt_web_root(reply);
-    const gchar *note = clawt_web_member(root, "note", NULL);
-
-    if (clawt_web_member_bool(root, "told_provider", FALSE))
-        return g_strdup("Revoked, and the provider was told.");
-
-    if (note != NULL)
-        return g_strdup_printf("Forgotten here: %s.", note);
-
-    return g_strdup("Forgotten here. The provider was not told.");
-}
-
 static JsonNode *
 revoke_connector(ClawtWebApp *app, const gchar *name)
 {
@@ -4844,7 +4824,7 @@ on_connector_revoke(HtmxRequest *request, GHashTable *params,
     g_autofree gchar *name = clawt_web_param(params, "connector");
     g_autoptr(JsonNode) reply = revoke_connector(app, name);
     g_autofree gchar *said = (reply != NULL)
-        ? revoked_text(reply) : g_strdup(clawt_web_app_last_error(app));
+        ? clawt_connector_revoked_text(reply) : g_strdup(clawt_web_app_last_error(app));
     g_autoptr(HtmxElement) content = connectors_content(app);
 
     return settings_response(app, request, "connectors", content, said,
@@ -4866,7 +4846,7 @@ on_connector_remove(HtmxRequest *request, GHashTable *params,
     g_autoptr(ClawtWebPayload) payload = clawt_web_payload_new();
     g_autoptr(JsonNode) revoked = revoke_connector(app, name);
     g_autofree gchar *credential = (revoked != NULL)
-        ? revoked_text(revoked)
+        ? clawt_connector_revoked_text(revoked)
         : g_strdup_printf("Its credential could not be revoked: %s",
                           clawt_web_app_last_error(app));
     g_autoptr(JsonNode) reply = NULL;

@@ -17,8 +17,12 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 
 struct _ClawtSandbox {
     GObject parent_instance;
@@ -77,6 +81,13 @@ struct _ClawtSandbox {
      * Landlock domain scoped against abstract unix sockets.
      */
     gboolean          scope_abstract;
+
+    /*
+     * The same, for the system call filter: whether bwrap was told to
+     * read one from SANDBOX_FILTER_FD, which the child then has to put
+     * there.
+     */
+    gboolean          filter_calls;
 };
 
 G_DEFINE_FINAL_TYPE(ClawtSandbox, clawt_sandbox, G_TYPE_OBJECT)
@@ -520,6 +531,166 @@ typedef struct {
     guint64 scoped;
 } SandboxLandlockAttr;
 
+/*
+ * The system calls a box does without.
+ *
+ * Its files, processes and sockets are bubblewrap's; the kernel's key
+ * store is nobody's.  It belongs to the user, the box runs as the user,
+ * and no namespace divides it, so what the operator keeps there -- a token
+ * put in a keyring so that no file has it -- was the box's as well.  The
+ * three calls that reach it are gone.  So is a kernel crypto socket, which
+ * can be told to use a key by its number, and io_uring, which makes a
+ * socket without calling socket().
+ *
+ * Every way of making a call is covered, or none is: an x86-64 program can
+ * make 32-bit calls, which have numbers of their own, and x32 ones, which
+ * are refused whole.  socketcall() is the old 32-bit door to socket(), and
+ * its arguments are in memory where a filter cannot look, so making any
+ * socket through it is refused; a 32-bit program built for a kernel older
+ * than 4.3 therefore has no network in a box.
+ *
+ * Refusals read like a kernel built without the thing, which programs
+ * already cope with.
+ */
+#if defined(__x86_64__)
+#define SANDBOX_ARCH_NATIVE  AUDIT_ARCH_X86_64
+#define SANDBOX_ARCH_COMPAT  AUDIT_ARCH_I386
+#define SANDBOX_COMPAT_ADD_KEY     (286)
+#define SANDBOX_COMPAT_REQUEST_KEY (287)
+#define SANDBOX_COMPAT_KEYCTL      (288)
+#define SANDBOX_COMPAT_SOCKET      (359)
+#elif defined(__aarch64__) && defined(__AARCH64EL__)
+#define SANDBOX_ARCH_NATIVE  AUDIT_ARCH_AARCH64
+#define SANDBOX_ARCH_COMPAT  AUDIT_ARCH_ARM
+#define SANDBOX_COMPAT_ADD_KEY     (309)
+#define SANDBOX_COMPAT_REQUEST_KEY (310)
+#define SANDBOX_COMPAT_KEYCTL      (311)
+#define SANDBOX_COMPAT_SOCKET      (281)
+#endif
+
+/* Where the child leaves the filter for bwrap; well above what GLib uses. */
+#define SANDBOX_FILTER_FD (198)
+
+#if defined(SANDBOX_ARCH_NATIVE) && defined(SYS_memfd_create)
+#define SANDBOX_HAS_FILTER (1)
+
+/* The same in every architecture's table, 32-bit ones included. */
+#define SANDBOX_NR_IO_URING_SETUP    (425)
+#define SANDBOX_NR_IO_URING_REGISTER (427)
+
+#define FILTER_LOAD(member) \
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, member))
+#define FILTER_ANSWER(err) \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((err) & SECCOMP_RET_DATA))
+#define FILTER_REFUSE(nr) \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
+    FILTER_ANSWER(ENOSYS)
+
+/* Call @nr with @value as its first argument (an int: the low word). */
+#define FILTER_REFUSE_WITH(nr, value) \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 4), \
+    FILTER_LOAD(args[0]), \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (value), 0, 1), \
+    FILTER_ANSWER(EAFNOSUPPORT), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+
+#define FILTER_REFUSE_IO_URING \
+    BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, SANDBOX_NR_IO_URING_SETUP, 0, 2), \
+    BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, SANDBOX_NR_IO_URING_REGISTER, 1, 0), \
+    FILTER_ANSWER(ENOSYS)
+
+static const struct sock_filter filter_native[] = {
+    FILTER_LOAD(nr),
+#if defined(__x86_64__)
+    /* x32: the same architecture to the kernel, other numbers. */
+    BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1),
+    FILTER_ANSWER(ENOSYS),
+#endif
+    FILTER_REFUSE(__NR_add_key),
+    FILTER_REFUSE(__NR_request_key),
+    FILTER_REFUSE(__NR_keyctl),
+    FILTER_REFUSE_IO_URING,
+    FILTER_REFUSE_WITH(__NR_socket, AF_ALG),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+};
+
+/* Entered with the architecture still loaded; any third one has no calls. */
+static const struct sock_filter filter_compat[] = {
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SANDBOX_ARCH_COMPAT, 1, 0),
+    FILTER_ANSWER(ENOSYS),
+    FILTER_LOAD(nr),
+    FILTER_REFUSE(SANDBOX_COMPAT_ADD_KEY),
+    FILTER_REFUSE(SANDBOX_COMPAT_REQUEST_KEY),
+    FILTER_REFUSE(SANDBOX_COMPAT_KEYCTL),
+    FILTER_REFUSE_IO_URING,
+#if defined(__x86_64__)
+    /* socketcall(SYS_SOCKET, ...) */
+    FILTER_REFUSE_WITH(102, 1),
+#endif
+    FILTER_REFUSE_WITH(SANDBOX_COMPAT_SOCKET, AF_ALG),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+};
+
+static const struct sock_filter filter_start[] = {
+    FILTER_LOAD(arch),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SANDBOX_ARCH_NATIVE, 0,
+             G_N_ELEMENTS(filter_native))
+};
+
+/*
+ * Leaves the filter where bwrap was told to read it.  In the child, so
+ * async-signal-safe, and with nothing to report a failure to -- nor any
+ * need: bwrap reads a descriptor that is not there, says so and ends, and
+ * the command is not run without it.
+ */
+static void
+sandbox_leave_filter(void)
+{
+    static const struct {
+        const struct sock_filter *part;
+        gsize                     size;
+    } parts[] = {
+        { filter_start, sizeof(filter_start) },
+        { filter_native, sizeof(filter_native) },
+        { filter_compat, sizeof(filter_compat) }
+    };
+    gint fd = (gint)syscall(SYS_memfd_create, "clawt-box-filter", 0);
+    gsize i;
+
+    if (fd < 0)
+        return;
+
+    for (i = 0; i < G_N_ELEMENTS(parts); i++) {
+        if (write(fd, parts[i].part, parts[i].size) !=
+            (gssize)parts[i].size) {
+            close(fd);
+            return;
+        }
+    }
+
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        return;
+    }
+
+    if (fd != SANDBOX_FILTER_FD) {
+        (void)dup2(fd, SANDBOX_FILTER_FD);
+        close(fd);
+    }
+}
+#endif
+
+/* Whether this kernel and this build can filter a box's system calls. */
+static gboolean
+sandbox_can_filter(void)
+{
+#if defined(SANDBOX_HAS_FILTER)
+    return prctl(PR_GET_SECCOMP, 0, 0, 0, 0) >= 0;
+#else
+    return FALSE;
+#endif
+}
+
 gboolean
 clawt_sandbox_can_scope_abstract_sockets(void)
 {
@@ -542,7 +713,14 @@ clawt_sandbox_enter(ClawtSandbox *self)
 #if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_restrict_self)
     SandboxLandlockAttr attr;
     long ruleset;
+#endif
 
+#if defined(SANDBOX_HAS_FILTER)
+    if (self != NULL && self->filter_calls)
+        sandbox_leave_filter();
+#endif
+
+#if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_restrict_self)
     /*
      * Between fork and exec: only async-signal-safe calls, no GLib, no
      * allocation, and nothing to report a failure to.  A failure leaves
@@ -850,6 +1028,16 @@ clawt_sandbox_is_available(ClawtSandbox *self, GError **error)
                             "confine: bwrap needs bubblewrap, which is not "
                             "installed; install it (Fedora: bubblewrap) or "
                             "choose another confinement mode");
+        return FALSE;
+    }
+
+    /* Said here; bwrap would refuse each command later on its own. */
+    if (!sandbox_can_filter()) {
+        g_set_error_literal(error, CLAWT_ERROR, CLAWT_ERROR_CONFINEMENT,
+                            "confine: bwrap needs a system call filter to "
+                            "keep the box out of your kernel keyrings, and "
+                            "this kernel or this build (x86_64 and aarch64 "
+                            "only) has none");
         return FALSE;
     }
 
@@ -1614,6 +1802,23 @@ clawt_sandbox_wrap_argv_in(ClawtSandbox        *self,
     g_ptr_array_add(out, g_strdup("/proc"));
     g_ptr_array_add(out, g_strdup("--dev"));
     g_ptr_array_add(out, g_strdup("/dev"));
+
+    /*
+     * Your kernel keyrings: the calls that reach them, and the list of
+     * what is in them, which names every key.  bwrap puts the filter on
+     * last, just before the command, and does not run it without.
+     */
+    self->filter_calls = !mutated(self, CLAWT_SANDBOX_MUTATE_SHARE_KEYRINGS);
+    if (self->filter_calls) {
+        g_ptr_array_add(out, g_strdup("--seccomp"));
+        g_ptr_array_add(out, g_strdup_printf("%d", SANDBOX_FILTER_FD));
+    }
+    if (!mutated(self, CLAWT_SANDBOX_MUTATE_SHARE_KEY_NAMES) &&
+        g_file_test("/proc/keys", G_FILE_TEST_EXISTS)) {
+        g_ptr_array_add(out, g_strdup("--ro-bind"));
+        g_ptr_array_add(out, g_strdup("/dev/null"));
+        g_ptr_array_add(out, g_strdup("/proc/keys"));
+    }
     if (mutated(self, CLAWT_SANDBOX_MUTATE_SHARE_TMP)) {
         g_ptr_array_add(out, g_strdup("--bind"));
         g_ptr_array_add(out, g_strdup("/tmp"));

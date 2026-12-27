@@ -6439,16 +6439,23 @@ static void
 restore_attachments(ClawtWindow *self, const ClawtGtkPlace *place,
                     const gchar *key, GPtrArray *files)
 {
+    GPtrArray *into;
     guint i;
 
     if (files == NULL)
         return;
 
+    into = self->pending;
     if (!clawt_gtk_place_agent_holds(place, self)) {
-        if (key != NULL)
-            g_hash_table_insert(self->returned, g_strdup(key),
-                                g_ptr_array_ref(files));
-        return;
+        if (key == NULL)
+            return;
+        /* Beside any attached there since, which wait for it as well. */
+        into = g_hash_table_lookup(self->returned, key);
+        if (into == NULL) {
+            into = g_ptr_array_new_with_free_func(
+                (GDestroyNotify)clawt_gtk_attachment_free);
+            g_hash_table_insert(self->returned, g_strdup(key), into);
+        }
     }
 
     for (i = 0; i < files->len; i++) {
@@ -6457,10 +6464,24 @@ restore_attachments(ClawtWindow *self, const ClawtGtkPlace *place,
 
         to->name = g_strdup(from->name);
         to->bytes = g_bytes_ref(from->bytes);
-        g_ptr_array_insert(self->pending, (gint)i, to);
+        g_ptr_array_insert(into, (gint)i, to);
     }
 
     refresh_attachment_strip(self);
+}
+
+/*
+ * Files attached and not sent stay with the conversation they were
+ * attached in, as its text does.  They followed the window, and went to
+ * the next agent somebody wrote to.
+ */
+void
+clawt_gtk_keep_attachments(ClawtWindow *self, const gchar *id)
+{
+    GPtrArray *files = id != NULL ? take_attachments(self) : NULL;
+
+    if (files != NULL)
+        g_hash_table_insert(self->returned, g_strdup(id), files);
 }
 
 void

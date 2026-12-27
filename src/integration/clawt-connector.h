@@ -124,6 +124,20 @@ gchar *clawt_connector_sign_in_label(const gchar *auth_server);
 gchar *clawt_connector_no_sign_in_note(JsonNode *reply);
 
 /**
+ * clawt_connector_revoked_text:
+ * @reply: (nullable): what `connector.revoke` answered
+ *
+ * What a revocation did, for a person: the provider was told; the
+ * credential is only gone from here, and why; or there was none, because
+ * nobody had signed in.
+ *
+ * Returns: (transfer full): one or two sentences
+ *
+ * Since: 0.110.4
+ */
+gchar *clawt_connector_revoked_text(JsonNode *reply);
+
+/**
  * ClawtConnectorInfo: (copy-func clawt_connector_info_copy) (free-func clawt_connector_info_free)
  * @id: the `provider:` value, stable and lowercase
  * @name: what to call it on screen

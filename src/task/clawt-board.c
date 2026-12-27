@@ -348,7 +348,9 @@ clawt_board_classify(const ClawtBoardFacts *facts,
 
     case CLAWT_TASK_FAILED:
     case CLAWT_TASK_STALLED:
-        if (clawt_task_get_finished_at(task) < facts->done_since)
+        /* A stalled one waits for a decision, however long ago (#1027). */
+        if (state == CLAWT_TASK_FAILED &&
+            clawt_task_get_finished_at(task) < facts->done_since)
             return CLAWT_BOARD_HIDDEN;
 
         if (blocks != NULL)

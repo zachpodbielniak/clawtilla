@@ -191,9 +191,10 @@ gchar *clawt_agent_launch_relay_path(const gchar *agent_state_dir);
  * Whether a libreclaw starts a CLI on the MCP servers it is given and on
  * no others.  One that does not know the key ignores it, and would run
  * whatever servers and hooks a confined agent's computer left in the
- * workspace.  Read from the executable, not asked of it.
+ * workspace.  Read from the executable; only one this user may run and not
+ * read is asked (clawt_libreclaw_contains()).
  *
- * Returns: %FALSE with @error set when it could not be read
+ * Returns: %FALSE with @error set when neither gave an answer
  *
  * Since: 0.106.0
  */
@@ -210,9 +211,12 @@ gboolean clawt_libreclaw_takes_mcp_config(const gchar  *libreclaw,
  * @error: (nullable): return location for a #GError
  *
  * Looks for @marker in the executable's bytes, so nothing is run to find
- * out.  The answer is kept until the file changes.
+ * out.  One that this user may run and not read is run with `--features`,
+ * for five seconds at the most, and has the feature when a line of what it
+ * prints is @marker (since 0.110.4).  The answer is kept until the file
+ * changes.
  *
- * Returns: %FALSE with @error set when it could not be read
+ * Returns: %FALSE with @error set when neither gave an answer
  *
  * Since: 0.106.0
  */
@@ -230,7 +234,7 @@ gboolean clawt_libreclaw_contains(const gchar  *libreclaw,
  * @error: (nullable): return location for a #GError
  *
  * Refuses an agent with computer.confine_tools on a libreclaw that does
- * not know `ai.mcp_config`, or that cannot be read to find out: started
+ * not know `ai.mcp_config`, or that gives no answer either way: started
  * anyway, it would not be confined.  Any thread.
  *
  * Returns: %TRUE when the agent may be started

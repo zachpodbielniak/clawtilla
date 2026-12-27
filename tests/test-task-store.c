@@ -2493,6 +2493,98 @@ test_a_retried_old_task_keeps_its_answer_past_the_hourly_tick(void)
 	daemon_teardown(&fixture);
 }
 
+/* Whether the Tasks list every client shows, not the history, has @id. */
+static gboolean
+live_list_has(
+	DaemonFixture *fixture,
+	const gchar   *id
+){
+	g_autoptr(JsonNode) reply = ask(fixture, "task.list", NULL);
+	JsonArray *tasks;
+	guint i;
+
+	g_assert_false(clawt_ipc_frame_is_error(reply));
+	tasks = json_object_get_array_member(
+		clawt_ipc_frame_get_payload(reply), "tasks");
+
+	for (i = 0; i < json_array_get_length(tasks); i++) {
+		if (g_strcmp0(json_object_get_string_member(
+			json_array_get_object_element(tasks, i), "id"), id) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/* A task of watcher's that stalled before @when.  Returns its id. */
+static gchar *
+task_stalled_before(
+	DaemonFixture *fixture,
+	gint64         when
+){
+	ClawtTaskManager *tasks = fixture->daemon->tasks;
+	ClawtTask *task = clawt_task_manager_create(tasks, "chief", "watcher",
+	                                            "look again", NULL, NULL);
+	const gchar *id = clawt_task_get_id(task);
+
+	clawt_task_manager_start(tasks, id);
+	g_assert_true(clawt_task_manager_stall(tasks, id, "went in circles"));
+	clawt_task_set_finished_at(task, when - 60);
+	clawt_task_manager_save(tasks, task, NULL);
+	g_assert_true(live_list_has(fixture, id));
+
+	return g_strdup(id);
+}
+
+/*
+ * A stalled task waits for somebody to retry or close it, so the hourly
+ * tick leaves it on the list however long ago it stopped.  Once it is
+ * closed it leaves like any other.
+ */
+static void
+test_a_stalled_task_stays_listed_past_the_hourly_tick(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+	ClawtTaskManager *tasks;
+	gint64 day_ago = g_get_real_time() / G_USEC_PER_SEC -
+		CLAWT_DAEMON_TASK_LIVE_SECONDS;
+
+	daemon_setup(&fixture);
+	tasks = fixture.daemon->tasks;
+	id = task_stalled_before(&fixture, day_ago);
+
+	clawt_task_manager_forget_finished(tasks, day_ago);
+	g_assert_true(live_list_has(&fixture, id));
+
+	g_assert_cmpuint(clawt_task_manager_cancel(tasks, id, "not wanted",
+	                                           "user"), ==, 1);
+	clawt_task_set_finished_at(clawt_task_manager_get(tasks, id),
+	                           day_ago - 60);
+	clawt_task_manager_forget_finished(tasks, day_ago);
+	g_assert_false(live_list_has(&fixture, id));
+
+	daemon_teardown(&fixture);
+}
+
+/* Nor does a restart, which reads the live list back from the store. */
+static void
+test_a_stalled_task_stays_listed_past_a_restart(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *id = NULL;
+
+	daemon_setup(&fixture);
+	id = task_stalled_before(&fixture, g_get_real_time() / G_USEC_PER_SEC -
+		CLAWT_DAEMON_TASK_LIVE_SECONDS);
+
+	daemon_stop(&fixture);
+	daemon_start(&fixture);
+	g_assert_true(live_list_has(&fixture, id));
+
+	daemon_teardown(&fixture);
+}
+
 /* The caption: kept, how long, and the in-memory sentence without a store. */
 static void
 test_the_list_caption(void)
@@ -3710,6 +3802,108 @@ call_as(
 	return g_strdup(json_object_get_string_member(
 		json_array_get_object_element(
 			json_object_get_array_member(result, "content"), 0), "text"));
+}
+
+/* A thread as text, one "kind: body" line per note, in its own order. */
+static gchar *
+thread_text(
+	JsonArray *notes
+){
+	GString *text = g_string_new(NULL);
+	guint i;
+
+	for (i = 0; i < json_array_get_length(notes); i++) {
+		JsonObject *note = json_array_get_object_element(notes, i);
+
+		g_string_append_printf(text, "%s: %s\n",
+			json_object_get_string_member(note, "kind"),
+			json_object_get_string_member(note, "body"));
+	}
+
+	return g_string_free(text, FALSE);
+}
+
+/* The thread task.show answers with, as text. */
+static gchar *
+shown_thread(
+	DaemonFixture *fixture,
+	const gchar   *task_id
+){
+	g_autoptr(JsonNode) shown = ask(fixture, "task.show",
+		clawt_ipc_payload_new("task", task_id, NULL));
+
+	g_assert_false(clawt_ipc_frame_is_error(shown));
+
+	return thread_text(json_object_get_array_member(
+		clawt_ipc_frame_get_payload(shown), "notes"));
+}
+
+/*
+ * Reading a task's thread does not freeze it: the progress, the result
+ * and the review that come after the first task.show are in the next
+ * one, as the comment between them is.
+ */
+static void
+test_a_thread_read_once_still_gets_every_later_note(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(JsonNode) commented = NULL;
+	g_autoptr(JsonNode) reviewed = NULL;
+	g_autoptr(JsonNode) stored = NULL;
+	g_autofree gchar *progress = NULL;
+	g_autofree gchar *progress_reply = NULL;
+	g_autofree gchar *result = NULL;
+	g_autofree gchar *result_reply = NULL;
+	g_autofree gchar *shown_first = NULL;
+	g_autofree gchar *shown_last = NULL;
+	g_autofree gchar *stored_thread = NULL;
+	g_autofree gchar *id = NULL;
+	gboolean is_error = TRUE;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	task = clawt_task_manager_create(fixture.daemon->tasks, "user",
+	                                 "watcher", "build it", NULL, NULL);
+	id = g_strdup(clawt_task_get_id(task));
+	clawt_task_set_reviewer(task, "user");
+	g_assert_true(clawt_task_manager_note_progress(fixture.daemon->tasks, id,
+	                                               "started"));
+
+	shown_first = shown_thread(&fixture, id);
+	g_assert_cmpstr(shown_first, ==, "progress: started\n");
+
+	progress = g_strdup_printf("{\"task_id\":\"%s\",\"note\":\"halfway\"}",
+	                           id);
+	progress_reply = call_as(&fixture, "watcher", "clawtilla_task_progress",
+	                         progress, &is_error);
+	g_assert_false(is_error);
+
+	commented = ask(&fixture, "task.comment", clawt_ipc_payload_new(
+		"task", id, "text", "looks close", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(commented));
+
+	result = g_strdup_printf("{\"task_id\":\"%s\",\"result\":\"built\"}", id);
+	result_reply = call_as(&fixture, "watcher", "clawtilla_task_complete",
+	                       result, &is_error);
+	g_assert_false(is_error);
+
+	reviewed = ask(&fixture, "task.review", clawt_ipc_payload_new(
+		"task", id, "verdict", "accept", "notes", "good work", NULL));
+	g_assert_false(clawt_ipc_frame_is_error(reviewed));
+
+	stored = clawt_task_store_notes(fixture.daemon->task_store, id, NULL);
+	stored_thread = thread_text(json_node_get_array(stored));
+	g_assert_cmpstr(stored_thread, ==,
+	                "progress: started\n"
+	                "progress: halfway\n"
+	                "comment: looks close\n"
+	                "result: built\n"
+	                "review: good work\n");
+
+	shown_last = shown_thread(&fixture, id);
+	g_assert_cmpstr(shown_last, ==, stored_thread);
+
+	daemon_teardown(&fixture);
 }
 
 /*
@@ -7545,6 +7739,9 @@ test_fleet_import_asks_what_it_does_not_know(void)
 		"runtime: {confine: nonsense}", "runtime.confine: nonsense",
 		"runtime: {type: embedded}", "runtime.type: embedded (here process)",
 		"computer: {confine_tools: true}", NULL,
+		"computer: {agent_socket: NONE}", NULL,
+		"computer: {agent_socket: read}",
+		"computer.agent_socket: read (here none)",
 		"policy: {rules: [\"*=allow\"]}",
 		"policy.rules: *=allow (here Bash=deny, Write=ask)",
 		"policy: {rules: []}", "policy.rules: an empty list",
@@ -11358,6 +11555,10 @@ main(
 	                test_no_store_no_promise);
 	g_test_add_func("/task-store/daemon/retried-old-task-keeps-its-answer",
 	                test_a_retried_old_task_keeps_its_answer_past_the_hourly_tick);
+	g_test_add_func("/task-store/daemon/stalled-stays-past-the-tick",
+	                test_a_stalled_task_stays_listed_past_the_hourly_tick);
+	g_test_add_func("/task-store/daemon/stalled-stays-past-a-restart",
+	                test_a_stalled_task_stays_listed_past_a_restart);
 	g_test_add_func("/task-store/caption", test_the_list_caption);
 
 	g_test_add("/task-store/notes/kept-and-pruned", StoreFixture, NULL,
@@ -11374,6 +11575,8 @@ main(
 	g_test_add("/task-store/notes/progress-and-results", StoreFixture, NULL,
 	           store_setup, test_progress_and_results_are_noted,
 	           store_teardown);
+	g_test_add_func("/task-store/notes/a-thread-read-once-still-gets-every-later-note",
+	                test_a_thread_read_once_still_gets_every_later_note);
 	g_test_add_func("/task-store/daemon/operator-tasks", test_operator_tasks);
 	g_test_add_func("/task-store/daemon/cli-comment-from-an-agent-is-not-the-operators",
 	                test_cli_comment_from_an_agent_is_not_the_operators);

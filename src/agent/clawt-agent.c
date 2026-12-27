@@ -41,6 +41,9 @@ struct _ClawtAgent {
 
     /* On a fallback backend, or held; see clawt_agent_set_failover(). */
     JsonObject        *failover;
+
+    /* turn id -> room: see clawt_agent_note_channel_turn(). */
+    GHashTable        *channel_turns;
     gint64             held_until;   /* Unix seconds; 0 when not held */
     ClawtAgentRuntime *runtime;
     ClawtComputer     *computer;
@@ -759,6 +762,58 @@ clawt_agent_get_held_until(ClawtAgent *self)
     g_return_val_if_fail(CLAWT_IS_AGENT(self), 0);
 
     return clawt_failover_is_held(self->failover) ? self->held_until : 0;
+}
+
+/*
+ * More than any agent has at once.  The frames are the agent's to send,
+ * and a table of them must not be the agent's to grow.
+ */
+#define CHANNEL_TURNS_MAX 256
+
+void
+clawt_agent_note_channel_turn(
+	ClawtAgent  *self,
+	const gchar *turn_id,
+	const gchar *room_id
+){
+	g_return_if_fail(CLAWT_IS_AGENT(self));
+	g_return_if_fail(turn_id != NULL);
+
+	if (room_id == NULL)
+		g_hash_table_remove(self->channel_turns, turn_id);
+	else if (g_hash_table_size(self->channel_turns) < CHANNEL_TURNS_MAX)
+		g_hash_table_replace(self->channel_turns, g_strdup(turn_id),
+		                     g_strdup(room_id));
+}
+
+gboolean
+clawt_agent_has_channel_turn(
+	ClawtAgent  *self,
+	const gchar *room_id
+){
+	GHashTableIter iter;
+	gpointer room;
+
+	g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+	if (room_id == NULL)
+		return g_hash_table_size(self->channel_turns) > 0;
+
+	g_hash_table_iter_init(&iter, self->channel_turns);
+	while (g_hash_table_iter_next(&iter, NULL, &room))
+		if (g_str_equal(room, room_id))
+			return TRUE;
+
+	return FALSE;
+}
+
+void
+clawt_agent_forget_channel_turns(
+	ClawtAgent *self
+){
+	g_return_if_fail(CLAWT_IS_AGENT(self));
+
+	g_hash_table_remove_all(self->channel_turns);
 }
 
 JsonObject *
@@ -3690,6 +3745,7 @@ clawt_agent_dispose(GObject *object)
     g_clear_pointer(&self->turns, g_hash_table_unref);
     g_clear_pointer(&self->channel_rooms, g_hash_table_unref);
     g_clear_pointer(&self->typing_rooms, g_hash_table_unref);
+    g_clear_pointer(&self->channel_turns, g_hash_table_unref);
     g_clear_pointer(&self->last_room, g_free);
     g_clear_object(&self->computer);
     g_clear_object(&self->desktop);
@@ -3769,4 +3825,6 @@ clawt_agent_init(ClawtAgent *self)
                                         g_free, turn_setup_free);
     self->typing_rooms = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, g_free);
+    self->channel_turns = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, g_free);
 }

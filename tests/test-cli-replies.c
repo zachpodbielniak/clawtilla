@@ -1072,6 +1072,79 @@ test_decision_list_pages(void)
     fake_stop(fake);
 }
 
+/* Open questions the answer had no room for are counted, not dropped. */
+static void
+test_decision_list_says_what_is_left_out(void)
+{
+    FakeDaemon *fake = fake_start("{\"decisions\":[{\"id\":\"d1\","
+                                  "\"agent\":\"a\",\"question\":\"q\","
+                                  "\"state\":1,\"urgent\":false,"
+                                  "\"settled_by_default\":false}],"
+                                  "\"open\":4,\"open_left_out\":3}");
+    g_autofree gchar *out = NULL;
+
+    g_assert_cmpint(run_cli(fake, fake->dir, &out, "decision", "list", NULL),
+                    ==, 0);
+    g_assert_nonnull(strstr(out, "3 more did not fit"));
+    fake_stop(fake);
+}
+
+/*
+ * A link an agent left in its workspace is named and not opened; one the
+ * person says is theirs is.  A workspace that is itself a link is no
+ * reason: the operator put it there.
+ */
+static void
+test_agent_edit_and_links(void)
+{
+    static const struct {
+        const gchar *file;     /* NULL for all of them */
+        const gchar *option;
+        gboolean     opened;
+    } cases[] = {
+        { NULL,       NULL,             FALSE },
+        { "SOUL.org", NULL,             FALSE },
+        { "USER.org", NULL,             TRUE  },
+        { "SOUL.org", "--follow-links", TRUE  },
+    };
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-edit-XXXXXX", NULL);
+    g_autofree gchar *real = g_build_filename(dir, "real", NULL);
+    g_autofree gchar *work = g_build_filename(dir, "work", NULL);
+    g_autofree gchar *mine = g_build_filename(dir, "bashrc", NULL);
+    g_autofree gchar *soul = g_build_filename(work, "SOUL.org", NULL);
+    g_autofree gchar *user = g_build_filename(work, "USER.org", NULL);
+    g_autofree gchar *files = NULL;
+    guint i;
+
+    g_assert_cmpint(g_mkdir(real, 0700), ==, 0);
+    g_assert_cmpint(symlink(real, work), ==, 0);
+    g_assert_true(g_file_set_contents(mine, "mine", -1, NULL));
+    g_assert_true(g_file_set_contents(user, "user", -1, NULL));
+    g_assert_cmpint(symlink(mine, soul), ==, 0);
+    files = g_strdup_printf(
+        "{\"workspace\":\"%s\",\"files\":["
+        "{\"name\":\"SOUL.org\",\"path\":\"%s\",\"identity\":true},"
+        "{\"name\":\"USER.org\",\"path\":\"%s\",\"identity\":true}]}",
+        work, soul, user);
+
+    /* The editor: says what it was given. */
+    g_setenv("VISUAL", "echo EDITING", TRUE);
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        FakeDaemon *fake = fake_start(files);
+        g_autofree gchar *out = NULL;
+        gint status = run_cli(fake, dir, &out, "agent", "edit", "a",
+                              cases[i].file, cases[i].option, NULL);
+
+        g_assert_cmpint(status == 0, ==, cases[i].opened);
+        g_assert_cmpint(strstr(out, "EDITING") != NULL, ==, cases[i].opened);
+        if (!cases[i].opened)
+            g_assert_nonnull(strstr(out, mine));
+        fake_stop(fake);
+    }
+    g_unsetenv("VISUAL");
+    clawt_test_remove_tree(dir);
+}
+
 /* An option's value is not the fleet's alias, nor one of its settings. */
 static void
 test_federation_reads_option_values(void)
@@ -1228,6 +1301,10 @@ main(gint argc, gchar *argv[])
                     test_send_says_it_steered);
     g_test_add_func("/cli-replies/attachment-get-replaces-nothing",
                     test_attachment_get_replaces_nothing);
+    g_test_add_func("/cli-replies/decision-list-left-out",
+                    test_decision_list_says_what_is_left_out);
+    g_test_add_func("/cli-replies/agent-edit-and-links",
+                    test_agent_edit_and_links);
     g_test_add_func("/cli-replies/decision-list-pages",
                     test_decision_list_pages);
     g_test_add_func("/cli-replies/task-list-json",

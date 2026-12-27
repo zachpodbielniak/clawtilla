@@ -981,6 +981,51 @@ resolve_editor(void)
 }
 
 /*
+ * Whether each of @paths is the file it is named as.  A workspace is its
+ * agent's to write: a link it put there sent what a person typed into
+ * SOUL.org to whatever file of theirs it named.  A link of the person's
+ * own is as common, so --follow-links says it is meant.  What stands
+ * outside @workspace is where the configuration put it.
+ */
+static gboolean
+files_are_no_links(GPtrArray *paths, const gchar *workspace)
+{
+    g_autofree gchar *base = realpath(workspace, NULL);
+    gboolean ok = TRUE;
+    guint i;
+
+    for (i = 0; base != NULL && i < paths->len; i++) {
+        const gchar *path = g_ptr_array_index(paths, i);
+        g_autofree gchar *meant = NULL;
+        g_autofree gchar *real = NULL;
+        const gchar *below;
+
+        if (!g_str_has_prefix(path, workspace))
+            continue;
+        below = path + strlen(workspace);
+        if (*below != G_DIR_SEPARATOR && !g_str_has_suffix(workspace, "/"))
+            continue;
+
+        meant = g_build_filename(base, below, NULL);
+        real = realpath(path, NULL);
+        if (real == NULL && !g_file_test(path, G_FILE_TEST_IS_SYMLINK))
+            continue;
+        if (g_strcmp0(real, meant) == 0)
+            continue;
+
+        g_printerr("clawtilla: %s is a link to %s\n", path,
+                   real != NULL ? real : "a file that is not there");
+        ok = FALSE;
+    }
+
+    if (!ok)
+        g_printerr("clawtilla: not opened: an agent can put a link in its "
+                   "workspace.  Add --follow-links if this one is yours.\n");
+
+    return ok;
+}
+
+/*
  * Runs $EDITOR on the given paths and waits.
  *
  * $EDITOR is a command line, not a program name -- "emacsclient -nw" and
@@ -1076,7 +1121,8 @@ static const struct {
     { "logs", "<agent>", "what it has written to its log" },
     { "set", "<agent> <key> <value>", "change one setting" },
     { "files", "<agent>", "the org files that become its prompt" },
-    { "edit", "<agent> [FILE...]", "open those files in $EDITOR" },
+    { "edit", "<agent> [FILE...] [--follow-links]",
+      "open those files in $EDITOR" },
     { "mount", "<verb> <agent> [...]", "folders shared with just this agent" },
     { "avatar", "<verb> <agent> [...]", "its profile picture" },
     { "face", "<agent> [SHAPE] [--color HEX]", "its generated face; --list, --svg" },
@@ -3021,6 +3067,7 @@ cmd_agent(int argc, char *argv[])
 
     if (g_strcmp0(verb, "files") == 0 || g_strcmp0(verb, "edit") == 0) {
         g_autoptr(GPtrArray) paths = NULL;
+        gboolean follow_links = FALSE;
         JsonArray *files;
         guint i;
 
@@ -3096,6 +3143,11 @@ cmd_agent(int argc, char *argv[])
             for (arg = 4; arg < argc; arg++) {
                 gboolean found = FALSE;
 
+                if (g_strcmp0(argv[arg], "--follow-links") == 0) {
+                    follow_links = TRUE;
+                    continue;
+                }
+
                 for (i = 0; i < json_array_get_length(files); i++) {
                     JsonObject *file = json_array_get_object_element(files, i);
 
@@ -3115,7 +3167,9 @@ cmd_agent(int argc, char *argv[])
                     return EXIT_FAILURE;
                 }
             }
-        } else {
+        }
+
+        if (paths->len == 0) {
             /*
              * No file named: everything that goes into the prompt, in
              * the order the agent reads it.  The loaders are left out --
@@ -3135,6 +3189,12 @@ cmd_agent(int argc, char *argv[])
             g_printerr("clawtilla: nothing to edit\n");
             return EXIT_FAILURE;
         }
+
+        if (!follow_links &&
+            !files_are_no_links(paths, json_object_get_string_member(
+                                    json_node_get_object(reply),
+                                    "workspace")))
+            return EXIT_FAILURE;
 
         return run_editor(paths);
     }
@@ -9863,6 +9923,16 @@ cmd_decision(int argc, char *argv[])
             return EXIT_SUCCESS;
         }
 
+        {
+            gint64 left_out = clawt_ipc_payload_int(
+                json_node_get_object(reply), "open_left_out", 0);
+
+            if (left_out > 0)
+                g_print("%" G_GINT64_FORMAT " more did not fit here; they are "
+                        "listed once some of these are answered.\n\n",
+                        left_out);
+        }
+
         for (i = 0; i < json_array_get_length(items); i++) {
             JsonObject *decision = json_array_get_object_element(items, i);
             const gchar *reason = member_or(decision, "default_reason", "");
@@ -11094,7 +11164,8 @@ cmd_task(int argc, char *argv[])
         if (argc < 5 || (g_strcmp0(argv[4], "accept") != 0 &&
                          g_strcmp0(argv[4], "changes") != 0) ||
             (g_strcmp0(argv[4], "changes") == 0 && argc < 6)) {
-            g_printerr("Usage: clawtilla task review <task-id> accept\n"
+            g_printerr("Usage: clawtilla task review <task-id> accept "
+                       "[\"<what was done>\"]\n"
                        "       clawtilla task review <task-id> changes "
                        "\"<what to change>\"\n");
             return EXIT_FAILURE;
@@ -14827,7 +14898,7 @@ cmd_connector(int argc, char *argv[])
     }
 
     if (g_strcmp0(verb, "revoke") == 0) {
-        JsonObject *root;
+        g_autofree gchar *said = NULL;
 
         reply = call(client, "connector.revoke",
                      build_payload("name", name, NULL));
@@ -14835,19 +14906,8 @@ cmd_connector(int argc, char *argv[])
         if (reply == NULL)
             return EXIT_FAILURE;
 
-        root = json_node_get_object(reply);
-
-        if (json_object_get_boolean_member_with_default(root, "told_provider",
-                                                        FALSE)) {
-            g_print("Revoked, and the provider was told.\n");
-        } else {
-            const gchar *note = member_or(root, "note", NULL);
-
-            g_print("Forgotten here.\n");
-
-            if (note != NULL)
-                g_print("%s\n", note);
-        }
+        said = clawt_connector_revoked_text(reply);
+        g_print("%s\n", said);
 
         return EXIT_SUCCESS;
     }

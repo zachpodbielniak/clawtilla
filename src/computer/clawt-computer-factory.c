@@ -652,6 +652,33 @@ create_for(ClawtAgentConfig  *agent_config,
             clawt_agent_config_get_boolean(agent_config,
                                            CLAWT_CONTAINER_INIT_KEY));
 
+        /* A container of one agent's own: validation refused the rest. */
+        if (users == NULL &&
+            clawt_agent_config_get_enum(agent_config,
+                                        "computer.agent_socket") ==
+                CLAWT_COMPUTER_SOCKET_READ) {
+            ClawtConfig *fleet = clawt_agent_config_get_config(agent_config);
+            g_autofree gchar *dir = (fleet != NULL)
+                ? clawt_config_computer_socket_dir(fleet, agent_id) : NULL;
+
+            clawt_container_computer_set_socket_dir(
+                CLAWT_CONTAINER_COMPUTER(computer), dir);
+        }
+
+        /* The daemon's own file, where no agent writes. */
+        {
+            ClawtConfig *fleet = clawt_agent_config_get_config(agent_config);
+            g_autofree gchar *state = (fleet != NULL)
+                ? clawt_config_get_path_value(fleet, "daemon.state_dir")
+                : NULL;
+            g_autofree gchar *filter = (state != NULL)
+                ? g_build_filename(state, "seccomp", "containers.json", NULL)
+                : NULL;
+
+            clawt_container_computer_set_seccomp_path(
+                CLAWT_CONTAINER_COMPUTER(computer), filter);
+        }
+
         /* /tmp on the host, where its size shows (VENTURE #430). */
         {
             g_autofree gchar *workspace =

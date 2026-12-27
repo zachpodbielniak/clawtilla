@@ -1745,6 +1745,465 @@ test_daemon_a_resumed_task_is_told_in_its_room(void)
 	daemon_teardown(&fixture);
 }
 
+static void
+run_what_the_daemon_queued(Daemon *fixture)
+{
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+}
+
+/* Everything @agent_id was sent, delivered or not, oldest first. */
+static GPtrArray *
+ever_sent_to(Daemon *fixture, const gchar *agent_id)
+{
+	ClawtMailboxFilter every_item = { -1, 0, TRUE };
+
+	return clawt_mailbox_list(
+		clawt_agent_get_mailbox(daemon_agent(fixture, agent_id)),
+		&every_item);
+}
+
+/* The one item beta was sent whose body holds @text. */
+static ClawtMailboxItem *
+only_item_saying(GPtrArray *items, const gchar *text)
+{
+	ClawtMailboxItem *found = NULL;
+	guint i;
+
+	for (i = 0; i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+
+		if (strstr(clawt_mailbox_item_get_body(item), text) == NULL)
+			continue;
+		g_assert_null(found);
+		found = item;
+	}
+
+	g_assert_nonnull(found);
+	return found;
+}
+
+static void
+beta_asks_chief_and_ends_its_turn(Daemon *fixture, ClawtTask *task)
+{
+	g_autofree gchar *arguments = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"half of them done\","
+		"\"waiting_on\":\"chief\",\"question\":\"Which host first?\"}",
+		clawt_task_get_id(task));
+	g_autoptr(JsonNode) response = call_tool_in(
+		clawt_daemon_get_mcp_tools(fixture->daemon), "beta",
+		clawt_task_get_thread_room(task), "clawtilla_task_progress",
+		arguments);
+	gboolean is_error = TRUE;
+
+	response_text(response, &is_error);
+	g_assert_false(is_error);
+	beta_ends_a_turn(fixture, clawt_task_get_thread_room(task), task,
+		"Asked, and waiting for the answer.");
+	run_what_the_daemon_queued(fixture);
+}
+
+static void
+chief_answers_in_the_tasks_room(Daemon *fixture, ClawtTask *task,
+                                const gchar *turn_room, const gchar *answer)
+{
+	g_autofree gchar *arguments = g_strdup_printf(
+		"{\"agent_id\":\"beta\",\"task_id\":\"%s\",\"body\":\"%s\"}",
+		clawt_task_get_id(task), answer);
+	g_autoptr(JsonNode) response = call_tool_in(
+		clawt_daemon_get_mcp_tools(fixture->daemon), "chief", turn_room,
+		"clawtilla_message_agent", arguments);
+	gboolean is_error = TRUE;
+
+	response_text(response, &is_error);
+	g_assert_false(is_error);
+	run_what_the_daemon_queued(fixture);
+}
+
+/*
+ * The delegator's answer ends the wait in the task's own room too, where
+ * its words go when it names the task.  Nothing is said in the pair's
+ * direct room here: the delegator is in its operator's conversation.
+ */
+static void
+test_daemon_an_answer_in_the_tasks_room_ends_the_wait(void)
+{
+	Daemon fixture = { 0 };
+	ClawtLinkServer *server;
+	ClawtTask *task;
+	g_autoptr(GSocket) chief_end = NULL;
+	g_autoptr(GSocket) beta_end = NULL;
+	g_autoptr(GPtrArray) sent = NULL;
+	const gchar *operators;
+	const gchar *thread;
+
+	daemon_setup(&fixture);
+	server = clawt_daemon_get_link_server(fixture.daemon);
+	chief_end = link_agent(daemon_agent(&fixture, "chief"));
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	operators = clawt_room_get_id(clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture.daemon), "chief", "user"));
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	thread = clawt_task_get_thread_room(task);
+	run_what_the_daemon_queued(&fixture);
+	g_signal_emit_by_name(server, "typing", "beta", thread, TRUE);
+	beta_asks_chief_and_ends_its_turn(&fixture, task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+
+	g_signal_emit_by_name(server, "typing", "chief", operators, TRUE);
+	chief_answers_in_the_tasks_room(&fixture, task, operators,
+		"The north host first.");
+	sent = ever_sent_to(&fixture, "beta");
+	g_assert_cmpstr(clawt_mailbox_item_get_room(
+		only_item_saying(sent, "The north host first.")), ==, thread);
+
+	g_signal_emit_by_name(server, "typing", "beta", thread, TRUE);
+	g_assert_cmpstr(clawt_agent_get_running_task_id_in(
+		daemon_agent(&fixture, "beta"), thread), ==,
+		clawt_task_get_id(task));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	beta_ends_a_turn(&fixture, thread, task, "all guests migrated");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "all guests migrated");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * One tool call as libreclaw sends it: a step with the call's name and
+ * detail when it starts, and a second, failed one only if it fails.
+ */
+typedef struct {
+	const gchar *tool;
+	const gchar *detail;
+	const gchar *failed_tool;
+	const gchar *failed_detail;
+	const gchar *next_tool;     /* a call after it that works, or NULL */
+	const gchar *next_detail;
+} FailingCall;
+
+static void
+beta_sends_a_tool_step(Daemon *fixture, const gchar *room, const gchar *tool,
+                       const gchar *detail, gboolean failed)
+{
+	g_autoptr(ClawtTurnStep) step = clawt_turn_step_new(CLAWT_STEP_TOOL,
+		"beta", room, NULL, tool, detail, failed);
+
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture->daemon),
+		"step", step);
+}
+
+static void
+beta_starts_a_turn_on(Daemon *fixture, ClawtTask *task)
+{
+	const gchar *room = clawt_task_get_thread_room(task);
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("chief", "beta",
+		"carry on with it");
+
+	clawt_mailbox_item_set_room(item, room);
+	clawt_mailbox_item_set_task_id(item, clawt_task_get_id(task));
+	clawt_agent_deliver_item(daemon_agent(fixture, "beta"), item, TRUE);
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture->daemon),
+		"typing", "beta", room, TRUE);
+}
+
+static void
+beta_reports_progress_and_ends_its_turn(Daemon *fixture, ClawtTask *task,
+                                        const gchar *said)
+{
+	g_autofree gchar *arguments = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"note\":\"more to come\"}",
+		clawt_task_get_id(task));
+	g_autoptr(JsonNode) response = call_tool_in(
+		clawt_daemon_get_mcp_tools(fixture->daemon), "beta",
+		clawt_task_get_thread_room(task), "clawtilla_task_progress",
+		arguments);
+	gboolean is_error = TRUE;
+
+	response_text(response, &is_error);
+	g_assert_false(is_error);
+	beta_ends_a_turn(fixture, clawt_task_get_thread_room(task), task, said);
+}
+
+static ClawtTask *
+task_in_a_room_of_its_own(Daemon *fixture)
+{
+	return delegate(fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+}
+
+static void
+beta_continues_after_a_failure(Daemon *fixture, ClawtTask *task,
+                               const FailingCall *call, const gchar *said)
+{
+	const gchar *room = clawt_task_get_thread_room(task);
+
+	beta_starts_a_turn_on(fixture, task);
+	beta_sends_a_tool_step(fixture, room, call->tool, call->detail, FALSE);
+	beta_sends_a_tool_step(fixture, room, call->failed_tool,
+		call->failed_detail, TRUE);
+	if (call->next_tool != NULL)
+		beta_sends_a_tool_step(fixture, room, call->next_tool,
+			call->next_detail, FALSE);
+	beta_reports_progress_and_ends_its_turn(fixture, task, said);
+}
+
+/* Different words: the loop guard ends an exchange that repeats. */
+static const gchar *const turn_endings[] = {
+	"Back shortly.", "The north host is next.", "One host is left."
+};
+
+/* NULL unless @task is stalled, so that a failed assertion prints why. */
+static const gchar *
+why_stalled(ClawtTask *task)
+{
+	return clawt_task_get_state(task) == CLAWT_TASK_STALLED
+		? clawt_task_get_reason(task) : NULL;
+}
+
+/*
+ * Three different calls fail in three turns, and the failed step of each
+ * carries neither a tool name nor a detail: nothing says that the errors
+ * are the same, so the task goes on.
+ */
+static void
+test_daemon_nameless_failures_are_not_the_same_error(void)
+{
+	static const FailingCall calls[] = {
+		{ "Bash", "make test", NULL, NULL, NULL, NULL },
+		{ "Read", "/src/proj/notes.org", NULL, NULL, NULL, NULL },
+		{ "WebFetch", "https://example.org/", NULL, NULL, NULL, NULL },
+	};
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	guint i;
+
+	daemon_setup(&fixture);
+	task = task_in_a_room_of_its_own(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(calls); i++) {
+		beta_continues_after_a_failure(&fixture, task, &calls[i],
+			turn_endings[i]);
+		g_assert_cmpstr(why_stalled(task), ==, NULL);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/* The same tool failing with the same detail in three turns does stall it. */
+static void
+test_daemon_the_same_failure_three_times_stalls(void)
+{
+	static const FailingCall call = {
+		"Bash", "make test", "Bash", "no rule to make target 'test'",
+		NULL, NULL
+	};
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	guint i;
+
+	daemon_setup(&fixture);
+	task = task_in_a_room_of_its_own(&fixture);
+
+	for (i = 0; i < 2; i++) {
+		beta_continues_after_a_failure(&fixture, task, &call,
+			turn_endings[i]);
+		g_assert_cmpstr(why_stalled(task), ==, NULL);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	}
+
+	beta_continues_after_a_failure(&fixture, task, &call, turn_endings[i]);
+	g_assert_cmpstr(why_stalled(task), ==,
+		"Stopped after 3 identical errors in a row: "
+		"Bash: no rule to make target 'test'");
+
+	daemon_teardown(&fixture);
+}
+
+/* The same, and each turn goes on to a call that works. */
+static void
+test_daemon_nameless_failures_followed_by_work(void)
+{
+	static const FailingCall calls[] = {
+		{ "Bash", "make test", NULL, NULL, "Edit", "/src/proj/rules.mk" },
+		{ "Read", "/src/proj/notes.org", NULL, NULL, "Bash", "ls /src/proj" },
+		{ "WebFetch", "https://example.org/", NULL, NULL, "Bash", "make" },
+	};
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	guint i;
+
+	daemon_setup(&fixture);
+	task = task_in_a_room_of_its_own(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(calls); i++) {
+		beta_continues_after_a_failure(&fixture, task, &calls[i],
+			turn_endings[i]);
+		g_assert_cmpstr(why_stalled(task), ==, NULL);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/* Three different calls of one tool, whose failed steps name only the tool. */
+static void
+test_daemon_failures_of_one_tool_without_detail(void)
+{
+	static const FailingCall calls[] = {
+		{ "Bash", "make test", "Bash", NULL, NULL, NULL },
+		{ "Bash", "git fetch", "Bash", NULL, NULL, NULL },
+		{ "Bash", "ls /src/other", "Bash", NULL, NULL, NULL },
+	};
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	guint i;
+
+	daemon_setup(&fixture);
+	task = task_in_a_room_of_its_own(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(calls); i++) {
+		beta_continues_after_a_failure(&fixture, task, &calls[i],
+			turn_endings[i]);
+		g_assert_cmpstr(why_stalled(task), ==, NULL);
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	}
+
+	daemon_teardown(&fixture);
+}
+
+/* The answer as the prompt asks for it: the last words of chief's turn. */
+static void
+chief_answers_in_the_direct_room(Daemon *fixture, const gchar *answer)
+{
+	ClawtLinkServer *server = clawt_daemon_get_link_server(fixture->daemon);
+	const gchar *direct = clawt_room_get_id(clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture->daemon), "beta", "chief"));
+
+	g_signal_emit_by_name(server, "typing", "chief", direct, TRUE);
+	g_signal_emit_by_name(server, "typing", "chief", direct, FALSE);
+	g_signal_emit_by_name(server, "message", "chief", direct, answer, NULL);
+	run_what_the_daemon_queued(fixture);
+}
+
+/*
+ * One answer to one question is one turn: in the task's own room, with
+ * the answer in it.  Two messages in two rooms are two sessions of beta
+ * at once, and the one that has the task lacks the answer.
+ */
+static void
+test_daemon_an_answer_wakes_the_assignee_once(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) chief_end = NULL;
+	g_autoptr(GSocket) beta_end = NULL;
+	g_autoptr(GPtrArray) before = NULL;
+	g_autoptr(GPtrArray) after = NULL;
+	const gchar *thread;
+	guint woken = 0;
+	gboolean the_task_has_the_answer = FALSE;
+	guint i;
+
+	daemon_setup(&fixture);
+	chief_end = link_agent(daemon_agent(&fixture, "chief"));
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	thread = clawt_task_get_thread_room(task);
+	run_what_the_daemon_queued(&fixture);
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture.daemon),
+		"typing", "beta", thread, TRUE);
+	beta_asks_chief_and_ends_its_turn(&fixture, task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+	before = ever_sent_to(&fixture, "beta");
+
+	chief_answers_in_the_direct_room(&fixture, "The north host first.");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+
+	after = ever_sent_to(&fixture, "beta");
+	for (i = before->len; i < after->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(after, i);
+		const gchar *body = clawt_mailbox_item_get_body(item);
+
+		g_test_message("%s, %s: %s", clawt_mailbox_item_get_room(item),
+			clawt_mailbox_item_get_state(item) ==
+				CLAWT_MAILBOX_PENDING ? "pending" : "handed over",
+			body);
+		woken++;
+		if (g_strcmp0(clawt_mailbox_item_get_room(item), thread) == 0 &&
+		    strstr(body, "The north host first.") != NULL)
+			the_task_has_the_answer = TRUE;
+	}
+	g_assert_true(the_task_has_the_answer);
+	g_assert_cmpuint(woken, ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * chief is asked in its direct room with beta and answers with the tool,
+ * naming the task.  That is the one answer the question earned: it wakes
+ * beta once, invites nothing back, and what chief's CLI writes as its turn
+ * ends is not sent as a second one (#1029).
+ */
+static void
+test_daemon_an_answer_by_tool_is_the_answer(void)
+{
+	Daemon fixture = { 0 };
+	ClawtLinkServer *server;
+	ClawtMailboxItem *answer;
+	ClawtTask *task;
+	g_autoptr(GSocket) chief_end = NULL;
+	g_autoptr(GSocket) beta_end = NULL;
+	g_autoptr(GPtrArray) before = NULL;
+	g_autoptr(GPtrArray) after = NULL;
+	const gchar *direct;
+
+	daemon_setup(&fixture);
+	server = clawt_daemon_get_link_server(fixture.daemon);
+	chief_end = link_agent(daemon_agent(&fixture, "chief"));
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	direct = clawt_room_get_id(clawt_room_manager_get_direct(
+		clawt_daemon_get_rooms(fixture.daemon), "beta", "chief"));
+
+	task = delegate(&fixture,
+		"{\"agent_id\":\"beta\",\"task\":\"migrate the guests\","
+		"\"thread\":\"new\"}");
+	run_what_the_daemon_queued(&fixture);
+	g_signal_emit_by_name(server, "typing", "beta",
+		clawt_task_get_thread_room(task), TRUE);
+	beta_asks_chief_and_ends_its_turn(&fixture, task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_BLOCKED);
+	before = ever_sent_to(&fixture, "beta");
+
+	g_signal_emit_by_name(server, "typing", "chief", direct, TRUE);
+	chief_answers_in_the_tasks_room(&fixture, task, direct,
+		"The north host first.");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_signal_emit_by_name(server, "typing", "chief", direct, FALSE);
+	g_signal_emit_by_name(server, "message", "chief", direct,
+		"I have answered beta.", NULL);
+	run_what_the_daemon_queued(&fixture);
+
+	after = ever_sent_to(&fixture, "beta");
+	g_assert_cmpuint(after->len, ==, before->len + 1);
+	answer = only_item_saying(after, "The north host first.");
+	g_assert_cmpstr(clawt_mailbox_item_get_room(answer), ==,
+		clawt_task_get_thread_room(task));
+	g_assert_false(clawt_mailbox_item_get_invites_reply(answer));
+
+	daemon_teardown(&fixture);
+}
+
 /*
  * A note naming a task reaches the turn working on it, or
  * is refused.  beta's turn on the task can run outside the task's own
@@ -2749,6 +3208,20 @@ main(int argc, char **argv)
 	                test_daemon_the_last_turn_of_a_task_settles_it);
 	g_test_add_func("/delegation-modes/daemon/resumed-in-the-tasks-room",
 	                test_daemon_a_resumed_task_is_told_in_its_room);
+	g_test_add_func("/delegation-modes/daemon/an-answer-wakes-the-assignee-once",
+	                test_daemon_an_answer_wakes_the_assignee_once);
+	g_test_add_func("/delegation-modes/daemon/an-answer-by-tool-is-the-answer",
+	                test_daemon_an_answer_by_tool_is_the_answer);
+	g_test_add_func("/delegation-modes/daemon/nameless-failures-are-not-the-same",
+	                test_daemon_nameless_failures_are_not_the_same_error);
+	g_test_add_func("/delegation-modes/daemon/the-same-failure-stalls",
+	                test_daemon_the_same_failure_three_times_stalls);
+	g_test_add_func("/delegation-modes/daemon/nameless-failures-then-work",
+	                test_daemon_nameless_failures_followed_by_work);
+	g_test_add_func("/delegation-modes/daemon/one-tool-failing-without-detail",
+	                test_daemon_failures_of_one_tool_without_detail);
+	g_test_add_func("/delegation-modes/daemon/answer-in-the-tasks-room-ends-the-wait",
+	                test_daemon_an_answer_in_the_tasks_room_ends_the_wait);
 	g_test_add_func("/delegation-modes/daemon/parent-follows-the-turn",
 	                test_daemon_delegation_parent_follows_the_turn);
 	g_test_add_func("/delegation-modes/daemon/parent-is-never-borrowed",

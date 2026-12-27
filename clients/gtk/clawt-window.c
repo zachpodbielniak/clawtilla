@@ -1021,6 +1021,16 @@ stash_draft(ClawtWindow *self)
         g_hash_table_remove(self->drafts, leaving);
 }
 
+/* Leaving a conversation for another of this daemon's: files stay too. */
+static void
+stash_composer(ClawtWindow *self)
+{
+    stash_draft(self);
+    clawt_gtk_keep_attachments(self, self->selected_room_entry != NULL
+                                         ? self->selected_room_entry
+                                         : self->selected_agent);
+}
+
 /* And what was left in @id's, or nothing. */
 static void
 restore_draft(ClawtWindow *self, const gchar *id)
@@ -1103,7 +1113,7 @@ clawt_gtk_select_room(ClawtWindow *self, const gchar *room_id)
     room_id = id;
 
     /* Keep what was being written wherever we are leaving. */
-    stash_draft(self);
+    stash_composer(self);
 
     /*
      * A room is not an agent, and the two selections are exclusive.
@@ -1261,7 +1271,7 @@ clawt_gtk_select_agent(ClawtWindow *self, const gchar *agent_id)
     agent_id = id;
 
     /* Keep what was being written wherever we are leaving. */
-    stash_draft(self);
+    stash_composer(self);
 
     g_free(self->selected_agent);
     self->selected_agent = g_strdup(agent_id);

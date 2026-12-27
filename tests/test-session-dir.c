@@ -382,6 +382,78 @@ test_a_worktree_is_judged_by_its_head(void)
 	disk_teardown(&disk);
 }
 
+/*
+ * Whose objects a clone borrows is the agent's to write.  A directory that
+ * is not a repository's object store is not opened for it, and the reason
+ * names it and does not call anything corrupt.
+ */
+static void
+test_borrowing_from_anywhere_else_is_said(void)
+{
+	Disk disk = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *why = NULL;
+
+	if (!git_present())
+		return;
+
+	disk_setup(&disk);
+	disk_make_remote(&disk);
+	room = disk_room(&disk, "task%3Atask-01t");
+	line = g_strdup_printf(GIT " clone -q %s %s/clone && mkdir %s/objects && "
+	                       "echo %s/objects > "
+	                       "%s/clone/.git/objects/info/alternates",
+	                       disk.remote, room, disk.dir, disk.dir, room);
+	sh(disk.dir, line);
+
+	g_assert_true(clawt_session_dir_holds_work(room, 10000, &why));
+	g_assert_nonnull(strstr(why, "it borrows its objects from"));
+	g_assert_null(strstr(why, "corrupt"));
+
+	disk_teardown(&disk);
+}
+
+static void
+test_a_shared_clone_is_judged_by_its_own_commits(void)
+{
+	Disk disk = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *main_repo = NULL;
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *why = NULL;
+
+	if (!git_present())
+		return;
+
+	disk_setup(&disk);
+	disk_make_remote(&disk);
+	room = disk_room(&disk, "task%3Atask-01s");
+
+	main_repo = g_build_filename(disk.dir, "main", NULL);
+	line = g_strdup_printf(GIT " clone -q %s %s", disk.remote, main_repo);
+	sh(disk.dir, line);
+	g_clear_pointer(&line, g_free);
+	line = g_strdup_printf(GIT " clone -q --shared %s %s/clone",
+	                       main_repo, room);
+	sh(disk.dir, line);
+
+	/* git itself finds nothing to lose. */
+	sh(room, "cd clone && test -z \"$(" GIT " status --porcelain)\" && "
+	         "test $(" GIT " rev-list --count HEAD --branches "
+	         "--not --remotes) = 0");
+
+	if (clawt_session_dir_holds_work(room, 10000, &why))
+		g_error("a clean shared clone is kept: %s", why);
+	g_assert_null(why);
+
+	sh(room, "cd clone && echo w > w && " GIT " add w && " GIT " commit -qm w");
+	g_assert_true(clawt_session_dir_holds_work(room, 10000, &why));
+	g_assert_nonnull(strstr(why, "no remote has"));
+
+	disk_teardown(&disk);
+}
+
 /* ── On the disk: make, trash, list ──────────────────────────────── */
 
 static void
@@ -1632,6 +1704,10 @@ main(int argc, char **argv)
 		test_no_remote_keeps_any_commit);
 	g_test_add_func("/session-dir/check/worktree-head",
 		test_a_worktree_is_judged_by_its_head);
+	g_test_add_func("/session-dir/check/borrows-from-elsewhere",
+	                test_borrowing_from_anywhere_else_is_said);
+	g_test_add_func("/session-dir/check/shared-clone",
+	                test_a_shared_clone_is_judged_by_its_own_commits);
 	g_test_add_func("/session-dir/disk/make-and-trash-stay-inside",
 		test_make_and_trash_stay_inside);
 	g_test_add_func("/session-dir/daemon/two-rooms-two-dirs",

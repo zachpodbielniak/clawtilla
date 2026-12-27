@@ -80,6 +80,7 @@
 #include "computer/clawt-container-computer.h"
 #include "computer/clawt-distrobox-computer.h"
 #include "computer/clawt-container-limits.h"
+#include "computer/clawt-container-seccomp.h"
 #include "computer/clawt-container-usage.h"
 #include "computer/clawt-selinux-level.h"
 #include "computer/clawt-wake.h"

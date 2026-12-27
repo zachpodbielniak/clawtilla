@@ -261,6 +261,41 @@ test_write_replaces_a_name(Fixture *f, gconstpointer data)
 	g_assert_cmpint(stat(made, &st), ==, 0);
 	g_assert_cmpuint(st.st_mode & 0777, ==, 0750);
 
+	/*
+	 * What cannot be removed does not keep what stands beside it: a file
+	 * in a directory that may not be written, among others that may.
+	 */
+	if (geteuid() != 0) {
+		static const gchar *const names[] = { "a", "k", "z" };
+		g_autofree gchar *tree = g_build_filename(f->root, "stuck", NULL);
+		guint i;
+
+		for (i = 0; i < G_N_ELEMENTS(names); i++) {
+			g_autofree gchar *sub = g_build_filename(tree, names[i], NULL);
+			g_autofree gchar *key = g_build_filename(sub, "key", NULL);
+
+			g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+			g_assert_true(g_file_set_contents(key, "x", -1, NULL));
+			if (g_str_equal(names[i], "k"))
+				g_assert_cmpint(g_chmod(sub, 0500), ==, 0);
+		}
+
+		g_assert_false(clawt_remove_tree(tree, f->root, &error));
+		g_assert_nonnull(strstr(error->message, "stuck/k/key"));
+		g_clear_error(&error);
+
+		for (i = 0; i < G_N_ELEMENTS(names); i++) {
+			g_autofree gchar *sub = g_build_filename(tree, names[i], NULL);
+
+			g_assert_cmpint(g_file_test(sub, G_FILE_TEST_EXISTS), ==,
+			                g_str_equal(names[i], "k"));
+			if (g_str_equal(names[i], "k"))
+				g_assert_cmpint(g_chmod(sub, 0700), ==, 0);
+		}
+		g_assert_true(clawt_remove_tree(tree, f->root, &error));
+		g_assert_no_error(error);
+	}
+
 	/* the link goes, and not what it leads to */
 	g_assert_true(clawt_beneath_remove(f->root, "dir", FALSE, &error));
 	g_assert_true(clawt_beneath_remove(f->root, "dir", FALSE, &error));
