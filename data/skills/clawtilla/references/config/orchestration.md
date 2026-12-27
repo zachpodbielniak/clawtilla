@@ -922,15 +922,17 @@ accepted by a reviewer, is never amended. 0 turns amendments off.
 How long the daemon waits for more of a turn's reply, when it cannot
 tell whether the part it has is the last, in milliseconds.
 
-A CLI that runs tools itself (Grok CLI) writes text, calls tools,
-writes more; libreclaw sends each stretch of text as its own message
-when the turn ends. In a task's thread only the last of them is the
-turn's answer. The daemon tells the earlier ones by the progress steps
+A CLI that runs tools itself (Grok CLI, Claude Code) writes text, calls
+tools, writes more; libreclaw sends each stretch of text as its own
+message when the turn ends. In a task's thread, and when one agent
+answers another's request, only the last of them is the turn's answer.
+The daemon tells the earlier ones by the progress steps
 the turn already streamed -- every stretch that a tool call followed
 -- and records them in the room. Only when the part that arrived
-matches the turn's last such stretch, or the CLI continued the turn by
-itself, can more still be coming; that part is held this long and
-settles the task if nothing follows it. 0 settles on the first part,
+matches the turn's last such stretch, the CLI continued the turn by
+itself, or the agent does not stream its steps (runtime.stream_steps),
+can more still be coming; that part is held this long and is the
+answer if nothing follows it. 0 takes the first part as the answer,
 as before 0.83.0.
 
 ### `orchestration.untaken_delivery_seconds`

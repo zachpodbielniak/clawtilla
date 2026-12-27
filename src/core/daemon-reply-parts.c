@@ -6,19 +6,19 @@
  *
  * VENTURE #194.
  *
- * A CLI that runs its own tools -- Grok CLI is the one that does this
- * today -- writes a sentence, calls tools, writes another, calls more,
- * and ends with its answer.  ai-glib keeps each stretch of text as its
- * own block (splits_text_at_tool_use), and since libreclaw a839f80 the
- * turn's reply is sent as one message *per block*, in order, after the
- * typing indicator has dropped.  Nothing on the wire says which message
- * is the last.
+ * A CLI that runs its own tools -- Grok CLI was the first, and Claude
+ * Code does it too (VENTURE #1075) -- writes a sentence, calls tools,
+ * writes another, calls more, and ends with its answer.  ai-glib keeps
+ * each stretch of text as its own block (splits_text_at_tool_use), and
+ * since libreclaw a839f80 the turn's reply is sent as one message *per
+ * block*, in order, after the typing indicator has dropped.  Nothing on
+ * the wire says which message is the last.
  *
  * The daemon read the first as the turn's end.  In a task's thread that
  * completed the task with the turn's opening sentence -- "I'll read both
  * review reports..." -- and the closed-exchange rule then swallowed the
- * rest, the actual report among them.  Claude Code never splits, which
- * is why only the Grok agents lost their results.
+ * rest, the actual report among them.  In the room of two agents it
+ * handed each part to the asker as the whole answer, one turn apiece.
  *
  * There is no end-of-turn frame to wait for instead.  At the pinned
  * libreclaw (a22eaa1) the order on the agent's socket is: the turn's
@@ -39,7 +39,7 @@
  * reply that is the next unmatched step(s) is an earlier part; one that
  * is none of them is the answer, decided on arrival with no timer.
  *
- * Three cases stay ambiguous, and only those wait:
+ * Four cases stay ambiguous, and only those wait:
  *
  *   - a reply that uses up the turn's *last* prose step.  It is an
  *     earlier part if an answer follows, and the answer itself if the
@@ -48,7 +48,8 @@
  *     #58), because libreclaw discards the prose it had buffered at that
  *     boundary, so a part with no step is no longer proof of the end;
  *   - any reply after libreclaw dropped steps over its queue's cap
- *     ("N steps not shown"), for the same reason.
+ *     ("N steps not shown"), for the same reason;
+ *   - any reply of an agent whose steps are off (runtime.stream_steps).
  *
  * Such a part is held for orchestration.turn_reply_settle_ms, on a
  * G_PRIORITY_LOW timer: any further part already on the socket is read
@@ -56,9 +57,11 @@
  * one; the timer, or the agent's next turn in that room, releases it as
  * the answer.  The timer is the bounded fallback, not the main path.
  *
- * Only for the assignee of an open task, in that task's thread, after
- * its turn there has ended.  Everything else -- a DM, an operator's
- * room, a mid-turn note -- is handled exactly as it was, part by part.
+ * For the assignee of an open task, in that task's thread, and for an
+ * agent answering another's request in the room the two share, or that
+ * it shares with another fleet's agent; after its turn there has ended.
+ * Everything else -- an operator's room, a group, a mid-turn note -- is
+ * handled exactly as it was, part by part.
  */
 
 #include "clawtilla.h"
@@ -554,6 +557,58 @@ clawt_daemon_reply_parts_turn_began(ClawtDaemon *self,
     parts_forget(self, agent_id, room_id);
 }
 
+/*
+ * Whether @thread_id is an open task @agent_id is doing: what its turn
+ * ends with is the result.
+ */
+static gboolean
+answers_a_task(ClawtDaemon *self, const gchar *agent_id,
+               const gchar *thread_id)
+{
+    ClawtTask *task = thread_id != NULL
+        ? clawt_task_manager_get(self->tasks, thread_id) : NULL;
+
+    return task != NULL &&
+           clawt_task_state_is_active(clawt_task_get_state(task)) &&
+           g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0;
+}
+
+/*
+ * Whether @agent's turn in @room_id took another agent's request, which
+ * is owed one answer.  In a group each part stays a message of its own:
+ * any of them may name a member, and is read by everybody.
+ */
+static gboolean
+answers_a_request(ClawtAgent *agent, const gchar *room_id)
+{
+    ClawtMailboxItem *input = clawt_agent_get_turn_input_in(agent, room_id);
+    const gchar *asker;
+
+    if (input == NULL || !clawt_mailbox_item_get_invites_reply(input) ||
+        clawt_mailbox_item_get_task_id(input) != NULL ||
+        g_strcmp0(clawt_mailbox_item_get_room(input), room_id) != 0)
+        return FALSE;
+
+    asker = clawt_mailbox_item_get_from(input);
+
+    switch (clawt_sender_kind_of(asker)) {
+    case CLAWT_SENDER_AGENT:
+        return g_str_has_prefix(room_id, "dm:");
+
+    case CLAWT_SENDER_REMOTE:
+        /* A person over there reads every part, as one here does. */
+        return g_str_has_prefix(room_id, "fed:") &&
+               !g_str_has_suffix(asker, ":user");
+
+    case CLAWT_SENDER_OPERATOR:
+    case CLAWT_SENDER_SYSTEM:
+    case CLAWT_SENDER_INTEGRATION:
+        break;
+    }
+
+    return FALSE;
+}
+
 ClawtReplyPart
 clawt_daemon_reply_parts_consider(ClawtDaemon *self,
                                   const gchar *agent_id,
@@ -562,7 +617,6 @@ clawt_daemon_reply_parts_consider(ClawtDaemon *self,
                                   const gchar *thread_id)
 {
     ClawtAgent *agent;
-    ClawtTask *task;
     ReplyParts *parts;
     g_autofree gchar *earlier_body = NULL;
     g_autofree gchar *earlier_thread = NULL;
@@ -573,25 +627,32 @@ clawt_daemon_reply_parts_consider(ClawtDaemon *self,
     g_return_val_if_fail(CLAWT_IS_DAEMON(self), CLAWT_REPLY_PART_FINAL);
 
     if (self->reply_parts == NULL || agent_id == NULL || room_id == NULL ||
-        body == NULL || thread_id == NULL || self->tasks == NULL ||
+        body == NULL || self->tasks == NULL ||
         self->agents == NULL)
         return CLAWT_REPLY_PART_FINAL;
 
     /*
-     * Only a turn that has ended, by the assignee of an open task, in
-     * the task's thread.  A reply while the room is still typing is a
-     * mid-turn note and has its own rule in clawt_daemon_link_reply().
+     * Only a turn that has ended, and that somebody is owed one answer
+     * from.  A reply while the room is still typing is a mid-turn note
+     * and has its own rule in clawt_daemon_link_reply().
      */
     agent = clawt_agent_manager_get(self->agents, agent_id);
-    task = clawt_task_manager_get(self->tasks, thread_id);
 
     if (agent == NULL || clawt_agent_is_typing_in(agent, room_id) ||
-        task == NULL ||
-        !clawt_task_state_is_active(clawt_task_get_state(task)) ||
-        g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
+        (!answers_a_task(self, agent_id, thread_id) &&
+         !answers_a_request(agent, room_id)))
         return CLAWT_REPLY_PART_FINAL;
 
     parts = parts_lookup(self, agent_id, room_id);
+
+    /* With its steps off, a turn has no way to say what it had said. */
+    if (parts == NULL &&
+        !clawt_agent_config_get_boolean(clawt_agent_get_config(agent),
+                                        "runtime.stream_steps")) {
+        parts = parts_ensure(self, agent_id, room_id);
+        if (parts != NULL)
+            parts->incomplete = TRUE;
+    }
 
     if (parts == NULL)
         return CLAWT_REPLY_PART_FINAL;

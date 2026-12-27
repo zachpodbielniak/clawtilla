@@ -31,6 +31,7 @@
 #include "core/clawt-daemon-private.h"
 #include <sqlite3.h>
 #include <string.h>
+#include <sys/socket.h>
 
 typedef struct {
     const gchar *name;
@@ -1098,6 +1099,83 @@ test_agent_tools(void)
         g_assert_nonnull(strstr(delivered, "This is their answer"));
         g_assert_nonnull(strstr(delivered, "the answer"));
     }
+out:
+    pair_down(&p);
+}
+
+/* B's chief writes @text, before a tool call or as a message of its reply. */
+static void
+chief_of_b_says(
+    Pair        *p,
+    const gchar *room,
+    const gchar *text,
+    gboolean     before_a_tool
+){
+    ClawtLinkServer *server = clawt_daemon_get_link_server(p->b);
+
+    if (before_a_tool) {
+        g_autoptr(ClawtTurnStep) step = clawt_turn_step_new(CLAWT_STEP_TEXT, "b-chief", room, text,
+                                                            NULL, NULL, FALSE);
+        g_signal_emit_by_name(server, "step", step);
+    } else {
+        g_signal_emit_by_name(server, "message", "b-chief", room, text, NULL);
+    }
+}
+
+/*
+ * A reply in parts to another fleet's agent (VENTURE #1075): B keeps
+ * every part in its room, and only the answer crosses, so A's chief is
+ * woken once.
+ */
+static void
+test_a_reply_in_parts_crosses_once(void)
+{
+    static const gchar *const a_room = "fed:bravo-lab:a-chief:b-chief";
+    static const gchar *const b_room = "fed:alpha:b-chief:a-chief";
+    Pair p;
+    ClawtAgent *chief;
+    gint sockets[2];
+    g_autoptr(GSocket) near_end = NULL;
+    g_autoptr(GSocket) far_end = NULL;
+    g_autoptr(GSocketConnection) connection = NULL;
+    g_autoptr(ClawtLink) link = NULL;
+    g_autofree gchar *alias = NULL;
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *crossed = NULL;
+    g_autoptr(GError) error = NULL;
+
+    memset(&p, 0, sizeof(p));
+    pair_up(&p);
+    alias = link_them(&p, &transports[1]);
+    if (!wait_for_refs(&p, p.ca, "b-chief@bravo-lab"))
+        goto out;
+
+    chief = clawt_agent_manager_get(p.b->agents, "b-chief");
+    g_assert_cmpint(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    near_end = g_socket_new_from_fd(sockets[0], NULL);
+    far_end = g_socket_new_from_fd(sockets[1], NULL);
+    connection = g_socket_connection_factory_create_connection(near_end);
+    link = clawt_link_new(connection);
+    clawt_agent_set_link(chief, link);
+
+    g_assert_true(clawt_daemon_federation_send_ref(p.a, "a-chief", "b-chief@bravo-lab",
+                                                   "is it green?", TRUE, NULL, &error));
+    g_assert_no_error(error);
+    if (!wait_for_line(&p, p.cb, b_room, "fleet:alpha:a-chief: is it green?"))
+        goto out;
+
+    g_signal_emit_by_name(clawt_daemon_get_link_server(p.b), "typing", "b-chief", b_room, TRUE);
+    chief_of_b_says(&p, b_room, "Looking at the runner.", TRUE);
+    g_signal_emit_by_name(clawt_daemon_get_link_server(p.b), "typing", "b-chief", b_room, FALSE);
+    chief_of_b_says(&p, b_room, "Looking at the runner.", FALSE);
+    chief_of_b_says(&p, b_room, "Green since noon.", FALSE);
+
+    if (!wait_for_line(&p, p.ca, a_room, "fleet:bravo-lab:b-chief: Green since noon."))
+        goto out;
+    crossed = room_lines(p.ca, a_room);
+    kept = room_lines(p.cb, b_room);
+    g_assert_null(strstr(crossed, "Looking at the runner."));
+    g_assert_nonnull(strstr(kept, "Looking at the runner."));
 out:
     pair_down(&p);
 }
@@ -7470,6 +7548,7 @@ main(int argc, char *argv[])
     g_test_add_func("/fed-link/accept-checks-the-alias-first", test_accept_checks_the_alias_first);
     g_test_add_func("/fed-link/peer-records-stay-true", test_peer_records_stay_true);
     g_test_add_func("/fed-link/answer-errors", test_answer_errors);
+    g_test_add_func("/fed-link/reply-in-parts-crosses-once", test_a_reply_in_parts_crosses_once);
     g_test_add_func("/fed-link/link-keeps-to-the-window", test_link_keeps_to_the_window);
     g_test_add_func("/fed-link/held-answer-after-a-restart", test_held_answer_after_a_restart);
     g_test_add_func("/fed-link/a-remote-result-is-fenced", test_a_remote_result_is_fenced);

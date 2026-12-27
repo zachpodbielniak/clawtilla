@@ -1419,6 +1419,219 @@ test_the_answer_goes_back_into_the_matrix_conversation(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── A reply in parts is one answer (VENTURE #1075) ──────────────── */
+
+/* @agent's turn in @room_id says @text and then calls a tool. */
+static void
+says_before_a_tool(Fixture *fixture, const gchar *agent, const gchar *room_id,
+                   const gchar *text)
+{
+	g_autoptr(ClawtTurnStep) step = clawt_turn_step_new(CLAWT_STEP_TEXT,
+		agent, room_id, text, NULL, NULL, FALSE);
+
+	g_signal_emit_by_name(fixture->daemon->link_server, "step", step);
+}
+
+/* One message of @agent's reply, as the link sends it. */
+static void
+reply_part(Fixture *fixture, const gchar *agent, const gchar *room_id,
+           const gchar *text)
+{
+	g_signal_emit_by_name(fixture->daemon->link_server, "message", agent,
+	                      room_id, text, NULL);
+}
+
+/* The worker's turn: two lines before tool calls, then its answer. */
+static void
+worker_answers_in_parts(Fixture *fixture, const gchar *pair)
+{
+	typing(fixture, "worker", pair, TRUE);
+	says_before_a_tool(fixture, "worker", pair, "I'll look at the runner.");
+	says_before_a_tool(fixture, "worker", pair, "Now the last log.");
+	typing(fixture, "worker", pair, FALSE);
+	reply_part(fixture, "worker", pair, "I'll look at the runner.");
+	reply_part(fixture, "worker", pair, "Now the last log.");
+	reply_part(fixture, "worker", pair, "Green as of ten minutes ago.");
+}
+
+static void
+assert_said(Fixture *fixture, const gchar *room_id, guint at,
+            const gchar *text)
+{
+	g_autoptr(GPtrArray) said = history_of(fixture, room_id);
+
+	g_assert_cmpuint(said->len, >, at);
+	g_assert_cmpstr(clawt_message_get_body(g_ptr_array_index(said, at)), ==,
+	                text);
+}
+
+static void
+test_a_reply_in_parts_wakes_the_asker_once(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) handed = NULL;
+	g_autofree gchar *body = NULL;
+	const gchar *chat;
+	const gchar *pair;
+
+	fixture_setup(&fixture, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = room_of(&fixture, "chief", "user");
+	pair = room_of(&fixture, "chief", "worker");
+
+	chief_asks_from_the_operators_chat(&fixture);
+	worker_answers_in_parts(&fixture, pair);
+
+	/* One turn for the asker, about the answer and nothing before it. */
+	handed = handed_to(&fixture, "chief");
+	body = clawt_mailbox_item_dup_delivered_body(only_in(handed, chat));
+	g_assert_nonnull(strstr(body, "Green as of ten minutes ago."));
+	g_assert_null(strstr(body, "Now the last log."));
+	g_assert_cmpuint(count_in(handed, pair), ==, 0);
+
+	/* The rest is on the record of the room the two share, in order. */
+	assert_said(&fixture, pair, 1, "I'll look at the runner.");
+	assert_said(&fixture, pair, 2, "Now the last log.");
+	assert_said(&fixture, pair, 3, "Green as of ten minutes ago.");
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A turn that ended on a tool call: its last line may have an answer
+ * after it, so it waits, and is the answer when nothing comes.
+ */
+static void
+test_the_last_part_is_the_answer_when_none_follows(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) before = NULL;
+	g_autoptr(GPtrArray) after = NULL;
+	g_autofree gchar *body = NULL;
+	const gchar *chat;
+	const gchar *pair;
+
+	fixture_setup(&fixture, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = room_of(&fixture, "chief", "user");
+	pair = room_of(&fixture, "chief", "worker");
+
+	chief_asks_from_the_operators_chat(&fixture);
+	typing(&fixture, "worker", pair, TRUE);
+	says_before_a_tool(&fixture, "worker", pair, "It is green; filing it.");
+	typing(&fixture, "worker", pair, FALSE);
+	reply_part(&fixture, "worker", pair, "It is green; filing it.");
+
+	before = handed_to(&fixture, "chief");
+	g_assert_cmpuint(count_in(before, chat), ==, 0);
+
+	clawt_daemon_reply_parts_flush(fixture.daemon);
+	after = handed_to(&fixture, "chief");
+	body = clawt_mailbox_item_dup_delivered_body(only_in(after, chat));
+	g_assert_nonnull(strstr(body, "It is green; filing it."));
+
+	fixture_teardown(&fixture);
+}
+
+/* With an agent's steps off nothing tells the parts apart but the wait. */
+static void
+test_a_reply_in_parts_without_steps(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) handed = NULL;
+	g_autofree gchar *body = NULL;
+	const gchar *chat;
+	const gchar *pair;
+
+	fixture_setup(&fixture, NULL);
+	connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	chat = room_of(&fixture, "chief", "user");
+	pair = room_of(&fixture, "chief", "worker");
+	g_assert_true(clawt_agent_config_set_string(
+		clawt_agent_get_config(clawt_agent_manager_get(
+			fixture.daemon->agents, "worker")),
+		"runtime.stream_steps", "false"));
+
+	chief_asks_from_the_operators_chat(&fixture);
+	typing(&fixture, "worker", pair, TRUE);
+	typing(&fixture, "worker", pair, FALSE);
+	reply_part(&fixture, "worker", pair, "I'll look at the runner.");
+	reply_part(&fixture, "worker", pair, "Green as of ten minutes ago.");
+	clawt_daemon_reply_parts_flush(fixture.daemon);
+
+	handed = handed_to(&fixture, "chief");
+	body = clawt_mailbox_item_dup_delivered_body(only_in(handed, chat));
+	g_assert_nonnull(strstr(body, "Green as of ten minutes ago."));
+	assert_said(&fixture, pair, 1, "I'll look at the runner.");
+
+	fixture_teardown(&fixture);
+}
+
+/* A person reads each part as it comes, as before. */
+static void
+test_a_person_is_sent_every_part(void)
+{
+	Fixture fixture = { 0 };
+	const gchar *chat;
+
+	fixture_setup(&fixture, NULL);
+	connect_agent(&fixture, "chief");
+	chat = room_of(&fixture, "chief", "user");
+
+	typing(&fixture, "chief", chat, TRUE);
+	says_before_a_tool(&fixture, "chief", chat, "Looking.");
+	typing(&fixture, "chief", chat, FALSE);
+	reply_part(&fixture, "chief", chat, "Looking.");
+	assert_said(&fixture, chat, 0, "Looking.");
+	reply_part(&fixture, "chief", chat, "All green.");
+	assert_said(&fixture, chat, 1, "All green.");
+
+	fixture_teardown(&fixture);
+}
+
+/* Asked from a Matrix room: one turn there, so one post in the room. */
+static void
+test_a_reply_in_parts_is_one_matrix_turn(void)
+{
+	Fixture fixture = { 0 };
+	const gchar *pair;
+	const gchar *first;
+	ClawtAgent *chief;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *frames = NULL;
+	gboolean is_error;
+
+	fixture_setup(&fixture, MATRIX_CHIEF);
+	chief = connect_agent(&fixture, "chief");
+	connect_agent(&fixture, "worker");
+	pair = room_of(&fixture, "chief", "worker");
+	clawt_link_set_can_inject(clawt_agent_get_link(chief), TRUE);
+	clawt_agent_note_channel_room(chief, "!ops:example.invalid", "matrix",
+	                              "@zach:example.invalid");
+
+	typing(&fixture, "chief", "!ops:example.invalid", TRUE);
+	text = call_tool(&fixture, "chief", "!ops:example.invalid",
+		"clawtilla_message_agent",
+		"{\"agent_id\":\"worker\",\"body\":\"Is the build green?\"}",
+		&is_error);
+	g_assert_false(is_error);
+	typing(&fixture, "chief", "!ops:example.invalid", FALSE);
+	g_free(read_link(&fixture, 0));
+
+	worker_answers_in_parts(&fixture, pair);
+
+	frames = read_link(&fixture, 0);
+	first = strstr(frames, "\"channel\":\"matrix\"");
+	g_assert_nonnull(first);
+	g_assert_null(strstr(first + 1, "\"channel\":\"matrix\""));
+	g_assert_nonnull(strstr(frames, "Green as of ten minutes ago."));
+
+	fixture_teardown(&fixture);
+}
+
 /*
  * The daemon tells an agent's libreclaw it may speak on its Matrix
  * channel, and only an agent that has one.
@@ -1788,6 +2001,16 @@ main(int argc, char **argv)
 	                test_a_handed_back_answer_is_not_summarised);
 	g_test_add_func("/request-answer/daemon/notice-turn-tells-once",
 	                test_a_notice_turn_tells_the_operator_once);
+	g_test_add_func("/request-answer/parts/wakes-the-asker-once",
+	                test_a_reply_in_parts_wakes_the_asker_once);
+	g_test_add_func("/request-answer/parts/last-part-may-be-the-answer",
+	                test_the_last_part_is_the_answer_when_none_follows);
+	g_test_add_func("/request-answer/parts/without-steps",
+	                test_a_reply_in_parts_without_steps);
+	g_test_add_func("/request-answer/parts/a-person-reads-each",
+	                test_a_person_is_sent_every_part);
+	g_test_add_func("/request-answer/parts/one-matrix-turn",
+	                test_a_reply_in_parts_is_one_matrix_turn);
 	g_test_add_func("/request-answer/steer/handed-answer",
 	                test_a_handed_answer_steers_into_the_turn_that_asked);
 	g_test_add_func("/request-answer/matrix/answer-into-the-conversation",

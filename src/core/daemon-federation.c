@@ -7339,6 +7339,9 @@ forward_from_room(
     if (!clawt_fed_room_parse(room, &alias, &local, &remote) || g_strcmp0(from, local) != 0
         || id == NULL || text == NULL)
         return;
+    /* An earlier part of an answer: theirs wakes on what crosses (VENTURE #1075). */
+    if (g_strcmp0(id, self->fed_not_sent) == 0)
+        return;
     /* Work they handed us answers as the task's result, not as a message too. */
     {
         const gchar *task_id = clawt_event_get_detail(event, "task");

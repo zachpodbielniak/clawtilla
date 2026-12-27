@@ -161,7 +161,7 @@ Outside state_dir: `$XDG_DATA_HOME/clawtilla/vms/<id>/` (overlay, seed, key, `ss
 
 ## Libraries
 
-`deps/libreclaw` is the only submodule (pinned to a tag; currently 0.43.1) and brings ai-glib, yaml-glib, mcp-glib, podomation, htmx-glib and matrix-glib (with orm-glib and vodozemac). Always `git submodule update --init --recursive`. libregnum (for lrg/office) is a sibling checkout at `LRG_DIR` (default `../libregnum`), never a submodule; gsurf (browser sessions) at `GSURF_DIR` (`../gsurf`), driven over its control socket, never linked.
+`deps/libreclaw` is the only submodule (pinned to a tag; currently 0.51.2) and brings ai-glib, yaml-glib, mcp-glib, podomation, htmx-glib and matrix-glib (with orm-glib and vodozemac). Always `git submodule update --init --recursive`. libregnum (for lrg/office) is a sibling checkout at `LRG_DIR` (default `../libregnum`), never a submodule; gsurf (browser sessions) at `GSURF_DIR` (`../gsurf`), driven over its control socket, never linked.
 
 ## Build flags
 

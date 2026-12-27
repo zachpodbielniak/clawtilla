@@ -682,7 +682,7 @@ nobody standing outside it.
 
 **** A reply that arrives in parts (since 0.83.0)
 
-A CLI that runs its own tools writes a sentence, calls tools, writes more, and ends with its answer.  Grok CLI does, and ai-glib keeps each stretch of text as its own block (~splits_text_at_tool_use~).  Since libreclaw a839f80 the reply is sent as one ~chat.message_out~ per block, in order, and nothing on the wire says which is the last.  The daemon took the first as the turn's end: the task closed on "I'll read both review reports..." and the closed-exchange rule dropped the rest, the real report among them (VENTURE #194).  Claude Code never splits a reply, so only the Grok agents lost their results.
+A CLI that runs its own tools writes a sentence, calls tools, writes more, and ends with its answer.  Grok CLI does, Claude Code does, and ai-glib keeps each stretch of text as its own block (~splits_text_at_tool_use~).  Since libreclaw a839f80 the reply is sent as one ~chat.message_out~ per block, in order, and nothing on the wire says which is the last.  The daemon took the first as the turn's end: the task closed on "I'll read both review reports..." and the closed-exchange rule dropped the rest, the real report among them (VENTURE #194).  In the room of two agents, each part was handed to the asker as a whole answer: one turn apiece, and one post apiece where the asker had been asked in a Matrix room (VENTURE #1075, fixed in 0.110.6).
 
 ***** There is no end-of-turn frame
 
@@ -707,14 +707,20 @@ libreclaw streams a stretch of prose as a step only when a tool call follows it,
 | none of the steps | the answer: handled at once, as every reply was before |
 | the last step(s) | ambiguous -- an answer may follow, or the turn ended on a tool call |
 
-Only for the assignee of an open task, in that task's thread, after its turn there ended.  Every other reply is handled part by part, as before.
+Two kinds of reply are judged this way, once the turn that wrote them has ended:
+
+- the assignee's, in the thread of its open task;
+- since 0.110.6, an agent's answer to another agent's request, in the room the two share (~dm:~) or that it shares with an agent of another fleet (~fed:~).  An earlier part is recorded in that room and wakes nobody; the answer alone wakes the asker, in the conversation it asked from.  To another fleet only the answer is sent.
+
+Every other reply is handled part by part, as before.  A person reads each part, in your chat or from another fleet, and in a group any part may name a member.
 
 ***** When it waits
 
 An ambiguous part is held for ~orchestration.turn_reply_settle_ms~ (default 1500) on a ~G_PRIORITY_LOW~ timer, so a part already on the socket is read first.  Another part arriving releases it as an earlier part; the timer or the agent's next turn in the room releases it as the answer; ~0~ turns the wait off.  The timer is the bounded fallback, not the main path.  Every part waits this way when the steps no longer account for the parts:
 
 - the CLI continued the turn by itself (~turn-continued~, see above), because libreclaw discards the prose it had buffered at that boundary;
-- libreclaw dropped steps over its queue's cap ("N steps not shown").
+- libreclaw dropped steps over its queue's cap ("N steps not shown");
+- the agent does not stream its steps (~runtime.stream_steps: false~, since 0.110.6).  Its answer to a task or to another agent then always arrives this much later, and with ~0~ here every part is an answer again.
 
 A new turn is the room's typing *edge*, not any ~typing~ true: libreclaw refreshes the indicator every 25 seconds, and reading a refresh as a new turn would forget the steps a long turn had streamed.
 
@@ -1734,7 +1740,7 @@ Four things keep one answer from being told several times (since 0.34.2):
 
 So the agent that asked decides what the answer is for, with the conversation behind it, and anything more it wants from the teammate is a tool call --- a deliberate act, never the text a CLI writes on its way out.  With =answer_in_request_room: false= the answer wakes the asker in the two agents' room, as it did before.
 
-*A request earns exactly one answer.*  The answer used to be only the turn's closing text, so an agent that answered /properly/ --- by calling ~clawtilla_message_agent~ with what it found --- had answered twice: once with the call, which was a fresh request the asker was then invited to answer, and once more with whatever its CLI wrote afterwards ("Sent.").  Two turns for the asker where one was owed, and each able to do the same in return: measured against the real router, one question between two agents that both work this way cost 53 turns before ~max_hops~ ended every branch.  Now the first message an agent sends the asker from the turn their request started /is/ the answer (=deliver_for_tools()=): it invites nothing, carries the request's context, goes back where the question came from, and spends the turn's invite --- so the closing text goes nowhere.  Anything it sends the asker after that is a request of its own, and counts as one.  A turn that ends with no answer, because its =Stop= hook refused every draft, takes the same road once with clawtilla's word for it (since 0.101.0): the asker is told no answer is coming, and is invited to nothing.
+*A request earns exactly one answer.*  A reply its CLI wrote in several parts is still one: the last part is the answer ([[*A reply that arrives in parts (since 0.83.0)][above]]).  The answer used to be only the turn's closing text, so an agent that answered /properly/ --- by calling ~clawtilla_message_agent~ with what it found --- had answered twice: once with the call, which was a fresh request the asker was then invited to answer, and once more with whatever its CLI wrote afterwards ("Sent.").  Two turns for the asker where one was owed, and each able to do the same in return: measured against the real router, one question between two agents that both work this way cost 53 turns before ~max_hops~ ended every branch.  Now the first message an agent sends the asker from the turn their request started /is/ the answer (=deliver_for_tools()=): it invites nothing, carries the request's context, goes back where the question came from, and spends the turn's invite --- so the closing text goes nowhere.  Anything it sends the asker after that is a request of its own, and counts as one.  A turn that ends with no answer, because its =Stop= hook refused every draft, takes the same road once with clawtilla's word for it (since 0.101.0): the asker is told no answer is coming, and is invited to nothing.
 
 *And only so many rounds*, with no person in between: ~orchestration.pair_message_budget~, under [[*pair_message_budget][Loop safety]].
 

@@ -5573,6 +5573,25 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
         }
     }
 
+    /*
+     * An earlier part of the answer to another agent's request: on the
+     * record of their room, and nobody is woken by it (VENTURE #1075).
+     * The answer is the last part, and one request is owed one turn.
+     */
+    if (part == CLAWT_REPLY_PART_INTERIM && !is_operator_room(destination)) {
+        g_autoptr(GError) record_error = NULL;
+
+        ensure_owned_room(self, destination, agent_id);
+        /* Said in the room, and to another fleet only as the answer. */
+        self->fed_not_sent = clawt_message_get_id(message);
+        if (!clawt_mailbox_router_record(self->router, message,
+                                         &record_error))
+            g_warning("daemon: an earlier part of %s's answer was not "
+                      "recorded: %s", agent_id, record_error->message);
+        self->fed_not_sent = NULL;
+        return;
+    }
+
 	/*
 	 * A turn the operator did not ask for, that has already told them
 	 * (since 0.34.2).

@@ -470,7 +470,8 @@ gboolean clawt_task_checkout_read_git_bounded(const gchar         *directory,
  * clawt_task_checkout_read_git_bounded(), which may also read the objects
  * the repository borrows: a `git clone --shared` has none of its own, and
  * a confined git that cannot open the others calls them corrupt (VENTURE
- * #1053).
+ * #1053).  For `status`, which looks into every submodule, that is the
+ * objects each of those borrows too (VENTURE #1077).
  *
  * Whose objects those are is written in the repository, where the agent
  * can write it.  So only the object store of a repository is opened, and

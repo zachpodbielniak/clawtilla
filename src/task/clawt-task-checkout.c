@@ -562,6 +562,8 @@ operator_git_file(
 	}
 }
 
+static gboolean submodules_borrow(const gchar *directory, gint64 deadline);
+
 /*
  * The argv and launcher for one git command in @directory.  A
  * CHECKOUT_READ run is hardened as above: the configuration, the filter
@@ -589,8 +591,20 @@ prepare_git(
 	g_ptr_array_add(argv, (gpointer)"git");
 	g_ptr_array_add(argv, (gpointer)"-C");
 	g_ptr_array_add(argv, (gpointer)directory);
-	for (i = 0; args[i] != NULL; i++)
+	for (i = 0; args[i] != NULL; i++) {
 		g_ptr_array_add(argv, (gpointer)args[i]);
+
+		/*
+		 * A diff looks into every submodule for uncommitted work, only
+		 * to print "-dirty", and fails when it cannot.  An agent is
+		 * shown what a diff prints, so a store named by the agent is
+		 * never opened for one: the look is left out instead, and the
+		 * commit the submodule is at is still compared.
+		 */
+		if (i == 0 && how == CHECKOUT_READ && strcmp(args[0], "diff") == 0 &&
+		    submodules_borrow(directory, deadline))
+			g_ptr_array_add(argv, (gpointer)"--ignore-submodules=dirty");
+	}
 	g_ptr_array_add(argv, NULL);
 
 	launcher = base_launcher(flags, how != CHECKOUT_PLAIN);
@@ -757,10 +771,110 @@ read_git(
 	                   error);
 }
 
-static GPtrArray *populated_submodules(const gchar *directory, GError **error);
+static GPtrArray *populated_submodules(const gchar *directory, gint64 deadline,
+                                       GError **error);
 static gboolean submodule_is_elsewhere(const gchar *path);
 static gchar *cap_diff_text(gchar *text, gsize max_bytes, gboolean *out_truncated);
 static gchar *unquote_git_path(const gchar *text);
+
+/* The stores the repository at @directory borrows from, added to @stores. */
+static gboolean
+add_borrowed_by(
+	const gchar  *directory,
+	gint64        deadline,
+	GPtrArray    *stores,
+	GError      **error
+){
+	const gchar *args[] = { "rev-parse", "--path-format=absolute",
+	                        "--git-common-dir", NULL };
+	g_autofree gchar *common = ask_git(directory, args, deadline);
+	g_autofree gchar *objects = NULL;
+
+	/* Without an answer git says what is wrong with the repository. */
+	if (common == NULL || *g_strstrip(common) != '/')
+		return TRUE;
+
+	objects = g_build_filename(common, "objects", NULL);
+
+	return add_borrowed(objects, 0, stores, error);
+}
+
+/*
+ * The same for the populated submodules of @directory, and theirs: `git
+ * status` runs a status in each of them, under the confinement of the
+ * first.  A submodule git has a git directory of its own for, whose
+ * alternates the repository's say nothing about (VENTURE #1077).
+ */
+static gboolean
+add_borrowed_by_submodules(
+	const gchar  *directory,
+	guint         depth,
+	gint64        deadline,
+	GPtrArray    *stores,
+	GError      **error
+){
+	g_autoptr(GPtrArray) submodules = NULL;
+	guint i;
+
+	if (depth >= BORROWED_DEPTH)
+		return TRUE;
+
+	/* As above: the status says why it cannot be read. */
+	submodules = populated_submodules(directory, deadline, NULL);
+	if (submodules == NULL)
+		return TRUE;
+
+	for (i = 0; i < submodules->len; i++) {
+		g_autofree gchar *path = g_build_filename(directory,
+			(const gchar *)g_ptr_array_index(submodules, i), NULL);
+
+		if (!add_borrowed_by(path, deadline, stores, error) ||
+		    !add_borrowed_by_submodules(path, depth + 1, deadline, stores,
+		                                error))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+/* Whether a submodule of @directory borrows, or from what is no store. */
+static gboolean
+submodules_borrow(
+	const gchar *directory,
+	gint64       deadline
+){
+	g_autoptr(GPtrArray) stores = g_ptr_array_new_with_free_func(g_free);
+
+	return !add_borrowed_by_submodules(directory, 0, deadline, stores,
+	                                   NULL) ||
+	       stores->len > 0;
+}
+
+/*
+ * read_git() for a question whose answer stays with the daemon: it may
+ * read the objects the repository borrows, and a status those of its
+ * submodules.
+ */
+static gboolean
+judge_git(
+	const gchar         *directory,
+	const gchar * const *args,
+	gint64               deadline,
+	gchar              **out_stdout,
+	GError             **error
+){
+	g_autoptr(GPtrArray) stores = g_ptr_array_new_with_free_func(g_free);
+
+	if (!add_borrowed_by(directory, deadline, stores, error))
+		return FALSE;
+
+	if (strcmp(args[0], "status") == 0 &&
+	    !add_borrowed_by_submodules(directory, 0, deadline, stores, error))
+		return FALSE;
+
+	return run_git_how(directory, CHECKOUT_READ, stores, args, deadline,
+	                   out_stdout, error);
+}
 
 /* One non-blocking read.  0 is "nothing ready" or, with @done, EOF. */
 static gssize
@@ -1378,10 +1492,10 @@ clone_had_branch_tip(
 	if (tip == NULL)
 		return TRUE;
 
-	if (read_git(destination, behind, NULL, NULL))
+	if (judge_git(destination, behind, 0, NULL, NULL))
 		return TRUE;
 
-	if (read_git(destination, once, &listed, NULL) && listed != NULL &&
+	if (judge_git(destination, once, 0, &listed, NULL) && listed != NULL &&
 	    strstr(listed, tip) != NULL)
 		return TRUE;
 
@@ -1459,13 +1573,13 @@ clawt_task_checkout_find_unkept(
 	if (mode == CLAWT_CHECKOUT_CLONE) {
 		g_autofree gchar *listed = NULL;
 
-		if (!read_git(destination, refs, &listed, error))
+		if (!judge_git(destination, refs, 0, &listed, error))
 			return FALSE;
 		g_string_append(tips, listed);
 	}
 
 	/* No HEAD commit is a checkout with nothing committed: nothing lost. */
-	if (read_git(destination, head, &at, NULL) && at != NULL)
+	if (judge_git(destination, head, 0, &at, NULL) && at != NULL)
 		g_string_append_printf(tips, "%s HEAD\n", g_strstrip(at));
 
 	kept = ref_objects(repository);
@@ -1503,7 +1617,7 @@ clawt_task_checkout_find_unkept(
 		/* On the task's branch, or on a remote the clone knows. */
 		here[3] = sha;
 		if (mode == CLAWT_CHECKOUT_CLONE &&
-		    read_git(destination, here, &found, NULL) && found != NULL &&
+		    judge_git(destination, here, 0, &found, NULL) && found != NULL &&
 		    *g_strstrip(found) != '\0')
 			continue;
 
@@ -1530,7 +1644,7 @@ clawt_task_checkout_find_unkept(
 	}
 
 	/* A submodule's git directory goes with the checkout in either shape. */
-	submodules = populated_submodules(destination, error);
+	submodules = populated_submodules(destination, 0, error);
 	if (submodules == NULL)
 		return FALSE;
 
@@ -1652,7 +1766,7 @@ clawt_task_checkout_status(
 
 	g_return_val_if_fail(destination != NULL, CLAWT_CHECKOUT_STATUS_UNKNOWN);
 
-	if (!read_git(destination, args, &out, error))
+	if (!judge_git(destination, args, 0, &out, error))
 		return CLAWT_CHECKOUT_STATUS_UNKNOWN;
 
 	return (*g_strstrip(out) != '\0') ? CLAWT_CHECKOUT_STATUS_DIRTY
@@ -1723,6 +1837,7 @@ unquote_git_path(
 static GPtrArray *
 populated_submodules(
 	const gchar  *directory,
+	gint64        deadline,
 	GError      **error
 ){
 	const gchar *args[] = { "ls-files", "--stage", NULL };
@@ -1731,7 +1846,8 @@ populated_submodules(
 	g_auto(GStrv) lines = NULL;
 	guint i;
 
-	if (!read_git(directory, args, &out, error))
+	if (!run_git_how(directory, CHECKOUT_READ, NULL, args, deadline, &out,
+	                 error))
 		return NULL;
 
 	lines = g_strsplit(out, "\n", -1);
@@ -1796,7 +1912,7 @@ clean_level(
 	if (any && !write_git(directory, real, NULL, error))
 		return FALSE;
 
-	submodules = populated_submodules(directory, error);
+	submodules = populated_submodules(directory, 0, error);
 	if (submodules == NULL)
 		return FALSE;
 
@@ -1880,7 +1996,7 @@ submodule_is_elsewhere(
 	                        "--remotes", NULL };
 	g_autofree gchar *out = NULL;
 
-	if (!read_git(path, args, &out, NULL) || out == NULL)
+	if (!judge_git(path, args, 0, &out, NULL) || out == NULL)
 		return FALSE;
 
 	return *g_strstrip(out) == '\0';
@@ -1942,7 +2058,7 @@ clawt_task_checkout_release_submodules(
 		return FALSE;
 	modules = g_build_filename(git_dir, "modules", NULL);
 
-	submodules = populated_submodules(top, error);
+	submodules = populated_submodules(top, 0, error);
 	if (submodules == NULL)
 		return FALSE;
 
@@ -2011,7 +2127,7 @@ clawt_task_checkout_holds_submodules(
 
 	g_return_val_if_fail(destination != NULL, FALSE);
 
-	submodules = populated_submodules(destination, NULL);
+	submodules = populated_submodules(destination, 0, NULL);
 	if (submodules != NULL && submodules->len > 0)
 		return TRUE;
 
@@ -2055,10 +2171,6 @@ clawt_task_checkout_read_git_borrowing(
 	gchar              **out_stdout,
 	GError             **error
 ){
-	const gchar *common_args[] = { "rev-parse", "--path-format=absolute",
-	                               "--git-common-dir", NULL };
-	g_autoptr(GPtrArray) stores = g_ptr_array_new_with_free_func(g_free);
-	g_autofree gchar *common = NULL;
 	gint64 deadline = 0;
 
 	g_return_val_if_fail(directory != NULL, FALSE);
@@ -2067,18 +2179,7 @@ clawt_task_checkout_read_git_borrowing(
 	if (timeout_ms > 0)
 		deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
 
-	/* Without an answer git says what is wrong with the repository. */
-	common = ask_git(directory, common_args, deadline);
-	if (common != NULL && *g_strstrip(common) == '/') {
-		g_autofree gchar *objects = g_build_filename(common, "objects",
-		                                             NULL);
-
-		if (!add_borrowed(objects, 0, stores, error))
-			return FALSE;
-	}
-
-	return run_git_how(directory, CHECKOUT_READ, stores, args, deadline,
-	                   out_stdout, error);
+	return judge_git(directory, args, deadline, out_stdout, error);
 }
 
 /* ── Diff ────────────────────────────────────────────────────────── */

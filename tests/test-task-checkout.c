@@ -1039,6 +1039,177 @@ test_release_keeps_local_commits(void)
 }
 
 /*
+ * A checkout of a repository whose submodule borrows its objects from the
+ * operator's own copy (`submodule update --reference`), and whose nested
+ * submodule does too.  file:// urls: from a plain path git hard-links the
+ * objects, and nothing is borrowed.
+ */
+static gchar *
+checkout_with_borrowed_submodules(
+	const gchar  *root,
+	gchar       **out_repo
+){
+	const gchar *file = "-c protocol.file.allow=always";
+	g_autofree gchar *leaf = g_build_filename(root, "leaf", NULL);
+	g_autofree gchar *sub = g_build_filename(root, "sub", NULL);
+	g_autofree gchar *store = NULL;
+	g_autofree gchar *line = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *dest;
+
+	g_assert_cmpint(g_mkdir_with_parents(leaf, 0700), ==, 0);
+	git_in(leaf, "init -q");
+	write_in(leaf, "l", "leaf\n");
+	git_in(leaf, "add .");
+	git_in(leaf, "commit -q -m leaf");
+
+	g_assert_cmpint(g_mkdir_with_parents(sub, 0700), ==, 0);
+	git_in(sub, "init -q");
+	write_in(sub, "f", "s\n");
+	git_in(sub, "add .");
+	line = g_strdup_printf("%s submodule add -q 'file://%s' nested", file,
+	                       leaf);
+	git_in(sub, line);
+	git_in(sub, "commit -q -m s");
+	g_clear_pointer(&line, g_free);
+
+	*out_repo = scratch_repository(root);
+	line = g_strdup_printf("%s submodule add -q 'file://%s' deps/sub", file,
+	                       sub);
+	git_in(*out_repo, line);
+	git_in(*out_repo, "commit -q -m sub");
+	g_clear_pointer(&line, g_free);
+
+	dest = g_build_filename(root, "ws", "tasks", "01bo", NULL);
+	g_assert_true(clawt_task_checkout_create(*out_repo, NULL, dest,
+	                                         "clawtilla/01bo",
+	                                         CLAWT_CHECKOUT_WORKTREE, NULL,
+	                                         &error));
+	g_assert_no_error(error);
+
+	line = g_strdup_printf("%s submodule update -q --init --reference '%s'",
+	                       file, sub);
+	git_in(dest, line);
+	g_clear_pointer(&line, g_free);
+	store = g_build_filename(dest, "deps", "sub", NULL);
+	line = g_strdup_printf("%s submodule update -q --init --reference '%s'",
+	                       file, leaf);
+	git_in(store, line);
+
+	return dest;
+}
+
+/* A borrowed submodule is judged like any other (VENTURE #1077). */
+static void
+test_borrowed_submodules_are_judged(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *what = NULL;
+	g_autofree gchar *stat = NULL;
+	g_autofree gchar *tasks = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtCheckoutStatus status;
+	guint released = 0;
+	guint kept = 0;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-borrow-XXXXXX", NULL);
+	dest = checkout_with_borrowed_submodules(root, &repo);
+	g_assert_true(exists_in(repo, ".git/worktrees/01bo/modules/deps/sub/"
+	                        "objects/info/alternates"));
+	g_assert_true(exists_in(repo, ".git/worktrees/01bo/modules/deps/sub/"
+	                        "modules/nested/objects/info/alternates"));
+
+	status = clawt_task_checkout_status(dest, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(status, ==, CLAWT_CHECKOUT_STATUS_CLEAN);
+
+	/* Work in either is still work, and a diff still comes. */
+	write_in(dest, "deps/sub/nested/l", "changed\n");
+	g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+	                CLAWT_CHECKOUT_STATUS_DIRTY);
+	write_in(dest, "deps/sub/nested/l", "leaf\n");
+	write_in(dest, "deps/sub/f", "changed\n");
+	g_assert_cmpint(clawt_task_checkout_status(dest, NULL), ==,
+	                CLAWT_CHECKOUT_STATUS_DIRTY);
+	write_in(dest, "README", "mine\n");
+	stat = clawt_task_checkout_diffstat_sync(dest, "HEAD", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(stat, "README"));
+	git_in(dest, "checkout -q -- README");
+	write_in(dest, "deps/sub/f", "s\n");
+
+	/* What it ignores is cleaned out of it. */
+	write_in(repo, ".git/worktrees/01bo/modules/deps/sub/info/exclude",
+	         "built\n");
+	write_in(dest, "deps/sub/built", "output\n");
+	g_assert_true(clawt_task_checkout_clean_ignored(dest, NULL, NULL,
+	                                                &error));
+	g_assert_no_error(error);
+	g_assert_false(exists_in(dest, "deps/sub/built"));
+
+	/* Its commit is on its remote, so nothing is lost with it... */
+	g_assert_true(clawt_task_checkout_find_unkept(repo, dest,
+	                                              "clawtilla/01bo",
+	                                              CLAWT_CHECKOUT_WORKTREE,
+	                                              &what, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(what, ==, NULL);
+
+	/* ...and it is released, and the checkout removed. */
+	g_assert_true(clawt_task_checkout_release_submodules(dest, NULL,
+	                                                     &released, &kept,
+	                                                     &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(released, ==, 1);
+	g_assert_cmpuint(kept, ==, 0);
+	tasks = g_build_filename(root, "ws", "tasks", NULL);
+	g_assert_true(clawt_task_checkout_remove(repo, tasks, dest,
+	                                         "clawtilla/01bo",
+	                                         CLAWT_CHECKOUT_WORKTREE,
+	                                         &error));
+	g_assert_no_error(error);
+	g_assert_false(g_file_test(dest, G_FILE_TEST_EXISTS));
+
+	clawt_test_remove_tree(root);
+}
+
+/* A store that is no repository's is not opened, and is said. */
+static void
+test_a_submodule_borrowing_from_elsewhere_is_said(void)
+{
+	g_autofree gchar *root = NULL;
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *dest = NULL;
+	g_autofree gchar *secret = NULL;
+	g_autofree gchar *line = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (!have_git())
+		return;
+
+	root = g_dir_make_tmp("clawt-checkout-borrow-XXXXXX", NULL);
+	dest = checkout_with_borrowed_submodules(root, &repo);
+	secret = g_build_filename(root, "private", "objects", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(secret, 0700), ==, 0);
+	line = g_strdup_printf("%s\n", secret);
+	write_in(repo, ".git/worktrees/01bo/modules/deps/sub/objects/info/"
+	         "alternates", line);
+
+	g_assert_cmpint(clawt_task_checkout_status(dest, &error), ==,
+	                CLAWT_CHECKOUT_STATUS_UNKNOWN);
+	g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
+	g_assert_nonnull(strstr(error->message, secret));
+	g_assert_null(strstr(error->message, "corrupt"));
+
+	clawt_test_remove_tree(root);
+}
+
+/*
  * A worktree is recorded in the operator's repository, so it is made
  * only on a new branch and outside the operator's tree, and removed only
  * if it really is one of that repository's linked worktrees -- never the
@@ -1602,6 +1773,10 @@ main(
 
 	g_test_add_func("/git-remote/canonical", test_canonical_table);
 	g_test_add_func("/git-remote/parse", test_remotes_parse);
+	g_test_add_func("/task-checkout/borrowed-submodule-status",
+	                test_borrowed_submodules_are_judged);
+	g_test_add_func("/task-checkout/borrowed-from-elsewhere",
+	                test_a_submodule_borrowing_from_elsewhere_is_said);
 	g_test_add_func("/task-checkout/a-plain-git", test_a_plain_git);
 	g_test_add_func("/task-checkout/mode-for-agent", test_mode_for_agent);
 	g_test_add_func("/task-checkout/worktree", test_worktree);

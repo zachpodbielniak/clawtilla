@@ -414,6 +414,41 @@ test_borrowing_from_anywhere_else_is_said(void)
 	disk_teardown(&disk);
 }
 
+/* A clone whose submodule borrows from the operator's copy of it. */
+static void
+test_a_borrowed_submodule_is_judged(void)
+{
+	Disk disk = { 0 };
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *line = NULL;
+	g_autofree gchar *why = NULL;
+
+	if (!git_present())
+		return;
+
+	disk_setup(&disk);
+	disk_make_remote(&disk);
+	room = disk_room(&disk, "task%3Atask-01u");
+	line = g_strdup_printf(
+		GIT " init -q outer && cd outer && "
+		GIT " -c protocol.file.allow=always submodule add -q file://%s sub && "
+		GIT " commit -qm sub && cd .. && "
+		GIT " clone -q outer %s/clone && cd %s/clone && "
+		GIT " -c protocol.file.allow=always submodule update -q --init "
+		"--reference %s && test -s .git/modules/sub/objects/info/alternates",
+		disk.remote, room, room, disk.remote);
+	sh(disk.dir, line);
+
+	if (clawt_session_dir_holds_work(room, 10000, &why))
+		g_error("a clean clone is kept: %s", why);
+
+	sh(room, "cd clone/sub && echo w > w");
+	g_assert_true(clawt_session_dir_holds_work(room, 10000, &why));
+	g_assert_null(strstr(why, "corrupt"));
+
+	disk_teardown(&disk);
+}
+
 static void
 test_a_shared_clone_is_judged_by_its_own_commits(void)
 {
@@ -1706,6 +1741,8 @@ main(int argc, char **argv)
 		test_a_worktree_is_judged_by_its_head);
 	g_test_add_func("/session-dir/check/borrows-from-elsewhere",
 	                test_borrowing_from_anywhere_else_is_said);
+	g_test_add_func("/session-dir/check/borrowed-submodule",
+	                test_a_borrowed_submodule_is_judged);
 	g_test_add_func("/session-dir/check/shared-clone",
 	                test_a_shared_clone_is_judged_by_its_own_commits);
 	g_test_add_func("/session-dir/disk/make-and-trash-stay-inside",

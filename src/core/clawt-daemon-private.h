@@ -654,6 +654,7 @@ struct _ClawtDaemon {
     GHashTable              *fed_invites;     /* message id -> invites a reply */
     GHashTable              *fed_sent;        /* message id -> its room */
     gchar                   *fed_unsent;      /* the last message that could not be queued */
+    const gchar             *fed_not_sent;    /* borrowed: a message being recorded, for this side only */
     GHashTable              *fed_heard;       /* alias + id of one handled -> what became of it */
     GHashTable              *fed_heard_counts; /* alias -> how many of those are its */
     GHashTable              *fed_room_depth;  /* fed: room -> last depth in */
