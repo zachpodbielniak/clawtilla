@@ -278,6 +278,13 @@ main(gint argc, gchar **argv)
 	g_unix_signal_add(SIGTERM, on_signal, NULL);
 	g_unix_signal_add(SIGINT, on_signal, NULL);
 	status = check ? run_check() : run_call(notes_fd, media_fd);
-	g_main_loop_unref(loop);
-	return status;
+	/*
+	 * Not `return`: that runs the exit handlers of every library, and a
+	 * local speech model's are run under its own thread, which is still
+	 * making a sentence nobody waits for any more.  It took the program
+	 * down as often as not when somebody hung up while the agent spoke
+	 * (VENTURE #1073).
+	 */
+	fflush(NULL);
+	_exit(status);
 }

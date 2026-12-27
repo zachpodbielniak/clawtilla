@@ -37,6 +37,13 @@ PeerCall *peer_call_new(MatrixClient        *client,
                         gboolean             ring,
                         PeerCallSay          say);
 
+/* Says RUNG whenever the agent rings @room, for as long as this runs. */
+void peer_call_watch(MatrixClient        *client,
+                     MatrixRoom          *room,
+                     MatrixCryptoMachine *machine,
+                     const gchar         *agent_id,
+                     PeerCallSay          say);
+
 /* Says into the call what is in a WAV file. */
 gboolean peer_call_speak(PeerCall *call, const gchar *path, GError **error);
 

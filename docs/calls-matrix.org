@@ -400,13 +400,14 @@ The logs: =journalctl --user -u livekit -u lk-jwt-service=, and the daemon's lin
 
 ** What was tested
 
-=tests/test-call-matrix-integration.sh= sets all of this up in podman on 127.0.0.1, calls an agent and checks what a person would notice: silence that is explained, then speech both ways, the face, and somebody the agent does not answer talking into the call and not being written down. It needs =CLAWT_TEST_INTEGRATION=1= and nothing paid for:
+=tests/test-call-matrix-integration.sh= sets all of this up in podman on 127.0.0.1, calls an agent and checks what a person would notice: silence that is explained, then speech both ways, the face, somebody the agent does not answer talking into the call and not being written down, and the agent calling you: it rings, is answered, and is heard. It needs =CLAWT_TEST_INTEGRATION=1= and nothing paid for:
 
 #+begin_src sh
 CLAWT_TEST_INTEGRATION=1 bash tests/test-call-matrix-integration.sh
 CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_STACK=synapse bash tests/test-call-matrix-integration.sh
 CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_LIVE_SABOTAGE=no-verify bash tests/test-call-matrix-integration.sh    # must FAIL
 CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_LIVE_SABOTAGE=no-stranger bash tests/test-call-matrix-integration.sh  # must FAIL
+CLAWT_TEST_INTEGRATION=1 CLAWT_CALL_LIVE_SABOTAGE=no-permission bash tests/test-call-matrix-integration.sh  # must FAIL
 #+end_src
 
 | On 2026-12-26 | |

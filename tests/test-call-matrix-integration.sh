@@ -23,7 +23,10 @@
 #      agent's face as a picture;
 #   5. somebody the agent does not answer, whose device is verified all the
 #      same, joins the call and talks: nothing of it is written down;
-#   6. everybody hangs up: the agent leaves, and the call's session is put away.
+#   6. everybody hangs up: the agent leaves, and the call's session is put away;
+#   7. the agent calls its operator (clawtilla_call_user, as its CLI does):
+#      the other client rings, answers, and hears what the agent has to say;
+#      the agent is told that it was answered (VENTURE #1072).
 #
 # The speech service is clawt-speech-mock (a fixed sentence, a tone), and
 # the AI is a fake `claude`, so nothing leaves this machine and nothing is
@@ -36,6 +39,8 @@
 # must make the test FAIL: it is how the test was shown to hear.
 # CLAWT_CALL_LIVE_SABOTAGE=no-stranger makes the third account one the agent
 # answers, and must fail in step 5.
+# CLAWT_CALL_LIVE_SABOTAGE=no-permission does not let the agent call, and
+# must fail in step 7.
 #
 # Behind CLAWT_TEST_INTEGRATION.  Every missing piece is a skip with a
 # reason, decided without starting anything.
@@ -112,6 +117,7 @@ do
 	command -v "${tool}" >/dev/null 2>&1 || skip "${tool} is not installed"
 done
 for binary in "${BUILD}/clawtillad" "${BUILD}/clawtilla" "${BUILD}/clawtilla-call" \
+	"${BUILD}/clawtilla-mcp-server" \
 	"${PEER_BIN}" "${SPEECH_BIN}" "${LIBRECLAW}"
 do
 	[[ -x "${binary}" ]] || skip "no ${binary}: make all, with MATRIX_GLIB=1"
@@ -119,8 +125,8 @@ done
 grep -aq 'matrix-forget' "${LIBRECLAW}" ||
 	skip "${LIBRECLAW} was built without MATRIX_GLIB=1"
 case "${SABOTAGE}" in
-	''|no-verify|no-stranger) ;;
-	*) echo "${NAME}: CLAWT_CALL_LIVE_SABOTAGE must be no-verify or no-stranger"; exit 2 ;;
+	''|no-verify|no-stranger|no-permission) ;;
+	*) echo "${NAME}: CLAWT_CALL_LIVE_SABOTAGE must be no-verify, no-stranger or no-permission"; exit 2 ;;
 esac
 case "${STACK}" in
 	tuwunel) IMAGES=( "${TUWUNEL}" "${LIVEKIT}" "${JWT_ALONE}" ) ;;
@@ -148,6 +154,7 @@ PEER_IN_FD=''
 PEER_OUT_FD=''
 VERIFY_IN_FD=''
 OTHER_IN_FD=''
+MCP_IN_FD=''
 
 cleanup () {
 	local rc=$?
@@ -156,6 +163,7 @@ cleanup () {
 	# A second TERM must not cut this short: containers would outlive it.
 	trap '' INT TERM HUP
 	[[ -n "${VERIFY_IN_FD}" ]] && exec {VERIFY_IN_FD}>&- 2>/dev/null
+	[[ -n "${MCP_IN_FD}" ]] && exec {MCP_IN_FD}>&- 2>/dev/null
 	[[ -n "${OTHER_IN_FD}" ]] && exec {OTHER_IN_FD}>&- 2>/dev/null
 	[[ -n "${PEER_IN_FD}" ]] && exec {PEER_IN_FD}>&- 2>/dev/null
 	[[ -n "${PEER_OUT_FD}" ]] && exec {PEER_OUT_FD}<&- 2>/dev/null
@@ -192,7 +200,7 @@ fail () {
 
 	echo "${NAME}: FAILED: ${1}"
 	echo "${NAME}: after $(( SECONDS - STARTED ))s"
-	for log in peer.out peer.err other.out other.err verify.out check.out status.out speech.out daemon.log \
+	for log in peer.out peer.err other.out other.err verify.out check.out status.out speech.out mcp.out mcp.err daemon.log \
 		state/agents/agent/libreclaw.log
 	do
 		[[ -s "${RUN}/${log}" ]] || continue
@@ -730,6 +738,57 @@ is_put_away () {
 	ctl session list agent --archived | grep -q Call
 }
 wait_for "${CALL_DEADLINE}" "the call was not put away" is_put_away
+
+# ── 7. The agent calls ────────────────────────────────────────────────
+
+yq -i ".calls.matrix_user = \"${PEER_MXID}\"" "${RUN}/clawtilla.yaml" ||
+	fail "saying who the operator is"
+ctl config reload >/dev/null </dev/null || fail 'config reload'
+if [[ "${SABOTAGE}" != 'no-permission' ]]
+then
+	ctl agent set agent calls.may_call_me true >/dev/null </dev/null ||
+		fail 'letting the agent call'
+fi
+mkfifo "${RUN}/mcp.in"
+exec {MCP_IN_FD}<>"${RUN}/mcp.in"
+"${BUILD}/clawtilla-mcp-server" --agent agent --socket "${RUN}/d.sock" \
+	--token-file "${RUN}/state/agents/agent/token" \
+	< "${RUN}/mcp.in" > "${RUN}/mcp.out" 2> "${RUN}/mcp.err" &
+PIDS[mcp]=$!
+said="$(grep -c '^SAID The backup' "${RUN}/speech.out" || true)"
+printf '%s\n' \
+	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"call","version":"1"}}}' \
+	'{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+	'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"clawtilla_call_user","arguments":{"reason":"the backup failed","say":"The backup failed last night."}}}' \
+	>&"${MCP_IN_FD}"
+expect "${CALL_DEADLINE}" '^RUNG$'
+in_status 'the backup failed' || fail "call status does not say why it rings"
+[[ "${said}" -eq 0 ]] || fail "it was said before there was a call"
+say 'the agent rings'
+peer joincall
+peer listen
+# Whoever called is there first, and either can be said first.
+expect "${CALL_DEADLINE}" '^(INCALL|THERE)$'
+expect "${CALL_DEADLINE}" '^(INCALL|THERE)$'
+wait_for "${CALL_DEADLINE}" "what it called about was not said" \
+	grep -q '^SAID The backup failed last night' "${RUN}/speech.out"
+expect "${CALL_DEADLINE}" '^HEARD$'
+say 'what it called about was heard'
+wait_for "${CALL_DEADLINE}" "the agent was not told that they answered" \
+	grep -q 'They answered over Matrix' "${RUN}/mcp.out"
+before="$(grep -c '^SAID And a good' "${RUN}/speech.out")"
+answered_more () {
+	[[ "$(grep -c '^SAID And a good' "${RUN}/speech.out")" -gt "${before}" ]]
+}
+peer speak "${RUN}/hello.wav"
+wait_for "${CALL_DEADLINE}" "who answered gets no answer" answered_more
+# Only now: what is heard before is the end of the first sentence.
+peer listen
+expect "${CALL_DEADLINE}" '^HEARD$'
+say 'and it answers them'
+peer hangup
+expect "${CALL_DEADLINE}" '^HUNGUP$'
+wait_for "${CALL_DEADLINE}" "the agent's call did not end" in_status 'Nobody is on a call'
 peer quit
 no_helper () {
 	! pgrep -P "${PIDS[daemon]}" -x clawtilla-call

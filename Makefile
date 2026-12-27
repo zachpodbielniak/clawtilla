@@ -1748,7 +1748,13 @@ $(OUTDIR)/tests/test-backup: $(CLI_BIN_TARGET)
 # The offline validator test exercises argument parsing in the real CLI.
 $(OUTDIR)/tests/test-config-offline: $(CLI_BIN_TARGET)
 # The call connection test starts the real clawtilla-call.
-$(OUTDIR)/tests/test-call-connect: $(CALL_BIN_TARGET)
+$(OUTDIR)/tests/test-call-connect: $(CALL_BIN_TARGET) $(OUTDIR)/tests/libfake-sherpa.so
+# With ai-glib's stand-in for sherpa-onnx, whose voice can be held.
+FAKE_SHERPA_DIR = deps/libreclaw/deps/ai-glib
+$(OUTDIR)/tests/libfake-sherpa.so: $(FAKE_SHERPA_DIR)/tests/fake-sherpa.c \
+		$(FAKE_SHERPA_DIR)/deps/sherpa-onnx-c-api/c-api.h | $(OUTDIR)/tests
+	$(CC) $(filter-out -fsanitize=%,$(CFLAGS)) -I$(FAKE_SHERPA_DIR) -shared \
+		-o $@ $< $(LDFLAGS)
 # And this one the CLI, which asks the daemon to start it too.
 $(OUTDIR)/tests/test-call-cli: $(CLI_BIN_TARGET) $(CALL_BIN_TARGET)
 # The agent socket test asks with the CLI and with a container's client.

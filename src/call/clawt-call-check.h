@@ -51,7 +51,8 @@ void clawt_call_check_async(JsonObject          *hear,
  *
  * Returns: (transfer full): `speak` and `hear`, each with `ok`, `ms` until
  *   the first sound or the final words, and `error` when it is not; `hear`
- *   has the `text` it heard
+ *   has the `text` it heard, and `speak` has `advice` when it works and is
+ *   too slow to talk with
  *
  * Since: 0.107.0
  */

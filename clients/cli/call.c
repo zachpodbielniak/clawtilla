@@ -425,6 +425,9 @@ print_half(JsonObject *report, const gchar *member, const gchar *title)
 	        *leaves != '\0' ? "" : "; no sound leaves the daemon's machine");
 	if (*text_of(half, "text") != '\0')
 		g_print("          it heard: %s\n", text_of(half, "text"));
+	if (*text_of(half, "advice") != '\0')
+		g_print("          too slow to talk with: %s\n",
+		        text_of(half, "advice"));
 	return TRUE;
 }
 

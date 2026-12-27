@@ -70,6 +70,12 @@ struct _ClawtCallEngine {
 	gboolean            shrinking;
 	gboolean            showing;     /* the last one sent was a picture */
 
+	/* A voice that takes too long to begin what it is to say. */
+	GSource            *slow_timer;
+	guint               slow_ms;
+	gchar              *slow_advice;
+	gboolean            slow;        /* and it was said */
+
 	gboolean            group;
 	gboolean            over;
 };
@@ -96,6 +102,15 @@ send_note(ClawtCallEngine *self, JsonObject *note)
 	json_object_unref(note);
 }
 
+static void
+clear_slow_timer(ClawtCallEngine *self)
+{
+	if (self->slow_timer == NULL)
+		return;
+	g_source_destroy(self->slow_timer);
+	g_clear_pointer(&self->slow_timer, g_source_unref);
+}
+
 /* The end of the call, once, and both connections with it. */
 static void
 end_call(ClawtCallEngine *self, const gchar *reason)
@@ -105,6 +120,7 @@ end_call(ClawtCallEngine *self, const gchar *reason)
 	self->over = TRUE;
 
 	g_object_ref(self);
+	clear_slow_timer(self);
 	if (self->session != NULL)
 		ai_voice_session_stop(self->session);
 	if (self->realtime != NULL)
@@ -370,13 +386,68 @@ on_transcript(AiVoiceSession *session, const gchar *speaker, const gchar *text,
 	send_note(user_data, note);
 }
 
+static void
+send_trouble(ClawtCallEngine *self, const gchar *text)
+{
+	JsonObject *note = note_new("trouble");
+
+	if (text != NULL)
+		json_object_set_string_member(note, "text", text);
+	send_note(self, note);
+}
+
+/*
+ * A silence says nothing about whose it is: the agent has answered, and the
+ * caller hears nothing for as long as the voice takes (VENTURE #1072).
+ */
+static gboolean
+on_slow_voice(gpointer user_data)
+{
+	ClawtCallEngine *self = user_data;
+	g_autofree gchar *text = g_strdup_printf("the voice is too slow: %.0f "
+		"seconds and nothing to hear yet; %s", self->slow_ms / 1000.0,
+		self->slow_advice);
+
+	g_clear_pointer(&self->slow_timer, g_source_unref);
+	if (!self->slow)
+		send_trouble(self, text);
+	self->slow = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+/* The first sound of a sentence, or more of it. */
+static void
+on_voice(AiSpeechSynthesizer *voice, GBytes *pcm, gint rate,
+         gpointer user_data)
+{
+	ClawtCallEngine *self = user_data;
+
+	(void)voice;
+	(void)pcm;
+	(void)rate;
+
+	/* In time, or the end of one that was not: only the first says that. */
+	if (self->slow_timer == NULL)
+		return;
+	clear_slow_timer(self);
+	if (self->slow)
+		send_trouble(self, NULL);
+	self->slow = FALSE;
+}
+
 /* A sentence, as it begins to be spoken. */
 static void
 on_reply(AiVoiceSession *session, const gchar *text, gpointer user_data)
 {
+	ClawtCallEngine *self = user_data;
 	JsonObject *note = note_new("caption");
 
 	(void)session;
+
+	clear_slow_timer(self);
+	self->slow_timer = g_timeout_source_new(self->slow_ms);
+	g_source_set_callback(self->slow_timer, on_slow_voice, self, NULL);
+	g_source_attach(self->slow_timer, g_main_context_get_thread_default());
 
 	json_object_set_string_member(note, "who", "agent");
 	json_object_set_string_member(note, "text", text);
@@ -403,12 +474,15 @@ on_state(GObject *session, GParamSpec *pspec, gpointer user_data)
 {
 	JsonObject *note = note_new("state");
 	g_autoptr(GEnumClass) klass = g_type_class_ref(AI_TYPE_VOICE_STATE);
-	GEnumValue *value = g_enum_get_value(klass,
-		(gint)ai_voice_session_get_state(AI_VOICE_SESSION(session)));
+	AiVoiceState state = ai_voice_session_get_state(AI_VOICE_SESSION(session));
+	GEnumValue *value = g_enum_get_value(klass, (gint)state);
 	gboolean muted = FALSE;
 
 	(void)pspec;
 
+	/* Talked over: nobody waits for that sentence. */
+	if (state != AI_VOICE_SPEAKING)
+		clear_slow_timer(user_data);
 	g_object_get(session, "muted", &muted, NULL);
 	json_object_set_string_member(note, "state",
 	                              value != NULL ? value->value_nick : "");
@@ -420,12 +494,13 @@ on_state(GObject *session, GParamSpec *pspec, gpointer user_data)
 static void
 on_trouble(AiVoiceSession *session, GError *error, gpointer user_data)
 {
-	JsonObject *note = note_new("trouble");
+	ClawtCallEngine *self = user_data;
 
 	(void)session;
 
-	json_object_set_string_member(note, "text", error->message);
-	send_note(user_data, note);
+	/* This one stands now, and a voice that keeps up does not end it. */
+	self->slow = FALSE;
+	send_trouble(self, error->message);
 }
 
 /* ── From the daemon ─────────────────────────────────────────────── */
@@ -599,6 +674,11 @@ begin(ClawtCallEngine *self, JsonObject *note)
 		             NULL);
 	if (face != NULL)
 		self->portrait = clawt_call_portrait_new(face);
+	self->slow_ms = (guint)CLAMP(json_object_get_int_member_with_default(note,
+		"slow_ms", CLAWT_CALL_SPEECH_SLOW_MS), 1, G_MAXINT);
+	self->slow_advice = clawt_call_speech_dup_slow_advice(
+		speak != NULL ? speak : empty);
+	g_signal_connect(self->synthesizer, "audio", G_CALLBACK(on_voice), self);
 	g_signal_connect(self->session, "transcript", G_CALLBACK(on_transcript),
 	                 self);
 	g_signal_connect(self->session, "reply", G_CALLBACK(on_reply), self);
@@ -724,6 +804,9 @@ clawt_call_engine_dispose(GObject *object)
 	guint i;
 
 	self->over = TRUE;
+	clear_slow_timer(self);
+	if (self->synthesizer != NULL)
+		g_signal_handlers_disconnect_by_data(self->synthesizer, self);
 	if (self->face_timer != NULL) {
 		g_source_destroy(self->face_timer);
 		g_clear_pointer(&self->face_timer, g_source_unref);
@@ -771,6 +854,7 @@ clawt_call_engine_finalize(GObject *object)
 	clawt_call_portrait_free(self->portrait);
 	g_free(self->screen);
 	g_free(self->greeting);
+	g_free(self->slow_advice);
 
 	G_OBJECT_CLASS(clawt_call_engine_parent_class)->finalize(object);
 }

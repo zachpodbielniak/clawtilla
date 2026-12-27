@@ -750,6 +750,82 @@ test_speech_made(void)
 	}
 }
 
+static const gchar *
+trouble_after(Fixture *fixture, guint from)
+{
+	JsonObject *note;
+
+	clawt_test_call_wait((note = find_note(fixture, "trouble", from)) != NULL);
+	return json_object_get_string_member_with_default(note, "text", "");
+}
+
+/*
+ * A voice that takes too long is named, with what to do, while the caller
+ * sits in the silence; once, however many sentences it is late with; and
+ * it is over when it keeps up again (VENTURE #1072).
+ */
+static void
+test_slow_voice(Fixture *fixture, gconstpointer data)
+{
+	const gchar *said;
+	guint from;
+
+	(void)data;
+	test_voice_delay_ms = 400;
+	tell(fixture, "{\"kind\":\"say\",\"text\":\"One.\"}");
+	said = trouble_after(fixture, 0);
+	g_assert_nonnull(strstr(said, "the voice is too slow"));
+	g_assert_nonnull(strstr(said, "vits-piper-en_US-amy-low"));
+	g_assert_null(strstr(fixture->caller->heard->str, "One."));
+	from = index_of(fixture, find_note(fixture, "trouble", 0)) + 1;
+
+	tell(fixture, "{\"kind\":\"say\",\"text\":\"Two.\"}");
+	clawt_test_call_wait(strstr(fixture->caller->heard->str, "Two.") != NULL);
+	g_assert_null(find_note(fixture, "trouble", from));
+
+	test_voice_delay_ms = 0;
+	tell(fixture, "{\"kind\":\"say\",\"text\":\"Three.\"}");
+	g_assert_cmpstr(trouble_after(fixture, from), ==, "");
+}
+
+/* One that keeps up is not spoken of, nor is one that was talked over. */
+static void
+test_voice_in_time(Fixture *fixture, gconstpointer data)
+{
+	(void)data;
+	tell(fixture, "{\"kind\":\"say\",\"text\":\"One.\"}");
+	clawt_test_call_wait(strstr(fixture->caller->heard->str, "One.") != NULL);
+	clawt_test_call_settle(150);
+	g_assert_null(find_note(fixture, "trouble", 0));
+}
+
+/* What is said about it, for each kind of voice. */
+static void
+test_slow_advice(void)
+{
+	static const gchar * const rows[][2] = {
+		{ "{\"service\":\"local\",\"model\":\"/m/kokoro-int8-en-v0_19\"}",
+		  "vits-piper-en_US-amy-low" },
+		{ "{\"service\":\"local\",\"model\":\"/m/vits-piper-x\"}",
+		  "too slow, for a voice of its own" },
+		{ "{\"service\":\"openai\",\"url\":\"http://x/v1\"}",
+		  "the service in calls.speak" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		g_autoptr(GBytes) text = g_bytes_new_static(rows[i][0],
+		                                            strlen(rows[i][0]));
+		g_autoptr(JsonObject) speak = clawt_call_media_parse_json(text);
+		g_autofree gchar *advice = clawt_call_speech_dup_slow_advice(speak);
+
+		g_assert_nonnull(strstr(advice, rows[i][1]));
+	}
+}
+
+#define SLOW ",\"slow_ms\":100,\"speak\":{\"service\":\"local\"," \
+             "\"model\":\"/models/kokoro-int8-en-v0_19\"}}"
+
 #define BEGIN "{\"kind\":\"begin\",\"name\":\"otter\",\"filler_ms\":60," \
               "\"filler\":\"One second.\""
 
@@ -777,7 +853,10 @@ main(int argc, char *argv[])
 	ENGINE("daemon-gone", BEGIN "}", test_daemon_gone);
 	ENGINE("caller-gone", BEGIN "}", test_caller_gone);
 	ENGINE("not-set-up", NULL, test_not_set_up);
+	ENGINE("voice/slow", BEGIN SLOW, test_slow_voice);
+	ENGINE("voice/in-time", BEGIN SLOW, test_voice_in_time);
 #undef ENGINE
+	g_test_add_func("/call-engine/voice/advice", test_slow_advice);
 	g_test_add_func("/call-engine/speech/check", test_speech_check);
 	g_test_add_func("/call-engine/speech/leaves", test_speech_leaves);
 	g_test_add_func("/call-engine/speech/address", test_speech_address);

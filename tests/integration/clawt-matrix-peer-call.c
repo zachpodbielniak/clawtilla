@@ -16,6 +16,7 @@
  * "heard" means that sound went from that service through the helper, the
  * daemon's agent, the encryption and LiveKit, and arrived as itself.
  *
+ *   RUNG                     the agent rings; `joincall` answers
  *   INCALL                   the call is joined, and has rung
  *   THERE                    the agent is in the call
  *   GONE                     and is not any more
@@ -337,6 +338,40 @@ on_joined(GObject *source, GAsyncResult *result, gpointer user_data)
 		}
 	}
 	self->say("INCALL");
+}
+
+typedef struct {
+	PeerCallSay  say;
+	gchar       *agent_id;
+} Watch;
+
+static void
+on_notification(MatrixRtcSession *session, MatrixRtcNotification *ring,
+                gpointer user_data)
+{
+	Watch *watch = user_data;
+
+	(void)session;
+	if (matrix_rtc_notification_get_kind(ring) ==
+	    	MATRIX_RTC_NOTIFICATION_KIND_RING &&
+	    g_strcmp0(matrix_rtc_notification_get_sender(ring),
+	              watch->agent_id) == 0)
+		watch->say("RUNG");
+}
+
+void
+peer_call_watch(MatrixClient *client, MatrixRoom *room,
+                MatrixCryptoMachine *machine, const gchar *agent_id,
+                PeerCallSay say)
+{
+	/* Both are the process's, like the person who waits for a call. */
+	MatrixRtcSession *session = matrix_rtc_session_new(client, room, machine);
+	Watch *watch = g_new0(Watch, 1);
+
+	watch->say = say;
+	watch->agent_id = g_strdup(agent_id);
+	g_signal_connect(session, "notification-received",
+	                 G_CALLBACK(on_notification), watch);
 }
 
 PeerCall *

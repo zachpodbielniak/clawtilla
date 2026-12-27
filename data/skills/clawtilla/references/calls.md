@@ -154,6 +154,7 @@ group only a ring that names it. Others in the call are never written down.
 | it hears itself | headphones |
 | "Your screen did not turn on" | they closed the picker, or the desktop has no screen-cast portal |
 | you cannot see their picture | your model takes none: `calls.model` with one that does |
+| "the voice is too slow: ...", in `call status` or `call check` | what follows it: for Kokoro, `calls.speak.model: vits-piper-en_US-amy-low` |
 | slow, and its words are shown long before they are heard | `calls.speak.model: vits-piper-en_US-amy-low` |
 | slow, and its words come late too | the agent's `calls.model` and `calls.effort` |
 | speaks only when all is written | its libreclaw is older than 0.49.0 |

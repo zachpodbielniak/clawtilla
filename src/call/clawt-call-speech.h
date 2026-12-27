@@ -91,4 +91,20 @@ GObject *clawt_call_speech_new_recognizer(JsonObject *hear, GError **error);
  */
 GObject *clawt_call_speech_new_synthesizer(JsonObject *speak, GError **error);
 
+/* A voice that needs longer than this to begin a sentence is too slow. */
+#define CLAWT_CALL_SPEECH_SLOW_MS (4000)
+
+/**
+ * clawt_call_speech_dup_slow_advice:
+ * @speak: the `speak` member of a `begin` note
+ *
+ * What to do about a voice that is too slow to talk with: another model
+ * for a local one, and for a service what a person can look at.
+ *
+ * Returns: (transfer full): a sentence, with the setting to change
+ *
+ * Since: 0.110.5
+ */
+gchar *clawt_call_speech_dup_slow_advice(JsonObject *speak);
+
 G_END_DECLS

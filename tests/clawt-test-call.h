@@ -145,6 +145,9 @@ test_ear_init(TestEar *self)
 
 /* ── A voice ─────────────────────────────────────────────────────── */
 
+/* How long the voice takes to begin a sentence. */
+G_GNUC_UNUSED static guint test_voice_delay_ms;
+
 typedef struct { GObject parent; } TestVoice;
 typedef struct { GObjectClass parent; } TestVoiceClass;
 
@@ -152,6 +155,20 @@ static GType test_voice_get_type(void);
 static void test_voice_iface(AiSpeechSynthesizerInterface *iface);
 G_DEFINE_TYPE_WITH_CODE(TestVoice, test_voice, G_TYPE_OBJECT,
 	G_IMPLEMENT_INTERFACE(AI_TYPE_SPEECH_SYNTHESIZER, test_voice_iface))
+
+/* The task's data is the sound; its source the voice. */
+static gboolean
+test_voice_late(gpointer user_data)
+{
+	GTask *task = user_data;
+
+	if (!g_task_return_error_if_cancelled(task)) {
+		g_signal_emit_by_name(g_task_get_source_object(task), "audio",
+		                      g_task_get_task_data(task), 16000);
+		g_task_return_boolean(task, TRUE);
+	}
+	return G_SOURCE_REMOVE;
+}
 
 static void
 test_voice_synthesize_async(AiSpeechSynthesizer *self, const gchar *text,
@@ -161,6 +178,14 @@ test_voice_synthesize_async(AiSpeechSynthesizer *self, const gchar *text,
 	g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
 	g_autoptr(GBytes) pcm = clawt_test_call_sound(text, 200, 0);
 
+	if (test_voice_delay_ms > 0) {
+		g_task_set_task_data(task, g_bytes_ref(pcm),
+		                     (GDestroyNotify)g_bytes_unref);
+		g_timeout_add_full(G_PRIORITY_DEFAULT, test_voice_delay_ms,
+		                   test_voice_late, g_object_ref(task),
+		                   g_object_unref);
+		return;
+	}
 	g_signal_emit_by_name(self, "audio", pcm, 16000);
 	g_task_return_boolean(task, TRUE);
 }

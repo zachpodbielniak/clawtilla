@@ -10,6 +10,7 @@
 #include "clawtilla.h"
 
 #include <ai-glib.h>
+#include <string.h>
 
 #include "call/clawt-call-speech.h"
 
@@ -268,4 +269,27 @@ clawt_call_speech_new_synthesizer(JsonObject *speak, GError **error)
 	if (speed > 0)
 		g_object_set(made, "speed", speed, NULL);
 	return made;
+}
+
+gchar *
+clawt_call_speech_dup_slow_advice(JsonObject *speak)
+{
+	const gchar *service;
+	const gchar *model;
+
+	g_return_val_if_fail(speak != NULL, NULL);
+
+	service = json_object_get_string_member_with_default(speak, "service",
+	                                                     "");
+	model = json_object_get_string_member_with_default(speak, "model", "");
+	if (g_strcmp0(service, "local") != 0)
+		return g_strdup("the service in calls.speak is slow to answer; "
+		                "look at it, or use another");
+	/* The quick one already: it is the machine. */
+	if (strstr(model, "piper") != NULL)
+		return g_strdup("the daemon's machine is too busy, or too slow, for "
+		                "a voice of its own; set calls.speak.service to "
+		                "another");
+	return g_strdup("a Piper voice is much quicker: calls.speak.model: "
+	                "vits-piper-en_US-amy-low");
 }

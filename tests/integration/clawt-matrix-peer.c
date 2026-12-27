@@ -467,6 +467,12 @@ on_timeline_changed(
 	}
 }
 
+static void
+say_line(const gchar *line)
+{
+	say("%s", line);
+}
+
 /*
  * watch_room:
  * @self: the peer
@@ -492,6 +498,8 @@ watch_room(Peer *self)
 		if (room == NULL)
 			return;
 		self->room = g_object_ref(room);
+		peer_call_watch(self->client, room, self->machine, self->agent_id,
+		                say_line);
 		self->timeline = g_object_ref(matrix_room_get_timeline(room));
 		self->timeline_id = g_signal_connect(self->timeline,
 		                                     "items-changed",
@@ -628,12 +636,6 @@ send_text(
 /* ------------------------------------------------------------------ */
 /* The commands                                                       */
 /* ------------------------------------------------------------------ */
-
-static void
-say_line(const gchar *line)
-{
-	say("%s", line);
-}
 
 /*
  * start_call:

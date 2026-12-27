@@ -495,6 +495,62 @@ test_helper_runs(Fixture *fixture, gconstpointer data)
 	g_assert_true(g_subprocess_get_successful(fixture->helper));
 }
 
+/* A directory that looks like a Kokoro model, for a library that is not one. */
+static gchar *
+fake_model(Fixture *fixture)
+{
+	static const gchar * const files[] = {
+		"model.onnx", "voices.bin", "tokens.txt", "lexicon.txt"
+	};
+	gchar *directory = g_build_filename(fixture->directory, "kokoro", NULL);
+	guint i;
+
+	g_assert_cmpint(g_mkdir(directory, 0700), ==, 0);
+	for (i = 0; i < G_N_ELEMENTS(files); i++) {
+		g_autofree gchar *path = g_build_filename(directory, files[i], NULL);
+
+		g_assert_true(g_file_set_contents(path, "", 0, NULL));
+	}
+	return directory;
+}
+
+/*
+ * The call is over while the voice is in the middle of a sentence, which
+ * its library cannot stop.  The stand-in (deps/libreclaw/deps/ai-glib/
+ * tests/fake-sherpa.c) does what the real one does to a program that runs
+ * its exit handlers then: it aborts (VENTURE #1073).
+ */
+static void
+test_helper_mid_sentence(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+	g_autofree gchar *here = g_path_get_dirname(self);
+	g_autofree gchar *library = g_build_filename(here, "libfake-sherpa.so",
+	                                             NULL);
+	g_autofree gchar *model = fake_model(fixture);
+	g_autofree gchar *how = g_strdup_printf("{\"kind\":\"begin\","
+		"\"greeting\":\"held, and never finished.\","
+		"\"hear\":{\"service\":\"openai\",\"url\":\"http://127.0.0.1:9/v1\"},"
+		"\"speak\":{\"service\":\"local\",\"model\":\"%s\"}}", model);
+	gboolean gone = FALSE;
+
+	(void)data;
+	g_setenv("AI_SHERPA_LIBRARY", library, TRUE);
+	start_helper(fixture, how);
+	g_unsetenv("AI_SHERPA_LIBRARY");
+	g_subprocess_wait_async(fixture->helper, NULL, on_gone, &gone);
+	join(fixture);
+	clawt_test_call_wait(clawt_call_get_state(fixture->call) ==
+	                     CLAWT_CALL_STATE_LIVE);
+	/* For its thread to be well inside the sentence. */
+	clawt_test_call_settle(300);
+	clawt_call_end(fixture->call, "you hung up");
+	clawt_test_call_wait(gone);
+	g_assert_true(g_subprocess_get_if_exited(fixture->helper));
+	g_assert_cmpint(g_subprocess_get_exit_status(fixture->helper), ==, 0);
+	g_assert_cmpstr(fixture->ended, ==, "you hung up");
+}
+
 /* It dies in the middle: the call ends, and says so. */
 static void
 test_helper_dies(Fixture *fixture, gconstpointer data)
@@ -622,7 +678,10 @@ test_check(void)
 	g_autoptr(GObject) ear = g_object_new(test_ear_get_type(), NULL);
 	g_autoptr(GObject) deaf = g_object_new(test_mute_get_type(), NULL);
 	g_autoptr(GObject) voice = g_object_new(test_voice_get_type(), NULL);
+	g_autoptr(JsonObject) local = from_json("{\"service\":\"local\","
+	                                        "\"model\":\"/m/kokoro\"}");
 	g_autoptr(JsonObject) good = NULL;
+	g_autoptr(JsonObject) tardy = NULL;
 	g_autoptr(JsonObject) slow = NULL;
 	g_autoptr(JsonObject) mute = NULL;
 	JsonObject *half;
@@ -637,6 +696,20 @@ test_check(void)
 	g_assert_true(json_object_get_boolean_member(half, "ok"));
 	g_assert_cmpstr(json_object_get_string_member(half, "text"), ==,
 	                CLAWT_CALL_CHECK_PHRASE);
+
+	g_assert_false(json_object_has_member(
+		json_object_get_object_member(good, "speak"), "advice"));
+
+	/* A voice nobody can wait for works, and comes with what to do. */
+	test_voice_delay_ms = CLAWT_CALL_SPEECH_SLOW_MS + 100;
+	clawt_call_check_async(nothing, local, ear, voice, 20000, on_checked,
+	                       &tardy);
+	clawt_test_call_wait(tardy != NULL);
+	test_voice_delay_ms = 0;
+	half = json_object_get_object_member(tardy, "speak");
+	g_assert_true(json_object_get_boolean_member(half, "ok"));
+	g_assert_nonnull(strstr(json_object_get_string_member(half, "advice"),
+	                        "vits-piper-en_US-amy-low"));
 
 	/* An ear that never answers is given up on. */
 	clawt_call_check_async(nothing, nothing, deaf, voice, 100, on_checked,
@@ -678,6 +751,7 @@ main(gint argc, gchar **argv)
 	ADD("caller-leaves", test_caller_leaves);
 	ADD("slow-caller", test_slow_caller);
 	ADD("helper/runs", test_helper_runs);
+	ADD("helper/mid-sentence", test_helper_mid_sentence);
 	ADD("helper/dies", test_helper_dies);
 	ADD("helper/not-set-up", test_helper_not_set_up);
 	g_test_add_func("/call-connect/helper/check", test_helper_check);

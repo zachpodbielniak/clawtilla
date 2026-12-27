@@ -23,6 +23,7 @@
 
 typedef struct {
 	JsonObject   *hear;
+	JsonObject   *speak;
 	GObject      *recognizer;
 	GObject      *synthesizer;
 	guint         timeout_ms;
@@ -52,6 +53,7 @@ check_free(gpointer data)
 
 	clear_timer(check);
 	json_object_unref(check->hear);
+	json_object_unref(check->speak);
 	g_clear_object(&check->recognizer);
 	g_clear_object(&check->synthesizer);
 	g_clear_object(&check->cancel);
@@ -297,6 +299,14 @@ on_said(GObject *source, GAsyncResult *result, gpointer user_data)
 		report(check, "speak", 0, NULL, "it answered, with no sound");
 	else
 		report(check, "speak", check->first_ms, NULL, NULL);
+	/* It works, and nobody can hold a conversation with it. */
+	if (spoke && check->first_ms > CLAWT_CALL_SPEECH_SLOW_MS) {
+		g_autofree gchar *advice = clawt_call_speech_dup_slow_advice(
+			check->speak);
+
+		json_object_set_string_member(json_object_get_object_member(
+			check->report, "speak"), "advice", advice);
+	}
 	listen(task);
 }
 
@@ -314,6 +324,7 @@ clawt_call_check_async(JsonObject *hear, JsonObject *speak,
 
 	check = g_new0(Check, 1);
 	check->hear = json_object_ref(hear);
+	check->speak = json_object_ref(speak);
 	check->recognizer = recognizer != NULL ? g_object_ref(recognizer) : NULL;
 	check->synthesizer = synthesizer != NULL ? g_object_ref(synthesizer)
 	                                         : NULL;
