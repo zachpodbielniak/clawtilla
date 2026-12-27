@@ -28,7 +28,11 @@
 
 #include "clawt-test-util.h"
 
-/* Seconds before a handler that never answers fails the binary. */
+/*
+ * Seconds one kind's requests may take before a handler that never answers
+ * fails the binary.  A limit for them all together was one on how busy the
+ * machine is: some 350 kinds take a sanitizer's build minutes on a full one.
+ */
 #define WATCHDOG_SECONDS (240)
 
 /* Microseconds a request is given before the next is sent behind it. */
@@ -355,6 +359,7 @@ test_every_kind(void)
         if (is_asked_last(kind) != (i >= kinds->len)
             || g_strv_contains(not_asked, kind))
             continue;
+        alarm(WATCHDOG_SECONDS);
         for (j = 0; j < payloads->len; j++)
             ask(&fixture, kind, g_ptr_array_index(payloads, j), PATIENCE);
     }

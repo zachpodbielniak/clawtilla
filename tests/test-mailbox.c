@@ -441,12 +441,14 @@ test_requeue_renews_the_lifetime(void)
         clawt_mailbox_item_new("researcher", "chief", "still wanted");
     g_autoptr(ClawtMailboxItem) again = NULL;
     g_autoptr(GError) error = NULL;
-    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
+    gint64 now;
 
     fixture_setup(&fixture);
     clawt_mailbox_set_policy(fixture.mailbox, 1000, CLAWT_OVERFLOW_REJECT,
                              1, 60, 0, 3600);
-    clawt_mailbox_item_set_expires_at(item, now + 1);
+    /* long enough to be leased in on a machine with much else to do */
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    clawt_mailbox_item_set_expires_at(item, now + 3);
     id = clawt_mailbox_post(fixture.mailbox, item, &error);
     g_assert_no_error(error);
 
@@ -461,8 +463,8 @@ test_requeue_renews_the_lifetime(void)
         g_test_assert_expected_messages();
     }
 
-    /* its second has passed while it lay dead */
-    while (g_get_real_time() / G_USEC_PER_SEC <= now + 1)
+    /* its time has passed while it lay dead */
+    while (g_get_real_time() / G_USEC_PER_SEC <= now + 3)
         g_usleep(50 * 1000);
 
     g_assert_true(clawt_mailbox_requeue(fixture.mailbox, id, &error));

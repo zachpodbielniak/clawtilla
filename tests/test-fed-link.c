@@ -49,6 +49,7 @@ typedef struct {
     ClawtDaemon  *b;
     ClawtClient  *ca;        /* the operator's client on A */
     ClawtClient  *cb;        /* ... on B */
+    gboolean      b_stays_in; /* its peer has a public name: stop_dialling() */
 } Pair;
 
 static gchar *
@@ -1334,6 +1335,19 @@ test_outcomes_cross(
         goto out;
     g_assert_nonnull(strstr(clawt_task_get_reason(clawt_task_manager_get(
         clawt_daemon_get_tasks(p.a), failed_proxy)), "Invalid API key"));
+
+    /* Tried again there: open here again, and the answer arrives (#1044). */
+    g_assert_true(clawt_task_manager_retry(b_tasks, clawt_task_get_id(real), "user", &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_task_manager_start(b_tasks, clawt_task_get_id(real)));
+    if (!wait_for_state(&p, p.a, failed_proxy, CLAWT_TASK_RUNNING))
+        goto out;
+    g_assert_true(clawt_task_manager_complete(b_tasks, clawt_task_get_id(real),
+                                              "the build is green now"));
+    if (!wait_for_state(&p, p.a, failed_proxy, CLAWT_TASK_COMPLETED))
+        goto out;
+    g_assert_cmpstr(clawt_task_get_result(clawt_task_manager_get(
+        clawt_daemon_get_tasks(p.a), failed_proxy)), ==, "the build is green now");
 
     /* Stalled there, then called off there: the proxy ends cancelled (#921). */
     real = cross_one(&p, "sort the backlog", &stalled_proxy);
@@ -3584,6 +3598,20 @@ one_down(
         ;
 }
 
+/*
+ * Takes away the tick that dials @daemon's fleets.  It is due a second
+ * after a start or a new address, so a test that gives a peer a public name
+ * looked that name up whenever the machine was slow enough -- and ended
+ * there, a test's directories having none of GIO's proxy settings.
+ */
+static void
+stop_dialling(
+    ClawtDaemon *daemon
+){
+    g_source_destroy(daemon->fed_tick);
+    g_clear_pointer(&daemon->fed_tick, g_source_unref);
+}
+
 /* ... and back again, from its own files. */
 static void
 one_up(
@@ -3596,6 +3624,9 @@ one_up(
 
     g_assert_true(clawt_daemon_start(daemon, &error));
     g_assert_no_error(error);
+    /* before anything runs the loop */
+    if (!is_a && p->b_stays_in)
+        stop_dialling(daemon);
     if (is_a)
         p->a = daemon;
     else
@@ -7017,6 +7048,8 @@ test_a_hello_moves_only_so_far(void)
     {
         ClawtFedPeer *peer = clawt_fed_registry_get(p.b->fed_registry, "alpha");
 
+        p.b_stays_in = TRUE;
+        stop_dialling(p.b);
         peer->endpoint = g_strdup("https://one.example.com");
         peer->access_id = g_strdup("ident");
         g_hash_table_replace(p.b->fed_access, g_strdup("alpha"), g_strdup("not-a-real-secret"));
