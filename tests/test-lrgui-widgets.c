@@ -1338,6 +1338,41 @@ test_calls_that_are_on(Fixture *fixture, gconstpointer data)
     g_assert_false(lrg_widget_get_visible(box));
 }
 
+/*
+ * A page is laid out when it is added and not for every line of it: the
+ * agent page wrapped its text thousands of times and took seconds.
+ */
+static void
+test_a_page_is_laid_out_once(void)
+{
+    LrgWidget *place = clawt_lrg_vbox(4.0f);
+    LrgWidget *body = clawt_lrg_vbox(4.0f);
+    LrgWidget *lines[3];
+    guint i;
+
+    lrg_widget_set_size(place, 300.0f, 600.0f);
+    lrg_widget_set_size(body, 300.0f, 0.0f);
+
+    clawt_lrg_build_begin();
+    clawt_lrg_build_begin();
+    for (i = 0; i < G_N_ELEMENTS(lines); i++) {
+        lines[i] = clawt_lrg_label("a line", NULL);
+        clawt_lrg_take(body, lines[i]);
+        g_assert_cmpfloat(lrg_widget_get_y(lines[i]), ==, 0.0f);
+    }
+    clawt_lrg_build_end();
+    clawt_lrg_take(body, clawt_lrg_label("still building", NULL));
+    g_assert_cmpfloat(lrg_widget_get_y(lines[2]), ==, 0.0f);
+    clawt_lrg_build_end();
+
+    clawt_lrg_take(place, body);
+    lrg_widget_layout(place);
+    g_assert_cmpfloat(lrg_widget_get_y(lines[1]), >, 0.0f);
+    g_assert_cmpfloat(lrg_widget_get_y(lines[2]), >,
+                      lrg_widget_get_y(lines[1]));
+    g_object_unref(place);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1402,6 +1437,8 @@ main(int argc, char *argv[])
                     test_face_follows_the_pointer);
     g_test_add_func("/lrgui/widgets/avatar-draws-the-noted-face",
                     test_avatar_draws_the_noted_face);
+    g_test_add_func("/lrgui/widgets/a-page-is-laid-out-once",
+                    test_a_page_is_laid_out_once);
     g_test_add_func("/lrgui/widgets/face-picker-choice",
                     test_face_picker_choice);
 

@@ -44,6 +44,51 @@ clawt_lrg_take(LrgWidget *parent, LrgWidget *child)
     g_object_unref(child);
 }
 
+/* How many builds are under way, and what a box did before we asked. */
+static guint building;
+static void (*box_layout[2])(LrgContainer *box);
+
+static void
+layout_unless_building(LrgContainer *box)
+{
+    if (building == 0)
+        box_layout[LRG_IS_HBOX(box) ? 1 : 0](box);
+}
+
+/*
+ * A box lays itself out each time a child is added, which measures every
+ * child it already has: a page of a hundred wrapping lines wrapped its text
+ * thousands of times and the window stood still for seconds.  libregnum has
+ * no way to add several at once, and its boxes are final types, so the
+ * class is asked for its layout and answers with nothing until the end.
+ */
+void
+clawt_lrg_build_begin(void)
+{
+    if (box_layout[0] == NULL) {
+        const GType types[] = { LRG_TYPE_VBOX, LRG_TYPE_HBOX };
+        guint i;
+
+        for (i = 0; i < G_N_ELEMENTS(types); i++) {
+            /* kept: the class is the library's for as long as it is loaded */
+            LrgContainerClass *klass = g_type_class_ref(types[i]);
+
+            box_layout[i] = klass->layout_children;
+            klass->layout_children = layout_unless_building;
+        }
+    }
+
+    building++;
+}
+
+void
+clawt_lrg_build_end(void)
+{
+    g_return_if_fail(building > 0);
+
+    building--;
+}
+
 void
 clawt_lrg_clear(LrgWidget *container)
 {

@@ -3765,11 +3765,13 @@ body_begin(void)
     ins.body = clawt_lrg_vbox(
         lrg_container_get_spacing(LRG_CONTAINER(ins.place)));
     lrg_widget_set_size(ins.body, lrg_widget_get_width(ins.place), 0.0f);
+    clawt_lrg_build_begin();
 }
 
 static void
 body_end(void)
 {
+    clawt_lrg_build_end();
     clawt_lrg_take(ins.place, ins.body);
 }
 

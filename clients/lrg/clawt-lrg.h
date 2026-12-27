@@ -844,6 +844,14 @@ LrgWidget *clawt_lrg_empty_state(const gchar *title, const gchar *body);
 /* A heading between groups of rows. */
 LrgWidget *clawt_lrg_section(const gchar *title);
 
+/*
+ * Between the two no box lays itself out as children are added to it.  Put
+ * them round the building of a whole page, and add the page to what is on
+ * screen after the second: that lays it out, once.  They nest.
+ */
+void       clawt_lrg_build_begin(void);
+void       clawt_lrg_build_end(void);
+
 /* Removes every child of @container. */
 void       clawt_lrg_clear(LrgWidget *container);
 
