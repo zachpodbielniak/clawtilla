@@ -1282,6 +1282,34 @@ test_a_restart_keeps_a_stalled_tasks_files(void)
 	fixture_teardown(&fixture);
 }
 
+/* So can a failed one. */
+static void
+test_a_failed_task_keeps_its_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *file = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	task = task_with_a_file(&fixture, &file);
+
+	g_assert_true(clawt_task_manager_fail(tasks, clawt_task_get_id(task),
+		"it broke"));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+	g_assert_true(clawt_task_manager_can_retry(tasks,
+		clawt_task_get_id(task), &error));
+	g_assert_no_error(error);
+
+	complete_another_task_and_wait_for_the_cleanup(&fixture);
+	g_assert_true(room_dir_exists(file));
+	g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+
+	fixture_teardown(&fixture);
+}
+
 /* ── Off the main context ────────────────────────────────────────── */
 
 typedef struct {
@@ -1930,6 +1958,8 @@ main(int argc, char **argv)
 		test_a_stalled_task_keeps_its_files);
 	g_test_add_func("/session-dir/daemon/restart-keeps-stalled-files",
 		test_a_restart_keeps_a_stalled_tasks_files);
+	g_test_add_func("/session-dir/daemon/failed-task-keeps-files",
+		test_a_failed_task_keeps_its_files);
 	g_test_add_func("/session-dir/daemon/cleanup-off-the-main-context",
 		test_cleanup_runs_off_the_main_context);
 	g_test_add_func("/session-dir/daemon/startup-sweep",
