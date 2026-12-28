@@ -654,18 +654,17 @@ publish_typing(DaemonFixture *fixture, const gchar *agent_id,
 	clawt_event_bus_publish(fixture->daemon->bus, event);
 }
 
-/* A file wait set by @agent_id through its own tool, as an agent would. */
+/* A tool @agent_id calls, as an agent would. */
 static void
-set_a_wait(DaemonFixture *fixture, const gchar *agent_id)
+call_tool(DaemonFixture *fixture, const gchar *agent_id, const gchar *tool,
+          const gchar *arguments)
 {
 	g_autoptr(JsonParser) parser = json_parser_new();
 	g_autoptr(JsonNode) response = NULL;
-	JsonObject *result;
-	static const gchar request[] =
+	g_autofree gchar *request = g_strdup_printf(
 		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
-		"\"params\":{\"name\":\"clawtilla_wait_until\",\"arguments\":"
-		"{\"label\":\"the gate finishes\",\"kind\":\"file\","
-		"\"path\":\"gate.done\"}}}";
+		"\"params\":{\"name\":\"%s\",\"arguments\":%s}}", tool, arguments);
+	JsonObject *result;
 
 	g_assert_true(json_parser_load_from_data(parser, request, -1, NULL));
 	response = clawt_mcp_tools_call(
@@ -675,6 +674,15 @@ set_a_wait(DaemonFixture *fixture, const gchar *agent_id)
 	result = json_object_get_object_member(json_node_get_object(response),
 	                                       "result");
 	g_assert_false(json_object_get_boolean_member(result, "isError"));
+}
+
+/* A file wait set by @agent_id through its own tool. */
+static void
+set_a_wait(DaemonFixture *fixture, const gchar *agent_id)
+{
+	call_tool(fixture, agent_id, "clawtilla_wait_until",
+	          "{\"label\":\"the gate finishes\",\"kind\":\"file\","
+	          "\"path\":\"gate.done\"}");
 }
 
 static void
@@ -803,6 +811,124 @@ test_daemon_missed_handback(void)
 	                         clawt_task_get_id(parent),
 	                         clawt_task_get_id(child));
 	g_assert_cmpstr(text, ==, expect);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * kudu's running task with two children by oryx, who is working: the
+ * first in review with kudu, the second still running.
+ */
+static void
+start_with_a_child_in_review(DaemonFixture *fixture, ClawtTask **parent,
+                             ClawtTask **reviewed)
+{
+	ClawtTaskManager *tasks;
+	ClawtTask *running;
+
+	daemon_setup(fixture);
+	clawt_stuck_watch_set_budgets(fixture->daemon->stuck, 300, 300, 0);
+	tasks = clawt_daemon_get_tasks(fixture->daemon);
+
+	*parent = clawt_task_manager_create(tasks, "operator", "kudu",
+	                                    "plan it", NULL, NULL);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(*parent)));
+	*reviewed = clawt_task_manager_create(tasks, "kudu", "oryx", "build it",
+	                                      clawt_task_get_id(*parent), NULL);
+	g_assert_nonnull(*reviewed);
+	clawt_task_set_reviewer(*reviewed, "kudu");
+	g_assert_true(clawt_task_manager_start(tasks,
+	                                       clawt_task_get_id(*reviewed)));
+	running = clawt_task_manager_create(tasks, "kudu", "oryx", "test it",
+	                                    clawt_task_get_id(*parent), NULL);
+	g_assert_nonnull(running);
+	g_assert_true(clawt_task_manager_start(tasks, clawt_task_get_id(running)));
+
+	set_working(fixture, "oryx", TRUE);
+	g_assert_true(clawt_task_manager_complete(tasks,
+	                                          clawt_task_get_id(*reviewed),
+	                                          "built"));
+	g_assert_cmpint(clawt_task_get_state(*reviewed), ==, CLAWT_TASK_REVIEW);
+	run_for(fixture->context, 100);
+}
+
+/*
+ * The operator accepts the child and kudu takes no turn: kudu has not
+ * dealt with that result, and the hand-back is missed.
+ */
+static void
+test_daemon_handback_owed_for_a_child_somebody_else_accepted(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *expect = NULL;
+	g_autofree gchar *said = NULL;
+	ClawtTask *parent;
+	ClawtTask *child;
+	guint64 cursor;
+
+	start_with_a_child_in_review(&fixture, &parent, &child);
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+
+	said = clawt_daemon_tasks_review(fixture.daemon, "user",
+	                                 clawt_task_get_id(child), TRUE, NULL,
+	                                 &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(said);
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_COMPLETED);
+
+	run_for(fixture.context, 1200);
+
+	lines = stuck_events(&fixture, cursor);
+	text = joined(lines);
+	expect = g_strdup_printf("%s kudu missed_handback %s",
+	                         clawt_task_get_id(parent),
+	                         clawt_task_get_id(child));
+	g_assert_cmpstr(text, ==, expect);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * kudu accepts the child itself, in a turn, and says on the parent where
+ * it stands: that turn is the hand-back, and its end owes nothing.
+ */
+static void
+test_daemon_no_handback_owed_for_a_child_its_owner_accepted(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *verdict = NULL;
+	g_autofree gchar *progress = NULL;
+	ClawtTask *parent;
+	ClawtTask *child;
+	guint64 cursor;
+
+	start_with_a_child_in_review(&fixture, &parent, &child);
+	cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+
+	set_working(&fixture, "kudu", TRUE);
+	run_for(fixture.context, 100);
+	verdict = g_strdup_printf("{\"task_id\":\"%s\",\"accept\":true}",
+	                          clawt_task_get_id(child));
+	call_tool(&fixture, "kudu", "clawtilla_task_review", verdict);
+	g_assert_cmpint(clawt_task_get_state(child), ==, CLAWT_TASK_COMPLETED);
+	progress = g_strdup_printf("{\"task_id\":\"%s\","
+	                           "\"note\":\"built; the tests still run\"}",
+	                           clawt_task_get_id(parent));
+	call_tool(&fixture, "kudu", "clawtilla_task_progress", progress);
+	run_for(fixture.context, 100);
+	set_working(&fixture, "kudu", FALSE);
+	g_assert_cmpint(clawt_task_get_state(parent), ==, CLAWT_TASK_RUNNING);
+
+	run_for(fixture.context, 1200);
+
+	lines = stuck_events(&fixture, cursor);
+	text = joined(lines);
+	g_assert_cmpstr(text, ==, "");
 
 	daemon_teardown(&fixture);
 }
@@ -1757,6 +1883,10 @@ main(int argc, char **argv)
 	                test_daemon_orphaned_and_a_live_wait);
 	g_test_add_func("/stuck/daemon/missed-handback",
 	                test_daemon_missed_handback);
+	g_test_add_func("/stuck/daemon/handback-owed-for-a-child-somebody-else-accepted",
+	                test_daemon_handback_owed_for_a_child_somebody_else_accepted);
+	g_test_add_func("/stuck/daemon/no-handback-owed-for-a-child-its-owner-accepted",
+	                test_daemon_no_handback_owed_for_a_child_its_owner_accepted);
 	g_test_add_func("/stuck/daemon/hung-turn", test_daemon_hung_turn);
 	g_test_add_func("/stuck/daemon/notice-once-per-stall",
 	                test_daemon_notice_once_per_stall);
