@@ -1117,6 +1117,171 @@ test_a_finished_task_releases_its_room(void)
 	fixture_teardown(&fixture);
 }
 
+/* A new task of chief's whose room's directory holds a plain file. */
+static ClawtTask *
+task_with_a_file(Fixture *fixture, gchar **out_file)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *path = NULL;
+	ClawtTask *task;
+
+	task = clawt_task_manager_create(clawt_daemon_get_tasks(fixture->daemon),
+		"user", "chief", "work", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(task);
+
+	room = clawt_room_manager_task_room_id(clawt_task_get_id(task));
+	path = room_dir(fixture, room);
+	*out_file = g_build_filename(path, "build.log", NULL);
+	g_assert_true(g_file_set_contents(*out_file, "half built\n", -1,
+		&error));
+	g_assert_no_error(error);
+
+	return task;
+}
+
+static gboolean
+room_dir_exists(const gchar *file)
+{
+	g_autofree gchar *path = g_path_get_dirname(file);
+
+	return g_file_test(path, G_FILE_TEST_IS_DIR);
+}
+
+static void
+test_a_completed_task_releases_its_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *file = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	task = task_with_a_file(&fixture, &file);
+
+	g_assert_true(clawt_task_manager_complete(
+		clawt_daemon_get_tasks(fixture.daemon), clawt_task_get_id(task),
+		"built"));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_COMPLETED);
+	pump_until_idle(&fixture, 20000);
+	g_assert_false(room_dir_exists(file));
+
+	fixture_teardown(&fixture);
+}
+
+static void
+test_a_cancelled_task_releases_its_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *file = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	task = task_with_a_file(&fixture, &file);
+
+	g_assert_cmpuint(clawt_task_manager_cancel(
+		clawt_daemon_get_tasks(fixture.daemon), clawt_task_get_id(task),
+		"not wanted", "user"), ==, 1);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_CANCELLED);
+	pump_until_idle(&fixture, 20000);
+	g_assert_false(room_dir_exists(file));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * Every release started so far has ended when this returns: a job counts
+ * as busy from the task change that asked for it.  The completed task's
+ * directory is gone, so a directory still there was kept, not missed.
+ */
+static void
+complete_another_task_and_wait_for_the_cleanup(Fixture *fixture)
+{
+	g_autofree gchar *file = NULL;
+	ClawtTask *task = task_with_a_file(fixture, &file);
+
+	g_assert_true(clawt_task_manager_complete(
+		clawt_daemon_get_tasks(fixture->daemon), clawt_task_get_id(task),
+		"built"));
+	pump_until_idle(fixture, 20000);
+	g_assert_false(room_dir_exists(file));
+}
+
+/* A stalled task can be retried, so its room is not over. */
+static void
+test_a_stalled_task_keeps_its_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *file = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	task = task_with_a_file(&fixture, &file);
+
+	g_assert_true(clawt_task_manager_stall(tasks, clawt_task_get_id(task),
+		"out of turns"));
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_STALLED);
+	g_assert_true(clawt_task_manager_can_retry(tasks,
+		clawt_task_get_id(task), &error));
+	g_assert_no_error(error);
+
+	complete_another_task_and_wait_for_the_cleanup(&fixture);
+	g_assert_true(room_dir_exists(file));
+	g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+
+	fixture_teardown(&fixture);
+}
+
+/* The same task after a restart, where the start-up sweep asks. */
+static void
+test_a_restart_keeps_a_stalled_tasks_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *orphan = NULL;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	task = task_with_a_file(&fixture, &file);
+	task_id = g_strdup(clawt_task_get_id(task));
+	g_assert_true(clawt_task_manager_stall(
+		clawt_daemon_get_tasks(fixture.daemon), task_id, "out of turns"));
+	pump_until_idle(&fixture, 20000);
+
+	/*
+	 * The stall itself may have removed the directory, so it is put
+	 * there again: this is about the sweep alone.
+	 */
+	room = clawt_room_manager_task_room_id(task_id);
+	path = room_dir(&fixture, room);
+	g_assert_true(g_file_set_contents(file, "half built\n", -1, &error));
+	g_assert_no_error(error);
+	orphan = room_dir(&fixture, "task:task-long-gone");
+
+	fixture_stop(&fixture);
+	fixture_start(&fixture);
+	pump_until_idle(&fixture, 30000);
+
+	task = clawt_task_manager_get(clawt_daemon_get_tasks(fixture.daemon),
+		task_id);
+	g_assert_nonnull(task);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_STALLED);
+
+	/* The orphan is gone, so the sweep ran. */
+	g_assert_false(g_file_test(orphan, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(path, G_FILE_TEST_IS_DIR));
+	g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+
+	fixture_teardown(&fixture);
+}
+
 /* ── Off the main context ────────────────────────────────────────── */
 
 typedef struct {
@@ -1757,6 +1922,14 @@ main(int argc, char **argv)
 		test_ending_cleans_up_or_keeps);
 	g_test_add_func("/session-dir/daemon/finished-task-releases",
 		test_a_finished_task_releases_its_room);
+	g_test_add_func("/session-dir/daemon/completed-task-releases-files",
+		test_a_completed_task_releases_its_files);
+	g_test_add_func("/session-dir/daemon/cancelled-task-releases-files",
+		test_a_cancelled_task_releases_its_files);
+	g_test_add_func("/session-dir/daemon/stalled-task-keeps-files",
+		test_a_stalled_task_keeps_its_files);
+	g_test_add_func("/session-dir/daemon/restart-keeps-stalled-files",
+		test_a_restart_keeps_a_stalled_tasks_files);
 	g_test_add_func("/session-dir/daemon/cleanup-off-the-main-context",
 		test_cleanup_runs_off_the_main_context);
 	g_test_add_func("/session-dir/daemon/startup-sweep",
