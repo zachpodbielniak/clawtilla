@@ -15,6 +15,7 @@
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -107,37 +108,16 @@ wait_for_probe(ClawtTaskScopes *scopes, GMainContext *context)
 	g_assert_false(clawt_task_scopes_get_probing(scopes));
 }
 
-static void
-fixture_setup(Fixture *fixture, gconstpointer data)
+static gchar *
+write_fleet_config(const gchar *dir)
 {
 	g_autofree gchar *fake = g_build_filename(CLAWT_TEST_FIXTURES,
 		"fake-libreclaw", NULL);
-	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *config_path = g_build_filename(dir, "config.yaml",
+		NULL);
 	g_autofree gchar *yaml = NULL;
-	g_autofree gchar *cli = NULL;
-	g_autofree gchar *state_dir = NULL;
-	g_autofree gchar *token_path = NULL;
-	g_autofree gchar *token = NULL;
-	g_autofree gchar *socket_path = NULL;
-	g_autofree gchar *workspace = NULL;
 	g_autoptr(GError) error = NULL;
-	ClawtAgent *agent;
-	gint64 until;
 
-	(void)data;
-
-	memset(fixture, 0, sizeof(*fixture));
-	g_queue_init(&fixture->inbound);
-	fixture->dir = g_dir_make_tmp("clawt-task-scope-XXXXXX", &error);
-	g_assert_no_error(error);
-
-	cli = g_build_filename(fixture->dir, "claude", NULL);
-	g_assert_true(g_file_set_contents(cli, FAKE_CLAUDE, -1, NULL));
-	g_assert_cmpint(g_chmod(cli, 0700), ==, 0);
-	fixture->old_cli = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
-	g_setenv("CLAUDE_CODE_PATH", cli, TRUE);
-
-	config_path = g_build_filename(fixture->dir, "config.yaml", NULL);
 	yaml = g_strdup_printf(
 		"daemon:\n"
 		"  tailscale: false\n"
@@ -155,27 +135,45 @@ fixture_setup(Fixture *fixture, gconstpointer data)
 		"      FAKE_LIBRECLAW_SLEEP: \"600\"\n"
 		"    computer:\n"
 		"      type: none\n",
-		fixture->dir, fixture->dir, fixture->dir, fixture->dir,
-		fixture->dir, fake);
+		dir, dir, dir, dir, dir, fake);
 	g_assert_true(g_file_set_contents(config_path, yaml, -1, &error));
 	g_assert_no_error(error);
+	return g_steal_pointer(&config_path);
+}
+
+static void
+fixture_make_dir(Fixture *fixture)
+{
+	g_autofree gchar *cli = NULL;
+	g_autoptr(GError) error = NULL;
+
+	memset(fixture, 0, sizeof(*fixture));
+	g_queue_init(&fixture->inbound);
+	fixture->dir = g_dir_make_tmp("clawt-task-scope-XXXXXX", &error);
+	g_assert_no_error(error);
+
+	cli = g_build_filename(fixture->dir, "claude", NULL);
+	g_assert_true(g_file_set_contents(cli, FAKE_CLAUDE, -1, NULL));
+	g_assert_cmpint(g_chmod(cli, 0700), ==, 0);
+	fixture->old_cli = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
+	g_setenv("CLAUDE_CODE_PATH", cli, TRUE);
 
 	fixture->context = g_main_context_new();
 	g_main_context_push_thread_default(fixture->context);
-	fixture->daemon = clawt_daemon_new(config_path, fixture->context);
-	g_assert_true(clawt_daemon_start(fixture->daemon, &error));
-	g_assert_no_error(error);
-	g_assert_true(clawt_daemon_start_agent(fixture->daemon, "chief",
-		&error));
-	g_assert_no_error(error);
+}
 
-	state_dir = clawt_config_agent_state_dir(
-		clawt_daemon_get_config(fixture->daemon), "chief");
-	token_path = g_build_filename(state_dir, "token", NULL);
+static void
+connect_as_chief(Fixture *fixture, const gchar *daemon_dir,
+		 const gchar *token_path)
+{
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *socket_path = NULL;
+	g_autofree gchar *workspace = NULL;
+
 	g_assert_true(g_file_get_contents(token_path, &token, NULL, NULL));
 	g_strstrip(token);
 
-	socket_path = g_build_filename(fixture->dir, "state", "agents.sock",
+	socket_path = g_build_filename(daemon_dir, "state", "agents.sock",
 		NULL);
 	fixture->channel = lc_clawtilla_channel_new(socket_path, "chief");
 	lc_clawtilla_channel_set_token(fixture->channel, token);
@@ -190,6 +188,33 @@ fixture_setup(Fixture *fixture, gconstpointer data)
 	g_assert_cmpint(g_mkdir_with_parents(workspace, 0700), ==, 0);
 	fixture->sessions = lc_session_manager_new(10, -1, "sonnet", "sys",
 		workspace);
+}
+
+static void
+fixture_setup(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *config_path = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *token_path = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *agent;
+	gint64 until;
+
+	(void)data;
+
+	fixture_make_dir(fixture);
+	config_path = write_fleet_config(fixture->dir);
+	fixture->daemon = clawt_daemon_new(config_path, fixture->context);
+	g_assert_true(clawt_daemon_start(fixture->daemon, &error));
+	g_assert_no_error(error);
+	g_assert_true(clawt_daemon_start_agent(fixture->daemon, "chief",
+		&error));
+	g_assert_no_error(error);
+
+	state_dir = clawt_config_agent_state_dir(
+		clawt_daemon_get_config(fixture->daemon), "chief");
+	token_path = g_build_filename(state_dir, "token", NULL);
+	connect_as_chief(fixture, fixture->dir, token_path);
 
 	agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture->daemon),
 		"chief");
@@ -1477,6 +1502,264 @@ test_leftovers_of_own_tasks_end_at_start(void)
 	leftover_clear(&left_theirs);
 }
 
+typedef struct {
+	gchar       *dir;
+	gchar       *log_path;
+	GSubprocess *process;
+	ClawtClient *client;
+} DaemonProcess;
+
+typedef struct {
+	Fixture       chief;
+	DaemonProcess first;
+	DaemonProcess second;
+} TwoDaemons;
+
+static void
+daemon_process_connect(DaemonProcess *daemon)
+{
+	g_autofree gchar *socket_path = g_build_filename(daemon->dir,
+		"daemon.sock", NULL);
+	gint64 until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	g_clear_object(&daemon->client);
+	daemon->client = clawt_client_new(socket_path);
+	while (!clawt_client_connect(daemon->client, NULL)) {
+		g_assert_cmpint(g_get_monotonic_time(), <, until);
+		g_usleep(50 * 1000);
+	}
+}
+
+static void
+die_with_the_test_program(gpointer data)
+{
+	(void)data;
+	prctl(PR_SET_PDEATHSIG, SIGKILL);
+}
+
+static void
+daemon_process_start(DaemonProcess *daemon)
+{
+	g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+	g_autofree gchar *tests = g_path_get_dirname(self);
+	g_autofree gchar *build = g_path_get_dirname(tests);
+	g_autofree gchar *program = g_build_filename(build, "clawtillad", NULL);
+	g_autofree gchar *config_path = write_fleet_config(daemon->dir);
+	g_autoptr(GSubprocessLauncher) launcher = NULL;
+	g_autoptr(GError) error = NULL;
+
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDERR_MERGE);
+	g_subprocess_launcher_set_stdout_file_path(launcher, daemon->log_path);
+	g_subprocess_launcher_set_child_setup(launcher,
+		die_with_the_test_program, NULL, NULL);
+	daemon->process = g_subprocess_launcher_spawn(launcher, &error, program,
+		"--no-bind", "--config", config_path, NULL);
+	g_assert_no_error(error);
+	daemon_process_connect(daemon);
+}
+
+static void
+daemon_process_kill(DaemonProcess *daemon)
+{
+	g_clear_object(&daemon->client);
+	if (daemon->process == NULL)
+		return;
+	g_subprocess_force_exit(daemon->process);
+	g_assert_true(g_subprocess_wait(daemon->process, NULL, NULL));
+	g_clear_object(&daemon->process);
+}
+
+static void
+daemon_process_init(DaemonProcess *daemon, const gchar *parent,
+		    const gchar *name)
+{
+	g_autofree gchar *log_name = g_strconcat(name, ".log", NULL);
+
+	daemon->dir = g_build_filename(parent, name, NULL);
+	daemon->log_path = g_build_filename(parent, log_name, NULL);
+	g_assert_cmpint(g_mkdir(daemon->dir, 0700), ==, 0);
+}
+
+static void
+show_what_it_said_of_scopes(DaemonProcess *daemon)
+{
+	g_autofree gchar *log = NULL;
+	g_auto(GStrv) lines = NULL;
+	gsize i;
+
+	g_assert_true(g_file_get_contents(daemon->log_path, &log, NULL, NULL));
+	lines = g_strsplit(log, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		if (strstr(lines[i], "task scope") != NULL)
+			g_test_message("%s", lines[i]);
+	}
+}
+
+static void
+daemon_process_clear(DaemonProcess *daemon)
+{
+	daemon_process_kill(daemon);
+	g_clear_pointer(&daemon->dir, g_free);
+	g_clear_pointer(&daemon->log_path, g_free);
+}
+
+static JsonNode *
+daemon_process_ask(DaemonProcess *daemon, const gchar *kind,
+		   const gchar *payload_json, GError **error)
+{
+	return clawt_client_request(daemon->client, kind,
+		json_from_string(payload_json, NULL), error);
+}
+
+static gboolean
+daemon_process_has_task(DaemonProcess *daemon, const gchar *task_id)
+{
+	g_autofree gchar *payload = g_strdup_printf("{\"task\":\"%s\"}",
+		task_id);
+	g_autoptr(JsonNode) shown = daemon_process_ask(daemon, "task.show",
+		payload, NULL);
+
+	return shown != NULL;
+}
+
+static void
+copy_state(DaemonProcess *from, DaemonProcess *to)
+{
+	g_autofree gchar *source = g_build_filename(from->dir, "state", NULL);
+	g_autoptr(GSubprocess) copy = NULL;
+	g_autoptr(GError) error = NULL;
+
+	copy = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error, "cp", "-a",
+		source, to->dir, NULL);
+	g_assert_no_error(error);
+	g_assert_true(g_subprocess_wait_check(copy, NULL, &error));
+	g_assert_no_error(error);
+}
+
+static void
+two_daemons_setup(TwoDaemons *two, gconstpointer data)
+{
+	g_autofree gchar *token_path = NULL;
+	gint64 until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+
+	(void)data;
+
+	fixture_make_dir(&two->chief);
+	daemon_process_init(&two->first, two->chief.dir, "first");
+	daemon_process_init(&two->second, two->chief.dir, "second");
+	daemon_process_start(&two->first);
+
+	token_path = g_build_filename(two->first.dir, "state", "agents",
+		"chief", "token", NULL);
+	while (!g_file_test(token_path, G_FILE_TEST_EXISTS) &&
+	       g_get_monotonic_time() < until)
+		pump(&two->chief, 10);
+	connect_as_chief(&two->chief, two->first.dir, token_path);
+	while (!two->chief.connected && g_get_monotonic_time() < until)
+		pump(&two->chief, 1);
+	g_assert_true(two->chief.connected);
+}
+
+static void
+two_daemons_teardown(TwoDaemons *two, gconstpointer data)
+{
+	daemon_process_clear(&two->second);
+	daemon_process_clear(&two->first);
+	fixture_teardown(&two->chief, data);
+}
+
+static gboolean
+first_daemon_runs_a_task(TwoDaemons *two, Turn *turn)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) created = daemon_process_ask(&two->first,
+		"task.create",
+		"{\"prompt\":\"start the build\",\"agent\":\"chief\"}", &error);
+
+	g_assert_no_error(error);
+	take_turn(&two->chief, turn, TRUE);
+	if (turn->task_cgroup == NULL) {
+		g_test_skip("this host gives the daemon no cgroup to make "
+			"scopes in");
+		stop_sleep(turn->sleep_pid);
+		return FALSE;
+	}
+	g_assert_true(daemon_process_has_task(&two->first, turn->task_id));
+	g_assert_false(process_ended(turn->sleep_pid));
+	return TRUE;
+}
+
+static void
+test_a_restarted_daemon_ends_its_own_leftover(TwoDaemons *two,
+					      gconstpointer data)
+{
+	Turn turn = { 0 };
+	gboolean sleep_ended;
+
+	(void)data;
+
+	if (first_daemon_runs_a_task(two, &turn)) {
+		g_clear_object(&two->chief.channel);
+		daemon_process_kill(&two->first);
+		g_assert_false(ends_within(&two->chief, turn.sleep_pid, 1000));
+
+		daemon_process_start(&two->first);
+		g_assert_true(daemon_process_has_task(&two->first,
+			turn.task_id));
+		sleep_ended = ends_within(&two->chief, turn.sleep_pid,
+			GONE_WITHIN_MS);
+		show_what_it_said_of_scopes(&two->first);
+		g_assert_true(sleep_ended);
+	}
+	turn_clear(&turn);
+}
+
+static void
+test_a_second_daemon_spares_a_task_it_does_not_have(TwoDaemons *two,
+						    gconstpointer data)
+{
+	Turn turn = { 0 };
+	gboolean sleep_ended;
+
+	(void)data;
+
+	copy_state(&two->first, &two->second);
+	if (first_daemon_runs_a_task(two, &turn)) {
+		daemon_process_start(&two->second);
+		g_assert_false(daemon_process_has_task(&two->second,
+			turn.task_id));
+		sleep_ended = ends_within(&two->chief, turn.sleep_pid,
+			GONE_WITHIN_MS);
+		show_what_it_said_of_scopes(&two->second);
+		g_assert_false(sleep_ended);
+		stop_sleep(turn.sleep_pid);
+	}
+	turn_clear(&turn);
+}
+
+static void
+test_a_second_daemon_spares_a_task_of_the_first(TwoDaemons *two,
+						gconstpointer data)
+{
+	Turn turn = { 0 };
+	gboolean sleep_ended;
+
+	(void)data;
+
+	if (first_daemon_runs_a_task(two, &turn)) {
+		copy_state(&two->first, &two->second);
+		daemon_process_start(&two->second);
+		g_assert_true(daemon_process_has_task(&two->second,
+			turn.task_id));
+		sleep_ended = ends_within(&two->chief, turn.sleep_pid,
+			GONE_WITHIN_MS);
+		show_what_it_said_of_scopes(&two->second);
+		g_assert_false(sleep_ended);
+		stop_sleep(turn.sleep_pid);
+	}
+	turn_clear(&turn);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1532,6 +1815,18 @@ main(int argc, char *argv[])
 		test_the_loop_keeps_firing);
 	g_test_add_func("/task-scope/stop-does-not-run-the-daemon-context",
 		test_stop_does_not_run_the_daemon_context);
+	g_test_add("/task-scope/a-restarted-daemon-ends-its-own-leftover",
+		TwoDaemons, NULL, two_daemons_setup,
+		test_a_restarted_daemon_ends_its_own_leftover,
+		two_daemons_teardown);
+	g_test_add("/task-scope/a-second-daemon-spares-a-task-it-does-not-have",
+		TwoDaemons, NULL, two_daemons_setup,
+		test_a_second_daemon_spares_a_task_it_does_not_have,
+		two_daemons_teardown);
+	g_test_add("/task-scope/a-second-daemon-spares-a-task-of-the-first",
+		TwoDaemons, NULL, two_daemons_setup,
+		test_a_second_daemon_spares_a_task_of_the_first,
+		two_daemons_teardown);
 
 	return g_test_run();
 }
