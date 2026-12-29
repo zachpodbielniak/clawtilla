@@ -102,6 +102,13 @@ typedef struct {
     guint           patch_status;       /* every PATCH /ticket/N, or 0 */
     guint           read_status;        /* every GET /ticket/N, or 0 */
     gchar          *read_body;          /* and its body, or NULL */
+
+    /*
+     * One ticket kept as VENTURE keeps it: read as it stands, and a PATCH
+     * with another version than its own is answered 409 and changes nothing.
+     */
+    JsonObject     *kept_ticket;
+    guint           kept_ticket_conflicts;
 } Fixture;
 
 typedef struct {
@@ -232,6 +239,66 @@ fake_assigned(const gchar *rows, const gchar *path)
 
     json_node_take_array(out, page);
     return json_to_string(out, FALSE);
+}
+
+static void
+kept_ticket_set(Fixture *fixture, const gchar *field, const gchar *value)
+{
+    JsonObject *ticket = fixture->kept_ticket;
+
+    json_object_set_string_member(ticket, field, value);
+    json_object_set_int_member(ticket, "version",
+        json_object_get_int_member(ticket, "version") + 1);
+}
+
+static gchar *
+kept_ticket_text(Fixture *fixture)
+{
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+
+    json_node_set_object(node, fixture->kept_ticket);
+    return json_to_string(node, FALSE);
+}
+
+static gboolean
+kept_ticket_is_at(Fixture *fixture, const gchar *path)
+{
+    g_autofree gchar *at = NULL;
+
+    if (fixture->kept_ticket == NULL)
+        return FALSE;
+
+    at = g_strdup_printf("/api/v1/ticket/%" G_GINT64_FORMAT,
+                         json_object_get_int_member(fixture->kept_ticket,
+                                                    "id"));
+    return g_strcmp0(path, at) == 0;
+}
+
+static guint
+kept_ticket_patch(Fixture *fixture, const gchar *body)
+{
+    g_autoptr(JsonNode) node = json_from_string(body, NULL);
+    JsonObject *ticket = fixture->kept_ticket;
+    gint64 version = json_object_get_int_member(ticket, "version");
+    g_autoptr(GList) fields = NULL;
+    JsonObject *patch;
+    GList *l;
+
+    g_assert_nonnull(node);
+    patch = json_node_get_object(node);
+
+    if (json_object_get_int_member(patch, "version") != version) {
+        fixture->kept_ticket_conflicts++;
+        return 409;
+    }
+
+    fields = json_object_get_members(patch);
+    for (l = fields; l != NULL; l = l->next)
+        json_object_set_member(ticket, l->data,
+            json_node_copy(json_object_get_member(patch, l->data)));
+
+    json_object_set_int_member(ticket, "version", version + 1);
+    return 200;
 }
 
 static void
@@ -400,6 +467,11 @@ fake_send(ClawtVentureMirror     *mirror,
         answer->body = g_strdup(fixture->patch_status == 404
             ? "{\"message\":\"No such record: 1\"}"
             : "{\"message\":\"Forbidden: requires the editor role\"}");
+    } else if (kept_ticket_is_at(fixture, path)) {
+        if (g_strcmp0(method, "PATCH") == 0)
+            answer->status = kept_ticket_patch(fixture, body);
+        if (answer->status == 200)
+            answer->body = kept_ticket_text(fixture);
     } else if (g_strcmp0(method, "GET") == 0 &&
                g_str_has_prefix(path, "/api/v1/ticket/") &&
                (fixture->read_status != 0 || fixture->read_body != NULL)) {
@@ -503,6 +575,7 @@ fixture_teardown(Fixture *fixture, gconstpointer data)
     g_clear_pointer(&fixture->open_tasks, g_hash_table_unref);
     g_free(fixture->leads);
     g_free(fixture->read_body);
+    g_clear_pointer(&fixture->kept_ticket, json_object_unref);
     clawt_test_remove_tree(fixture->dir);
     g_free(fixture->dir);
 }
@@ -2067,6 +2140,143 @@ test_intake_retakes_ticket_put_back_after_its_task_completed(
     (void)data;
     g_assert_cmpuint(intakes_of_ticket_put_back_after_its_task_reached(
                          fixture, CLAWT_TASK_COMPLETED), ==, 2);
+}
+
+static gchar *
+reference_of(const gchar *task_id)
+{
+    return g_strdup_printf("clawtilla:%s:%s", g_get_host_name(), task_id);
+}
+
+static const gchar *
+kept_ticket_field(Fixture *fixture, const gchar *field)
+{
+    return json_object_get_string_member(fixture->kept_ticket, field);
+}
+
+static void
+move_task_and_drain(Fixture *fixture, ClawtTask *task, ClawtTaskState state)
+{
+    guint queued = 0;
+
+    clawt_task_set_state(task, state);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    clawt_task_store_outbox_state(fixture->store, clawt_task_get_id(task),
+                                  &queued, NULL, NULL);
+    g_assert_cmpuint(queued, ==, 1);
+
+    drain(fixture);
+    clawt_task_store_outbox_state(fixture->store, clawt_task_get_id(task),
+                                  &queued, NULL, NULL);
+    g_assert_cmpuint(queued, ==, 0);
+}
+
+/* The ticket is kept as the mirror filed it, and shows the stall. */
+static ClawtTask *
+stalled_task_with_a_kept_ticket(Fixture *fixture)
+{
+    ClawtTask *task = save_task(fixture, "lead", "scout", CLAWT_TASK_RUNNING);
+    g_autofree gchar *reference = reference_of(clawt_task_get_id(task));
+    g_autoptr(JsonNode) filed = NULL;
+
+    drain(fixture);
+    fixture->kept_ticket = json_object_ref(
+        body_of(find_sent(fixture, "POST", "/api/v1/ticket"), &filed));
+    json_object_set_int_member(fixture->kept_ticket, "id",
+                               fixture->next_ticket);
+    json_object_set_int_member(fixture->kept_ticket, "version", 1);
+
+    move_task_and_drain(fixture, task, CLAWT_TASK_STALLED);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "blocked");
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpuint(fixture->kept_ticket_conflicts, ==, 0);
+
+    return task;
+}
+
+/*
+ * A stalled task no longer holds its ticket, so intake gives a ticket put
+ * back to todo to a new task -- and the stalled one can still be cancelled.
+ */
+static void
+test_stalled_tasks_cancel_leaves_a_ticket_intake_gave_to_a_newer_task(
+    Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) stalled = NULL;
+    g_autoptr(ClawtTask) newer = NULL;
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *reference = NULL;
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     TRUE);
+    clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
+    stalled = stalled_task_with_a_kept_ticket(fixture);
+
+    kept_ticket_set(fixture, "status", "todo");
+    text = kept_ticket_text(fixture);
+    fixture->assigned = g_strdup_printf("[%s]", text);
+    poll(fixture);
+
+    g_assert_cmpuint(count_intakes_of(fixture, fixture->next_ticket), ==, 1);
+    newer = clawt_task_store_get(fixture->store, fixture->intake_task);
+    g_assert_nonnull(newer);
+    move_task_and_drain(fixture, newer, CLAWT_TASK_RUNNING);
+    reference = reference_of(clawt_task_get_id(newer));
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "in_progress");
+
+    move_task_and_drain(fixture, stalled, CLAWT_TASK_CANCELLED);
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "in_progress");
+}
+
+/* The newer task's reference was written by hand; the mirror skipped it. */
+static void
+test_stalled_tasks_cancel_leaves_a_done_ticket_that_names_a_newer_task(
+    Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) stalled = stalled_task_with_a_kept_ticket(fixture);
+    g_autoptr(ClawtTask) newer = save_task(fixture, "lead", "scout",
+                                           CLAWT_TASK_RUNNING);
+    g_autofree gchar *reference = reference_of(clawt_task_get_id(newer));
+
+    (void)data;
+    bind_named_ticket(fixture, newer, fixture->next_ticket);
+    drain(fixture);
+    kept_ticket_set(fixture, "external_ref", reference);
+    kept_ticket_set(fixture, "status", "done");
+
+    move_task_and_drain(fixture, stalled, CLAWT_TASK_CANCELLED);
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "done");
+}
+
+static void
+test_stalled_tasks_cancel_is_written_over_an_edit_to_its_own_ticket(
+    Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) stalled = stalled_task_with_a_kept_ticket(fixture);
+
+    (void)data;
+    kept_ticket_set(fixture, "priority", "high");
+
+    move_task_and_drain(fixture, stalled, CLAWT_TASK_CANCELLED);
+    g_assert_cmpuint(fixture->kept_ticket_conflicts, ==, 1);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "cancelled");
+    g_assert_cmpstr(kept_ticket_field(fixture, "priority"), ==, "high");
+}
+
+static void
+test_stalled_tasks_cancel_is_written_to_its_own_ticket(Fixture *fixture,
+                                                       gconstpointer data)
+{
+    g_autoptr(ClawtTask) stalled = stalled_task_with_a_kept_ticket(fixture);
+
+    (void)data;
+    move_task_and_drain(fixture, stalled, CLAWT_TASK_CANCELLED);
+    g_assert_cmpuint(fixture->kept_ticket_conflicts, ==, 0);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "cancelled");
 }
 
 /*
@@ -4491,6 +4701,14 @@ main(int argc, char *argv[])
         test_refused_token_is_dead_until_retried);
     ADD("conflict-adopts-the-ticket", test_conflict_adopts_the_ticket);
     ADD("stale-version-is-reread", test_stale_version_is_reread);
+    ADD("stalled-tasks-cancel-leaves-a-ticket-intake-gave-to-a-newer-task",
+        test_stalled_tasks_cancel_leaves_a_ticket_intake_gave_to_a_newer_task);
+    ADD("stalled-tasks-cancel-leaves-a-done-ticket-that-names-a-newer-task",
+        test_stalled_tasks_cancel_leaves_a_done_ticket_that_names_a_newer_task);
+    ADD("stalled-tasks-cancel-is-written-over-an-edit-to-its-own-ticket",
+        test_stalled_tasks_cancel_is_written_over_an_edit_to_its_own_ticket);
+    ADD("stalled-tasks-cancel-is-written-to-its-own-ticket",
+        test_stalled_tasks_cancel_is_written_to_its_own_ticket);
     ADD("notes-become-comments", test_notes_become_comments);
     ADD("a-progress-note-survives-a-failed-send",
         test_a_progress_note_survives_a_failed_send);
