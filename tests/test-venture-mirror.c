@@ -1126,6 +1126,120 @@ last_patched_status(Fixture *fixture, const gchar *path)
 }
 
 /*
+ * A ticket handed out twice.  The first task took ticket 1691 over and is
+ * now @first_state, which the ticket says beside its reference; the
+ * second, running, names the same ticket.  Only what the second one sends is left in
+ * fixture->sent.  Returns the second task; *@first_reference is the first
+ * one's.
+ */
+static ClawtTask *
+hand_the_ticket_out_again(Fixture *fixture, ClawtTaskState first_state,
+                          gchar **first_reference)
+{
+    g_autoptr(ClawtTask) first = save_task(fixture, "lead", "scout",
+                                           CLAWT_TASK_RUNNING);
+    ClawtTask *second;
+    g_autofree gchar *left_as = NULL;
+
+    bind_named_ticket(fixture, first, 1691);
+    fixture->read_body = g_strdup(
+        "{\"id\":1691,\"version\":4,\"title\":\"Port the parser\","
+        "\"status\":\"todo\",\"external_ref\":\"\"}");
+    drain(fixture);
+
+    clawt_task_set_state(first, first_state);
+    g_assert_true(clawt_task_store_save(fixture->store, first, NULL, NULL));
+    drain(fixture);
+
+    left_as = last_patched_status(fixture, "/api/v1/ticket/1691");
+    g_assert_cmpstr(left_as, ==,
+                    clawt_venture_mirror_ticket_status(first_state));
+
+    *first_reference = g_strdup_printf("clawtilla:%s:%s", g_get_host_name(),
+                                       clawt_task_get_id(first));
+    g_free(fixture->read_body);
+    fixture->read_body = g_strdup_printf(
+        "{\"id\":1691,\"version\":9,\"title\":\"Port the parser\","
+        "\"status\":\"%s\",\"assignee\":\"scout-bot\","
+        "\"external_ref\":\"%s\"}", left_as, *first_reference);
+    g_ptr_array_set_size(fixture->sent, 0);
+
+    second = save_task(fixture, "lead", "scout", CLAWT_TASK_RUNNING);
+    bind_named_ticket(fixture, second, 1691);
+    drain(fixture);
+
+    return second;
+}
+
+/*
+ * A ticket whose task has ended is free for the next one, as it is for
+ * intake: the reference the ended task left there is this host's own, and
+ * the second task writes its own over it.  Otherwise the ticket goes on
+ * saying `cancelled` or `done` while its work runs.
+ */
+static void
+assert_the_second_task_takes_over(Fixture *fixture, ClawtTaskState first_state)
+{
+    g_autofree gchar *first_reference = NULL;
+    g_autofree gchar *second_reference = NULL;
+    g_autoptr(ClawtTask) second = hand_the_ticket_out_again(
+        fixture, first_state, &first_reference);
+    g_autoptr(JsonNode) holder = NULL;
+    JsonObject *patch;
+    Sent *takeover;
+
+    g_assert_nonnull(find_sent(fixture, "GET", "/api/v1/ticket/1691"));
+    g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==, 0);
+    takeover = find_sent(fixture, "PATCH", "/api/v1/ticket/1691");
+    g_assert_nonnull(takeover);
+
+    patch = body_of(takeover, &holder);
+    second_reference = g_strdup_printf("clawtilla:%s:%s", g_get_host_name(),
+                                       clawt_task_get_id(second));
+    g_assert_cmpstr(json_object_get_string_member(patch, "external_ref"), ==,
+                    second_reference);
+    g_assert_cmpstr(json_object_get_string_member(patch, "status"), ==,
+                    "in_progress");
+}
+
+static void
+test_named_ticket_of_a_task_that_was_cancelled(Fixture *fixture,
+                                               gconstpointer data)
+{
+    (void)data;
+    assert_the_second_task_takes_over(fixture, CLAWT_TASK_CANCELLED);
+}
+
+static void
+test_named_ticket_of_a_task_that_completed(Fixture *fixture,
+                                           gconstpointer data)
+{
+    (void)data;
+    assert_the_second_task_takes_over(fixture, CLAWT_TASK_COMPLETED);
+}
+
+/* While the first task is open the ticket stays that task's. */
+static void
+test_named_ticket_of_an_open_task_is_left(Fixture *fixture,
+                                          gconstpointer data)
+{
+    g_autofree gchar *first_reference = NULL;
+    g_autoptr(ClawtTask) second = hand_the_ticket_out_again(
+        fixture, CLAWT_TASK_RUNNING, &first_reference);
+    g_autoptr(ClawtVentureRef) ref = NULL;
+
+    (void)data;
+    g_assert_nonnull(find_sent(fixture, "GET", "/api/v1/ticket/1691"));
+    g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==, 0);
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/"), ==, 0);
+
+    ref = clawt_task_store_venture_ref(fixture->store,
+                                       clawt_task_get_id(second));
+    g_assert_cmpstr(ref->state, ==, CLAWT_VENTURE_REF_UNBOUND);
+    g_assert_nonnull(strstr(ref->reason, first_reference));
+}
+
+/*
  * A result inferred from a turn's end never closes its ticket (VENTURE
  * #491).  Since 0.95.1 the task itself waits in `review` with its
  * delegator as reviewer, written as `review`; the delegator's accept
@@ -4735,6 +4849,12 @@ main(int argc, char *argv[])
         test_named_ticket_of_another_files_nothing);
     ADD("named-ticket-of-a-cancelled-task-is-left",
         test_named_ticket_of_a_cancelled_task_is_left);
+    ADD("named-ticket-is-taken-over-after-a-cancelled-task",
+        test_named_ticket_of_a_task_that_was_cancelled);
+    ADD("named-ticket-is-taken-over-after-a-completed-task",
+        test_named_ticket_of_a_task_that_completed);
+    ADD("named-ticket-of-an-open-task-is-left",
+        test_named_ticket_of_an_open_task_is_left);
     ADD("inferred-completion-leaves-ticket-in-review",
         test_inferred_completion_leaves_ticket_in_review);
     ADD("intake-retakes-ticket-after-an-inferred-result",
