@@ -1937,6 +1937,155 @@ task_in_a_room_of_its_own(Daemon *fixture)
 		"\"thread\":\"new\"}");
 }
 
+static ClawtTask *
+task_left_open_by_work_and_a_progress_note(Daemon *fixture)
+{
+	ClawtTask *task = task_in_a_room_of_its_own(fixture);
+
+	run_what_the_daemon_queued(fixture);
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture->daemon),
+		"typing", "beta", clawt_task_get_thread_room(task), TRUE);
+	beta_sends_a_tool_step(fixture, clawt_task_get_thread_room(task),
+		"Read", "guests.txt", FALSE);
+	beta_reports_progress_and_ends_its_turn(fixture, task, "Back shortly.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_result(task));
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "more to come");
+	return task;
+}
+
+static void
+chief_messages_beta_about(Daemon *fixture, ClawtTask *task,
+                          const gchar *text, const gchar *reply_mode)
+{
+	g_autofree gchar *arguments = g_strdup_printf(
+		"{\"agent_id\":\"beta\",\"task_id\":\"%s\",\"body\":\"%s\","
+		"\"reply\":\"%s\"}", clawt_task_get_id(task), text, reply_mode);
+	g_autofree gchar *said = NULL;
+	g_autoptr(GPtrArray) sent = NULL;
+	ClawtMailboxItem *item;
+	gboolean is_error = TRUE;
+
+	said = message_as(fixture, "chief", arguments, &is_error);
+	g_assert_false(is_error);
+	run_what_the_daemon_queued(fixture);
+
+	sent = ever_sent_to(fixture, "beta");
+	item = only_item_saying(sent, text);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(item), ==,
+		clawt_task_get_thread_room(task));
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(item), ==,
+		clawt_task_get_id(task));
+	g_assert_cmpint(clawt_mailbox_item_get_one_way(item), ==,
+		g_str_equal(reply_mode, "none"));
+	g_assert_cmpint(clawt_mailbox_item_get_state(item), !=,
+		CLAWT_MAILBOX_PENDING);
+}
+
+static void
+beta_starts_the_turn_it_was_sent(Daemon *fixture, ClawtTask *task)
+{
+	const gchar *thread = clawt_task_get_thread_room(task);
+
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture->daemon),
+		"typing", "beta", thread, TRUE);
+	g_assert_cmpstr(clawt_agent_get_running_task_id_in(
+		daemon_agent(fixture, "beta"), thread), ==,
+		clawt_task_get_id(task));
+}
+
+static void
+test_daemon_a_one_way_notice_keeps_the_task_open(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Noted.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_result(task));
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "more to come");
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_the_answer_to_a_message_goes_to_review(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "answer");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Friday works.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_true(clawt_task_get_result_inferred(task));
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "Friday works.");
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_progress_after_a_one_way_notice_keeps_the_task_open(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	beta_reports_progress_and_ends_its_turn(&fixture, task, "Noted.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_result(task));
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_a_first_turn_without_progress_goes_to_review(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_in_a_room_of_its_own(&fixture);
+	run_what_the_daemon_queued(&fixture);
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"all guests migrated");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "all guests migrated");
+
+	daemon_teardown(&fixture);
+}
+
 static void
 beta_continues_after_a_failure(Daemon *fixture, ClawtTask *task,
                                const FailingCall *call, const gchar *said)
@@ -3220,6 +3369,14 @@ main(int argc, char **argv)
 	                test_daemon_another_turn_ending_keeps_the_task);
 	g_test_add_func("/delegation-modes/daemon/only-the-tasks-room-settles-it",
 	                test_daemon_only_the_tasks_room_settles_it);
+	g_test_add_func("/delegation-modes/daemon/a-one-way-notice-keeps-the-task-open",
+	                test_daemon_a_one_way_notice_keeps_the_task_open);
+	g_test_add_func("/delegation-modes/daemon/the-answer-to-a-message-goes-to-review",
+	                test_daemon_the_answer_to_a_message_goes_to_review);
+	g_test_add_func("/delegation-modes/daemon/progress-after-a-one-way-notice",
+	                test_daemon_progress_after_a_one_way_notice_keeps_the_task_open);
+	g_test_add_func("/delegation-modes/daemon/a-first-turn-without-progress-goes-to-review",
+	                test_daemon_a_first_turn_without_progress_goes_to_review);
 	g_test_add_func("/delegation-modes/daemon/the-last-turn-settles-it",
 	                test_daemon_the_last_turn_of_a_task_settles_it);
 	g_test_add_func("/delegation-modes/daemon/resumed-in-the-tasks-room",
