@@ -5917,6 +5917,202 @@ test_delegate_sync_keeps_the_loop(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── A named ticket and a refused delegation ─────────────────────── */
+
+/* Ticket 1691 in a VENTURE that answers every write. */
+typedef struct {
+	GMainContext *context;
+	GPtrArray    *writes;   /* the body of every PATCH */
+	guint         requests;
+} FakeTicket;
+
+typedef struct {
+	ClawtVentureMirrorReply  reply;
+	gpointer                 data;
+	const gchar             *body;
+} TicketAnswer;
+
+static gboolean
+deliver_ticket_answer(
+	gpointer data
+){
+	TicketAnswer *answer = data;
+
+	answer->reply(200, answer->body, answer->data);
+
+	return G_SOURCE_REMOVE;
+}
+
+static void
+fake_ticket_send(
+	ClawtVentureMirror     *mirror,
+	const gchar            *method,
+	const gchar            *url,
+	const gchar            *token,
+	const gchar            *key,
+	const gchar            *body,
+	ClawtVentureMirrorReply reply,
+	gpointer                reply_data,
+	gpointer                user_data
+){
+	FakeTicket *ticket = user_data;
+	TicketAnswer *answer = g_new0(TicketAnswer, 1);
+	g_autoptr(GSource) source = g_idle_source_new();
+
+	(void)mirror;
+	(void)token;
+	(void)key;
+
+	ticket->requests++;
+	answer->reply = reply;
+	answer->data = reply_data;
+
+	if (g_strcmp0(method, "PATCH") == 0) {
+		g_ptr_array_add(ticket->writes, g_strdup(body));
+		answer->body = "{\"version\":5}";
+	} else if (g_str_has_suffix(url, "/api/v1/ticket/1691")) {
+		answer->body = "{\"id\":1691,\"version\":4,"
+			"\"title\":\"Port the parser\",\"status\":\"todo\","
+			"\"external_ref\":\"\"}";
+	} else {
+		answer->body = "{\"user\":{\"id\":12,"
+			"\"username\":\"worker-bot\"}}";
+	}
+
+	g_source_set_callback(source, deliver_ticket_answer, answer, g_free);
+	g_source_attach(source, ticket->context);
+}
+
+static gboolean
+ticket_is_taken_over(
+	DaemonFixture *fixture
+){
+	ClawtTask *task = worker_open_task(fixture);
+	g_autoptr(ClawtVentureRef) ref = (task != NULL)
+		? clawt_task_store_venture_ref(fixture->daemon->task_store,
+		                               clawt_task_get_id(task)) : NULL;
+
+	return ref != NULL && g_strcmp0(ref->state, "synced") == 0;
+}
+
+static void
+settle_the_mirror(
+	DaemonFixture *fixture
+){
+	ClawtVentureMirror *mirror = fixture->daemon->venture_mirror;
+	gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+
+	clawt_venture_mirror_kick(mirror);
+
+	do {
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+		g_usleep(1000);
+	} while (clawt_venture_mirror_is_busy(mirror) &&
+	         g_get_monotonic_time() < deadline);
+
+	g_assert_false(clawt_venture_mirror_is_busy(mirror));
+}
+
+/*
+ * A delegation refused on the hop limit after its task was made leaves
+ * the ticket it names as it was: a person's ticket is not `cancelled`
+ * because the hand-over was refused.
+ *
+ * The turn is one hop below the limit: at the limit the tool is not offered
+ * and no task is made.
+ *
+ * Without a checkout the refusal comes before the mirror has read the
+ * ticket.  With one (@data) the mirror runs while git does, and has taken
+ * the ticket over by the time the refusal comes.
+ *
+ * clawt-test: serial /task-store/refused-delegation-leaves-its-ticket/taken-over
+ * The mirror has git's two-second sleep to take the ticket over, which a
+ * loaded machine can miss.
+ */
+static void
+test_refused_delegation_leaves_its_ticket(
+	gconstpointer data
+){
+	gboolean taken_over = GPOINTER_TO_INT(data);
+	DaemonFixture fixture = { 0 };
+	FakeTicket ticket = { 0 };
+	DelegateProbe probe = { FALSE, NULL };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *mark = NULL;
+	g_autofree gchar *text = NULL;
+	g_autoptr(JsonNode) request = NULL;
+	ClawtAgent *chief;
+	gboolean is_error = FALSE;
+	guint i;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	ticket.context = fixture.context;
+	ticket.writes = g_ptr_array_new_with_free_func(g_free);
+	clawt_task_store_set_mirror(fixture.daemon->task_store, TRUE);
+	clawt_venture_mirror_set_request_func(fixture.daemon->venture_mirror,
+	                                      fake_ticket_send, &ticket, NULL);
+	clawt_venture_mirror_set_account(fixture.daemon->venture_mirror, "worker",
+	                                 "books", "http://v.test", "t-worker");
+	clawt_venture_mirror_start(fixture.daemon->venture_mirror, 3600);
+
+	repo = checkout_repository(fixture.dir);
+	args = taken_over
+		? g_strdup_printf("{\"agent_id\":\"worker\",\"task\":\"port it\","
+		                  "\"ticket\":1691,\"repo\":\"%s\"}", repo)
+		: g_strdup("{\"agent_id\":\"worker\",\"task\":\"port it\","
+		           "\"ticket\":1691}");
+	request = delegate_request(args);
+	mark = push_slow_git(&fixture, &old_path);
+
+	chief = clawt_agent_manager_get(fixture.daemon->agents, "chief");
+	clawt_agent_set_hop_depth(chief, (gint)clawt_loop_guard_get_max_hops(
+		fixture.daemon->guard) - 1);
+	clawt_agent_begin_turn(chief, NULL);
+	start_delegate(&fixture, request, &probe);
+
+	if (taken_over) {
+		while (!probe.arrived && !ticket_is_taken_over(&fixture))
+			g_main_context_iteration(fixture.context, TRUE);
+
+		g_assert_true(ticket_is_taken_over(&fixture));
+		g_assert_false(probe.arrived);
+	}
+
+	spin_probe(&fixture, &probe, 15 * G_USEC_PER_SEC);
+	g_setenv("PATH", old_path, TRUE);
+	g_assert_true(probe.arrived);
+	text = probe_text(&probe, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "Not delegated"));
+	g_assert_nonnull(strstr(text, "hops from the original request"));
+	settle_the_mirror(&fixture);
+	g_assert_cmpuint(ticket.requests, >, 0);
+
+	for (i = 0; i < ticket.writes->len; i++) {
+		g_autoptr(JsonNode) write = json_from_string(
+			g_ptr_array_index(ticket.writes, i), NULL);
+
+		g_assert_cmpstr(json_object_get_string_member_with_default(
+			json_node_get_object(write), "status", NULL), !=, "cancelled");
+	}
+
+	if (!taken_over)
+		g_assert_cmpuint(ticket.writes->len, ==, 0);
+
+	json_node_unref(probe.response);
+	daemon_teardown(&fixture);
+	g_ptr_array_unref(ticket.writes);
+}
+
 /*
  * A finished task with a checkout, made with the ordinary git, for the
  * removal tests below.  Returns its id; *@path is the checkout.
@@ -11632,6 +11828,12 @@ main(
 	                test_create_over_socket_keeps_the_loop);
 	g_test_add_func("/task-store/checkouts/delegate-sync-keeps-the-loop",
 	                test_delegate_sync_keeps_the_loop);
+	g_test_add_data_func("/task-store/refused-delegation-leaves-its-ticket/"
+	                     "not-yet-read", GINT_TO_POINTER(FALSE),
+	                     test_refused_delegation_leaves_its_ticket);
+	g_test_add_data_func("/task-store/refused-delegation-leaves-its-ticket/"
+	                     "taken-over", GINT_TO_POINTER(TRUE),
+	                     test_refused_delegation_leaves_its_ticket);
 	g_test_add_data_func("/task-store/checkouts/remove-in-process-keeps-the-loop",
 	                     GINT_TO_POINTER(FALSE),
 	                     test_checkout_remove_keeps_the_loop);
