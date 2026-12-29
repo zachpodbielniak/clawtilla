@@ -495,7 +495,11 @@ test_a_mention_inside_its_own_thread_is_withheld(void)
 	}
 	g_assert_true(event_seen);
 
-	/* And the transcript keeps it across a restart. */
+	/*
+	 * And the transcript keeps it across a restart.  Lines are appended on
+	 * the store writer (VENTURE #416), so they are waited for first.
+	 */
+	clawt_room_manager_flush(fixture.rooms);
 	{
 		g_autofree gchar *transcripts = g_build_filename(fixture.dir,
 		                                                 "rooms", NULL);

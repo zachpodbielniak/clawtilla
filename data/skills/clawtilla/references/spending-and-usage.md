@@ -6,6 +6,7 @@ Source docs: docs/spending.org, docs/spend-trace.org (the phrase rules used when
 
 - libreclaw writes one `token_usage` row per AI turn into `<state_dir>/agents/<id>/sessions/libreclaw.db` (inside `sessions/`: libreclaw ignores `database.path`). Path helper: `clawt_usage_database_path()`.
 - Cost is the provider's own per-turn figure (`total_cost_usd` from Claude Code, claude-tmux, Grok build), stored as integer micro-dollars. Only a value >= 0 is believed.
+- `model` is the model that answered (0.110.8): an agent set to `opus` is recorded as e.g. `claude-opus-5-6`. Only claude-code and claude-tmux report it; other CLIs, and rows from before the upgrade, hold the configured name.
 - `-1` = unknown, never free. A turn that moved tokens and recorded `0` (libreclaw had no price table) is *unpriced*: counted in TURNS and UNPRICED, kept out of every cost sum, shown as `unpriced` (empty cell in CSV).
 - IN counts only NEW input tokens; cached context is billed but not reported as tokens. Trust the cost column, not the token columns.
 - Origin tags live in `<state_dir>/stores/<id>/ledger/sessions.db` (`turn_origin`). `/reset` in the main room (`clawtilla agent reset`) moves `sessions/` aside as `sessions.reset-<timestamp>`, so per-agent history appears to reset (rows still on disk). `session.reset` (`clawtilla session reset`) drops one named libreclaw conversation and does not move that directory.

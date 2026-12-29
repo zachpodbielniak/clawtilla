@@ -1047,7 +1047,7 @@ typedef struct {
 } Leftover;
 
 static gboolean
-leave_scope(const gchar *task_id, Leftover *left)
+leave_scope(const gchar *task_id, const gchar *owner, Leftover *left)
 {
 	g_autofree gchar *own = own_cgroup_dir();
 	g_autofree gchar *name = NULL;
@@ -1073,6 +1073,9 @@ leave_scope(const gchar *task_id, Leftover *left)
 		g_test_skip(why);
 		return FALSE;
 	}
+	if (owner != NULL)
+		g_assert_cmpint(setxattr(left->dir, "user.clawtilla.owner",
+			owner, strlen(owner), 0), ==, 0);
 	procs = g_build_filename(left->dir, "cgroup.procs", NULL);
 	g_assert_true(g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
 		join_cgroup, procs, &out, NULL, &status, &error));
@@ -1162,7 +1165,8 @@ test_a_left_scope_is_ended_beside_a_new_one(void)
 	ScopeResult got = { 0 };
 	Leftover left;
 
-	if (!leave_scope(task_id, &left))
+	clawt_task_scopes_set_owner(scopes, "1:1");
+	if (!leave_scope(task_id, "1:1", &left))
 		return;
 
 	clawt_task_scopes_enter_async(scopes, task_id, on_scope_result,
@@ -1489,9 +1493,10 @@ test_leftovers_of_own_tasks_end_at_start(void)
 	Leftover left_mine;
 	Leftover left_theirs;
 
-	if (!leave_scope(mine, &left_mine))
+	clawt_task_scopes_set_owner(scopes, "1:1");
+	if (!leave_scope(mine, "1:1", &left_mine))
 		return;
-	g_assert_true(leave_scope(theirs, &left_theirs));
+	g_assert_true(leave_scope(theirs, "1:1", &left_theirs));
 
 	clawt_task_scopes_end_leftovers(scopes, owns_only_mine, mine);
 	g_assert_true(left_ends_within(&left_mine, GONE_WITHIN_MS));
@@ -1500,6 +1505,77 @@ test_leftovers_of_own_tasks_end_at_start(void)
 
 	leftover_clear(&left_mine);
 	leftover_clear(&left_theirs);
+}
+
+/*
+ * A scope for a task this daemon has, made by another daemon on a copy of
+ * its state or by a version that left no mark: what runs in it lives on.
+ */
+static void
+test_leftovers_of_another_daemon_are_spared(void)
+{
+	static const gchar *const owners[] = { NULL, "2:2", "1:11" };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(owners); i++) {
+		g_autoptr(ClawtTaskScopes) scopes = clawt_task_scopes_new(NULL);
+		g_autofree gchar *task_id = g_strdup_printf("task-copy-%d-%u",
+			(gint)getpid(), i);
+		Leftover left;
+
+		clawt_task_scopes_set_owner(scopes, "1:1");
+		if (!leave_scope(task_id, owners[i], &left))
+			return;
+
+		clawt_task_scopes_end_leftovers(scopes, owns_only_mine,
+			task_id);
+		g_assert_false(left_ends_within(&left, 1000));
+		g_assert_false(process_ended(left.pid));
+		g_assert_true(g_file_test(left.dir, G_FILE_TEST_IS_DIR));
+
+		clawt_task_scopes_stop(scopes);
+		leftover_clear(&left);
+	}
+}
+
+/*
+ * A task enters while a directory of its name is there that is not this
+ * daemon's: another's by its mark, or an older version's with none.  The
+ * task gets the next generation, and what runs in the other lives on.
+ */
+static void
+test_an_unmarked_scope_is_stepped_over(void)
+{
+	static const gchar *const owners[] = { NULL, "2:2" };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(owners); i++) {
+		g_autoptr(ClawtTaskScopes) scopes = clawt_task_scopes_new(NULL);
+		g_autofree gchar *task_id = g_strdup_printf("task-other-%d-%u",
+			(gint)getpid(), i);
+		g_autofree gchar *second = NULL;
+		ScopeResult got = { 0 };
+		Leftover left;
+
+		clawt_task_scopes_set_owner(scopes, "1:1");
+		if (!leave_scope(task_id, owners[i], &left))
+			return;
+		second = g_strconcat(left.dir, ".2", NULL);
+
+		clawt_task_scopes_enter_async(scopes, task_id, on_scope_result,
+			&got, NULL);
+		wait_scope_result(scopes, NULL, &got);
+		g_assert_no_error(got.error);
+		g_assert_cmpstr(got.dir, ==, second);
+		g_assert_false(left_ends_within(&left, 1000));
+		g_assert_false(process_ended(left.pid));
+
+		clawt_task_scopes_stop(scopes);
+		g_assert_false(g_file_test(second, G_FILE_TEST_EXISTS));
+		g_assert_false(process_ended(left.pid));
+		g_free(got.dir);
+		leftover_clear(&left);
+	}
 }
 
 typedef struct {
@@ -1815,6 +1891,10 @@ main(int argc, char *argv[])
 		test_the_loop_keeps_firing);
 	g_test_add_func("/task-scope/stop-does-not-run-the-daemon-context",
 		test_stop_does_not_run_the_daemon_context);
+	g_test_add_func("/task-scope/leftovers-of-another-daemon-are-spared",
+		test_leftovers_of_another_daemon_are_spared);
+	g_test_add_func("/task-scope/an-unmarked-scope-is-stepped-over",
+		test_an_unmarked_scope_is_stepped_over);
 	g_test_add("/task-scope/a-restarted-daemon-ends-its-own-leftover",
 		TwoDaemons, NULL, two_daemons_setup,
 		test_a_restarted_daemon_ends_its_own_leftover,

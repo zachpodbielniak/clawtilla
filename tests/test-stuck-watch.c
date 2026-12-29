@@ -934,6 +934,73 @@ test_daemon_no_handback_owed_for_a_child_its_owner_accepted(void)
 }
 
 /*
+ * The operator accepted a result kudu was to review: kudu did not hear
+ * the verdict in a turn of its own, so the settle notice tells it.  One
+ * kudu accepted, or closed as done after a stall, is no news to it.
+ */
+static void
+test_daemon_who_hears_of_an_accept(void)
+{
+	static const struct {
+		const gchar *who;
+		gboolean     stalled;
+		gboolean     told;
+	} cases[] = {
+		{ "user", FALSE, TRUE },
+		{ "kudu", FALSE, FALSE },
+		{ "kudu", TRUE, FALSE },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		DaemonFixture fixture = { 0 };
+		g_autoptr(GPtrArray) lines = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *text = NULL;
+		g_autofree gchar *said = NULL;
+		ClawtTaskManager *tasks;
+		ClawtMailbox *mailbox;
+		ClawtTask *parent;
+		ClawtTask *child;
+		guint64 cursor;
+		gint before;
+
+		start_with_a_child_in_review(&fixture, &parent, &child);
+		tasks = clawt_daemon_get_tasks(fixture.daemon);
+		if (cases[i].stalled) {
+			child = clawt_task_manager_create(tasks, "kudu", "oryx",
+				"paint it", clawt_task_get_id(parent), NULL);
+			g_assert_nonnull(child);
+			g_assert_true(clawt_task_manager_stall(tasks,
+				clawt_task_get_id(child), "out of turns"));
+			set_working(&fixture, "kudu", TRUE);
+			run_for(fixture.context, 100);
+			set_working(&fixture, "kudu", FALSE);
+		}
+		mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(
+			clawt_daemon_get_agents(fixture.daemon), "kudu"));
+		before = (gint)clawt_mailbox_depth(mailbox);
+		cursor = clawt_event_bus_get_cursor(fixture.daemon->bus);
+
+		said = clawt_daemon_tasks_review(fixture.daemon, cases[i].who,
+			clawt_task_get_id(child), TRUE,
+			cases[i].stalled ? "it is in the branch" : NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpstr(clawt_task_get_reviewer(child), ==,
+			cases[i].who);
+		run_for(fixture.context, 1200);
+
+		g_assert_cmpint((gint)clawt_mailbox_depth(mailbox) - before,
+			==, cases[i].told ? 1 : 0);
+		lines = stuck_events(&fixture, cursor);
+		text = joined(lines);
+		if (!cases[i].told)
+			g_assert_cmpstr(text, ==, "");
+		daemon_teardown(&fixture);
+	}
+}
+
+/*
  * A hung turn, through the daemon's activity and its CPU sampler: a turn
  * whose steps keep coming is fine; a silent one whose process tree burns
  * the CPU (a slow test run) is fine; the same tree gone still is hung,
@@ -1887,6 +1954,8 @@ main(int argc, char **argv)
 	                test_daemon_handback_owed_for_a_child_somebody_else_accepted);
 	g_test_add_func("/stuck/daemon/no-handback-owed-for-a-child-its-owner-accepted",
 	                test_daemon_no_handback_owed_for_a_child_its_owner_accepted);
+	g_test_add_func("/stuck/daemon/who-hears-of-an-accept",
+	                test_daemon_who_hears_of_an_accept);
 	g_test_add_func("/stuck/daemon/hung-turn", test_daemon_hung_turn);
 	g_test_add_func("/stuck/daemon/notice-once-per-stall",
 	                test_daemon_notice_once_per_stall);

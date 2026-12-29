@@ -12,6 +12,8 @@
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
 
+#include <sys/stat.h>
+
 typedef struct {
     ClawtDaemon *daemon;
     gchar       *agent_id;
@@ -131,6 +133,23 @@ on_task_scope_wanted(ClawtMailboxRouter *router,
     return NULL;
 }
 
+/*
+ * Which daemon this is, to the scopes: its state directory, by device
+ * and inode.  That outlives a restart, and a copy of the directory --
+ * whose daemon knows the same tasks -- has another (VENTURE #1080).
+ */
+static gchar *
+scope_owner(ClawtDaemon *self)
+{
+    struct stat st;
+
+    if (self->state_dir == NULL || stat(self->state_dir, &st) != 0)
+        return NULL;
+
+    return g_strdup_printf("%" G_GUINT64_FORMAT ":%" G_GUINT64_FORMAT,
+                           (guint64)st.st_dev, (guint64)st.st_ino);
+}
+
 static gboolean
 owns_task(const gchar *task_id, gpointer user_data)
 {
@@ -142,9 +161,13 @@ owns_task(const gchar *task_id, gpointer user_data)
 void
 clawt_daemon_task_scope_setup(ClawtDaemon *self)
 {
+    g_autofree gchar *owner = NULL;
+
     g_return_if_fail(self->router != NULL);
 
+    owner = scope_owner(self);
     self->task_scopes = clawt_task_scopes_new(self->main_context);
+    clawt_task_scopes_set_owner(self->task_scopes, owner);
     clawt_task_scopes_probe(self->task_scopes, NULL);
     clawt_task_scopes_end_leftovers(self->task_scopes, owns_task, self);
     clawt_mailbox_router_set_task_scope_func(self->router,
@@ -156,6 +179,9 @@ clawt_daemon_task_scope_sweep(ClawtDaemon *self)
 {
     g_autoptr(GPtrArray) ids = NULL;
     guint i;
+
+    /* The directory waits for the same turn the scope does. */
+    clawt_daemon_session_dirs_settle(self);
 
     if (self->task_scopes == NULL)
         return;

@@ -1310,6 +1310,157 @@ test_a_failed_task_keeps_its_files(void)
 	fixture_teardown(&fixture);
 }
 
+/* What was kept for a retry is there for it, and goes when that ends. */
+static void
+test_a_retry_finds_the_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *file = NULL;
+	ClawtTaskManager *tasks;
+	const gchar *task_id;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	task = task_with_a_file(&fixture, &file);
+	task_id = clawt_task_get_id(task);
+
+	g_assert_true(clawt_task_manager_stall(tasks, task_id, "out of turns"));
+	complete_another_task_and_wait_for_the_cleanup(&fixture);
+	g_assert_true(clawt_task_manager_retry(tasks, task_id, "user", &error));
+	g_assert_no_error(error);
+	pump_until_idle(&fixture, 20000);
+	g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+
+	g_assert_true(clawt_task_manager_complete(tasks, task_id, "built"));
+	pump_until_idle(&fixture, 20000);
+	g_assert_false(room_dir_exists(file));
+
+	fixture_teardown(&fixture);
+}
+
+/* A stalled task called off, or closed as done, needs its files no more. */
+static void
+test_a_decided_stall_releases_its_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *called_off = NULL;
+	g_autofree gchar *closed = NULL;
+	ClawtTaskManager *tasks;
+	ClawtTask *first;
+	ClawtTask *second;
+
+	fixture_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	first = task_with_a_file(&fixture, &called_off);
+	second = task_with_a_file(&fixture, &closed);
+	g_assert_true(clawt_task_manager_stall(tasks, clawt_task_get_id(first),
+		"out of turns"));
+	g_assert_true(clawt_task_manager_stall(tasks, clawt_task_get_id(second),
+		"out of turns"));
+	complete_another_task_and_wait_for_the_cleanup(&fixture);
+	g_assert_true(room_dir_exists(called_off));
+	g_assert_true(room_dir_exists(closed));
+
+	g_assert_cmpuint(clawt_task_manager_cancel(tasks,
+		clawt_task_get_id(first), "not wanted", "user"), ==, 1);
+	g_assert_true(clawt_task_manager_close_stalled(tasks,
+		clawt_task_get_id(second), "user", "it is in the branch",
+		&error));
+	g_assert_no_error(error);
+	pump_until_idle(&fixture, 20000);
+	g_assert_false(room_dir_exists(called_off));
+	g_assert_false(room_dir_exists(closed));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A failed task leaves memory after a day and can be retried from the
+ * store for as long as it is there.  A sweep asks the store: its
+ * directory stays, a completed one's goes, and so does the failed one's
+ * once the task has been removed.
+ */
+static void
+test_a_sweep_asks_the_store(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *kept = NULL;
+	g_autofree gchar *done = NULL;
+	g_autofree gchar *failed_id = NULL;
+	g_autofree gchar *done_id = NULL;
+	g_autofree gchar *done_room = NULL;
+	g_autofree gchar *done_path = NULL;
+	gint64 future = g_get_real_time() / G_USEC_PER_SEC + 1000;
+	ClawtTaskManager *tasks;
+
+	fixture_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	failed_id = g_strdup(clawt_task_get_id(task_with_a_file(&fixture,
+		&kept)));
+	done_id = g_strdup(clawt_task_get_id(task_with_a_file(&fixture,
+		&done)));
+	g_assert_true(clawt_task_manager_fail(tasks, failed_id, "it broke"));
+	g_assert_true(clawt_task_manager_complete(tasks, done_id, "built"));
+	pump_until_idle(&fixture, 20000);
+	done_room = clawt_room_manager_task_room_id(done_id);
+	done_path = room_dir(&fixture, done_room);
+
+	g_assert_cmpuint(clawt_task_manager_forget_finished(tasks, future), >=,
+		2);
+	g_assert_null(clawt_task_manager_get(tasks, failed_id));
+	clawt_daemon_session_dirs_sweep(fixture.daemon);
+	pump_until_idle(&fixture, 20000);
+	g_assert_false(g_file_test(done_path, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(kept, G_FILE_TEST_IS_REGULAR));
+
+	g_assert_cmpuint(clawt_task_store_prune(fixture.daemon->task_store,
+		future, NULL), >=, 2);
+	clawt_task_manager_forget_finished(tasks, future);
+	clawt_daemon_session_dirs_sweep(fixture.daemon);
+	pump_until_idle(&fixture, 20000);
+	g_assert_false(room_dir_exists(kept));
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A task completed from inside its own turn keeps its directory until
+ * that turn is over: what the turn started still works in it.
+ */
+static void
+test_a_running_turn_keeps_its_files(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *room = NULL;
+	ClawtTaskManager *tasks;
+	ClawtAgent *agent;
+	ClawtTask *task;
+
+	fixture_setup(&fixture);
+	tasks = clawt_daemon_get_tasks(fixture.daemon);
+	task = task_with_a_file(&fixture, &file);
+	room = clawt_room_manager_task_room_id(clawt_task_get_id(task));
+	agent = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+		"chief");
+	clawt_agent_note_typing(agent, room, TRUE);
+
+	g_assert_true(clawt_task_manager_complete(tasks, clawt_task_get_id(task),
+		"built"));
+	complete_another_task_and_wait_for_the_cleanup(&fixture);
+	g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+
+	clawt_agent_note_typing(agent, room, FALSE);
+	clawt_daemon_task_scope_sweep(fixture.daemon);
+	pump_until_idle(&fixture, 20000);
+	g_assert_false(room_dir_exists(file));
+
+	fixture_teardown(&fixture);
+}
+
 /* ── Off the main context ────────────────────────────────────────── */
 
 typedef struct {
@@ -1960,6 +2111,14 @@ main(int argc, char **argv)
 		test_a_restart_keeps_a_stalled_tasks_files);
 	g_test_add_func("/session-dir/daemon/failed-task-keeps-files",
 		test_a_failed_task_keeps_its_files);
+	g_test_add_func("/session-dir/daemon/a-retry-finds-the-files",
+		test_a_retry_finds_the_files);
+	g_test_add_func("/session-dir/daemon/a-decided-stall-releases-files",
+		test_a_decided_stall_releases_its_files);
+	g_test_add_func("/session-dir/daemon/a-sweep-asks-the-store",
+		test_a_sweep_asks_the_store);
+	g_test_add_func("/session-dir/daemon/a-running-turn-keeps-files",
+		test_a_running_turn_keeps_its_files);
 	g_test_add_func("/session-dir/daemon/cleanup-off-the-main-context",
 		test_cleanup_runs_off_the_main_context);
 	g_test_add_func("/session-dir/daemon/startup-sweep",

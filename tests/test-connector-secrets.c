@@ -103,7 +103,12 @@ test_a_flat_credential_moves_at_start(
 	g_assert_cmpint(g_stat(token_dir, &st), ==, 0);
 	g_assert_cmpint(st.st_mode & 0777, ==, 0700);
 
-	/* The configuration names the new file, and only the new file. */
+	/*
+	 * The configuration names the new file, and only the new file.  It is
+	 * written on the config's own thread, which a loaded machine can keep
+	 * from running until after the start has returned.
+	 */
+	clawt_config_wait_for_saves(clawt_daemon_get_config(daemon));
 	g_assert_true(g_file_get_contents(config_path, &saved, NULL, NULL));
 	g_assert_nonnull(strstr(saved, moved));
 	g_assert_null(strstr(saved, flat));

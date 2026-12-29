@@ -63,6 +63,21 @@ typedef gboolean (*ClawtTaskScopesOwnsFunc)(const gchar *task_id,
 ClawtTaskScopes *clawt_task_scopes_new(GMainContext *context);
 
 /**
+ * clawt_task_scopes_set_owner:
+ * @self: a #ClawtTaskScopes
+ * @owner: (nullable): what tells this daemon from another one that may
+ *   know the same tasks, the same after a restart
+ *
+ * Every scope made from now on is marked with @owner, in the extended
+ * attribute `user.clawtilla.owner`, and only a scope with that mark is
+ * ended as a leftover.  Without an owner none is marked, and none that
+ * an earlier run left is ended.
+ *
+ * Since: 0.110.8
+ */
+void clawt_task_scopes_set_owner(ClawtTaskScopes *self, const gchar *owner);
+
+/**
  * clawt_task_scopes_probe:
  * @self: a #ClawtTaskScopes
  * @base: (nullable): the directory to try instead of this process's own
@@ -98,9 +113,10 @@ gboolean clawt_task_scopes_get_probing(ClawtTaskScopes *self);
  * The cgroup @task_id's processes are to start in, when one has already
  * been made.  This does not make one and does not touch the filesystem:
  * clawt_task_scopes_enter_async() does, on the worker.  A directory of
- * the task's that is still there is ended in the background when the
- * new one is made, and the task gets a new generation, so a task that
- * outlives a restart starts without its old processes.
+ * the task's that is still there makes the task get a new generation, so
+ * a task that outlives a restart starts without its old processes.  The
+ * old one is ended in the background when it carries this owner's mark
+ * (clawt_task_scopes_set_owner()), and left alone otherwise.
  *
  * Fails with %G_IO_ERROR_INVALID_ARGUMENT when @task_id is not an id
  * this tree makes (letters, digits, `-` and `_`).  Fails with
@@ -214,9 +230,11 @@ void clawt_task_scopes_end(ClawtTaskScopes *self, const gchar *task_id);
  * @user_data: data for @owns
  *
  * Ends the scope directories an earlier run left under this process's
- * cgroup, as clawt_task_scopes_end() does, for every task @owns claims.
- * A directory of another task is left alone: two daemons may share one
- * cgroup, and the other one's tasks are not this one's to end.
+ * cgroup, as clawt_task_scopes_end() does, for every task @owns claims
+ * whose directory carries this owner's mark
+ * (clawt_task_scopes_set_owner()).  Any other is left alone: two daemons
+ * may share one cgroup, and one started on a copy of the other's state
+ * claims the other's tasks too.
  *
  * Since: 0.84.0
  */

@@ -105,10 +105,12 @@ total                              98         2          392        29349       
 The groupings are =clawt_usage_group_count()= / =_nth()=, the one table every client's *Group by* selector walks:
 
 | ~agent~  | the agent that ran the turn                                                    |
-| ~model~  | the model libreclaw recorded for it, or ~(unknown)~                            |
+| ~model~  | the model that answered, or ~(unknown)~ -- below                               |
 | ~origin~ | what started the work -- below                                                 |
 | ~day~    | the local date, oldest first; every other grouping is most expensive first     |
 | ~tag~    | the kind of work -- [[#tags][below]]                                                        |
+
+*The model is the one that answered* (since 0.110.8, VENTURE #1082).  An agent set to ~opus~ shows as ~claude-opus-5-6~, because an alias stands for another model after a release, and a month grouped by the alias could not say which one it paid for.  Claude Code and claude-tmux report it; the other CLIs do not name their model, so their turns show the configured name.  Turns recorded before the upgrade keep the name they were recorded with, so a period that reaches back past it lists both.  A price set in libreclaw's ~pricing:~ for the alias still applies to its turns.
 
 *** Origins
 

@@ -815,6 +815,7 @@ struct _ClawtDaemon {
      */
     GHashTable        *session_dirs;
     guint              session_dirs_busy;
+    GHashTable        *session_dirs_waiting;  /* tasks over, a turn left */
     gulong             session_dirs_task_handler;
     guint              session_dirs_wait_ms;        /* 0: the default */
     guint              session_dirs_retry_seconds;  /* 0: the default */
@@ -4360,8 +4361,10 @@ clawt_daemon_handle_session(
  * runs after the tasks and the sessions are restored: it installs the
  * router's question and follows ::task-changed.  sweep, started by
  * clawt_daemon_start() after clawt_daemon_tasks_reconcile(), cleans up
- * directories whose rooms are over (room_is_over: a terminal task, a
- * session room that is gone).  release cleans up one room's
+ * directories whose rooms are over (room_is_over: a task that ended for
+ * good, so not one that can be retried, and has no turn left; a session
+ * room that is gone).  settle releases what waited for a turn to end.
+ * release cleans up one room's
  * directory on a worker (trash, or kept when git would lose work);
  * release_room does it for every agent that has one; release_agent for
  * every directory of an agent (an agent reset).  busy is how many jobs
@@ -4372,6 +4375,7 @@ clawt_daemon_handle_session(
 void     clawt_daemon_session_dirs_setup(ClawtDaemon *self);
 void     clawt_daemon_session_dirs_teardown(ClawtDaemon *self);
 void     clawt_daemon_session_dirs_sweep(ClawtDaemon *self);
+void     clawt_daemon_session_dirs_settle(ClawtDaemon *self);
 void     clawt_daemon_session_dir_release(ClawtDaemon *self,
                                           const gchar *agent_id,
                                           const gchar *room_id);

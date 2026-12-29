@@ -755,7 +755,8 @@ clawt_stuck_watch_update_task(ClawtStuckWatch *self, const gchar *task_id,
 
     /*
      * Settled.  Its parent's owner is owed a turn -- the settle notice is
-     * in its mailbox -- unless it was the one that ended it.  An earlier
+     * in its mailbox -- unless it was the one that ended it, by a
+     * cancel or by accepting the result.  An earlier
      * hand-back still owed keeps its time: the first unanswered result is
      * the one that has waited longest.
      */

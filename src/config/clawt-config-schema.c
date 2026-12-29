@@ -1651,7 +1651,8 @@ static const ClawtSchemaEntry schema[] = {
   "\n"
   "Counted while the owner is idle or waiting; if it was mid-turn when\n"
   "the child settled, from the end of that turn. A child the owner\n"
-  "cancelled itself owes it nothing. 0 turns the signal off.", "0.82.0" },
+  "ended itself -- cancelled it, or accepted its result -- owes it\n"
+  "nothing. 0 turns the signal off.", "0.82.0" },
 
 { "orchestration.stuck.hung_turn_minutes", CLAWT_SCHEMA_INT,
   CLAWT_SCHEMA_FLAG_COMMENTED, "30", NULL,

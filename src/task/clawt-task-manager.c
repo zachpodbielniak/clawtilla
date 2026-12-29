@@ -3362,6 +3362,12 @@ clawt_task_manager_review(ClawtTaskManager  *self,
         what = g_strdup_printf("accepted by %s", who);
         note(self, task, who, CLAWT_TASK_NOTE_REVIEW,
              (notes != NULL && *notes != '\0') ? notes : "accepted");
+        /*
+         * Whose verdict it was, as closing a stalled one says.  Accepted
+         * by the operator in a delegator's place, it used to stay that
+         * delegator's own, who was then told nothing.
+         */
+        clawt_task_set_reviewer(task, who);
         clawt_task_set_state(task, CLAWT_TASK_COMPLETED);
         emit_changed(self, task, what);
         return CLAWT_TASK_REVIEW_ACCEPTED;

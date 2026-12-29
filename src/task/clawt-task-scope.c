@@ -10,9 +10,15 @@
  * GThreadPool thread (max 1, exclusive).  The main context only queues
  * a job and applies the result.  The pool is FIFO, so a scope's mkdir,
  * cgroup.kill and rmdir cannot pass each other.  g_mkdir, g_rmdir,
- * g_dir_open, g_file_get_contents, g_file_test, setxattr, the
+ * g_dir_open, g_file_get_contents, g_file_test, setxattr, getxattr, the
  * cgroup.kill write and g_usleep appear only in the worker_* helpers
  * and in scope_worker(), which is the pool function.
+ *
+ * Two daemons can share one cgroup and know a task by the same id: one
+ * was started on a copy of the other's state.  So a scope carries its
+ * owner in an extended attribute, and only the owner's are ended
+ * (VENTURE #1080).  One with no mark, from an older daemon that may be
+ * running still, is somebody else's as well.
  *
  * clawt_task_scopes_stop() does not iterate the caller's context.  The
  * worker pushes each finished job onto a queue and wakes that context.
@@ -40,6 +46,10 @@
 #define END_RETRY_MS       (1000)
 #define DISPOSE_WAIT_US    (G_USEC_PER_SEC)
 #define MAX_GENERATIONS    (64)
+
+/* Whose a scope is: what clawt_task_scopes_set_owner() was given. */
+#define OWNER_XATTR        "user.clawtilla.owner"
+#define OWNER_MAX          (128)
 
 typedef enum {
     JOB_PROBE,
@@ -87,12 +97,14 @@ typedef struct {
     gboolean       empty;
     gboolean       removed;
     gchar         *base;
+    gchar         *owner;
     gchar         *task_id;
     gchar         *path;
     gchar         *made_path;
     gchar         *reason;
     GPtrArray     *paths;
     GPtrArray     *names;
+    GPtrArray     *foreign;
     GPtrArray     *collides;
 } Job;
 
@@ -107,6 +119,7 @@ struct _ClawtTaskScopes {
     GQueue        replies;      /* Job *; worker pushes, a context pops */
     gint          reply_hold;   /* atomic; stop owns the queue while set */
     gchar        *base;
+    gchar        *owner;
     gchar        *unavailable;
     gboolean      probing;
     gboolean      plain;
@@ -279,6 +292,34 @@ worker_end_scope(const gchar *dir)
         g_warning("task scope: cannot end %s: %s", dir, g_strerror(errno));
 }
 
+/* Pool thread.  Says whose @dir is.  A plain test directory may not take it. */
+static void
+worker_mark_owner(const gchar *dir, const gchar *owner, gboolean plain)
+{
+    if (owner == NULL)
+        return;
+
+    if (setxattr(dir, OWNER_XATTR, owner, strlen(owner), 0) != 0 && !plain)
+        g_message("task scope: cannot mark %s as this daemon's, so a later "
+                  "run will leave it alone: %s", dir, g_strerror(errno));
+}
+
+/* Pool thread.  Whether @dir carries @owner's mark. */
+static gboolean
+worker_is_owned(const gchar *dir, const gchar *owner)
+{
+    gchar mark[OWNER_MAX];
+    gssize length;
+
+    if (owner == NULL)
+        return FALSE;
+
+    length = getxattr(dir, OWNER_XATTR, mark, sizeof(mark));
+
+    return length == (gssize)strlen(owner) &&
+           memcmp(mark, owner, (gsize)length) == 0;
+}
+
 static void
 worker_made_drop(GPtrArray *made, const gchar *path)
 {
@@ -404,6 +445,7 @@ worker_enter(Job *job, GPtrArray *made)
         dir = scope_dir_in(job->base, job->task_id, generation);
         if (g_mkdir(dir, 0755) == 0) {
             worker_note_made(made, dir);
+            worker_mark_owner(dir, job->owner, job->plain);
             if (!job->plain) {
                 kill_path = g_build_filename(dir, "cgroup.kill", NULL);
                 if (!g_file_test(kill_path, G_FILE_TEST_EXISTS)) {
@@ -432,8 +474,10 @@ worker_enter(Job *job, GPtrArray *made)
          * Already there, so this run did not make it.  end_collides()
          * ends it from the main thread.  It is not recorded in made:
          * a flush must not remove a directory this job did not create.
+         * Another daemon's is stepped over: its task is running in it.
          */
-        g_ptr_array_add(job->collides, g_strdup(dir));
+        if (worker_is_owned(dir, job->owner))
+            g_ptr_array_add(job->collides, g_strdup(dir));
     }
 
     job->reason = g_strdup_printf("task %s has %d scopes still ending",
@@ -487,9 +531,11 @@ worker_leftovers(Job *job)
         return;
 
     job->names = g_ptr_array_new_with_free_func(g_free);
+    job->foreign = g_ptr_array_new_with_free_func(g_free);
     listing = g_dir_open(job->base, 0, NULL);
     while (listing != NULL && (name = g_dir_read_name(listing)) != NULL) {
         g_autofree gchar *task_id = scope_name_task_id(name);
+        gboolean ours;
         g_autofree gchar *dir = NULL;
 
         if (task_id == NULL)
@@ -499,7 +545,9 @@ worker_leftovers(Job *job)
         if (!g_file_test(dir, G_FILE_TEST_IS_DIR))
             continue;
 
-        g_ptr_array_add(job->names, g_steal_pointer(&dir));
+        ours = worker_is_owned(dir, job->owner);
+        g_ptr_array_add(ours ? job->names : job->foreign,
+                        g_steal_pointer(&dir));
     }
 }
 
@@ -507,12 +555,14 @@ static void
 job_free(Job *job)
 {
     g_free(job->base);
+    g_free(job->owner);
     g_free(job->task_id);
     g_free(job->path);
     g_free(job->made_path);
     g_free(job->reason);
     g_clear_pointer(&job->paths, g_ptr_array_unref);
     g_clear_pointer(&job->names, g_ptr_array_unref);
+    g_clear_pointer(&job->foreign, g_ptr_array_unref);
     g_clear_pointer(&job->collides, g_ptr_array_unref);
     g_free(job);
 }
@@ -599,6 +649,7 @@ queue_job(ClawtTaskScopes *self, Job *job)
     job->self = g_object_ref(self);
     job->delay_ms = self->delay_ms;
     job->plain = self->plain;
+    job->owner = g_strdup(self->owner);
 
     if (!ensure_pool(self, &error) ||
         !g_thread_pool_push(self->pool, job, &error)) {
@@ -876,6 +927,18 @@ apply_leftovers(ClawtTaskScopes *self, Job *job)
         g_message("task scope: %s was left by an earlier run; ending "
                   "what is in it", dir);
         begin_ending(self, dir);
+    }
+
+    /* Said, because one nobody ends runs until somebody finds it. */
+    for (i = 0; i < job->foreign->len; i++) {
+        const gchar *dir = g_ptr_array_index(job->foreign, i);
+        g_autofree gchar *name = g_path_get_basename(dir);
+        g_autofree gchar *task_id = scope_name_task_id(name);
+
+        if (task_id != NULL && self->owns(task_id, self->owns_data))
+            g_message("task scope: %s is for a task this daemon knows but "
+                      "was made by another one, or by a version before "
+                      "0.110.8; leaving it alone", dir);
     }
 
     self->owns = NULL;
@@ -1314,6 +1377,7 @@ clawt_task_scopes_finalize(GObject *object)
     g_clear_pointer(&self->pending, g_hash_table_unref);
     g_clear_pointer(&self->context, g_main_context_unref);
     g_free(self->base);
+    g_free(self->owner);
     g_free(self->unavailable);
 
     G_OBJECT_CLASS(clawt_task_scopes_parent_class)->finalize(object);
@@ -1370,6 +1434,16 @@ clawt_task_scopes_new(GMainContext *context)
         self->context = g_main_context_ref(context);
     ensure_reply_source(self);
     return self;
+}
+
+void
+clawt_task_scopes_set_owner(ClawtTaskScopes *self, const gchar *owner)
+{
+    g_return_if_fail(CLAWT_IS_TASK_SCOPES(self));
+    g_return_if_fail(owner == NULL || strlen(owner) < OWNER_MAX);
+
+    g_free(self->owner);
+    self->owner = g_strdup(owner);
 }
 
 void

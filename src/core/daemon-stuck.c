@@ -99,15 +99,22 @@ feed_task(ClawtDaemon *self, ClawtTask *task)
     const gchar *parent_id = clawt_task_get_parent_id(task);
     ClawtTask *parent = (parent_id != NULL && self->tasks != NULL)
         ? clawt_task_manager_get(self->tasks, parent_id) : NULL;
+    const gchar *ended_by = NULL;
     gboolean hands_back = TRUE;
 
     /*
-     * A child its parent's owner cancelled owes that owner nothing: the
-     * turn that did it already knows.
+     * A child its parent's owner ended owes that owner nothing: the turn
+     * that did it already knows.  Cancelled, or accepted and closed as
+     * done (VENTURE #1081) -- a completed task with a reviewer was
+     * accepted, and by that reviewer.
      */
-    if (parent != NULL && clawt_task_get_cancelled_by(task) != NULL &&
-        g_strcmp0(clawt_task_get_cancelled_by(task),
-                  clawt_task_get_assignee(parent)) == 0)
+    if (clawt_task_get_state(task) == CLAWT_TASK_COMPLETED)
+        ended_by = clawt_task_get_reviewer(task);
+    else
+        ended_by = clawt_task_get_cancelled_by(task);
+
+    if (parent != NULL && ended_by != NULL &&
+        g_strcmp0(ended_by, clawt_task_get_assignee(parent)) == 0)
         hands_back = FALSE;
 
     /*

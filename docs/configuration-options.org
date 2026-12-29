@@ -2150,7 +2150,8 @@ its children settled.
 
 Counted while the owner is idle or waiting; if it was mid-turn when
 the child settled, from the end of that turn. A child the owner
-cancelled itself owes it nothing. 0 turns the signal off.
+ended itself -- cancelled it, or accepted its result -- owes it
+nothing. 0 turns the signal off.
 
 *** =orchestration.stuck.hung_turn_minutes=
 

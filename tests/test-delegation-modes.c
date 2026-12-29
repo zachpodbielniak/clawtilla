@@ -2440,6 +2440,7 @@ test_daemon_a_given_review_is_not_asked_for(void)
 	g_autoptr(GSocket) chief = NULL;
 	g_autoptr(GPtrArray) queued = NULL;
 	g_autoptr(GPtrArray) dead = NULL;
+	g_autoptr(GPtrArray) left = NULL;
 	g_autofree gchar *delivered = NULL;
 	ClawtTask *accepted;
 	ClawtTask *again;
@@ -2475,8 +2476,23 @@ test_daemon_a_given_review_is_not_asked_for(void)
 	g_assert_null(strstr(delivered, "first draft"));
 	g_assert_nonnull(strstr(delivered, "second draft"));
 
+	/* The operator accepted it in the chief's place, which it is told. */
+	g_assert_nonnull(strstr(delivered, "The operator accepted it, so there "
+	                                   "is nothing left to review."));
+
+	/*
+	 * The first request is out of the queue.  The first draft's was
+	 * passed over when the others were joined, and is still a notice, so
+	 * it is dropped when the digest window it waits for is over.
+	 */
 	dead = clawt_mailbox_dead_letters(mailbox);
-	g_assert_cmpuint(dead->len, ==, 2);
+	g_assert_cmpuint(dead->len, ==, 1);
+	left = waiting_for(&fixture, "chief");
+	g_assert_cmpuint(left->len, ==, 1);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(
+		g_ptr_array_index(left, 0)), ==, clawt_task_get_id(again));
+	g_assert_cmpuint(clawt_mailbox_item_get_review_of(
+		g_ptr_array_index(left, 0)), ==, 1);
 
 	daemon_teardown(&fixture);
 }

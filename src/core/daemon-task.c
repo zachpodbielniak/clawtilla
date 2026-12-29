@@ -5794,18 +5794,30 @@ handle_checkout_request(
 	}
 }
 
+typedef struct {
+	ClawtDaemon *daemon;   /* a reference */
+	gint         days;
+} Pruned;
+
 static void
 on_pruned(GObject *source, GAsyncResult *result, gpointer data)
 {
+	Pruned *pruned = data;
 	g_autoptr(GError) error = NULL;
 	guint removed = clawt_task_store_prune_finish(CLAWT_TASK_STORE(source),
 	                                              result, &error);
 
 	if (error != NULL)
 		g_warning("tasks: could not prune old tasks: %s", error->message);
-	else if (removed > 0)
+	else if (removed > 0) {
 		g_message("tasks: removed %u finished more than %d days ago",
-		          removed, GPOINTER_TO_INT(data));
+		          removed, pruned->days);
+		/* One that failed kept its room's directory until now. */
+		clawt_daemon_session_dirs_sweep(pruned->daemon);
+	}
+
+	g_object_unref(pruned->daemon);
+	g_free(pruned);
 }
 
 static gboolean
@@ -5828,10 +5840,15 @@ on_task_prune_tick(
 	clawt_daemon_computers_sweep_tmp(self, now);
 
 	/* On the store's thread (VENTURE #242): a prune is a long delete. */
-	if (self->task_store != NULL && days > 0)
+	if (self->task_store != NULL && days > 0) {
+		Pruned *pruned = g_new0(Pruned, 1);
+
+		pruned->daemon = g_object_ref(self);
+		pruned->days = (gint)days;
 		clawt_task_store_prune_async(self->task_store,
 		                             now - days * 24 * 60 * 60, NULL,
-		                             on_pruned, GINT_TO_POINTER((gint)days));
+		                             on_pruned, pruned);
+	}
 
 	/*
 	 * The notification list on the same hourly tick: notices.keep and

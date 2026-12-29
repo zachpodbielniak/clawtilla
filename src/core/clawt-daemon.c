@@ -3021,6 +3021,13 @@ send_settle_notice(ClawtDaemon *self, ClawtTask *task, gint state,
         else
             g_string_append(body,
                 "The assignee reported it done itself.\n\n");
+
+        /* A delegator that was to review it is told nothing is owed. */
+        if (!closed_for_it &&
+            g_strcmp0(clawt_task_get_reviewer(task), "user") == 0)
+            g_string_append(body,
+                "The operator accepted it, so there is nothing left to "
+                "review.\n\n");
         break;
 
     case CLAWT_TASK_FAILED:

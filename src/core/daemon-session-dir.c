@@ -242,6 +242,8 @@ dir_job_in_thread(
 	g_task_return_boolean(task, TRUE);
 }
 
+static void sweep_room(ClawtDaemon *self, const gchar *agent_id,
+                       const gchar *room_id);
 static void on_dir_job_done(GObject *source, GAsyncResult *result,
                             gpointer user_data);
 
@@ -510,10 +512,10 @@ on_dir_job_done(
 			if (room == NULL)
 				continue;
 
-			if (job->all_over ||
-			    clawt_daemon_session_dir_room_is_over(self, job->agent,
-			                                          room))
+			if (job->all_over)
 				clawt_daemon_session_dir_release(self, job->agent, room);
+			else
+				sweep_room(self, job->agent, room);
 		}
 		return;
 	}
@@ -605,6 +607,120 @@ on_dir_job_done(
 		clawt_mailbox_router_drain(self->router, job->agent);
 }
 
+/* ── A task's room ───────────────────────────────────────────────── */
+
+/*
+ * Whether @task has ended for good.  Failed and stalled are finished and
+ * can still be retried, and the retry goes on with what the first run
+ * left in the directory (VENTURE #1079).  Theirs goes once somebody
+ * cancels a stalled one or closes it as done, or a retry ends -- and for
+ * one nobody decides on, with its row, after
+ * orchestration.task_retention_days.
+ */
+static gboolean
+task_is_over(
+	ClawtTask *task
+){
+	return clawt_task_is_finished(task) &&
+	       !clawt_task_state_is_retryable(clawt_task_get_state(task));
+}
+
+/*
+ * Whether the assignee still has a turn in @room_id.  A task usually ends
+ * from inside its own turn, whose programs go on using the directory
+ * until it settles; a cancelled task's are ended with it.
+ */
+static gboolean
+turn_is_in_the_way(
+	ClawtDaemon *self,
+	ClawtTask   *task,
+	const gchar *room_id
+){
+	ClawtAgent *agent;
+
+	if (clawt_task_get_state(task) == CLAWT_TASK_CANCELLED ||
+	    self->agents == NULL)
+		return FALSE;
+
+	agent = clawt_agent_manager_get(self->agents,
+	                                clawt_task_get_assignee(task));
+
+	return agent != NULL &&
+	       (clawt_agent_is_typing_in(agent, room_id) ||
+	        clawt_agent_awaits_turn_in(agent, room_id));
+}
+
+/* The sweep found a directory of a task that is not in memory. */
+typedef struct {
+	ClawtDaemon *daemon;   /* a reference */
+	gchar       *agent;
+	gchar       *room;
+} TaskAsked;
+
+static void
+on_task_asked(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	TaskAsked *asked = user_data;
+	ClawtDaemon *self = asked->daemon;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtTask) task = clawt_task_store_get_finish(
+		CLAWT_TASK_STORE(source), result, &error);
+
+	if (self->session_dirs_busy > 0)
+		self->session_dirs_busy--;
+
+	/* A store that did not answer has not said the task is gone. */
+	if (error != NULL)
+		g_message("session dir: kept %s's directory of room %s, because "
+		          "its task could not be read: %s", asked->agent,
+		          asked->room, error->message);
+	else if (self->session_dirs != NULL &&
+	         (task == NULL || task_is_over(task)) &&
+	         clawt_daemon_session_dir_room_is_over(self, asked->agent,
+	                                               asked->room))
+		clawt_daemon_session_dir_release(self, asked->agent, asked->room);
+
+	g_free(asked->agent);
+	g_free(asked->room);
+	g_object_unref(asked->daemon);
+	g_free(asked);
+}
+
+/*
+ * One directory a sweep found.  A task that is not in memory finished
+ * long enough ago to be left to the store, and a failed one there can
+ * still be retried, so the store is asked before its directory goes.
+ */
+static void
+sweep_room(
+	ClawtDaemon *self,
+	const gchar *agent_id,
+	const gchar *room_id
+){
+	TaskAsked *asked;
+
+	if (!clawt_daemon_session_dir_room_is_over(self, agent_id, room_id))
+		return;
+
+	if (!g_str_has_prefix(room_id, "task:") || self->task_store == NULL ||
+	    clawt_task_manager_get(self->tasks,
+	                           room_id + strlen("task:")) != NULL) {
+		clawt_daemon_session_dir_release(self, agent_id, room_id);
+		return;
+	}
+
+	asked = g_new0(TaskAsked, 1);
+	asked->daemon = g_object_ref(self);
+	asked->agent = g_strdup(agent_id);
+	asked->room = g_strdup(room_id);
+	self->session_dirs_busy++;
+	clawt_task_store_get_async(self->task_store, room_id + strlen("task:"),
+	                           NULL, on_task_asked, asked);
+}
+
 /* ── Asked by the rest of the daemon ─────────────────────────────── */
 
 gboolean
@@ -622,14 +738,13 @@ clawt_daemon_session_dir_room_is_over(
 		return FALSE;
 
 	/*
-	 * A task's room is over with its task: terminal, which is what
-	 * clawt_task_is_finished() says -- "will not change state again".  A
-	 * task a restart re-queues or will retry is not finished, and its
-	 * room is not over; whatever re-queues it must keep that true.
-	 * Every open task is in memory (only finished ones are left to the
-	 * store), so one this manager does not have finished long enough
-	 * ago to be forgotten.  Terminal is not enough to remove anything:
-	 * the release still keeps a directory with work in it.
+	 * A task's room is over once the task has ended for good
+	 * (task_is_over()) and no turn of it is left.  Every open task is in
+	 * memory, so one this manager does not have finished long enough ago
+	 * to be forgotten; whether that one can still be retried is the
+	 * store's to say, and sweep_room() asks it.  Over is not enough to
+	 * remove anything: the release still keeps a directory with work in
+	 * it.
 	 */
 	if (g_str_has_prefix(room_id, "task:")) {
 		ClawtTask *task;
@@ -640,7 +755,9 @@ clawt_daemon_session_dir_room_is_over(
 		task = clawt_task_manager_get(self->tasks,
 		                              room_id + strlen("task:"));
 
-		return task == NULL || clawt_task_is_finished(task);
+		return task == NULL ||
+		       (task_is_over(task) &&
+		        !turn_is_in_the_way(self, task, room_id));
 	}
 
 	/*
@@ -827,7 +944,50 @@ clawt_daemon_session_dirs_set_timing(
 	self->session_dirs_retry_seconds = new_retry_seconds;
 }
 
-/* A task that will not change state again: its room's session is over. */
+/* The directories of @task_id's room, its task having ended for good. */
+static void
+release_task_room(
+	ClawtDaemon *self,
+	ClawtTask   *task
+){
+	g_autofree gchar *room = clawt_room_manager_task_room_id(
+		clawt_task_get_id(task));
+
+	/* The assignee's, even if it never had a turn this run... */
+	clawt_daemon_session_dir_release(self, clawt_task_get_assignee(task),
+	                                 room);
+	/* ...and anybody else's directory for the same room. */
+	clawt_daemon_session_dir_release_room(self, room);
+}
+
+void
+clawt_daemon_session_dirs_settle(
+	ClawtDaemon *self
+){
+	GHashTableIter iter;
+	gpointer key;
+
+	g_return_if_fail(CLAWT_IS_DAEMON(self));
+
+	if (self->session_dirs_waiting == NULL || self->tasks == NULL)
+		return;
+
+	g_hash_table_iter_init(&iter, self->session_dirs_waiting);
+	while (g_hash_table_iter_next(&iter, &key, NULL)) {
+		g_autofree gchar *room = clawt_room_manager_task_room_id(key);
+		ClawtTask *task = clawt_task_manager_get(self->tasks, key);
+
+		/* Left to the store meanwhile: the next sweep asks about it. */
+		if (task != NULL && task_is_over(task)) {
+			if (turn_is_in_the_way(self, task, room))
+				continue;
+			release_task_room(self, task);
+		}
+		g_hash_table_iter_remove(&iter);
+	}
+}
+
+/* A task that ended for good: its room's session is over. */
 static void
 on_task_changed_for_dirs(
 	ClawtTaskManager *tasks,
@@ -836,22 +996,17 @@ on_task_changed_for_dirs(
 	gpointer          user_data
 ){
 	ClawtDaemon *self = user_data;
-	g_autofree gchar *room = NULL;
 	ClawtTask *task;
 
 	(void)state;
 
 	task = clawt_task_manager_get(tasks, task_id);
-	if (task == NULL || !clawt_task_is_finished(task))
+	if (task == NULL || !task_is_over(task))
 		return;
 
-	room = clawt_room_manager_task_room_id(task_id);
-
-	/* The assignee's, even if it never had a turn this run... */
-	clawt_daemon_session_dir_release(self, clawt_task_get_assignee(task),
-	                                 room);
-	/* ...and anybody else's directory for the same room. */
-	clawt_daemon_session_dir_release_room(self, room);
+	/* Now, or when the turn that finished it is over. */
+	g_hash_table_add(self->session_dirs_waiting, g_strdup(task_id));
+	clawt_daemon_session_dirs_settle(self);
 }
 
 void
@@ -865,6 +1020,9 @@ clawt_daemon_session_dirs_setup(
 
 	self->session_dirs = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                           g_free, session_dir_free);
+	self->session_dirs_waiting = g_hash_table_new_full(g_str_hash,
+	                                                   g_str_equal, g_free,
+	                                                   NULL);
 
 	if (self->router != NULL)
 		clawt_mailbox_router_set_session_dir_func(self->router,
@@ -877,9 +1035,9 @@ clawt_daemon_session_dirs_setup(
 
 	/*
 	 * No sweep here: clawt_daemon_start() runs it after the restart's
-	 * task decisions (clawt_daemon_tasks_reconcile()) have settled, so
-	 * "over" means terminal -- an open task's room, a re-queued one, or
-	 * a session that was restored is never swept.  The decision is then
+	 * task decisions (clawt_daemon_tasks_reconcile()) have settled, so an
+	 * open task's room, a re-queued one, one that can be retried, or a
+	 * session that was restored is never swept.  The decision is then
 	 * taken on this context when the worker's listing returns, from the
 	 * managers as they are at that moment.
 	 */
@@ -901,4 +1059,5 @@ clawt_daemon_session_dirs_teardown(
 
 	/* A job still on a worker finds no table and does nothing more. */
 	g_clear_pointer(&self->session_dirs, g_hash_table_unref);
+	g_clear_pointer(&self->session_dirs_waiting, g_hash_table_unref);
 }
