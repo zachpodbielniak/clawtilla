@@ -14,7 +14,9 @@
  * connects.  The sockets are unix sockets in a temporary directory: the
  * broker's -- forwarding to an upstream SoupServer on another unix socket
  * through a session's `remote-connectable` -- and the gate's, driven with its upstream
- * connect replaced by a socketpair (clawt_egress_gate_set_dial_func()).  The tests that run a real
+ * connect replaced by a socketpair (clawt_egress_gate_set_dial_func()).  Only the
+ * /egress/quiet-server tests connect for real, to a listener on 127.0.0.1,
+ * because the socket that connect makes is what they are about.  The tests that run a real
  * gate and a real box are in test-egress-integration.c, behind
  * CLAWT_TEST_INTEGRATION=1.
  */
@@ -1251,6 +1253,244 @@ test_gate_ends_a_plain_answer(void)
 		;
 	dialler_clear(&dialler);
 	clawt_test_remove_tree(dir);
+}
+
+/* ── A server that is quiet before it answers ────────────────────── */
+
+#define SILENCE_WELL_UNDER_THE_CONNECT_TIMEOUT_SECONDS 2
+#define SILENCE_PAST_THE_CONNECT_TIMEOUT_SECONDS       15
+#define TUNNEL_ESTABLISHED "HTTP/1.1 200 Connection Established\r\n\r\n"
+
+G_STATIC_ASSERT(SILENCE_PAST_THE_CONNECT_TIMEOUT_SECONDS <
+                CLAWT_EGRESS_TUNNEL_IDLE_SECONDS);
+
+typedef struct {
+	GSocketService    *service;
+	GSocketConnection *accepted;
+	guint16            port;
+	guint              silence_seconds;
+	const gchar       *answer;
+} QuietServer;
+
+static gboolean
+quiet_server_answers_and_closes(
+	gpointer user_data
+){
+	QuietServer *server = user_data;
+
+	say(g_socket_connection_get_socket(server->accepted), server->answer);
+	g_io_stream_close(G_IO_STREAM(server->accepted), NULL, NULL);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+quiet_server_accepts(
+	GSocketService    *service,
+	GSocketConnection *connection,
+	GObject           *source,
+	gpointer           user_data
+){
+	QuietServer *server = user_data;
+
+	g_assert_null(server->accepted);
+	server->accepted = g_object_ref(connection);
+	g_timeout_add_seconds(server->silence_seconds,
+	                      quiet_server_answers_and_closes, server);
+	return TRUE;
+}
+
+static void
+quiet_server_start(
+	QuietServer *server,
+	guint        silence_seconds,
+	const gchar *answer
+){
+	g_autoptr(GInetAddress) loopback =
+		g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+	g_autoptr(GSocketAddress) any_port =
+		g_inet_socket_address_new(loopback, 0);
+	g_autoptr(GSocketAddress) bound = NULL;
+	g_autoptr(GError) error = NULL;
+
+	server->silence_seconds = silence_seconds;
+	server->answer = answer;
+	server->service = g_socket_service_new();
+	g_socket_listener_add_address(G_SOCKET_LISTENER(server->service),
+	                              any_port, G_SOCKET_TYPE_STREAM,
+	                              G_SOCKET_PROTOCOL_TCP, NULL, &bound,
+	                              &error);
+	g_assert_no_error(error);
+	server->port =
+		g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
+	g_signal_connect(server->service, "incoming",
+	                 G_CALLBACK(quiet_server_accepts), server);
+}
+
+static void
+quiet_server_stop(
+	QuietServer *server
+){
+	g_socket_service_stop(server->service);
+	g_socket_listener_close(G_SOCKET_LISTENER(server->service));
+	g_clear_object(&server->service);
+	g_clear_object(&server->accepted);
+}
+
+static ClawtEgressGate *
+gate_allowing_only_the_quiet_server(
+	const gchar       *dir,
+	const QuietServer *server
+){
+	g_autofree gchar *entry =
+		g_strdup_printf("127.0.0.1:%u", server->port);
+	const gchar *entries[] = { entry, NULL };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtEgressAllowlist) allow =
+		clawt_egress_allowlist_new(entries, &error);
+	ClawtEgressGate *gate = clawt_egress_gate_new(NULL, dir);
+
+	g_assert_no_error(error);
+	clawt_egress_gate_set_allowlist(gate, allow);
+	return gate;
+}
+
+static gchar *
+receive_until_closed(
+	GSocket *socket,
+	guint    at_most_seconds
+){
+	GString *got = g_string_new(NULL);
+	gboolean expired = FALSE;
+	gint64 started = g_get_monotonic_time();
+	g_autoptr(GSource) deadline =
+		g_timeout_source_new_seconds(at_most_seconds);
+
+	g_source_set_callback(deadline, on_flag, &expired, NULL);
+	g_source_attach(deadline, NULL);
+
+	while (!expired) {
+		g_autoptr(GError) error = NULL;
+		gchar buffer[256];
+		gssize n = g_socket_receive(socket, buffer, sizeof(buffer), NULL,
+		                            &error);
+
+		if (n > 0) {
+			g_string_append_len(got, buffer, n);
+			continue;
+		}
+
+		if (n == 0)
+			break;
+
+		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK);
+		g_main_context_iteration(NULL, TRUE);
+	}
+
+	g_source_destroy(deadline);
+	g_test_message("%s after %.2f s",
+	               expired ? "still open" : "connection closed",
+	               (gdouble)(g_get_monotonic_time() - started) /
+	               G_USEC_PER_SEC);
+	return g_string_free(got, FALSE);
+}
+
+static void
+assert_answer_arrives_through_the_gate(
+	guint        silence_seconds,
+	const gchar *request_format,
+	const gchar *server_answer,
+	const gchar *client_receives
+){
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autoptr(ClawtEgressGate) gate = NULL;
+	g_autoptr(GSocket) client = NULL;
+	g_autofree gchar *target = NULL;
+	g_auto(GStrv) around_target = g_strsplit(request_format, "TARGET", -1);
+	g_autofree gchar *request = NULL;
+	g_autofree gchar *received = NULL;
+	QuietServer server = { 0 };
+
+	quiet_server_start(&server, silence_seconds, server_answer);
+	gate = gate_allowing_only_the_quiet_server(dir, &server);
+	target = g_strdup_printf("127.0.0.1:%u", server.port);
+	request = g_strjoinv(target, around_target);
+
+	client = gate_connect(gate, "kudu");
+	say(client, request);
+	received = receive_until_closed(client, silence_seconds + 10);
+	g_assert_cmpstr(received, ==, client_receives);
+
+	quiet_server_stop(&server);
+	clawt_egress_gate_stop(gate);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	clawt_test_remove_tree(dir);
+}
+
+static void
+test_direct_answer_after_long_silence(void)
+{
+	g_autoptr(GSocketClient) connector = g_socket_client_new();
+	g_autoptr(GSocketConnection) connection = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *received = NULL;
+	QuietServer server = { 0 };
+	GSocket *client;
+
+	quiet_server_start(&server, SILENCE_PAST_THE_CONNECT_TIMEOUT_SECONDS,
+	                   "answer");
+	g_socket_client_set_enable_proxy(connector, FALSE);
+	connection = g_socket_client_connect_to_host(connector, "127.0.0.1",
+	                                             server.port, NULL, &error);
+	g_assert_no_error(error);
+	client = g_socket_connection_get_socket(connection);
+	g_socket_set_blocking(client, FALSE);
+
+	received = receive_until_closed(
+		client, SILENCE_PAST_THE_CONNECT_TIMEOUT_SECONDS + 10);
+	g_assert_cmpstr(received, ==, "answer");
+
+	quiet_server_stop(&server);
+}
+
+static void
+test_tunnel_answer_after_short_silence(void)
+{
+	assert_answer_arrives_through_the_gate(
+		SILENCE_WELL_UNDER_THE_CONNECT_TIMEOUT_SECONDS,
+		"CONNECT TARGET HTTP/1.1\r\nHost: TARGET\r\n\r\n",
+		"answer", TUNNEL_ESTABLISHED "answer");
+}
+
+static void
+test_tunnel_answer_after_long_silence(void)
+{
+	assert_answer_arrives_through_the_gate(
+		SILENCE_PAST_THE_CONNECT_TIMEOUT_SECONDS,
+		"CONNECT TARGET HTTP/1.1\r\nHost: TARGET\r\n\r\n",
+		"answer", TUNNEL_ESTABLISHED "answer");
+}
+
+static void
+test_plain_http_answer_after_short_silence(void)
+{
+	assert_answer_arrives_through_the_gate(
+		SILENCE_WELL_UNDER_THE_CONNECT_TIMEOUT_SECONDS,
+		"GET http://TARGET/ HTTP/1.1\r\nHost: TARGET\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nanswer",
+		"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n"
+		"\r\nanswer");
+}
+
+static void
+test_plain_http_answer_after_long_silence(void)
+{
+	assert_answer_arrives_through_the_gate(
+		SILENCE_PAST_THE_CONNECT_TIMEOUT_SECONDS,
+		"GET http://TARGET/ HTTP/1.1\r\nHost: TARGET\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nanswer",
+		"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n"
+		"\r\nanswer");
 }
 
 /* ── The broker forwarding, with the upstream on a unix socket ───── */
@@ -2994,6 +3234,16 @@ main(
 	                test_render_and_runtime_plan_alike);
 	g_test_add_func("/egress/render/brokered-credential",
 	                test_brokered_credential_not_written);
+	g_test_add_func("/egress/quiet-server/direct/long-silence",
+	                test_direct_answer_after_long_silence);
+	g_test_add_func("/egress/quiet-server/tunnel/short-silence",
+	                test_tunnel_answer_after_short_silence);
+	g_test_add_func("/egress/quiet-server/plain-http/short-silence",
+	                test_plain_http_answer_after_short_silence);
+	g_test_add_func("/egress/quiet-server/tunnel/long-silence",
+	                test_tunnel_answer_after_long_silence);
+	g_test_add_func("/egress/quiet-server/plain-http/long-silence",
+	                test_plain_http_answer_after_long_silence);
 
 	return g_test_run();
 }
