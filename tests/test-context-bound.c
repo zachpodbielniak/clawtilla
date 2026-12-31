@@ -1450,6 +1450,159 @@ test_both_reasons_are_one_reset_without_a_gap(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── A turn on a channel the daemon does not carry ───────────────── */
+
+#define PERSONS_ROOM "!person:example.org"
+
+/* A lead whose session is a minute old, with nothing running. */
+static ClawtAgent *
+setup_lead_with_an_old_session(Fixture *fixture, const gchar *fleet)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *delivered = NULL;
+
+	fixture_setup(fixture, fleet);
+	give_agent_a_link(fixture, "lead");
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture->router, "chief",
+		"lead", "good morning", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	end_turn(fixture, "lead");
+	delivered = read_all(fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "good morning"));
+	fixture->offset = 61;
+
+	return clawt_agent_manager_get(fixture->agents, "lead");
+}
+
+static void
+send_a_delivery(Fixture *fixture)
+{
+	g_autoptr(GError) error = NULL;
+
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture->router, "chief",
+		"lead", "the next thing", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+}
+
+static void
+assert_the_delivery_waits(Fixture *fixture, ClawtAgent *lead)
+{
+	g_autofree gchar *delivered = read_all(fixture, "lead");
+
+	g_assert_cmpstr(delivered, ==, "");
+	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(lead)),
+	                 ==, 1);
+}
+
+static void
+test_an_old_session_waits_out_a_channel_turn(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtEventBus) bus = clawt_event_bus_new(64);
+	ClawtAgent *lead = setup_lead_with_an_old_session(&fixture, AGE_FLEET);
+	guint sessions_dropped_under_the_channel_turn;
+
+	clawt_mailbox_router_set_event_bus(fixture.router, bus);
+	clawt_agent_note_channel_turn(lead, "t-1", PERSONS_ROOM);
+	send_a_delivery(&fixture);
+
+	sessions_dropped_under_the_channel_turn =
+		events_of(bus, 0, "session.aged_out", NULL, NULL);
+	g_assert_cmpuint(sessions_dropped_under_the_channel_turn, ==, 0);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+	assert_the_delivery_waits(&fixture, lead);
+
+	fixture_teardown(&fixture);
+}
+
+static void
+test_an_old_session_waits_out_a_delivered_turn(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtEventBus) bus = clawt_event_bus_new(64);
+	ClawtAgent *lead = setup_lead_with_an_old_session(&fixture, AGE_FLEET);
+
+	clawt_mailbox_router_set_event_bus(fixture.router, bus);
+	clawt_agent_set_activity(lead, TRUE, NULL);
+	send_a_delivery(&fixture);
+
+	g_assert_cmpuint(events_of(bus, 0, "session.aged_out", NULL, NULL),
+	                 ==, 0);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+	assert_the_delivery_waits(&fixture, lead);
+
+	fixture_teardown(&fixture);
+}
+
+static void
+test_an_old_session_is_dropped_with_no_turn_running(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtEventBus) bus = clawt_event_bus_new(64);
+	ClawtAgent *lead = setup_lead_with_an_old_session(&fixture, AGE_FLEET);
+
+	clawt_mailbox_router_set_event_bus(fixture.router, bus);
+	send_a_delivery(&fixture);
+
+	g_assert_cmpuint(events_of(bus, 0, "session.aged_out", NULL, NULL),
+	                 ==, 1);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	assert_the_delivery_waits(&fixture, lead);
+
+	fixture_teardown(&fixture);
+}
+
+static void
+test_an_old_session_is_dropped_once_the_channel_turn_ended(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtEventBus) bus = clawt_event_bus_new(64);
+	g_autofree gchar *delivered = NULL;
+	ClawtAgent *lead = setup_lead_with_an_old_session(&fixture, AGE_FLEET);
+
+	clawt_mailbox_router_set_event_bus(fixture.router, bus);
+	clawt_agent_note_channel_turn(lead, "t-1", PERSONS_ROOM);
+	clawt_agent_note_channel_turn(lead, "t-1", NULL);
+	send_a_delivery(&fixture);
+
+	g_assert_cmpuint(events_of(bus, 0, "session.aged_out", NULL, NULL),
+	                 ==, 1);
+	assert_the_delivery_waits(&fixture, lead);
+
+	give_agent_a_link(&fixture, "lead");
+	clawt_mailbox_router_fresh_session_done(fixture.router, "lead");
+	delivered = read_all(&fixture, "lead");
+	g_assert_nonnull(strstr(delivered, "the next thing"));
+
+	fixture_teardown(&fixture);
+}
+
+#define FRESH_ON_TASK_FLEET \
+	"agents:\n" \
+	"  - id: lead\n    session:\n      routing_mode: agent\n" \
+	"      max_age_minutes: 0\n" \
+	"      fresh_on_task: true\n      fresh_min_seconds: 0\n"
+
+static void
+test_a_new_tasks_fresh_session_waits_out_a_channel_turn(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *task = NULL;
+	ClawtAgent *lead =
+		setup_lead_with_an_old_session(&fixture, FRESH_ON_TASK_FLEET);
+	guint sessions_dropped_under_the_channel_turn;
+
+	clawt_agent_note_channel_turn(lead, "t-1", PERSONS_ROOM);
+	task = start_task(&fixture, "chief", "lead", "the widget");
+	send_task(&fixture, "chief", "lead", task, "build the widget");
+
+	sessions_dropped_under_the_channel_turn = fixture.fresh_calls;
+	g_assert_cmpuint(sessions_dropped_under_the_channel_turn, ==, 0);
+	assert_the_delivery_waits(&fixture, lead);
+
+	fixture_teardown(&fixture);
+}
+
 /* `config validate` refuses a negative max_age_minutes. */
 static void
 test_a_negative_max_age_is_refused(void)
@@ -1657,6 +1810,16 @@ main(int argc, char **argv)
 	                test_both_reasons_are_one_reset);
 	g_test_add_func("/context-bound/age/restored-start-time",
 	                test_a_restored_start_time);
+	g_test_add_func("/context-bound/channel-turn/old-session-waits-it-out",
+	                test_an_old_session_waits_out_a_channel_turn);
+	g_test_add_func("/context-bound/channel-turn/fresh-on-task-waits-it-out",
+	                test_a_new_tasks_fresh_session_waits_out_a_channel_turn);
+	g_test_add_func("/context-bound/channel-turn/control-old-session-waits-out-a-delivered-turn",
+	                test_an_old_session_waits_out_a_delivered_turn);
+	g_test_add_func("/context-bound/channel-turn/control-old-session-dropped-with-no-turn",
+	                test_an_old_session_is_dropped_with_no_turn_running);
+	g_test_add_func("/context-bound/channel-turn/control-old-session-dropped-after-it-ended",
+	                test_an_old_session_is_dropped_once_the_channel_turn_ended);
 	g_test_add_func("/context-bound/age/negative-refused",
 	                test_a_negative_max_age_is_refused);
 	g_test_add_func("/context-bound/defaults/max-age-follows-role",
