@@ -6114,6 +6114,249 @@ test_refused_delegation_leaves_its_ticket(
 }
 
 /*
+ * A git that waits until @go exists, so what runs while a checkout is made
+ * is the test's to decide and not a clock's.  Returns @go's path.
+ */
+static gchar *
+push_held_git(
+	DaemonFixture *fixture,
+	gchar        **old_path
+){
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *bin = g_build_filename(fixture->dir, "held-bin", NULL);
+	g_autofree gchar *wrapper = g_build_filename(bin, "git", NULL);
+	g_autofree gchar *new_path = NULL;
+	g_autofree gchar *script = NULL;
+	gchar *go = g_build_filename(fixture->dir, "git-may-go", NULL);
+
+	g_assert_nonnull(git);
+	wait_for_tidies(fixture);
+	*old_path = g_strdup(g_getenv("PATH"));
+	script = g_strdup_printf(
+		"#!/bin/sh\n"
+		"n=0\n"
+		"while [ ! -e '%s' ] && [ $n -lt 600 ]; do\n"
+		"  sleep 0.05\n"
+		"  n=$((n + 1))\n"
+		"done\n"
+		"exec '%s' \"$@\"\n", go, git);
+	g_assert_cmpint(g_mkdir_with_parents(bin, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(wrapper, script, -1, NULL));
+	g_assert_cmpint(g_chmod(wrapper, 0755), ==, 0);
+	new_path = g_strdup_printf("%s:%s", bin, *old_path);
+	g_setenv("PATH", new_path, TRUE);
+
+	return go;
+}
+
+/* How a delegation that names ticket 1691 and a repository ends. */
+typedef struct {
+	const gchar *extra;      /* more arguments, or "" */
+	gboolean     hop_limit;  /* from a turn one hop below the limit */
+	gboolean     cancel;     /* the task is cancelled during the checkout */
+	gboolean     wait;       /* it waits for another task */
+	const gchar *answer;     /* what the answer says */
+	gboolean     stands;     /* and whether it was delegated */
+} TicketEnding;
+
+static const TicketEnding ticket_hop_limit = {
+	"", TRUE, FALSE, FALSE, "hops from the original request", FALSE
+};
+static const TicketEnding ticket_no_checkout = {
+	",\"base\":\"no-such-branch\"", FALSE, FALSE, FALSE, "Not delegated",
+	FALSE
+};
+static const TicketEnding ticket_no_project = {
+	",\"project\":\"no-such-project\"", FALSE, FALSE, FALSE,
+	"Not delegated", FALSE
+};
+static const TicketEnding ticket_cancelled = {
+	"", FALSE, TRUE, FALSE, "was cancelled", FALSE
+};
+static const TicketEnding ticket_delivered = {
+	"", FALSE, FALSE, FALSE, "Delegated to worker", TRUE
+};
+static const TicketEnding ticket_held = {
+	"", FALSE, FALSE, TRUE, "held until", TRUE
+};
+
+/*
+ * The mirror reads the ticket while git makes the checkout, and writes
+ * nothing to it until the delegation is answered.  However that answer
+ * refuses it, the ticket is never written to at all; when it stands, the
+ * ticket gets the task's reference (VENTURE #1083).
+ */
+static void
+test_named_ticket_waits_for_the_answer(
+	gconstpointer data
+){
+	const TicketEnding *ending = data;
+	DaemonFixture fixture = { 0 };
+	FakeTicket ticket = { 0 };
+	DelegateProbe probe = { FALSE, NULL };
+	g_autofree gchar *git = g_find_program_in_path("git");
+	g_autofree gchar *repo = NULL;
+	g_autofree gchar *after = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *go = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autoptr(ClawtVentureRef) ref = NULL;
+	g_autoptr(JsonNode) request = NULL;
+	ClawtVentureMirror *mirror;
+	ClawtTaskStore *store;
+	ClawtAgent *chief;
+	gint64 deadline;
+	gboolean is_error = FALSE;
+
+	if (git == NULL) {
+		g_test_skip("git is not installed");
+		return;
+	}
+
+	checkout_async_daemon(&fixture);
+	mirror = fixture.daemon->venture_mirror;
+	store = fixture.daemon->task_store;
+	ticket.context = fixture.context;
+	ticket.writes = g_ptr_array_new_with_free_func(g_free);
+
+	/* made before the mirror is on, so the only ticket is the named one */
+	if (ending->wait) {
+		ClawtTask *first = clawt_task_manager_create(
+			fixture.daemon->tasks, "chief", "worker", "first", NULL, NULL);
+
+		g_assert_nonnull(first);
+		after = g_strdup_printf(",\"after\":\"%s\"",
+		                        clawt_task_get_id(first));
+	}
+
+	clawt_task_store_set_mirror(store, TRUE);
+	clawt_venture_mirror_set_request_func(mirror, fake_ticket_send, &ticket,
+	                                      NULL);
+	clawt_venture_mirror_set_account(mirror, "worker", "books",
+	                                 "http://v.test", "t-worker");
+	clawt_venture_mirror_start(mirror, 3600);
+
+	repo = checkout_repository(fixture.dir);
+	args = g_strdup_printf("{\"agent_id\":\"worker\",\"task\":\"port it\","
+	                       "\"ticket\":1691,\"repo\":\"%s\"%s%s}", repo,
+	                       ending->extra, after != NULL ? after : "");
+	request = delegate_request(args);
+	go = push_held_git(&fixture, &old_path);
+
+	chief = clawt_agent_manager_get(fixture.daemon->agents, "chief");
+	if (ending->hop_limit)
+		clawt_agent_set_hop_depth(chief, (gint)clawt_loop_guard_get_max_hops(
+			fixture.daemon->guard) - 1);
+	clawt_agent_begin_turn(chief, NULL);
+	start_delegate(&fixture, request, &probe);
+
+	/* the ticket is read, and held for the task, and left at that */
+	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (!probe.arrived && g_get_monotonic_time() < deadline) {
+		if (task_id == NULL)
+			task_id = clawt_task_store_venture_open_task_for_ticket(store,
+			                                                        1691);
+		g_clear_pointer(&ref, clawt_venture_ref_free);
+		if (task_id != NULL)
+			ref = clawt_task_store_venture_ref(store, task_id);
+		if (ref != NULL && g_strcmp0(ref->state, "synced") == 0)
+			break;
+		g_main_context_iteration(fixture.context, FALSE);
+		g_usleep(1000);
+	}
+	g_assert_false(probe.arrived);
+	g_assert_nonnull(ref);
+	g_assert_cmpstr(ref->state, ==, "synced");
+	settle_the_mirror(&fixture);
+	g_assert_cmpuint(ticket.writes->len, ==, 0);
+
+	if (ending->cancel)
+		clawt_task_manager_cancel(fixture.daemon->tasks, task_id, "no",
+		                          "chief");
+
+	g_assert_true(g_file_set_contents(go, "", -1, NULL));
+	spin_probe(&fixture, &probe, 30 * G_USEC_PER_SEC);
+	g_setenv("PATH", old_path, TRUE);
+	g_assert_true(probe.arrived);
+	text = probe_text(&probe, &is_error);
+	g_assert_cmpint(is_error, ==, !ending->stands);
+	g_assert_nonnull(strstr(text, ending->answer));
+	settle_the_mirror(&fixture);
+
+	g_clear_pointer(&ref, clawt_venture_ref_free);
+	ref = clawt_task_store_venture_ref(store, task_id);
+
+	if (ending->stands) {
+		g_autofree gchar *reference = g_strdup_printf(
+			"clawtilla:%s:%s", g_get_host_name(), task_id);
+
+		g_assert_cmpstr(ref->state, ==, "synced");
+		g_assert_cmpuint(ticket.writes->len, >, 0);
+		g_assert_nonnull(strstr(g_ptr_array_index(ticket.writes, 0),
+		                        reference));
+	} else {
+		g_assert_cmpstr(ref->state, ==, CLAWT_VENTURE_REF_UNBOUND);
+		g_assert_cmpuint(ticket.writes->len, ==, 0);
+	}
+
+	json_node_unref(probe.response);
+	daemon_teardown(&fixture);
+	g_ptr_array_unref(ticket.writes);
+}
+
+/*
+ * task.venture_retry on a task skipped because its named ticket could not
+ * be had: the ticket is read again, rather than the task only saved
+ * (VENTURE #1084).
+ */
+static void
+test_venture_retry_reads_the_ticket_again(void)
+{
+	DaemonFixture fixture = { 0 };
+	FakeTicket ticket = { 0 };
+	ClawtVentureRef skipped = { 0 };
+	g_autoptr(ClawtVentureRef) ref = NULL;
+	ClawtVentureMirror *mirror;
+	ClawtTask *task;
+
+	checkout_async_daemon(&fixture);
+	mirror = fixture.daemon->venture_mirror;
+	ticket.context = fixture.context;
+	ticket.writes = g_ptr_array_new_with_free_func(g_free);
+
+	task = clawt_task_manager_create(fixture.daemon->tasks, "chief", "worker",
+	                                 "port it", NULL, NULL);
+	g_assert_nonnull(task);
+	skipped.task_id = (gchar *)clawt_task_get_id(task);
+	skipped.ticket_id = 1691;
+	skipped.state = (gchar *)CLAWT_VENTURE_REF_UNBOUND;
+	skipped.reason = (gchar *)"it already carries the reference jira:ABC-1";
+	g_assert_true(clawt_task_store_put_venture_ref(
+		fixture.daemon->task_store, &skipped, NULL));
+
+	clawt_task_store_set_mirror(fixture.daemon->task_store, TRUE);
+	clawt_venture_mirror_set_request_func(mirror, fake_ticket_send, &ticket,
+	                                      NULL);
+	clawt_venture_mirror_set_account(mirror, "worker", "books",
+	                                 "http://v.test", "t-worker");
+	clawt_venture_mirror_start(mirror, 3600);
+
+	g_assert_cmpuint(clawt_daemon_venture_mirror_retry(
+		fixture.daemon, clawt_task_get_id(task)), ==, 1);
+	settle_the_mirror(&fixture);
+
+	ref = clawt_task_store_venture_ref(fixture.daemon->task_store,
+	                                   clawt_task_get_id(task));
+	g_assert_cmpstr(ref->state, ==, "synced");
+	g_assert_cmpuint(ticket.writes->len, ==, 1);
+
+	daemon_teardown(&fixture);
+	g_ptr_array_unref(ticket.writes);
+}
+
+/*
  * A finished task with a checkout, made with the ordinary git, for the
  * removal tests below.  Returns its id; *@path is the checkout.
  */
@@ -11834,6 +12077,26 @@ main(
 	g_test_add_data_func("/task-store/refused-delegation-leaves-its-ticket/"
 	                     "taken-over", GINT_TO_POINTER(TRUE),
 	                     test_refused_delegation_leaves_its_ticket);
+	g_test_add_data_func("/task-store/named-ticket/hop-limit",
+	                     &ticket_hop_limit,
+	                     test_named_ticket_waits_for_the_answer);
+	g_test_add_data_func("/task-store/named-ticket/failed-checkout",
+	                     &ticket_no_checkout,
+	                     test_named_ticket_waits_for_the_answer);
+	g_test_add_data_func("/task-store/named-ticket/refused-project",
+	                     &ticket_no_project,
+	                     test_named_ticket_waits_for_the_answer);
+	g_test_add_data_func("/task-store/named-ticket/cancelled-during-checkout",
+	                     &ticket_cancelled,
+	                     test_named_ticket_waits_for_the_answer);
+	g_test_add_data_func("/task-store/named-ticket/delivered",
+	                     &ticket_delivered,
+	                     test_named_ticket_waits_for_the_answer);
+	g_test_add_data_func("/task-store/named-ticket/held-for-another-task",
+	                     &ticket_held,
+	                     test_named_ticket_waits_for_the_answer);
+	g_test_add_func("/task-store/named-ticket/retry-reads-it-again",
+	                test_venture_retry_reads_the_ticket_again);
 	g_test_add_data_func("/task-store/checkouts/remove-in-process-keeps-the-loop",
 	                     GINT_TO_POINTER(FALSE),
 	                     test_checkout_remove_keeps_the_loop);

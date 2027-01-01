@@ -109,6 +109,9 @@ typedef struct {
      */
     JsonObject     *kept_ticket;
     guint           kept_ticket_conflicts;
+
+    /* cancelled as intake is asked for a task, before the task is linked */
+    ClawtTask      *cancel_at_intake;
 } Fixture;
 
 typedef struct {
@@ -1702,8 +1705,17 @@ rec_intake(gpointer data, const gchar *agent_id, gint64 ticket,
            const gchar *from_agent)
 {
     Fixture *fixture = data;
-    g_autoptr(ClawtTask) task = save_task(fixture, "user", agent_id,
-                                          CLAWT_TASK_PENDING);
+    g_autoptr(ClawtTask) task = NULL;
+
+    /* its outbox row is ahead of the new task's */
+    if (fixture->cancel_at_intake != NULL) {
+        clawt_task_set_state(fixture->cancel_at_intake, CLAWT_TASK_CANCELLED);
+        g_assert_true(clawt_task_store_save(fixture->store,
+                                            fixture->cancel_at_intake, NULL,
+                                            NULL));
+    }
+
+    task = save_task(fixture, "user", agent_id, CLAWT_TASK_PENDING);
 
     (void)description;
     g_free(fixture->intake_url);
@@ -2391,6 +2403,482 @@ test_stalled_tasks_cancel_is_written_to_its_own_ticket(Fixture *fixture,
     move_task_and_drain(fixture, stalled, CLAWT_TASK_CANCELLED);
     g_assert_cmpuint(fixture->kept_ticket_conflicts, ==, 0);
     g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "cancelled");
+}
+
+/* Puts the kept ticket back to todo and has intake read it. */
+static void
+put_back_and_poll(Fixture *fixture)
+{
+    g_autofree gchar *text = NULL;
+
+    kept_ticket_set(fixture, "status", "todo");
+    text = kept_ticket_text(fixture);
+    g_free(fixture->assigned);
+    fixture->assigned = g_strdup_printf("[%s]", text);
+    poll(fixture);
+}
+
+/* A stalled task whose ticket intake then gave to a newer, running one. */
+static ClawtTask *
+stalled_task_whose_ticket_went_on(Fixture *fixture, ClawtTask **newer)
+{
+    ClawtTask *stalled;
+
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     TRUE);
+    clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
+    stalled = stalled_task_with_a_kept_ticket(fixture);
+
+    put_back_and_poll(fixture);
+    g_assert_cmpuint(count_intakes_of(fixture, fixture->next_ticket), ==, 1);
+
+    *newer = clawt_task_store_get(fixture->store, fixture->intake_task);
+    g_assert_nonnull(*newer);
+    move_task_and_drain(fixture, *newer, CLAWT_TASK_RUNNING);
+
+    return stalled;
+}
+
+/* The ticket is @newer's, running, and was not written to since @version. */
+static void
+assert_ticket_untouched(Fixture *fixture, ClawtTask *newer, gint64 version)
+{
+    g_autofree gchar *reference = reference_of(clawt_task_get_id(newer));
+    g_autofree gchar *text = kept_ticket_text(fixture);
+    guint i;
+
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "in_progress");
+    g_assert_cmpint(json_object_get_int_member(fixture->kept_ticket,
+                                               "version"), ==, version);
+
+    /* and the next poll finds nobody's decision on it */
+    g_free(fixture->changed);
+    fixture->changed = g_strdup_printf("[%s]", text);
+    g_clear_pointer(&fixture->assigned, g_free);
+    poll(fixture);
+
+    for (i = 0; i < fixture->inbound->len; i++)
+        g_assert_false(g_str_has_prefix(
+            g_ptr_array_index(fixture->inbound, i), "cancel "));
+}
+
+/* What the older task goes through once its ticket is another's. */
+typedef struct {
+    ClawtTaskState states[4];
+    guint          n;
+} Afterlife;
+
+static const Afterlife afterlife_cancelled = { { CLAWT_TASK_CANCELLED }, 1 };
+static const Afterlife afterlife_accepted = { { CLAWT_TASK_COMPLETED }, 1 };
+static const Afterlife afterlife_retried_then_cancelled = {
+    { CLAWT_TASK_PENDING, CLAWT_TASK_RUNNING, CLAWT_TASK_CANCELLED }, 3
+};
+static const Afterlife afterlife_retried_and_done = {
+    { CLAWT_TASK_PENDING, CLAWT_TASK_RUNNING, CLAWT_TASK_COMPLETED }, 3
+};
+
+/*
+ * Whatever becomes of a task whose ticket went on to another, nothing of
+ * it reaches the ticket: no status, no comment, and no second ticket filed
+ * in its place.  The requests are what is looked at, not only the ticket's
+ * end: a retry brings the older task's version up to date, and its cancel
+ * is then accepted with no 409 to notice anything by (VENTURE #1089).
+ */
+static void
+test_older_task_writes_nothing_to_a_ticket_gone_on(Fixture      *fixture,
+                                                   gconstpointer data)
+{
+    const Afterlife *after = data;
+    g_autoptr(ClawtTask) stalled = NULL;
+    g_autoptr(ClawtTask) newer = NULL;
+    g_autoptr(ClawtVentureRef) ref = NULL;
+    g_autoptr(JsonNode) shown = NULL;
+    gint64 version;
+    guint i;
+
+    stalled = stalled_task_whose_ticket_went_on(fixture, &newer);
+    version = json_object_get_int_member(fixture->kept_ticket, "version");
+    g_ptr_array_set_size(fixture->sent, 0);
+
+    for (i = 0; i < after->n; i++) {
+        move_task_and_drain(fixture, stalled, after->states[i]);
+        clawt_task_store_add_note(fixture->store, clawt_task_get_id(stalled),
+                                  "scout", "result", "the older task's", NULL);
+        drain(fixture);
+        g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/"), ==,
+                         0);
+        g_assert_cmpuint(count_sent(fixture, "POST", "/api/v1/ticket"), ==,
+                         0);
+        assert_ticket_untouched(fixture, newer, version);
+    }
+
+    /* the operator sees which task has it */
+    ref = clawt_task_store_venture_ref(fixture->store,
+                                       clawt_task_get_id(stalled));
+    g_assert_cmpstr(ref->state, ==, CLAWT_VENTURE_REF_PASSED);
+    shown = clawt_venture_mirror_describe(fixture->store,
+                                          clawt_task_get_id(stalled), NULL);
+    g_assert_cmpstr(json_object_get_string_member(
+        json_node_get_object(shown), "state"), ==, "skipped");
+    g_assert_nonnull(strstr(json_object_get_string_member(
+        json_node_get_object(shown), "reason"), clawt_task_get_id(newer)));
+
+    /*
+     * The newer task's own updates still land, and the older one -- whose
+     * ending was never written -- does not hold the ticket back from
+     * intake, nor does it hold it by being open again.
+     */
+    move_task_and_drain(fixture, newer, CLAWT_TASK_COMPLETED);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "done");
+    put_back_and_poll(fixture);
+    g_assert_cmpuint(count_intakes_of(fixture, fixture->next_ticket), ==, 2);
+}
+
+/*
+ * The older task is cancelled once intake has the ticket for the newer
+ * one, ahead of the newer one's first write: the ticket still carries the
+ * older task's reference and version, so VENTURE would take the cancel.
+ */
+static void
+test_cancel_before_the_newer_tasks_first_write(Fixture      *fixture,
+                                               gconstpointer data)
+{
+    g_autoptr(ClawtTask) stalled = NULL;
+    g_autofree gchar *reference = NULL;
+    guint i;
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     TRUE);
+    clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
+    stalled = stalled_task_with_a_kept_ticket(fixture);
+    fixture->cancel_at_intake = stalled;
+    g_ptr_array_set_size(fixture->sent, 0);
+
+    put_back_and_poll(fixture);
+    fixture->cancel_at_intake = NULL;
+    g_assert_cmpuint(count_intakes_of(fixture, fixture->next_ticket), ==, 1);
+
+    for (i = 0; i < fixture->sent->len; i++) {
+        Sent *sent = g_ptr_array_index(fixture->sent, i);
+
+        if (g_strcmp0(sent->method, "PATCH") == 0)
+            g_assert_null(strstr(sent->body, "cancelled"));
+    }
+
+    reference = reference_of(fixture->intake_task);
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "todo");
+}
+
+/*
+ * A store written before the older task was marked: both tasks are linked
+ * to the ticket as if it were theirs.  The newer one has it.
+ */
+static void
+test_two_linked_tasks_of_an_older_store(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) stalled = NULL;
+    g_autoptr(ClawtTask) newer = NULL;
+    g_autoptr(ClawtVentureRef) ref = NULL;
+    gint64 version;
+
+    (void)data;
+    stalled = stalled_task_whose_ticket_went_on(fixture, &newer);
+    version = json_object_get_int_member(fixture->kept_ticket, "version");
+
+    ref = clawt_task_store_venture_ref(fixture->store,
+                                       clawt_task_get_id(stalled));
+    g_free(ref->state);
+    ref->state = g_strdup("synced");
+    ref->version = version;
+    g_assert_true(clawt_task_store_put_venture_ref(fixture->store, ref, NULL));
+
+    move_task_and_drain(fixture, stalled, CLAWT_TASK_CANCELLED);
+    assert_ticket_untouched(fixture, newer, version);
+}
+
+/*
+ * The same, but the ticket is named in a second delegation rather than
+ * taken by intake, and still says what the stalled task left on it.
+ */
+static void
+test_second_delegation_takes_a_stalled_tasks_ticket(Fixture      *fixture,
+                                                    gconstpointer data)
+{
+    const Afterlife *after = data;
+    g_autoptr(ClawtTask) stalled = stalled_task_with_a_kept_ticket(fixture);
+    g_autoptr(ClawtTask) newer = save_task(fixture, "lead", "scout",
+                                           CLAWT_TASK_RUNNING);
+    gint64 version;
+    guint i;
+
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     FALSE);
+    bind_named_ticket(fixture, newer, fixture->next_ticket);
+    drain(fixture);
+    version = json_object_get_int_member(fixture->kept_ticket, "version");
+    assert_ticket_untouched(fixture, newer, version);
+
+    for (i = 0; i < after->n; i++) {
+        move_task_and_drain(fixture, stalled, after->states[i]);
+        assert_ticket_untouched(fixture, newer, version);
+    }
+
+    move_task_and_drain(fixture, newer, CLAWT_TASK_COMPLETED);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "done");
+}
+
+/* As the daemon's task.venture_retry does for a task that is not synced. */
+static gboolean
+retry_and_drain(Fixture *fixture, ClawtTask *task)
+{
+    gboolean again = clawt_venture_mirror_look_again(fixture->store, task);
+
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+    return again;
+}
+
+static void
+assert_ref_state(Fixture *fixture, ClawtTask *task, const gchar *state)
+{
+    g_autoptr(ClawtVentureRef) ref = clawt_task_store_venture_ref(
+        fixture->store, clawt_task_get_id(task));
+
+    g_assert_nonnull(ref);
+    g_assert_cmpstr(ref->state, ==, state);
+}
+
+/*
+ * A task skipped because its ticket was another system's gets it when the
+ * operator clears the reference and retries, and not before.
+ */
+static void
+test_retry_reads_a_skipped_tasks_ticket_again(Fixture      *fixture,
+                                              gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_RUNNING);
+    g_autofree gchar *reference = reference_of(clawt_task_get_id(task));
+
+    (void)data;
+    fixture->kept_ticket = json_object_new();
+    json_object_set_int_member(fixture->kept_ticket, "id", 1691);
+    json_object_set_int_member(fixture->kept_ticket, "version", 4);
+    json_object_set_string_member(fixture->kept_ticket, "status", "todo");
+    json_object_set_string_member(fixture->kept_ticket, "external_ref",
+                                  "jira:ABC-1");
+    bind_named_ticket(fixture, task, 1691);
+    drain(fixture);
+    assert_ref_state(fixture, task, CLAWT_VENTURE_REF_UNBOUND);
+
+    /* still another system's */
+    g_assert_true(retry_and_drain(fixture, task));
+    assert_ref_state(fixture, task, CLAWT_VENTURE_REF_UNBOUND);
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==,
+                    "jira:ABC-1");
+
+    kept_ticket_set(fixture, "external_ref", "");
+    g_assert_true(retry_and_drain(fixture, task));
+    assert_ref_state(fixture, task, "synced");
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "in_progress");
+
+    /* nothing to look at again once it has it */
+    g_assert_false(retry_and_drain(fixture, task));
+}
+
+/*
+ * A task whose ticket went on, retried and still going: the mirror's Retry
+ * gives it the ticket back once the other task has ended, never before,
+ * and the other is then the one that writes nothing.
+ */
+static void
+test_retry_takes_a_ticket_back_after_its_next_task(Fixture      *fixture,
+                                                   gconstpointer data)
+{
+    g_autoptr(ClawtTask) older = NULL;
+    g_autoptr(ClawtTask) newer = NULL;
+    g_autofree gchar *reference = NULL;
+
+    (void)data;
+    older = stalled_task_whose_ticket_went_on(fixture, &newer);
+    reference = reference_of(clawt_task_get_id(older));
+
+    /* an ended task has nothing to ask for */
+    g_assert_false(retry_and_drain(fixture, older));
+    assert_ref_state(fixture, older, CLAWT_VENTURE_REF_PASSED);
+
+    move_task_and_drain(fixture, older, CLAWT_TASK_RUNNING);
+    g_assert_true(retry_and_drain(fixture, older));
+    assert_ref_state(fixture, older, CLAWT_VENTURE_REF_UNBOUND);
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), !=, reference);
+
+    move_task_and_drain(fixture, newer, CLAWT_TASK_STALLED);
+    g_assert_true(retry_and_drain(fixture, older));
+    assert_ref_state(fixture, older, "synced");
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "in_progress");
+
+    move_task_and_drain(fixture, newer, CLAWT_TASK_CANCELLED);
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "in_progress");
+}
+
+/*
+ * A second delegation of a stalled task's ticket, not handed over yet: the
+ * ticket is still the stalled task's, whose cancel is written, and nobody
+ * else may take it.  Handed over, it is the new task's.
+ */
+static void
+test_undecided_delegation_has_not_taken_the_ticket(Fixture      *fixture,
+                                                   gconstpointer data)
+{
+    g_autoptr(ClawtTask) stalled = stalled_task_with_a_kept_ticket(fixture);
+    g_autoptr(ClawtTask) newer = save_task(fixture, "lead", "scout",
+                                           CLAWT_TASK_PENDING);
+    const gchar *id = clawt_task_get_id(newer);
+    g_autofree gchar *reference = reference_of(id);
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     TRUE);
+    clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
+    clawt_venture_mirror_name_ticket(fixture->store, id,
+                                     fixture->next_ticket);
+    drain(fixture);
+    assert_ref_state(fixture, newer, "synced");
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "blocked");
+
+    move_task_and_drain(fixture, stalled, CLAWT_TASK_CANCELLED);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "cancelled");
+    put_back_and_poll(fixture);
+    g_assert_cmpuint(count_intakes_of(fixture, fixture->next_ticket), ==, 0);
+
+    g_assert_true(clawt_venture_mirror_hand_over_ticket(fixture->store, id));
+    g_assert_false(clawt_venture_mirror_hand_over_ticket(fixture->store, id));
+    move_task_and_drain(fixture, newer, CLAWT_TASK_RUNNING);
+    g_assert_cmpstr(kept_ticket_field(fixture, "external_ref"), ==, reference);
+    g_assert_cmpstr(kept_ticket_field(fixture, "status"), ==, "in_progress");
+    assert_ref_state(fixture, stalled, CLAWT_VENTURE_REF_PASSED);
+}
+
+/*
+ * Refused while VENTURE is being asked for the ticket: the answer does not
+ * take it over after all.  And the refused task, cancelled, does not keep
+ * intake from the ticket.
+ */
+static void
+test_refusal_while_the_ticket_is_read(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_PENDING);
+    const gchar *id = clawt_task_get_id(task);
+
+    (void)data;
+    clawt_venture_mirror_set_inbound(fixture->mirror, &recorder, fixture,
+                                     TRUE);
+    clawt_venture_mirror_set_account_intake(fixture->mirror, "scout", TRUE);
+    fixture->kept_ticket = json_object_new();
+    json_object_set_int_member(fixture->kept_ticket, "id", 1691);
+    json_object_set_int_member(fixture->kept_ticket, "version", 4);
+    json_object_set_string_member(fixture->kept_ticket, "title", "Port it");
+    json_object_set_string_member(fixture->kept_ticket, "status", "todo");
+    json_object_set_string_member(fixture->kept_ticket, "external_ref", "");
+
+    clawt_venture_mirror_name_ticket(fixture->store, id, 1691);
+    clawt_venture_mirror_kick(fixture->mirror);
+    while (find_sent(fixture, "GET", "/api/v1/ticket/1691") == NULL)
+        g_main_context_iteration(NULL, TRUE);
+
+    clawt_venture_mirror_leave_ticket(fixture->store, id);
+    clawt_task_set_state(task, CLAWT_TASK_CANCELLED);
+    g_assert_true(clawt_task_store_save(fixture->store, task, NULL, NULL));
+    drain(fixture);
+
+    assert_ref_state(fixture, task, CLAWT_VENTURE_REF_UNBOUND);
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/"), ==, 0);
+    g_assert_cmpint(json_object_get_int_member(fixture->kept_ticket,
+                                               "version"), ==, 4);
+
+    put_back_and_poll(fixture);
+    g_assert_cmpuint(count_intakes_of(fixture, 1691), ==, 1);
+}
+
+/*
+ * The daemon stopped between making the task and answering the call, so
+ * nobody will say whether it was handed over.  Failed by the restart, it
+ * never was; sent on after all, its start says that it was.
+ */
+static void
+test_delegation_cut_off_by_a_restart(Fixture *fixture, gconstpointer data)
+{
+    ClawtTaskState state = (ClawtTaskState)GPOINTER_TO_INT(data);
+    g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                          CLAWT_TASK_PENDING);
+
+    clawt_venture_mirror_name_ticket(fixture->store, clawt_task_get_id(task),
+                                     1691);
+    fixture->read_body = g_strdup(
+        "{\"id\":1691,\"version\":4,\"title\":\"Port the parser\","
+        "\"status\":\"todo\",\"external_ref\":\"\"}");
+    drain(fixture);
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/"), ==, 0);
+
+    move_task_and_drain(fixture, task, state);
+
+    if (state == CLAWT_TASK_RUNNING) {
+        g_autofree gchar *status = last_patched_status(
+            fixture, "/api/v1/ticket/1691");
+
+        g_assert_cmpstr(status, ==, "in_progress");
+        assert_ref_state(fixture, task, "synced");
+    } else {
+        g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/"), ==,
+                         0);
+        assert_ref_state(fixture, task, CLAWT_VENTURE_REF_UNBOUND);
+    }
+}
+
+/*
+ * References a named ticket is never taken from: another host's, a task
+ * this store does not know, one linked to another ticket, a note's.
+ */
+static void
+test_named_ticket_of_a_stranger_is_left(Fixture *fixture, gconstpointer data)
+{
+    g_autoptr(ClawtTask) elsewhere = save_task(fixture, "lead", "scout",
+                                               CLAWT_TASK_COMPLETED);
+    g_autofree gchar *linked = reference_of(clawt_task_get_id(elsewhere));
+    g_autofree gchar *unknown = reference_of("task-01m000000000000000zz");
+    g_autofree gchar *note = reference_of("note:5");
+    const gchar *refs[] = {
+        "clawtilla:another-host:task-01m000000000000000zz", NULL, NULL, NULL
+    };
+    guint i;
+
+    (void)data;
+    drain(fixture);
+    refs[1] = linked;
+    refs[2] = unknown;
+    refs[3] = note;
+
+    for (i = 0; i < G_N_ELEMENTS(refs); i++) {
+        g_autoptr(ClawtTask) task = save_task(fixture, "lead", "scout",
+                                              CLAWT_TASK_RUNNING);
+
+        bind_named_ticket(fixture, task, 1700 + i);
+        g_free(fixture->read_body);
+        fixture->read_body = g_strdup_printf(
+            "{\"id\":%u,\"version\":4,\"title\":\"T\",\"status\":\"done\","
+            "\"external_ref\":\"%s\"}", 1700 + i, refs[i]);
+        drain(fixture);
+        assert_ref_state(fixture, task, CLAWT_VENTURE_REF_UNBOUND);
+    }
+
+    g_assert_cmpuint(count_sent(fixture, "PATCH", "/api/v1/ticket/17"), ==, 0);
 }
 
 /*
@@ -4793,6 +5281,9 @@ test_a_stopped_mirror_sends_nothing_more(Fixture *fixture,
 #define ADD(name, fn) \
     g_test_add("/venture-mirror/" name, Fixture, NULL, fixture_setup, fn, \
                fixture_teardown)
+#define ADD_DATA(name, data, fn) \
+    g_test_add("/venture-mirror/" name, Fixture, data, fixture_setup, fn, \
+               fixture_teardown)
 
 int
 main(int argc, char *argv[])
@@ -4823,6 +5314,43 @@ main(int argc, char *argv[])
         test_stalled_tasks_cancel_is_written_over_an_edit_to_its_own_ticket);
     ADD("stalled-tasks-cancel-is-written-to-its-own-ticket",
         test_stalled_tasks_cancel_is_written_to_its_own_ticket);
+    ADD_DATA("ticket-gone-on/older-task-cancelled", &afterlife_cancelled,
+             test_older_task_writes_nothing_to_a_ticket_gone_on);
+    ADD_DATA("ticket-gone-on/older-task-accepted", &afterlife_accepted,
+             test_older_task_writes_nothing_to_a_ticket_gone_on);
+    ADD_DATA("ticket-gone-on/older-task-retried-then-cancelled",
+             &afterlife_retried_then_cancelled,
+             test_older_task_writes_nothing_to_a_ticket_gone_on);
+    ADD_DATA("ticket-gone-on/older-task-retried-and-done",
+             &afterlife_retried_and_done,
+             test_older_task_writes_nothing_to_a_ticket_gone_on);
+    ADD("ticket-gone-on/cancelled-before-the-newer-tasks-first-write",
+        test_cancel_before_the_newer_tasks_first_write);
+    ADD("ticket-gone-on/two-linked-tasks-of-an-older-store",
+        test_two_linked_tasks_of_an_older_store);
+    ADD_DATA("ticket-named-again/older-task-cancelled", &afterlife_cancelled,
+             test_second_delegation_takes_a_stalled_tasks_ticket);
+    ADD_DATA("ticket-named-again/older-task-accepted", &afterlife_accepted,
+             test_second_delegation_takes_a_stalled_tasks_ticket);
+    ADD_DATA("ticket-named-again/older-task-retried-then-cancelled",
+             &afterlife_retried_then_cancelled,
+             test_second_delegation_takes_a_stalled_tasks_ticket);
+    ADD("retry-reads-a-skipped-tasks-ticket-again",
+        test_retry_reads_a_skipped_tasks_ticket_again);
+    ADD("retry-takes-a-ticket-back-after-its-next-task",
+        test_retry_takes_a_ticket_back_after_its_next_task);
+    ADD("undecided-delegation/has-not-taken-the-ticket",
+        test_undecided_delegation_has_not_taken_the_ticket);
+    ADD("undecided-delegation/refused-while-the-ticket-is-read",
+        test_refusal_while_the_ticket_is_read);
+    ADD_DATA("undecided-delegation/failed-by-a-restart",
+             GINT_TO_POINTER(CLAWT_TASK_FAILED),
+             test_delegation_cut_off_by_a_restart);
+    ADD_DATA("undecided-delegation/started-after-a-restart",
+             GINT_TO_POINTER(CLAWT_TASK_RUNNING),
+             test_delegation_cut_off_by_a_restart);
+    ADD("named-ticket-of-a-stranger-is-left",
+        test_named_ticket_of_a_stranger_is_left);
     ADD("notes-become-comments", test_notes_become_comments);
     ADD("a-progress-note-survives-a-failed-send",
         test_a_progress_note_survives_a_failed_send);
