@@ -839,6 +839,10 @@ create_for(ClawtAgentConfig  *agent_config,
                 clawt_agent_config_get_boolean(agent_config,
                                                "computer.ssh.allow_sudo"));
 
+            /* The agent's own tools are boxed here, not over there. */
+            clawt_sandbox_set_agent_confined(
+                sandbox, clawt_agent_confine_wanted(agent_config));
+
             clawt_ssh_computer_set_sandbox(CLAWT_SSH_COMPUTER(computer),
                                            sandbox);
         }

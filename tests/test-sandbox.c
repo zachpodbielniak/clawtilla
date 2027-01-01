@@ -1406,6 +1406,43 @@ test_description_knows_the_agent_is_confined(void)
     g_assert_nonnull(strstr(after, "confined separately"));
 }
 
+/*
+ * Every confine mode says the agent's own tools are boxed when they are,
+ * and "no restrictions" is then said of the computer's tool only.
+ */
+static void
+test_description_confined_agent_in_every_mode(void)
+{
+    static const ClawtConfineMode modes[] = {
+        CLAWT_CONFINE_NONE, CLAWT_CONFINE_WORKSPACE,
+        CLAWT_CONFINE_ALLOWLIST, CLAWT_CONFINE_BWRAP
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(modes); i++) {
+        g_autoptr(ClawtSandbox) sandbox =
+            clawt_sandbox_new(modes[i], "/tmp");
+        g_autofree gchar *open_text = clawt_sandbox_describe(sandbox);
+        g_autofree gchar *boxed = NULL;
+
+        clawt_sandbox_set_agent_confined(sandbox, TRUE);
+        boxed = clawt_sandbox_describe(sandbox);
+
+        g_assert_nonnull(strstr(boxed, "confined separately"));
+        g_assert_null(strstr(boxed, "run on the host outside it"));
+        g_assert_null(strstr(boxed, "You are running on the host"));
+
+        /* The control: an unboxed agent reads what it always did. */
+        g_assert_null(strstr(open_text, "confined separately"));
+        if (modes[i] == CLAWT_CONFINE_NONE) {
+            g_assert_true(g_str_has_prefix(open_text,
+                "You are running on the host with no restrictions."));
+            g_assert_nonnull(strstr(boxed,
+                "clawtilla_computer_exec have no restrictions."));
+        }
+    }
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1468,6 +1505,8 @@ main(int argc, char *argv[])
                     test_other_modes_leave_the_environment);
     g_test_add_func("/sandbox/private-home-order",
                     test_private_home_comes_before_the_binds);
+    g_test_add_func("/sandbox/description-agent-confined-every-mode",
+                    test_description_confined_agent_in_every_mode);
     g_test_add_func("/sandbox/description-agent-confined",
                     test_description_knows_the_agent_is_confined);
 

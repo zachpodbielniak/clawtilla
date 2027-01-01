@@ -2030,8 +2030,14 @@ clawt_sandbox_describe(ClawtSandbox *self)
 
     switch (self->mode) {
     case CLAWT_CONFINE_NONE:
-        g_string_append(out,
-            "You are running on the host with no restrictions.");
+        /*
+         * With runtime.confine the agent's own process is in a box, so
+         * "no restrictions" can only be said of the computer's tool.
+         */
+        g_string_append(out, self->agent_confined
+            ? "Commands you run with clawtilla_computer_exec have no "
+              "restrictions."
+            : "You are running on the host with no restrictions.");
         break;
 
     case CLAWT_CONFINE_WORKSPACE:
@@ -2128,13 +2134,17 @@ clawt_sandbox_describe(ClawtSandbox *self)
      * confined (clawt_sandbox_set_agent_confined()) the sentence says
      * that instead, because the opposite would now be the lie.
      */
-    if (self->mode != CLAWT_CONFINE_NONE && self->agent_confined)
+    if (self->agent_confined) {
+        if (self->mode != CLAWT_CONFINE_NONE)
+            g_string_append(out,
+                " This applies to clawtilla_computer_exec.");
+
         g_string_append(out,
-            " This applies to clawtilla_computer_exec. Your own Bash, "
-            "Read and Write tools are confined separately, in a "
-            "bubblewrap sandbox of their own that holds your workspace "
-            "and what your configuration grants; a path missing there "
-            "is missing on purpose.");
+            " Your own Bash, Read and Write tools are confined "
+            "separately, in a bubblewrap sandbox of their own that holds "
+            "your workspace and what your configuration grants; a path "
+            "missing there is missing on purpose.");
+    }
     else if (self->mode != CLAWT_CONFINE_NONE)
         g_string_append(out,
             " This applies to clawtilla_computer_exec. Your own Bash, "
