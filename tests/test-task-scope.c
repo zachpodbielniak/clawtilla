@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <glib/gstdio.h>
 #include <signal.h>
+#include <sqlite3.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/xattr.h>
@@ -1694,18 +1695,86 @@ daemon_process_has_task(DaemonProcess *daemon, const gchar *task_id)
 	return shown != NULL;
 }
 
+/* @from as it stood at one moment, whoever is writing to it. */
+static void
+copy_database(const gchar *from, const gchar *to)
+{
+	sqlite3 *source = NULL;
+	sqlite3 *copy = NULL;
+	sqlite3_backup *backup;
+	gint step;
+
+	g_assert_cmpint(sqlite3_open_v2(from, &source, SQLITE_OPEN_READWRITE,
+		NULL), ==, SQLITE_OK);
+	sqlite3_busy_timeout(source, 20000);
+	g_assert_cmpint(sqlite3_open(to, &copy), ==, SQLITE_OK);
+	backup = sqlite3_backup_init(copy, "main", source, "main");
+	g_assert_nonnull(backup);
+	step = sqlite3_backup_step(backup, -1);
+	g_assert_cmpint(step, ==, SQLITE_DONE);
+	g_assert_cmpint(sqlite3_backup_finish(backup), ==, SQLITE_OK);
+	sqlite3_close(copy);
+	sqlite3_close(source);
+}
+
+/*
+ * A copy of a running daemon's directory.  `cp -a` of it failed when a
+ * journal it had listed was gone again, and could have taken a database
+ * halfway through a write (VENTURE #1133).  So each database is asked for
+ * a backup of itself, its journals stay with it, and a file that went
+ * between the listing and the reading was a temporary one.  The git
+ * repository is one the daemon makes where there is none.
+ */
+static void
+copy_directory(const gchar *from, const gchar *to)
+{
+	g_autoptr(GDir) listing = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *name;
+
+	g_assert_cmpint(g_mkdir(to, 0700), ==, 0);
+	listing = g_dir_open(from, 0, &error);
+	g_assert_no_error(error);
+	while ((name = g_dir_read_name(listing)) != NULL) {
+		g_autofree gchar *source = g_build_filename(from, name, NULL);
+		g_autofree gchar *copy = g_build_filename(to, name, NULL);
+		g_autofree gchar *data = NULL;
+		GStatBuf st;
+		gsize length = 0;
+
+		if (g_str_equal(name, ".git") || g_lstat(source, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode)) {
+			copy_directory(source, copy);
+			continue;
+		}
+		if (!S_ISREG(st.st_mode) || g_str_has_suffix(name, "-journal") ||
+		    g_str_has_suffix(name, "-wal") ||
+		    g_str_has_suffix(name, "-shm"))
+			continue;
+		if (g_str_has_suffix(name, ".db")) {
+			copy_database(source, copy);
+			continue;
+		}
+		if (!g_file_get_contents(source, &data, &length, &error)) {
+			g_assert_error(error, G_FILE_ERROR, G_FILE_ERROR_NOENT);
+			g_clear_error(&error);
+			continue;
+		}
+		g_assert_true(g_file_set_contents_full(copy, data,
+			(gssize)length, G_FILE_SET_CONTENTS_CONSISTENT,
+			(gint)(st.st_mode & 0777), &error));
+		g_assert_no_error(error);
+	}
+}
+
 static void
 copy_state(DaemonProcess *from, DaemonProcess *to)
 {
 	g_autofree gchar *source = g_build_filename(from->dir, "state", NULL);
-	g_autoptr(GSubprocess) copy = NULL;
-	g_autoptr(GError) error = NULL;
+	g_autofree gchar *copy = g_build_filename(to->dir, "state", NULL);
 
-	copy = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error, "cp", "-a",
-		source, to->dir, NULL);
-	g_assert_no_error(error);
-	g_assert_true(g_subprocess_wait_check(copy, NULL, &error));
-	g_assert_no_error(error);
+	copy_directory(source, copy);
 }
 
 static void
@@ -1835,6 +1904,7 @@ test_a_second_daemon_spares_a_task_of_the_first(TwoDaemons *two,
 int
 main(int argc, char *argv[])
 {
+	clawt_test_obey_file_modes(argv);
 	clawt_test_init(&argc, &argv);
 	g_unsetenv("CLAWTILLA_TASK_ID");
 
@@ -1906,4 +1976,3 @@ main(int argc, char *argv[])
 
 	return g_test_run();
 }
-	clawt_test_obey_file_modes(argv);
