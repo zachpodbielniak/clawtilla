@@ -1750,9 +1750,17 @@ $(OUTDIR)/tests/test-config-offline: $(CLI_BIN_TARGET)
 # The call connection test starts the real clawtilla-call.
 $(OUTDIR)/tests/test-call-connect: $(CALL_BIN_TARGET) $(OUTDIR)/tests/libfake-sherpa.so
 # With ai-glib's stand-in for sherpa-onnx, whose voice can be held.
+#
+# $(LDFLAGS) names the libreclaw archives.  Without a prerequisite that
+# builds them, a parallel `make test` in a fresh checkout links this
+# first and ld cannot find the archives.  Order-only, so a newer archive
+# does not by itself relink the module.  The bundled plugins and the
+# test-plugin fixtures link $(PLUGIN_LDFLAGS) (pkg-config libs only) and
+# already depend on $(LIB_STATIC), which depends on $(LIBRECLAW_STATIC).
 FAKE_SHERPA_DIR = deps/libreclaw/deps/ai-glib
 $(OUTDIR)/tests/libfake-sherpa.so: $(FAKE_SHERPA_DIR)/tests/fake-sherpa.c \
-		$(FAKE_SHERPA_DIR)/deps/sherpa-onnx-c-api/c-api.h | $(OUTDIR)/tests
+		$(FAKE_SHERPA_DIR)/deps/sherpa-onnx-c-api/c-api.h \
+		| $(OUTDIR)/tests $(LIBRECLAW_STATIC)
 	$(CC) $(filter-out -fsanitize=%,$(CFLAGS)) -I$(FAKE_SHERPA_DIR) -shared \
 		-o $@ $< $(LDFLAGS)
 # And this one the CLI, which asks the daemon to start it too.
