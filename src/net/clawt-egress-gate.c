@@ -32,17 +32,21 @@
 #define MAX_CONNECTIONS 256
 
 /*
- * Name lookups running at once: per agent, and for the whole gate.  A
- * lookup counts from when it starts until the resolver returns, which can
- * be long after its connection has gone.  GLib runs lookups on a pool of
- * 20 threads shared with the rest of the daemon, so the gate's total stays
- * well under that.  An agent's first lookup may take any free place; its
- * further ones only while fewer than LOOKUPS_SHARED are running, which
- * keeps places for agents that have none.
+ * Name lookups running at once: per agent, and for the whole gate.  They
+ * are synchronous calls on threads the gate owns, one thread to a place,
+ * so a resolver that does not answer holds up none of the daemon's other
+ * threads.  A lookup counts from when it starts until the resolver returns,
+ * which can be long after its connection has gone.  An agent's first lookup
+ * may take any free place; its further ones only while fewer than
+ * LOOKUPS_SHARED are running, which keeps places for agents that have none.
+ * Its last place is only for a name that has resolved for it before.
  */
 #define LOOKUPS_PER_AGENT 4
 #define LOOKUPS_PER_GATE  12
 #define LOOKUPS_SHARED    6
+
+/* How many names that have resolved are remembered for each agent. */
+#define RESOLVED_NAMES 64
 
 /* A plain answer's head longer than this is carried as it came. */
 #define MAX_ANSWER_HEAD (64 * 1024)
@@ -411,8 +415,9 @@ typedef struct _Conn Conn;
  */
 typedef struct {
 	ClawtEgressGate *gate;      /* NULL once the gate is finalized */
-	GThreadPool     *pool;
+	GThreadPool     *pool;      /* NULL if its threads would not start */
 	GHashTable      *by_agent;  /* agent id -> count */
+	GHashTable      *in_flight; /* "agent/name" -> Lookup, not owned */
 	guint            running;
 } Lookups;
 
@@ -435,6 +440,14 @@ typedef struct {
 	 * by name -- its model provider's.  NULL for every other agent.
 	 */
 	gchar           **only_hosts;
+
+	/*
+	 * Names that have resolved for this agent, last used first; names
+	 * only, never their addresses.  And when it last got a lookup
+	 * started, as the gate's serial: 0 for never.
+	 */
+	GQueue            resolved;
+	guint64           served;
 } AgentGate;
 
 struct _ClawtEgressGate {
@@ -458,6 +471,7 @@ struct _ClawtEgressGate {
 	Lookups              *lookups;
 	GQueue                waiting;     /* Conn*, for a place; oldest first */
 	GQueue                resolving;   /* Conn*, with a lookup running */
+	guint64               served;      /* lookups started, ever */
 };
 
 enum {
@@ -494,6 +508,7 @@ agent_gate_free(
 	g_free(agent->agent_id);
 	g_free(agent->path);
 	g_strfreev(agent->only_hosts);
+	g_queue_clear_full(&agent->resolved, g_free);
 	g_queue_free_full(agent->refusals,
 	                  (GDestroyNotify)clawt_egress_refusal_free);
 	g_free(agent);
@@ -539,8 +554,10 @@ lookups_clear(
 	Lookups *lookups = data;
 
 	/* Nothing is queued: each lookup held a reference until it ended. */
-	g_thread_pool_free(lookups->pool, FALSE, FALSE);
+	if (lookups->pool != NULL)
+		g_thread_pool_free(lookups->pool, FALSE, FALSE);
 	g_hash_table_unref(lookups->by_agent);
+	g_hash_table_unref(lookups->in_flight);
 }
 
 static void
@@ -620,9 +637,28 @@ clawt_egress_gate_init(
 	self->lookups->gate = self;
 	self->lookups->by_agent = g_hash_table_new_full(g_str_hash, g_str_equal,
 	                                                g_free, NULL);
-	/* Never more pushed than it has threads, so nothing queues in it. */
-	self->lookups->pool = g_thread_pool_new(lookup_run, NULL,
-	                                        LOOKUPS_PER_GATE, FALSE, NULL);
+	self->lookups->in_flight = g_hash_table_new(g_str_hash, g_str_equal);
+
+	/*
+	 * Exclusive, so the threads are started now and are the gate's alone.
+	 * Never more is pushed than it has threads, so nothing queues in it.
+	 * Without all of them there is no pool, and names are refused.
+	 */
+	{
+		g_autoptr(GError) error = NULL;
+
+		self->lookups->pool = g_thread_pool_new(lookup_run, NULL,
+		                                        LOOKUPS_PER_GATE, TRUE,
+		                                        &error);
+		if (error != NULL) {
+			g_warning("egress: no threads for name lookups: %s",
+			          error->message);
+			if (self->lookups->pool != NULL)
+				g_thread_pool_free(self->lookups->pool, TRUE,
+				                   FALSE);
+			self->lookups->pool = NULL;
+		}
+	}
 	self->head_ms = CLAWT_EGRESS_HEAD_DEADLINE_SECONDS * 1000u;
 	self->idle_ms = CLAWT_EGRESS_TUNNEL_IDLE_SECONDS * 1000u;
 	self->ended_idle_ms = CLAWT_EGRESS_CLIENT_ENDED_IDLE_SECONDS * 1000u;
@@ -815,13 +851,15 @@ clawt_egress_gate_recent_refusals(
 /* ── One connection ──────────────────────────────────────────────── */
 
 /*
- * One lookup on the gate's pool.  @conn belongs to the gate's context and
- * is NULL once the connection has given up; the thread never reads it.
+ * One lookup on the gate's pool.  @conns belongs to the gate's context: the
+ * connections of one agent waiting for this name, less those that have
+ * given up.  The thread never reads it.
  */
 typedef struct {
 	Lookups      *lookups;
 	GMainContext *context;
-	Conn         *conn;
+	GQueue        conns;       /* Conn* */
+	gchar        *key;         /* its entry in lookups->in_flight */
 	gchar        *agent_id;
 	gchar        *host;
 	GResolver    *resolver;
@@ -860,10 +898,13 @@ struct _Conn {
 	gint64              last_activity; /* monotonic, a byte either way */
 	/*
 	 * Set once the client has finished sending while the server has not:
-	 * the shorter idle bound applies, and @hangup waits for the client to
-	 * close altogether.
+	 * the shorter idle bound applies.  @client_eof is set once its end has
+	 * been read, all it sent having been passed on.  @hangup watches for
+	 * the client closing altogether, in a joined tunnel and while waiting
+	 * for a lookup place.
 	 */
 	gboolean            client_ended;
+	gboolean            client_eof;
 	GSource            *hangup;
 	guint               pumps;         /* directions still open */
 
@@ -1322,12 +1363,29 @@ on_idle_check(
 		return G_SOURCE_REMOVE;
 	}
 
+	/* The shorter bound is the one that can surprise: say when it cuts. */
+	if (conn->client_ended &&
+	    conn_idle_bound_ms(conn) == conn->gate->ended_idle_ms)
+		g_message("egress: %s: tunnel to %s port %u cut, no byte for "
+		          "%u ms after the client finished sending",
+		          conn->agent_id, conn->request->host,
+		          conn->request->port, conn->gate->ended_idle_ms);
+
 	g_cancellable_cancel(conn->cancellable);
 	g_clear_pointer(&conn->idle_check, g_source_unref);
 	return G_SOURCE_REMOVE;
 }
 
-/* The client closed its socket, or it failed: nobody is left to answer. */
+/*
+ * The client closed its socket, or it failed.
+ *
+ * A connection still waiting for a lookup place is dropped, so that no
+ * lookup is made for nobody.  In a tunnel whose client's end has been read
+ * there is nothing left to pass on, and it ends.  Otherwise what the client
+ * sent may still be on its way to the server, so the tunnel goes on under
+ * the shorter idle bound.  The source goes either way: the condition stays
+ * true, and would be dispatched without end.
+ */
 static gboolean
 on_client_hangup(
 	GSocket      *socket,
@@ -1337,8 +1395,49 @@ on_client_hangup(
 	Conn *conn = user_data;
 
 	g_clear_pointer(&conn->hangup, g_source_unref);
-	g_cancellable_cancel(conn->cancellable);
+
+	/* Dispatched for the cancellation: the pending I/O ends it. */
+	if (g_cancellable_is_cancelled(conn->cancellable))
+		return G_SOURCE_REMOVE;
+
+	if (conn->waiting) {
+		g_queue_remove(&conn->gate->waiting, conn);
+		conn_free(conn);
+	} else if (conn->client_eof) {
+		g_cancellable_cancel(conn->cancellable);
+	} else {
+		conn->client_ended = TRUE;
+		conn->last_activity = g_get_monotonic_time();
+		conn_arm_idle(conn);
+	}
+
 	return G_SOURCE_REMOVE;
+}
+
+static void
+conn_drop_hangup(
+	Conn *conn
+){
+	if (conn->hangup != NULL) {
+		g_source_destroy(conn->hangup);
+		g_clear_pointer(&conn->hangup, g_source_unref);
+	}
+}
+
+/* Watches for the client closing, in place of any watch there is. */
+static void
+conn_watch_hangup(
+	Conn *conn
+){
+	GSocket *socket = g_socket_connection_get_socket(conn->client);
+
+	conn_drop_hangup(conn);
+
+	conn->hangup = g_socket_create_source(socket, G_IO_HUP,
+	                                      conn->cancellable);
+	g_source_set_callback(conn->hangup, G_SOURCE_FUNC(on_client_hangup),
+	                      conn, NULL);
+	g_source_attach(conn->hangup, conn->gate->context);
 }
 
 /*
@@ -1351,17 +1450,11 @@ static void
 conn_client_ended(
 	Conn *conn
 ){
-	GSocket *socket = g_socket_connection_get_socket(conn->client);
-
+	conn->client_eof = TRUE;
 	conn->client_ended = TRUE;
 	conn->last_activity = g_get_monotonic_time();
 	conn_arm_idle(conn);
-
-	conn->hangup = g_socket_create_source(socket, G_IO_HUP,
-	                                      conn->cancellable);
-	g_source_set_callback(conn->hangup, G_SOURCE_FUNC(on_client_hangup),
-	                      conn, NULL);
-	g_source_attach(conn->hangup, conn->gate->context);
+	conn_watch_hangup(conn);
 }
 
 static void
@@ -1394,6 +1487,12 @@ conn_splice(
 
 	if (!conn->request->is_connect)
 		conn->answer = g_byte_array_new();
+
+	/*
+	 * From here, not only once the client's end is read: a server that
+	 * takes nothing leaves a write pending, and the end is never read.
+	 */
+	conn_watch_hangup(conn);
 
 	conn->pumps = 2;
 	pump_read(up);
@@ -1771,15 +1870,67 @@ lookups_of(
 	                                            agent_id));
 }
 
-/* Whether @agent_id may start another lookup now. */
+/* What one agent's lookups of one name share.  Names have no case. */
+static gchar *
+lookup_key(
+	const gchar *agent_id,
+	const gchar *host
+){
+	g_autofree gchar *lower = g_ascii_strdown(host, -1);
+
+	return g_strdup_printf("%s/%s", agent_id, lower);
+}
+
+static GList *
+resolved_find(
+	AgentGate   *agent,
+	const gchar *host
+){
+	GList *l;
+
+	for (l = agent->resolved.head; l != NULL; l = l->next)
+		if (g_ascii_strcasecmp(l->data, host) == 0)
+			return l;
+
+	return NULL;
+}
+
+/* @host resolved for @agent: first in its list, the oldest making room. */
+static void
+resolved_remember(
+	AgentGate   *agent,
+	const gchar *host
+){
+	GList *known = resolved_find(agent, host);
+
+	if (known != NULL) {
+		g_queue_unlink(&agent->resolved, known);
+		g_queue_push_head_link(&agent->resolved, known);
+		return;
+	}
+
+	g_queue_push_head(&agent->resolved, g_strdup(host));
+
+	while (g_queue_get_length(&agent->resolved) > RESOLVED_NAMES)
+		g_free(g_queue_pop_tail(&agent->resolved));
+}
+
+/* Whether @agent_id may start a lookup of @host now. */
 static gboolean
 lookups_have_place(
-	Lookups     *lookups,
-	const gchar *agent_id
+	ClawtEgressGate *self,
+	const gchar     *agent_id,
+	const gchar     *host
 ){
+	Lookups *lookups = self->lookups;
 	guint own = lookups_of(lookups, agent_id);
 
 	if (own >= LOOKUPS_PER_AGENT || lookups->running >= LOOKUPS_PER_GATE)
+		return FALSE;
+
+	/* The last of an agent's places is for a name known to answer. */
+	if (own == LOOKUPS_PER_AGENT - 1 &&
+	    resolved_find(agent_gate_get(self, agent_id), host) == NULL)
 		return FALSE;
 
 	return own == 0 || lookups->running < LOOKUPS_SHARED;
@@ -1794,8 +1945,15 @@ lookup_free(
 	g_resolver_free_addresses(lookup->found);
 	g_clear_error(&lookup->error);
 	g_clear_object(&lookup->resolver);
+	/* A source destroyed undispatched must not leave its entry behind. */
+	if (g_hash_table_lookup(lookup->lookups->in_flight, lookup->key) ==
+	    lookup)
+		g_hash_table_remove(lookup->lookups->in_flight, lookup->key);
+
+	g_queue_clear(&lookup->conns);
 	g_main_context_unref(lookup->context);
 	lookups_unref(lookup->lookups);
+	g_free(lookup->key);
 	g_free(lookup->agent_id);
 	g_free(lookup->host);
 	g_free(lookup);
@@ -1810,7 +1968,7 @@ on_lookup_done(
 ){
 	Lookup *lookup = user_data;
 	Lookups *lookups = lookup->lookups;
-	Conn *conn = lookup->conn;
+	Conn *conn;
 	guint own = lookups_of(lookups, lookup->agent_id);
 
 	/* The place is free only now, whatever became of the connection. */
@@ -1822,16 +1980,26 @@ on_lookup_done(
 	else
 		g_hash_table_remove(lookups->by_agent, lookup->agent_id);
 
-	if (conn != NULL) {
-		g_queue_remove(&conn->gate->resolving, conn);
-		conn->lookup = NULL;
+	/* Nobody joins a lookup that has answered. */
+	g_hash_table_remove(lookups->in_flight, lookup->key);
+
+	if (lookups->gate != NULL) {
+		if (lookup->found != NULL)
+			resolved_remember(agent_gate_get(lookups->gate,
+			                                 lookup->agent_id),
+			                  lookup->host);
+		gate_start_waiting(lookups->gate);
 	}
 
-	if (lookups->gate != NULL)
-		gate_start_waiting(lookups->gate);
-
-	if (conn != NULL)
+	/*
+	 * One at a time off the queue: answering one can stop the gate, which
+	 * takes the rest off it.
+	 */
+	while ((conn = g_queue_pop_head(&lookup->conns)) != NULL) {
+		g_queue_remove(&conn->gate->resolving, conn);
+		conn->lookup = NULL;
 		conn_resolved(conn, lookup->found, lookup->error);
+	}
 
 	return G_SOURCE_REMOVE;
 }
@@ -1855,23 +2023,47 @@ lookup_run(
 	/*
 	 * A source rather than g_main_context_invoke(), which would run the
 	 * callback here if nothing owned the context at that moment.
+	 *
+	 * On a context that is never iterated again this is never dispatched.
+	 * The lookup holds a reference on the context, so neither is freed,
+	 * nor the pool: whoever drops the gate while lookups run has to go on
+	 * iterating its context until they end, or accept that.
 	 */
 	g_source_set_priority(done, G_PRIORITY_DEFAULT);
 	g_source_set_callback(done, on_lookup_done, lookup, lookup_free);
 	g_source_attach(done, lookup->context);
 }
 
-/* Takes a place and hands @conn's name to the pool. */
+/* @conn waits for @lookup's answer. */
+static void
+conn_join_lookup(
+	Conn   *conn,
+	Lookup *lookup
+){
+	conn_drop_hangup(conn);
+	conn->waiting = FALSE;
+	conn->lookup = lookup;
+	g_queue_push_tail(&lookup->conns, conn);
+	g_queue_push_tail(&conn->gate->resolving, conn);
+}
+
+/*
+ * Takes a place and hands @conn's name to the pool.  Others of the same
+ * agent waiting for the name join it.
+ */
 static void
 conn_start_lookup(
 	Conn *conn
 ){
-	Lookups *lookups = conn->gate->lookups;
+	ClawtEgressGate *self = conn->gate;
+	Lookups *lookups = self->lookups;
 	Lookup *lookup = g_new0(Lookup, 1);
+	GList *l;
 
 	lookup->lookups = g_rc_box_acquire(lookups);
-	lookup->context = g_main_context_ref(conn->gate->context);
-	lookup->conn = conn;
+	lookup->context = g_main_context_ref(self->context);
+	g_queue_init(&lookup->conns);
+	lookup->key = lookup_key(conn->agent_id, conn->request->host);
 	lookup->agent_id = g_strdup(conn->agent_id);
 	lookup->host = g_strdup(conn->request->host);
 	lookup->resolver = g_resolver_get_default();
@@ -1880,17 +2072,33 @@ conn_start_lookup(
 	g_hash_table_insert(lookups->by_agent, g_strdup(conn->agent_id),
 	                    GUINT_TO_POINTER(
 	                            lookups_of(lookups, conn->agent_id) + 1));
+	g_hash_table_insert(lookups->in_flight, lookup->key, lookup);
+	agent_gate_get(self, conn->agent_id)->served = ++self->served;
 
-	conn->lookup = lookup;
-	g_queue_push_tail(&conn->gate->resolving, conn);
+	conn_join_lookup(conn, lookup);
 
-	/* A thread that cannot be started leaves the work queued for one. */
+	for (l = self->waiting.head; l != NULL; ) {
+		Conn *other = l->data;
+		GList *next = l->next;
+		g_autofree gchar *key = lookup_key(other->agent_id,
+		                                   other->request->host);
+
+		if (g_str_equal(key, lookup->key)) {
+			g_queue_delete_link(&self->waiting, l);
+			conn_join_lookup(other, lookup);
+		}
+
+		l = next;
+	}
+
+	/* The threads are all started, so this cannot leave it queued. */
 	g_thread_pool_push(lookups->pool, lookup, NULL);
 }
 
 /*
  * Gives free places to those waiting: the agent with the fewest lookups
- * running first, and among equals the request that has waited longest.
+ * running first, among equals the one served longest ago, and among its
+ * requests the one that has waited longest.
  */
 static void
 gate_start_waiting(
@@ -1899,16 +2107,25 @@ gate_start_waiting(
 	for (;;) {
 		Conn *next = NULL;
 		guint fewest = 0;
+		guint64 oldest = 0;
 		GList *l;
 
 		for (l = self->waiting.head; l != NULL; l = l->next) {
 			Conn *conn = l->data;
 			guint own = lookups_of(self->lookups, conn->agent_id);
+			guint64 served;
 
-			if (lookups_have_place(self->lookups, conn->agent_id) &&
-			    (next == NULL || own < fewest)) {
+			if (!lookups_have_place(self, conn->agent_id,
+			                        conn->request->host))
+				continue;
+
+			served = agent_gate_get(self, conn->agent_id)->served;
+
+			if (next == NULL || own < fewest ||
+			    (own == fewest && served < oldest)) {
 				next = conn;
 				fewest = own;
+				oldest = served;
 			}
 		}
 
@@ -1916,7 +2133,6 @@ gate_start_waiting(
 			return;
 
 		g_queue_remove(&self->waiting, next);
-		next->waiting = FALSE;
 		conn_start_lookup(next);
 	}
 }
@@ -1935,7 +2151,7 @@ gate_drop_lookups(
 		conn_free(conn);
 
 	while ((conn = g_queue_pop_head(&self->resolving)) != NULL) {
-		conn->lookup->conn = NULL;
+		g_queue_remove(&conn->lookup->conns, conn);
 		conn_free(conn);
 	}
 }
@@ -1945,6 +2161,9 @@ conn_resolve(
 	Conn *conn
 ){
 	g_autoptr(GInetAddress) literal = NULL;
+	g_autofree gchar *key = NULL;
+	Lookups *lookups = conn->gate->lookups;
+	Lookup *running;
 	AgentGate *agent = (conn->agent_id != NULL)
 		? g_hash_table_lookup(conn->gate->agents, conn->agent_id) : NULL;
 
@@ -1973,14 +2192,31 @@ conn_resolve(
 		return;
 	}
 
-	if (lookups_have_place(conn->gate->lookups, conn->agent_id)) {
+	if (lookups->pool == NULL) {
+		conn_answer(conn, 503, "Service Unavailable",
+		            "the gate cannot look names up");
+		return;
+	}
+
+	/* The same name is already being looked up: no second place. */
+	key = lookup_key(conn->agent_id, conn->request->host);
+	running = g_hash_table_lookup(lookups->in_flight, key);
+
+	if (running != NULL) {
+		conn_join_lookup(conn, running);
+		return;
+	}
+
+	if (lookups_have_place(conn->gate, conn->agent_id,
+	                       conn->request->host)) {
 		conn_start_lookup(conn);
 		return;
 	}
 
-	/* The setup deadline bounds the wait. */
+	/* The setup deadline bounds the wait, and the client closing ends it. */
 	conn->waiting = TRUE;
 	g_queue_push_tail(&conn->gate->waiting, conn);
+	conn_watch_hangup(conn);
 }
 
 static void conn_read(Conn *conn);
@@ -2069,7 +2305,7 @@ on_conn_deadline(
 	} else if (conn->lookup != NULL) {
 		/* The lookup keeps its place until it ends. */
 		g_queue_remove(&conn->gate->resolving, conn);
-		conn->lookup->conn = NULL;
+		g_queue_remove(&conn->lookup->conns, conn);
 		conn_free(conn);
 	} else {
 		g_cancellable_cancel(conn->cancellable);

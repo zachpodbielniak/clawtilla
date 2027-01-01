@@ -757,6 +757,8 @@ typedef struct {
 	GMutex     lock;
 	GCond      released_cond;
 	gboolean   released;
+	GPtrArray *asked;        /* stuck names, in the order looked up */
+	GPtrArray *let_go;       /* of those, the ones released alone */
 	guint      stuck_started;
 	guint      stuck_ended;
 } FakeResolver;
@@ -794,8 +796,11 @@ fake_resolver_lookup_by_name(
 	if (g_str_has_prefix(hostname, "stuck")) {
 		g_mutex_lock(&self->lock);
 		self->stuck_started++;
+		g_ptr_array_add(self->asked, g_strdup(hostname));
 
-		while (!self->released)
+		while (!self->released &&
+		       !g_ptr_array_find_with_equal_func(self->let_go, hostname,
+		                                         g_str_equal, NULL))
 			g_cond_wait(&self->released_cond, &self->lock);
 
 		self->stuck_ended++;
@@ -857,6 +862,8 @@ fake_resolver_finalize(
 	g_strfreev(((FakeResolver *)object)->answers);
 	g_mutex_clear(&((FakeResolver *)object)->lock);
 	g_cond_clear(&((FakeResolver *)object)->released_cond);
+	g_ptr_array_unref(((FakeResolver *)object)->asked);
+	g_ptr_array_unref(((FakeResolver *)object)->let_go);
 	G_OBJECT_CLASS(fake_resolver_parent_class)->finalize(object);
 }
 
@@ -879,6 +886,8 @@ fake_resolver_init(
 ){
 	g_mutex_init(&self->lock);
 	g_cond_init(&self->released_cond);
+	self->asked = g_ptr_array_new_with_free_func(g_free);
+	self->let_go = g_ptr_array_new_with_free_func(g_free);
 }
 
 static gboolean
@@ -1298,7 +1307,7 @@ stuck_stop(
 }
 
 /*
- * One agent's unanswered lookups take four places and no more, and another
+ * One agent's unanswered lookups take three places and no more, and another
  * agent's name still resolves.
  */
 static void
@@ -1318,7 +1327,7 @@ test_gate_resolves_past_a_stuck_agent(void)
 
 	run_for(300);
 	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
-	                 ==, 4);
+	                 ==, 3);
 
 	other = stuck_ask(&stuck, "oryx", "answers.example");
 	g_assert_true(socket_wait(other,
@@ -1354,7 +1363,7 @@ test_gate_shares_lookup_places(void)
 		run_for(100);
 	}
 
-	/* Four, then two before half are taken, then one each. */
+	/* Three, then three more before half are taken, then one each. */
 	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
 	                 ==, 8);
 
@@ -1446,6 +1455,132 @@ test_gate_freed_during_stuck_lookups(void)
 	stuck_stop(&stuck);
 }
 
+/* One name asked for many times takes one place, and answers them all. */
+static void
+test_gate_shares_a_lookup_of_one_name(void)
+{
+	Stuck stuck = { 0 };
+	guint i;
+
+	stuck_start(&stuck, 20000);
+
+	for (i = 0; i < 6; i++)
+		stuck_ask(&stuck, "kudu",
+		          i % 2 == 0 ? "stuck-one.example" : "stuck-ONE.example");
+
+	run_for(300);
+	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
+	                 ==, 1);
+
+	stuck_release(&stuck);
+
+	for (i = 0; i < 6; i++)
+		g_assert_true(socket_wait(g_ptr_array_index(stuck.clients, i),
+		                          "200 Connection Established\r\n\r\n"));
+
+	stuck_stop(&stuck);
+}
+
+/* A request whose client closes while it waits is never looked up. */
+static void
+test_gate_drops_a_waiting_client_that_closed(void)
+{
+	Stuck stuck = { 0 };
+	GSocket *waiting = NULL;
+	guint i;
+
+	stuck_start(&stuck, 20000);
+
+	/* Four: the last one has to wait. */
+	for (i = 0; i < 5; i++) {
+		g_autofree gchar *name = g_strdup_printf("stuck-%u.example", i);
+
+		waiting = stuck_ask(&stuck, "kudu", name);
+	}
+
+	run_for(100);
+	g_assert_true(g_socket_close(waiting, NULL));
+	run_for(100);
+	stuck_release(&stuck);
+
+	/* Three got places at once, and one more when those came free. */
+	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
+	                 ==, 3 + 0 + 1);
+	stuck_stop(&stuck);
+}
+
+/* A name that has resolved before still does behind stuck ones. */
+static void
+test_gate_keeps_a_place_for_a_known_name(void)
+{
+	Stuck stuck = { 0 };
+	GSocket *client;
+	guint i;
+
+	stuck_start(&stuck, 1500);
+
+	client = stuck_ask(&stuck, "kudu", "answers.example");
+	g_assert_true(socket_wait(client,
+	                          "200 Connection Established\r\n\r\n"));
+
+	for (i = 0; i < 4; i++) {
+		g_autofree gchar *name = g_strdup_printf("stuck-%u.example", i);
+
+		stuck_ask(&stuck, "kudu", name);
+	}
+
+	run_for(100);
+	client = stuck_ask(&stuck, "kudu", "answers.example");
+	g_assert_true(socket_wait(client,
+	                          "200 Connection Established\r\n\r\n"));
+	stuck_stop(&stuck);
+}
+
+/*
+ * A freed place goes to the agent served longest ago, not to whoever's
+ * request is oldest.
+ */
+static void
+test_gate_serves_waiting_agents_in_turn(void)
+{
+	static const gchar *const fillers[] = {
+		"kudu", "kudu", "kudu", "oryx", "oryx", "oryx",
+		"eland", "gerenuk", "dikdik", "steenbok", "impala"
+	};
+	Stuck stuck = { 0 };
+	guint i;
+
+	stuck_start(&stuck, 20000);
+
+	for (i = 0; i < G_N_ELEMENTS(fillers); i++) {
+		g_autofree gchar *name = g_strdup_printf("stuck-%u.example", i);
+
+		stuck_ask(&stuck, fillers[i], name);
+	}
+
+	/* The twelfth place, then two agents waiting. */
+	stuck_ask(&stuck, "nyala", "stuck-nyala-1.example");
+	stuck_ask(&stuck, "nyala", "stuck-nyala-2.example");
+	stuck_ask(&stuck, "bongo", "stuck-bongo.example");
+	run_for(200);
+	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
+	                 ==, 12);
+
+	g_mutex_lock(&stuck.resolver->lock);
+	g_ptr_array_add(stuck.resolver->let_go,
+	                g_strdup("stuck-nyala-1.example"));
+	g_cond_broadcast(&stuck.resolver->released_cond);
+	g_mutex_unlock(&stuck.resolver->lock);
+	run_for(300);
+
+	g_mutex_lock(&stuck.resolver->lock);
+	g_assert_cmpuint(stuck.resolver->asked->len, ==, 13);
+	g_assert_cmpstr(g_ptr_array_index(stuck.resolver->asked, 12), ==,
+	                "stuck-bongo.example");
+	g_mutex_unlock(&stuck.resolver->lock);
+	stuck_stop(&stuck);
+}
+
 /* ── A tunnel whose client has finished sending ──────────────────── */
 
 /* A gate with a joined tunnel through the socketpair dial. */
@@ -1524,6 +1659,101 @@ test_gate_ends_with_a_closed_client(void)
 	g_assert_true(socket_wait(joined.dialler.peer, NULL));
 	/* The far end sees the half-close first; the cut closes it. */
 	run_for(200);
+	g_assert_cmpint(g_socket_send(joined.dialler.peer, "x", 1, NULL, NULL),
+	                ==, -1);
+	joined_stop(&joined);
+}
+
+/* Sends until the gate and its sockets take no more; the bytes that went. */
+static gsize
+send_until_full(
+	GSocket *client
+){
+	static const gchar chunk[4096] = { 0 };
+	gsize sent = 0;
+	guint quiet = 0;
+
+	g_socket_set_blocking(client, FALSE);
+
+	while (quiet < 20) {
+		gssize count = g_socket_send(client, chunk, sizeof(chunk),
+		                             NULL, NULL);
+
+		if (count > 0) {
+			sent += (gsize)count;
+			quiet = 0;
+		} else {
+			quiet++;
+			run_for(5);
+		}
+	}
+
+	return sent;
+}
+
+/*
+ * A client that closes with bytes still on their way to a server that has
+ * not taken them: they are delivered when it does, and the loop sleeps
+ * meanwhile.
+ */
+static void
+test_gate_delivers_what_a_closed_client_sent(void)
+{
+	Joined joined = { 0 };
+	gchar buffer[4096];
+	gsize sent;
+	gsize got = 0;
+	gboolean expired = FALSE;
+	guint turns = 0;
+	guint quiet = 0;
+
+	joined_start(&joined, 60000, 60000);
+	sent = send_until_full(joined.client);
+	g_assert_true(g_socket_close(joined.client, NULL));
+
+	/* A hangup left watched would be dispatched on every turn. */
+	g_timeout_add(300, on_flag, &expired);
+	while (!expired) {
+		g_main_context_iteration(NULL, TRUE);
+		turns++;
+	}
+	g_assert_cmpuint(turns, <, 50);
+
+	while (got < sent && quiet < 200) {
+		gssize count = g_socket_receive(joined.dialler.peer, buffer,
+		                                sizeof(buffer), NULL, NULL);
+
+		if (count > 0) {
+			got += (gsize)count;
+			quiet = 0;
+		} else {
+			quiet++;
+			run_for(5);
+		}
+	}
+
+	g_assert_cmpuint(got, ==, sent);
+	joined_stop(&joined);
+}
+
+/*
+ * The same with a server that never takes them: the tunnel is cut at the
+ * shorter bound, and the daemon says so.
+ */
+static void
+test_gate_cuts_a_closed_client_with_a_stuck_server(void)
+{
+	Joined joined = { 0 };
+
+	joined_start(&joined, 60000, 300);
+	send_until_full(joined.client);
+
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_MESSAGE,
+	                      "*cut*after the client finished sending*");
+	g_assert_true(g_socket_close(joined.client, NULL));
+	run_for(1000);
+	g_test_assert_expected_messages();
+
 	g_assert_cmpint(g_socket_send(joined.dialler.peer, "x", 1, NULL, NULL),
 	                ==, -1);
 	joined_stop(&joined);
@@ -4023,6 +4253,18 @@ main(
 	                test_gate_counts_a_lookup_until_it_ends);
 	g_test_add_func("/egress/gate/freed-during-stuck-lookups",
 	                test_gate_freed_during_stuck_lookups);
+	g_test_add_func("/egress/gate/delivers-what-a-closed-client-sent",
+	                test_gate_delivers_what_a_closed_client_sent);
+	g_test_add_func("/egress/gate/cuts-a-closed-client-with-a-stuck-server",
+	                test_gate_cuts_a_closed_client_with_a_stuck_server);
+	g_test_add_func("/egress/gate/shares-a-lookup-of-one-name",
+	                test_gate_shares_a_lookup_of_one_name);
+	g_test_add_func("/egress/gate/drops-a-waiting-client-that-closed",
+	                test_gate_drops_a_waiting_client_that_closed);
+	g_test_add_func("/egress/gate/keeps-a-place-for-a-known-name",
+	                test_gate_keeps_a_place_for_a_known_name);
+	g_test_add_func("/egress/gate/serves-waiting-agents-in-turn",
+	                test_gate_serves_waiting_agents_in_turn);
 	g_test_add_func("/egress/gate/next-address",
 	                test_gate_falls_through_to_the_next_address);
 	g_test_add_func("/egress/clients/words", test_client_words);
