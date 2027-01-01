@@ -85,6 +85,67 @@ guint clawt_mailbox_purge_expired_into(ClawtMailbox *self,
                                        GPtrArray    *removed);
 
 /*
+ * ClawtTurnItemFate:
+ * @CLAWT_TURN_ITEM_RETURNS: it goes back with its turn, which may as well
+ *   be resumed in its CLI session
+ * @CLAWT_TURN_ITEM_HANDED_BACK: it is handed over again, and its turn is not
+ *   resumed: the session was at work that is over
+ * @CLAWT_TURN_ITEM_STAYS: it is not handed over again
+ *
+ * What becomes of one item of a cut turn.
+ */
+typedef enum {
+	CLAWT_TURN_ITEM_RETURNS,
+	CLAWT_TURN_ITEM_HANDED_BACK,
+	CLAWT_TURN_ITEM_STAYS
+} ClawtTurnItemFate;
+
+/*
+ * ClawtTurnItemFunc:
+ * @mailbox: the mailbox being recovered
+ * @item: an item of a turn that is about to be handed back
+ * @why: (out) (transfer none): why it stays, when it does
+ * @user_data: as supplied
+ *
+ * Returns: what becomes of @item
+ */
+typedef ClawtTurnItemFate (*ClawtTurnItemFunc)(ClawtMailbox      *mailbox,
+                                               ClawtMailboxItem  *item,
+                                               const gchar      **why,
+                                               gpointer           user_data);
+
+/*
+ * clawt_mailbox_turn_recover_items:
+ * @self: a #ClawtMailbox
+ * @replay: as for clawt_mailbox_turn_recover()
+ * @reason: (nullable): as for clawt_mailbox_turn_recover()
+ * @judge: asked about each item of a turn that would be handed back
+ * @user_data: data for @judge
+ * @error: return location for a #GError
+ *
+ * clawt_mailbox_turn_recover_full(), resuming, and deciding for each item
+ * rather than for the turn (VENTURE #1155).  What stays is left where it is
+ * (#ClawtTurnRecord.left) and the rest goes back to the queue; with nothing
+ * to go back the turn ends as interrupted.
+ *
+ * The CLI session of a turn with an item that is anything but
+ * %CLAWT_TURN_ITEM_RETURNS is resumed for no record: it holds the whole
+ * delivery, so carrying it on would carry on the work that is over.  As
+ * after a turn that acted outward, what goes back is handed back.
+ *
+ * Asked and written in the transaction that deletes the records.
+ *
+ * Returns: (transfer full) (element-type ClawtTurnRecord) (nullable): the
+ *   settled records, or %NULL on failure
+ */
+GPtrArray *clawt_mailbox_turn_recover_items(ClawtMailbox       *self,
+                                            gboolean            replay,
+                                            const gchar        *reason,
+                                            ClawtTurnItemFunc   judge,
+                                            gpointer            user_data,
+                                            GError            **error);
+
+/*
  * clawt_mailbox_new_on_context:
  * @agent_id: the agent this belongs to
  * @db_path: where to keep the queue
@@ -210,6 +271,27 @@ guint clawt_mailbox_router_purge_expired(ClawtMailboxRouter *self,
 void clawt_mailbox_router_tell_cut(ClawtMailboxRouter *self,
                                    const gchar        *agent_id,
                                    GPtrArray          *items);
+
+/*
+ * clawt_mailbox_router_item_is_over:
+ * @item: a message to @agent_id
+ * @task: the task it names
+ * @agent_id: whose message it is
+ *
+ * Whether @item is, or belongs to, the work of @task, which was @agent_id's
+ * and has ended (VENTURE #1155): its brief, a resumed turn of it, a notice
+ * of the daemon's to go on with it (#CLAWT_MAILBOX_WORK_SUBJECT), and what
+ * anybody but the daemon and the operator wrote to its assignee about it.
+ *
+ * Not what an agent is told of a task that it does not have -- a delegator
+ * of its result.  Nor any other notice of the daemon's.  Nor the operator's
+ * words, which the next drain queues without the task (VENTURE #493).
+ *
+ * Returns: %TRUE when @agent_id is not to be handed @item again
+ */
+gboolean clawt_mailbox_router_item_is_over(ClawtMailboxItem *item,
+                                           ClawtTask        *task,
+                                           const gchar      *agent_id);
 
 /*
  * ClawtMailboxRouterCapture:

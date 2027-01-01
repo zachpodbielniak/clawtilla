@@ -3499,6 +3499,7 @@ clawt_turn_record_free(
 	g_free(record->from);
 	g_free(record->body);
 	g_free(record->cli_session);
+	g_strfreev(record->left);
 	g_free(record);
 }
 
@@ -4113,6 +4114,271 @@ return_item(
 	return step_write(self, stmt, "handing a cut turn back", error);
 }
 
+/*
+ * Splits the items of @record into @back, which it hands back, and its
+ * `left`, which stays, and gives the reason of the first of those.  @spent is
+ * set when the session it ran in is not to be resumed.  An item that is
+ * gone is not asked about: items_can_return() answers for the turn then, as
+ * ever.
+ */
+static const gchar *
+set_aside(
+	ClawtMailbox      *self,
+	ClawtTurnRecord   *record,
+	GPtrArray         *back,
+	ClawtTurnItemFunc  judge,
+	gpointer           user_data,
+	gboolean          *spent
+){
+	g_autoptr(GPtrArray) left = g_ptr_array_new();
+	const gchar *why = NULL;
+	guint i;
+
+	for (i = 0; record->items[i] != NULL; i++) {
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(self,
+			record->items[i]);
+		const gchar *said = NULL;
+		ClawtTurnItemFate fate = item != NULL
+			? judge(self, item, &said, user_data) : CLAWT_TURN_ITEM_RETURNS;
+
+		*spent = *spent || fate != CLAWT_TURN_ITEM_RETURNS;
+		if (fate != CLAWT_TURN_ITEM_STAYS) {
+			g_ptr_array_add(back, g_strdup(record->items[i]));
+			continue;
+		}
+
+		if (why == NULL)
+			why = said;
+		g_ptr_array_add(left, g_strdup(record->items[i]));
+	}
+
+	if (left->len > 0) {
+		g_ptr_array_add(left, NULL);
+		record->left = (gchar **)g_ptr_array_steal(left, NULL);
+	}
+
+	return why;
+}
+
+/* Makes @record quote the first item it leaves behind, not its first. */
+static void
+quote_what_is_left(
+	ClawtMailbox    *self,
+	ClawtTurnRecord *record
+){
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(self,
+		record->left[0]);
+
+	g_free(record->from);
+	g_free(record->body);
+	record->from = g_strdup(clawt_mailbox_item_get_from(item));
+	record->body = g_strdup(clawt_mailbox_item_get_body(item));
+}
+
+/*
+ * Settles every open record: what clawt_mailbox_turn_recover_full() and
+ * clawt_mailbox_turn_recover_items() say, which differ in who is asked.
+ */
+static GPtrArray *
+recover_turns(
+	ClawtMailbox       *self,
+	gboolean            replay,
+	gboolean            resume,
+	const gchar        *reason,
+	ClawtTurnVetoFunc   veto,
+	ClawtTurnItemFunc   judge,
+	gpointer            user_data,
+	GError            **error
+){
+	g_autoptr(GPtrArray) open = NULL;
+	g_autoptr(GPtrArray) back = NULL;
+	g_autoptr(GHashTable) carriers = NULL;
+	g_autoptr(GHashTable) spent_sessions = NULL;
+	guint i;
+	gboolean any_returned = FALSE;
+
+	open = clawt_mailbox_turn_list_open(self);
+
+	if (open->len == 0)
+		return g_steal_pointer(&open);
+
+	/*
+	 * One resume per (room, CLI session), VENTURE #456.  The agent names
+	 * its session per room, and the record table writes it on every
+	 * open record of that room, so a busy agent's room can hold several
+	 * records in one session: the turn that was running and each message
+	 * handed over behind it.  Resuming each would post one note apiece
+	 * and the agent would carry the same turn on once per note.  The
+	 * oldest record that passes every rule below carries the resume --
+	 * records are read in id order, so that is the turn that was running
+	 * -- and the later ones are settled with it (resumed_with).
+	 *
+	 * And a session whose cut turn acted outward is not resumed for any
+	 * record of the group: carrying that session on is carrying that
+	 * turn on, whichever record the note answers.  Those records fall
+	 * back to the ordinary path, handed back once.  Nor is one that
+	 * was at work which is over (VENTURE #1155), for the same reason,
+	 * though something else of its turn goes back.
+	 */
+	carriers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	spent_sessions = g_hash_table_new_full(g_str_hash, g_str_equal,
+		g_free, NULL);
+	/* What each record hands back, in step with @open. */
+	back = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)g_ptr_array_unref);
+
+	for (i = 0; resume && i < open->len; i++) {
+		ClawtTurnRecord *record = g_ptr_array_index(open, i);
+
+		if (record->outward != NULL && *record->outward != '\0' &&
+			record->cli_session != NULL && *record->cli_session != '\0')
+			g_hash_table_add(spent_sessions,
+				session_group_key(record));
+	}
+
+	/*
+	 * One transaction for the lot.  Handing an item back and deleting
+	 * the record that allowed it are one decision: a daemon killed
+	 * between the two would find the record again on its next start,
+	 * still saying "not yet rerun", and hand the same message over a
+	 * second time.
+	 */
+	if (!exec_simple(self, "BEGIN IMMEDIATE", error))
+		return NULL;
+
+	/*
+	 * Judged first and written after: whether a session is resumed
+	 * depends on every record of it, the later ones too.
+	 */
+	for (i = 0; i < open->len; i++) {
+		ClawtTurnRecord *record = g_ptr_array_index(open, i);
+		GPtrArray *items = g_ptr_array_new_with_free_func(g_free);
+		const gchar *why = NULL;
+
+		g_ptr_array_add(back, items);
+
+		/*
+		 * The rule, in the order it is checked:
+		 *
+		 *   - a stop somebody asked for is not a crash, and the turn
+		 *     it cut is not resumed behind their back;
+		 *   - a turn that already acted outward is never rerun, since
+		 *     a rerun would send, post or run it a second time;
+		 *   - a turn that was itself a rerun is not rerun again, so a
+		 *     message that kills the agent cannot loop;
+		 *   - and the items have to still be there to hand back.
+		 */
+		if (!replay)
+			why = reason != NULL ? reason : "it was stopped";
+		else if (record->outward != NULL && *record->outward != '\0')
+			why = "it had already acted outside the fleet";
+		else if (record->replays > 0)
+			why = "it was already handed back once after a restart";
+		else if (judge != NULL) {
+			gboolean spent = FALSE;
+			const gchar *over = set_aside(self, record, items, judge,
+				user_data, &spent);
+
+			g_ptr_array_add(items, NULL);
+			if (items->len == 1 && over != NULL)
+				why = over;
+			else if (items_can_return(self, (gchar **)items->pdata, &why))
+				/* The rest goes back; this is why not all of it. */
+				record->reason = g_strdup(over);
+			else
+				g_clear_pointer(&record->left, g_strfreev);
+
+			if (record->left != NULL)
+				quote_what_is_left(self, record);
+			if (spent && record->cli_session != NULL &&
+				*record->cli_session != '\0')
+				g_hash_table_add(spent_sessions,
+					session_group_key(record));
+		} else {
+			items_can_return(self, record->items, &why);
+
+			/* And the caller's own reasons, which the queue cannot see. */
+			if (why == NULL && veto != NULL)
+				why = veto(self, record, user_data);
+		}
+
+		if (why != NULL) {
+			g_free(record->reason);
+			record->reason = g_strdup(why);
+			g_ptr_array_set_size(items, 0);
+		} else if (judge == NULL) {
+			guint j;
+
+			for (j = 0; record->items[j] != NULL; j++)
+				g_ptr_array_add(items, g_strdup(record->items[j]));
+			g_ptr_array_add(items, NULL);
+		}
+	}
+
+	for (i = 0; i < open->len; i++) {
+		ClawtTurnRecord *record = g_ptr_array_index(open, i);
+		GPtrArray *items = g_ptr_array_index(back, i);
+		gboolean returns = items->len > 1;
+		g_autofree gchar *group = NULL;
+		guint j;
+
+		/*
+		 * Resumed rather than handed back (VENTURE #230), when the
+		 * agent said which CLI session the turn ran in: that session
+		 * already holds the message and whatever the turn did with it,
+		 * so the caller sends a short note carrying it on instead of
+		 * the message again.  Every rule above still applies first --
+		 * a turn that acted outward is not resumed either, since a
+		 * resumed turn can repeat what it was in the middle of.
+		 */
+		if (resume && record->cli_session != NULL &&
+			*record->cli_session != '\0')
+			group = session_group_key(record);
+
+		if (returns && group != NULL &&
+			!g_hash_table_contains(spent_sessions, group)) {
+			ClawtTurnRecord *carrier = g_hash_table_lookup(carriers, group);
+
+			/*
+			 * The first of its group resumes; the rest ride on it.
+			 * Their items stay acknowledged, as the carrier's do: the
+			 * one note quotes them, so nothing they said is lost and
+			 * nothing is handed over twice.
+			 */
+			if (carrier != NULL) {
+				record->resumed_with = carrier->id;
+			} else {
+				record->resumed = TRUE;
+				g_hash_table_insert(carriers, g_steal_pointer(&group),
+					record);
+			}
+		} else if (returns) {
+			for (j = 0; j + 1 < items->len; j++)
+				if (!return_item(self, g_ptr_array_index(items, j), error)) {
+					exec_simple(self, "ROLLBACK", NULL);
+					return NULL;
+				}
+			record->redelivered = TRUE;
+			any_returned = TRUE;
+		}
+
+		if (!delete_turn(self, record->id, error)) {
+			exec_simple(self, "ROLLBACK", NULL);
+			return NULL;
+		}
+	}
+
+	if (!exec_simple(self, "COMMIT", error)) {
+		exec_simple(self, "ROLLBACK", NULL);
+		return NULL;
+	}
+
+	if (any_returned)
+		emit_depth_changed(self);
+
+	return g_steal_pointer(&open);
+}
+
 GPtrArray *
 clawt_mailbox_turn_recover(
 	ClawtMailbox       *self,
@@ -4136,145 +4402,26 @@ clawt_mailbox_turn_recover_full(
 	gpointer            veto_data,
 	GError            **error
 ){
-	g_autoptr(GPtrArray) open = NULL;
-	g_autoptr(GHashTable) carriers = NULL;
-	g_autoptr(GHashTable) outward_sessions = NULL;
-	guint i;
-	gboolean any_returned = FALSE;
-
 	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), NULL);
 
-	open = clawt_mailbox_turn_list_open(self);
+	return recover_turns(self, replay, resume, reason, veto, NULL, veto_data,
+		error);
+}
 
-	if (open->len == 0)
-		return g_steal_pointer(&open);
+GPtrArray *
+clawt_mailbox_turn_recover_items(
+	ClawtMailbox       *self,
+	gboolean            replay,
+	const gchar        *reason,
+	ClawtTurnItemFunc   judge,
+	gpointer            user_data,
+	GError            **error
+){
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), NULL);
+	g_return_val_if_fail(judge != NULL, NULL);
 
-	/*
-	 * One resume per (room, CLI session), VENTURE #456.  The agent names
-	 * its session per room, and the record table writes it on every
-	 * open record of that room, so a busy agent's room can hold several
-	 * records in one session: the turn that was running and each message
-	 * handed over behind it.  Resuming each would post one note apiece
-	 * and the agent would carry the same turn on once per note.  The
-	 * oldest record that passes every rule below carries the resume --
-	 * records are read in id order, so that is the turn that was running
-	 * -- and the later ones are settled with it (resumed_with).
-	 *
-	 * And a session whose cut turn acted outward is not resumed for any
-	 * record of the group: carrying that session on is carrying that
-	 * turn on, whichever record the note answers.  Those records fall
-	 * back to the ordinary path, handed back once.
-	 */
-	carriers = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	outward_sessions = g_hash_table_new_full(g_str_hash, g_str_equal,
-		g_free, NULL);
-
-	for (i = 0; resume && i < open->len; i++) {
-		ClawtTurnRecord *record = g_ptr_array_index(open, i);
-
-		if (record->outward != NULL && *record->outward != '\0' &&
-			record->cli_session != NULL && *record->cli_session != '\0')
-			g_hash_table_add(outward_sessions,
-				session_group_key(record));
-	}
-
-	/*
-	 * One transaction for the lot.  Handing an item back and deleting
-	 * the record that allowed it are one decision: a daemon killed
-	 * between the two would find the record again on its next start,
-	 * still saying "not yet rerun", and hand the same message over a
-	 * second time.
-	 */
-	if (!exec_simple(self, "BEGIN IMMEDIATE", error))
-		return NULL;
-
-	for (i = 0; i < open->len; i++) {
-		ClawtTurnRecord *record = g_ptr_array_index(open, i);
-		const gchar *why = NULL;
-		g_autofree gchar *group = NULL;
-		guint j;
-
-		/*
-		 * The rule, in the order it is checked:
-		 *
-		 *   - a stop somebody asked for is not a crash, and the turn
-		 *     it cut is not resumed behind their back;
-		 *   - a turn that already acted outward is never rerun, since
-		 *     a rerun would send, post or run it a second time;
-		 *   - a turn that was itself a rerun is not rerun again, so a
-		 *     message that kills the agent cannot loop;
-		 *   - and the items have to still be there to hand back.
-		 */
-		if (!replay)
-			why = reason != NULL ? reason : "it was stopped";
-		else if (record->outward != NULL && *record->outward != '\0')
-			why = "it had already acted outside the fleet";
-		else if (record->replays > 0)
-			why = "it was already handed back once after a restart";
-		else
-			items_can_return(self, record->items, &why);
-
-		/* And the caller's own reasons, which the queue cannot see. */
-		if (why == NULL && veto != NULL)
-			why = veto(self, record, veto_data);
-
-		/*
-		 * Resumed rather than handed back (VENTURE #230), when the
-		 * agent said which CLI session the turn ran in: that session
-		 * already holds the message and whatever the turn did with it,
-		 * so the caller sends a short note carrying it on instead of
-		 * the message again.  Every rule above still applies first --
-		 * a turn that acted outward is not resumed either, since a
-		 * resumed turn can repeat what it was in the middle of.
-		 */
-		if (resume && record->cli_session != NULL &&
-			*record->cli_session != '\0')
-			group = session_group_key(record);
-
-		if (why == NULL && group != NULL &&
-			!g_hash_table_contains(outward_sessions, group)) {
-			ClawtTurnRecord *carrier = g_hash_table_lookup(carriers, group);
-
-			/*
-			 * The first of its group resumes; the rest ride on it.
-			 * Their items stay acknowledged, as the carrier's do: the
-			 * one note quotes them, so nothing they said is lost and
-			 * nothing is handed over twice.
-			 */
-			if (carrier != NULL) {
-				record->resumed_with = carrier->id;
-			} else {
-				record->resumed = TRUE;
-				g_hash_table_insert(carriers, g_steal_pointer(&group),
-					record);
-			}
-		} else if (why == NULL) {
-			for (j = 0; record->items[j] != NULL; j++)
-				if (!return_item(self, record->items[j], error)) {
-					exec_simple(self, "ROLLBACK", NULL);
-					return NULL;
-				}
-			record->redelivered = TRUE;
-			any_returned = TRUE;
-		} else {
-			record->reason = g_strdup(why);
-		}
-
-		if (!delete_turn(self, record->id, error)) {
-			exec_simple(self, "ROLLBACK", NULL);
-			return NULL;
-		}
-	}
-
-	if (!exec_simple(self, "COMMIT", error)) {
-		exec_simple(self, "ROLLBACK", NULL);
-		return NULL;
-	}
-
-	if (any_returned)
-		emit_depth_changed(self);
-
-	return g_steal_pointer(&open);
+	return recover_turns(self, replay, TRUE, reason, NULL, judge, user_data,
+		error);
 }
 
 /* ── The CLI session a turn ran in (VENTURE #230) ────────────────── */

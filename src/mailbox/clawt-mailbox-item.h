@@ -36,6 +36,25 @@ GType clawt_mailbox_item_get_type(void) G_GNUC_CONST;
 #define CLAWT_MAILBOX_RESUME_SUBJECT "clawtilla:turn-resumed"
 
 /**
+ * CLAWT_MAILBOX_WORK_SUBJECT:
+ *
+ * The subject of a notice of the daemon's that tells a task's assignee to
+ * go on with it (clawt_message_set_work()).  A turn on one that is cut is
+ * not run again once the task has ended, where the daemon's other notices
+ * are handed over again (VENTURE #1155).
+ */
+#define CLAWT_MAILBOX_WORK_SUBJECT "clawtilla:task-work"
+
+/**
+ * clawt_mailbox_item_is_work:
+ * @self: a #ClawtMailboxItem
+ *
+ * Returns: %TRUE when @self tells a task's assignee to go on with it
+ *   (#CLAWT_MAILBOX_WORK_SUBJECT)
+ */
+gboolean clawt_mailbox_item_is_work(ClawtMailboxItem *self);
+
+/**
  * clawt_mailbox_item_is_resume:
  * @self: a #ClawtMailboxItem
  *

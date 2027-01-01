@@ -2434,6 +2434,9 @@ clawt_mailbox_router_send(ClawtMailboxRouter  *self,
 		clawt_mailbox_item_set_brief(item, brief_for(self, message, member));
 		clawt_mailbox_item_set_idempotency_key(item,
 			clawt_message_get_once_key(message));
+		if (clawt_message_get_work(message))
+			clawt_mailbox_item_set_subject(item,
+				CLAWT_MAILBOX_WORK_SUBJECT);
 		/*
 		 * Only the question.  An answer is marked for the clients and
 		 * nothing else: carried onto the asker's item it would make the
@@ -2712,7 +2715,38 @@ request_context_note(ClawtMailboxRouter *self, ClawtMailboxItem *item,
 	"it finished. Nothing it did outside the fleet is on record, which " \
 	"is why it is being rerun -- but check what you already did (files, " \
 	"tasks, messages to other agents) before doing any of it again. " \
-	"If it is cut short again it will not be handed back a third time."
+	"Go on only with what is handed to you again: a task of that turn " \
+	"that has ended since, or is somebody else's now, is not yours to " \
+	"carry on. If it is cut short again it will not be handed back a third time."
+
+/*
+ * What opens a notice handed over again about @agent_id's own task, when
+ * the task has ended (VENTURE #1155): an answer it waited for is still news,
+ * and may be needed elsewhere, but the work it was asked for is over.
+ *
+ * Returns: (transfer full) (nullable): the line, or %NULL for none
+ */
+static gchar *
+over_line(ClawtMailboxRouter *self, ClawtMailboxItem *item,
+          const gchar *agent_id)
+{
+	const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+	ClawtTask *task = (task_id != NULL && self->tasks != NULL)
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+	if (clawt_mailbox_item_get_replays(item) == 0 || task == NULL ||
+	    !clawt_task_is_finished(task) ||
+	    g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0 ||
+	    g_strcmp0(clawt_mailbox_item_get_from(item),
+	              CLAWT_SYSTEM_SENDER) != 0)
+		return NULL;
+
+	return g_strdup_printf(
+		"[clawtilla] Task %s has ended (%s): do no more work on it. What "
+		"follows is for you to know.\n\n", task_id,
+		clawt_enum_to_nick(CLAWT_TYPE_TASK_STATE,
+		                   clawt_task_get_state(task)));
+}
 
 /*
  * What one delivery hands the agent: its preamble, its text and the
@@ -3022,10 +3056,14 @@ compose_single(ClawtMailboxRouter  *self,
 	 */
 	if (clawt_mailbox_item_get_replays(item) > 0 &&
 		!clawt_mailbox_item_is_resume(item)) {
+		g_autofree gchar *over = NULL;
 		g_autofree gchar *handed = (body != NULL)
 			? g_steal_pointer(&body) : g_steal_pointer(&text);
 
-		return g_strconcat(REPLAY_NOTE, "\n\n", handed, NULL);
+		over = over_line(self, item, agent_id);
+
+		return g_strconcat(REPLAY_NOTE, "\n\n",
+			over != NULL ? over : "", handed, NULL);
 	}
 
     if (body != NULL)
@@ -5238,6 +5276,7 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		gboolean system = g_strcmp0(part_from, CLAWT_SYSTEM_SENDER) == 0;
 		g_autofree gchar *label = NULL;
 		g_autofree gchar *part = NULL;
+		g_autofree gchar *over = NULL;
 		g_autofree gchar *context = NULL;
 
 		peers[i] = !system && part_from != NULL &&
@@ -5277,6 +5316,14 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		}
 
 		part = clawt_mailbox_item_dup_delivered_body(item);
+		over = over_line(self, item, clawt_agent_get_id(agent));
+
+		if (over != NULL) {
+			g_autofree gchar *news = g_steal_pointer(&part);
+
+			part = g_strconcat(over, news, NULL);
+		}
+
 		context = request_context_note(self, item, peers[i]);
 
 		if (context != NULL) {
@@ -5650,6 +5697,8 @@ requeue_without_task(ClawtMailbox *mailbox, ClawtMailboxItem *item,
 	clawt_mailbox_item_set_round_chain(copy,
 		clawt_mailbox_item_get_round(item),
 		clawt_mailbox_item_get_chain(item));
+	/* Nor is it handed over a third time for being written again. */
+	clawt_mailbox_item_set_replays(copy, clawt_mailbox_item_get_replays(item));
 	/* Where it stood in the queue: it is not a newer message. */
 	clawt_mailbox_item_set_created_at(copy,
 		clawt_mailbox_item_get_created_at(item));
@@ -6343,6 +6392,30 @@ clawt_mailbox_router_item_moved(ClawtMailboxItem *item, ClawtTask *task,
 	return is_old_brief(item, task, agent_id) ||
 	       (clawt_task_has_left(task, agent_id) &&
 	        judge_moved(item, task, agent_id, FALSE) == MOVED_DROP);
+}
+
+gboolean
+clawt_mailbox_router_item_is_over(ClawtMailboxItem *item, ClawtTask *task,
+                                  const gchar *agent_id)
+{
+	const gchar *from;
+
+	g_return_val_if_fail(item != NULL, FALSE);
+	g_return_val_if_fail(task != NULL, FALSE);
+
+	if (!clawt_task_is_finished(task) ||
+	    g_strcmp0(clawt_task_get_assignee(task), agent_id) != 0)
+		return FALSE;
+
+	if (item_is_assignment(item, task) ||
+	    clawt_mailbox_item_is_resume(item) ||
+	    clawt_mailbox_item_is_work(item))
+		return TRUE;
+
+	from = clawt_mailbox_item_get_from(item);
+
+	return g_strcmp0(from, CLAWT_SYSTEM_SENDER) != 0 &&
+	       g_strcmp0(from, "user") != 0;
 }
 
 /*

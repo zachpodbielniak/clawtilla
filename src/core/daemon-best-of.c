@@ -1033,6 +1033,8 @@ send_consult(
 	                            body->str);
 	clawt_message_set_consult(message, CLAWT_CONSULT_ASKED);
 	clawt_message_set_task_id(message, clawt_task_get_id(group));
+	/* Of a group that has ended there is nothing left to rank. */
+	clawt_message_set_work(message, TRUE);
 	clawt_message_set_composed(message, TRUE);
 	clawt_message_set_depth(message, 0);
 	clawt_message_set_invites_reply(message, TRUE);

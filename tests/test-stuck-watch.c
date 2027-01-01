@@ -1331,8 +1331,10 @@ nudges(DaemonFixture *fixture, const gchar *agent_id)
 		if (g_strcmp0(clawt_mailbox_item_get_from(item),
 		              CLAWT_SYSTEM_SENDER) == 0 &&
 		    strstr(clawt_mailbox_item_get_body(item), " is still open") !=
-		        NULL)
+		        NULL) {
+			g_assert_true(clawt_mailbox_item_is_work(item));
 			g_ptr_array_add(out, clawt_mailbox_item_copy(item));
+		}
 	}
 
 	return out;

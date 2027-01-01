@@ -3486,6 +3486,7 @@ test_a_wait_in_a_task_room_hands_back(void)
 	                clawt_task_get_thread_room(task));
 	g_assert_cmpstr(clawt_mailbox_item_get_task_id(notice), ==,
 	                clawt_task_get_id(task));
+	g_assert_true(clawt_mailbox_item_is_work(notice));
 
 	/* The footer is the task's rule, not "goes nowhere". */
 	body = clawt_mailbox_item_dup_delivered_body(notice);
@@ -3605,6 +3606,7 @@ test_a_wait_outside_a_task_room_keeps_its_footer(void)
 	g_assert_cmpuint(items->len, ==, 1);
 	item = g_ptr_array_index(items, 0);
 	g_assert_null(clawt_mailbox_item_get_task_id(item));
+	g_assert_false(clawt_mailbox_item_is_work(item));
 	body = clawt_mailbox_item_dup_delivered_body(item);
 	g_assert_nonnull(strstr(body, NOWHERE_LINE));
 	g_assert_null(strstr(body, TASK_RULE_LINE));

@@ -405,6 +405,7 @@ send_agent_comment(
 	clawt_message_set_only_for(message, clawt_task_get_assignee(task));
 	/* Not a notice for the digest: it is about work under way. */
 	clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
+	clawt_message_set_work(message, TRUE);
 
 	return clawt_mailbox_router_send(self->router, message, error) >= 0;
 }
@@ -1232,6 +1233,7 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
                                 body);
     clawt_message_set_task_id(message, task_id);
     clawt_message_set_only_for(message, assignee);
+	clawt_message_set_work(message, TRUE);
 
     if (clawt_mailbox_router_send(self->router, message, &error) < 0 &&
         answer != NULL) {
@@ -1254,6 +1256,7 @@ on_task_resumed(ClawtTaskManager *tasks, const gchar *task_id,
                                     CLAWT_SYSTEM_SENDER, plain);
         clawt_message_set_task_id(message, task_id);
         clawt_message_set_only_for(message, assignee);
+		clawt_message_set_work(message, TRUE);
         clawt_mailbox_router_send(self->router, message, &error);
     }
 
@@ -6531,6 +6534,12 @@ notice_about_task(
 	clawt_message_set_only_for(message, to);
 	clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
 	clawt_message_set_review_of(message, review_of);
+	/*
+	 * To its assignee it is that changes are asked for.  To a reviewer it
+	 * is none, whose request goes by @review_of.
+	 */
+	clawt_message_set_work(message,
+		g_strcmp0(to, clawt_task_get_assignee(task)) == 0);
 
 	if (clawt_mailbox_router_send(self->router, message, &error) < 0)
 		g_warning("task %s: could not tell %s: %s", clawt_task_get_id(task),

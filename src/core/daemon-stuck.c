@@ -551,6 +551,7 @@ nudge_assignee(ClawtDaemon *self, ClawtTask *task, const gchar *agent_id,
     clawt_message_set_task_id(message, clawt_task_get_id(task));
     clawt_message_set_depth(message, 0);
     clawt_message_set_only_for(message, assignee);
+	clawt_message_set_work(message, TRUE);
 
     if (clawt_mailbox_router_send(self->router, message, &error) < 0) {
         g_message("stuck: %s's assignee %s was not nudged: %s",

@@ -56,9 +56,16 @@ interrupted_text(
 ){
 	g_autoptr(GString) text = g_string_new(NULL);
 
-	g_string_append_printf(text,
-		"[clawtilla] %s's turn was cut short and will not be resumed: %s.",
-		agent_id, record->reason != NULL ? record->reason : "it was interrupted");
+	if (record->redelivered)
+		g_string_append_printf(text,
+			"[clawtilla] %s's turn was cut short, and part of it will not be "
+			"resumed: %s. The rest is handed over again.", agent_id,
+			record->reason);
+	else
+		g_string_append_printf(text,
+			"[clawtilla] %s's turn was cut short and will not be resumed: "
+			"%s.", agent_id, record->reason != NULL
+				? record->reason : "it was interrupted");
 
 	if (record->outward != NULL && *record->outward != '\0')
 		g_string_append_printf(text,
@@ -363,15 +370,59 @@ note_outward_tasks(
 	}
 }
 
-/* What veto_settled_task() asks, and what it finds out on the way. */
-typedef struct {
-	ClawtDaemon *daemon;
-	GPtrArray   *ended;   /* items whose task ended, of the turns it vetoed */
-} SettledVeto;
+/*
+ * What becomes of @item when the cut turn it was in is handed back.  It
+ * stays behind when it is the work of a task that is over, or that somebody
+ * else has now, and for nothing else (VENTURE #1155).  An agent that crashes
+ * mid-run has its running tasks failed and their delegators told
+ * (docs/orchestration.org, "Incidents") before this runs, so a rerun would
+ * do work for a task its delegator already heard had failed, and the answer
+ * would arrive for something that no longer exists.  What the turn was
+ * handed besides -- a result, an answer, a message about something else --
+ * is no such work.
+ *
+ * Nor is a session resumed that was on such a task, whatever goes back: told
+ * to carry on, it would carry on the task.
+ */
+static ClawtTurnItemFate
+judge_item(
+	ClawtMailbox      *mailbox,
+	ClawtMailboxItem  *item,
+	const gchar      **why,
+	gpointer           user_data
+){
+	ClawtDaemon *self = user_data;
+	const gchar *agent_id = clawt_mailbox_get_agent_id(mailbox);
+	const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+	ClawtTask *task = task_id != NULL && self->tasks != NULL
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+	if (task == NULL)
+		return CLAWT_TURN_ITEM_RETURNS;
+
+	if (clawt_mailbox_router_item_is_over(item, task, agent_id)) {
+		*why = "the task it was working on had already ended";
+		return CLAWT_TURN_ITEM_STAYS;
+	}
+
+	/*
+	 * The work itself, which was handed on.  Anything else goes back to
+	 * the queue, and from there to whoever has the task now.
+	 */
+	if (clawt_mailbox_router_item_moved(item, task, agent_id)) {
+		*why = "the task it was working on had been handed on";
+		return CLAWT_TURN_ITEM_STAYS;
+	}
+
+	return clawt_task_has_left(task, agent_id) ||
+		(clawt_task_is_finished(task) &&
+			g_strcmp0(clawt_task_get_assignee(task), agent_id) == 0)
+		? CLAWT_TURN_ITEM_HANDED_BACK : CLAWT_TURN_ITEM_RETURNS;
+}
 
 /*
- * Adds to @ended the items of @record that are about a task which is over:
- * their senders are told, since nobody is handed them again (VENTURE #1151).
+ * Adds to @ended the items @record left behind because their task is over.
+ * Their senders are told, since nobody is handed them again (VENTURE #1151).
  */
 static void
 gather_ended(
@@ -382,9 +433,9 @@ gather_ended(
 ){
 	guint i;
 
-	for (i = 0; record->items[i] != NULL; i++) {
+	for (i = 0; record->left != NULL && record->left[i] != NULL; i++) {
 		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(mailbox,
-			record->items[i]);
+			record->left[i]);
 		const gchar *task_id = item != NULL
 			? clawt_mailbox_item_get_task_id(item) : NULL;
 		ClawtTask *task = task_id != NULL
@@ -393,56 +444,6 @@ gather_ended(
 		if (task != NULL && clawt_task_is_finished(task))
 			g_ptr_array_add(ended, g_steal_pointer(&item));
 	}
-}
-
-/*
- * A turn whose task is over is not rerun.  An agent that crashes
- * mid-run has its running tasks failed and their delegators told
- * (docs/orchestration.org, "Incidents") before this runs, so a rerun
- * would do work for a task its delegator already heard had failed, and
- * the answer would arrive for something that no longer exists.
- */
-static const gchar *
-veto_settled_task(
-	ClawtMailbox    *mailbox,
-	ClawtTurnRecord *record,
-	gpointer         user_data
-){
-	SettledVeto *veto = user_data;
-	ClawtDaemon *self = veto->daemon;
-	guint i;
-
-	if (self->tasks == NULL)
-		return NULL;
-
-	for (i = 0; record->items != NULL && record->items[i] != NULL; i++) {
-		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(mailbox,
-			record->items[i]);
-		const gchar *task_id = item != NULL
-			? clawt_mailbox_item_get_task_id(item) : NULL;
-		ClawtTask *task = task_id != NULL
-			? clawt_task_manager_get(self->tasks, task_id) : NULL;
-
-		/*
-		 * Finished, by the type's own definition rather than a list of
-		 * states written here: tasks survive a restart now, so this
-		 * sees every state a stored task can be in.
-		 */
-		if (task != NULL && clawt_task_is_finished(task)) {
-			gather_ended(self, mailbox, record, veto->ended);
-			return "the task it was working on had already ended";
-		}
-
-		/*
-		 * The work itself, which was handed on.  Anything else goes back
-		 * to the queue, and from there to whoever has the task now.
-		 */
-		if (task != NULL && clawt_mailbox_router_item_moved(item, task,
-				clawt_mailbox_get_agent_id(mailbox)))
-			return "the task it was working on had been handed on";
-	}
-
-	return NULL;
 }
 
 /*
@@ -461,7 +462,6 @@ settle(
 	g_autoptr(GPtrArray) settled = NULL;
 	g_autoptr(GPtrArray) ended = NULL;
 	g_autoptr(GError) error = NULL;
-	SettledVeto veto;
 	guint redelivered = 0;
 	guint i;
 
@@ -476,10 +476,8 @@ settle(
 
 	ended = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_mailbox_item_free);
-	veto.daemon = self;
-	veto.ended = ended;
-	settled = clawt_mailbox_turn_recover_full(mailbox, replay, TRUE, why,
-		veto_settled_task, &veto, &error);
+	settled = clawt_mailbox_turn_recover_items(mailbox, replay, why,
+		judge_item, self, &error);
 
 	if (settled == NULL) {
 		/*
@@ -495,6 +493,8 @@ settle(
 
 	for (i = 0; i < settled->len; i++) {
 		ClawtTurnRecord *record = g_ptr_array_index(settled, i);
+
+		gather_ended(self, mailbox, record, ended);
 
 		if (record->resumed) {
 			g_autoptr(GPtrArray) folded = g_ptr_array_new();
@@ -539,6 +539,9 @@ settle(
 				"once (room %s)", agent_id,
 				record->room != NULL ? record->room : "unnamed");
 			redelivered++;
+			/* Of what stays behind, the room is told all the same. */
+			if (record->left != NULL)
+				post_interrupted(self, agent_id, record);
 		} else {
 			post_interrupted(self, agent_id, record);
 

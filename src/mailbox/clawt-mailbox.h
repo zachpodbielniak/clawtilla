@@ -465,6 +465,10 @@ const gchar *clawt_mailbox_get_agent_id(ClawtMailbox *self);
  *   open record of the same room already resumes the same session, or 0.
  *   Its items stay where they are, it gets no note of its own, and the
  *   carrying record's note quotes what it carried.  Since VENTURE #456
+ * @left: (nullable) (array zero-terminated=1): the items that were not
+ *   handed back although the turn may have been, or %NULL.  @reason says
+ *   why, and @from and @body are then of the first of them.  Since
+ *   VENTURE #1155
  *
  * One delivery an agent was handed and had not finished, as the
  * mailbox remembers it across a restart.
@@ -483,6 +487,7 @@ typedef struct {
 	gchar    *cli_session;
 	gboolean  resumed;
 	gint64    resumed_with;
+	gchar   **left;
 } ClawtTurnRecord;
 
 /**

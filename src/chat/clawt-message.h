@@ -523,6 +523,26 @@ guint clawt_message_get_brief(ClawtMessage *self);
 void clawt_message_set_brief(ClawtMessage *self, guint brief);
 
 /**
+ * clawt_message_get_work:
+ * @self: a #ClawtMessage
+ *
+ * Returns: whether clawt_message_set_work() marked the message
+ */
+gboolean clawt_message_get_work(ClawtMessage *self);
+
+/**
+ * clawt_message_set_work:
+ * @self: a #ClawtMessage, a notice of the daemon's that names a task
+ * @work: whether it tells the task's assignee to go on with the task
+ *
+ * Marks a notice that is work on its task, as the brief is, and not news of
+ * it: changes asked for, a wait that is over, a nudge.  The router carries
+ * it onto the mailbox item, so a turn on it that is cut is not run again
+ * once the task has ended (VENTURE #1155).
+ */
+void clawt_message_set_work(ClawtMessage *self, gboolean work);
+
+/**
  * clawt_message_get_once_key:
  * @self: a #ClawtMessage
  *

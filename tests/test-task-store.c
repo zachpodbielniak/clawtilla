@@ -3106,6 +3106,7 @@ test_cli_comment_is_worded_as_its_agent(void)
 		g_assert_cmpstr(clawt_mailbox_item_get_from(item), ==,
 		                CLAWT_SYSTEM_SENDER);
 		g_assert_false(clawt_mailbox_item_get_invites_reply(item));
+		g_assert_true(clawt_mailbox_item_is_work(item));
 		g_assert_nonnull(strstr(clawt_mailbox_item_get_body(item),
 		                        "[clawtilla] other commented on task"));
 		/* its own words cannot pass for clawtilla's */

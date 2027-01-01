@@ -38,6 +38,7 @@ struct _ClawtMessage {
     gboolean      invites_reply;
 	gboolean      by_hand;
 	gboolean      composed;
+	gboolean      work;
 	gboolean      redelivery;
 	gboolean      hand_over;
 	gboolean      wait_question;
@@ -146,6 +147,7 @@ clawt_message_copy(ClawtMessage *self)
     copy->task_id = g_strdup(self->task_id);
     copy->model = g_strdup(self->model);
 	copy->once_key = g_strdup(self->once_key);
+	copy->work = self->work;
     copy->parent_id = g_strdup(self->parent_id);
     copy->only_for = g_strdup(self->only_for);
 	copy->delivered_body = g_strdup(self->delivered_body);
@@ -810,6 +812,25 @@ clawt_message_set_brief(
 	g_return_if_fail(self != NULL);
 
 	self->brief = brief;
+}
+
+gboolean
+clawt_message_get_work(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	return self->work;
+}
+
+void
+clawt_message_set_work(
+	ClawtMessage *self,
+	gboolean      work
+){
+	g_return_if_fail(self != NULL);
+
+	self->work = work;
 }
 
 const gchar *

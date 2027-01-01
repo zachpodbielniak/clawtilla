@@ -1739,6 +1739,7 @@ test_daemon_a_resumed_task_is_told_in_its_room(void)
 	g_assert_nonnull(told);
 	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(told),
 		"no longer waits on"));
+	g_assert_true(clawt_mailbox_item_is_work(told));
 	g_assert_cmpstr(clawt_mailbox_item_get_room(told), ==,
 		clawt_task_get_thread_room(task));
 
@@ -2859,6 +2860,16 @@ test_daemon_a_review_is_asked_at_once(void)
 	verdict_on(&fixture, task, "changes");
 	changes = read_socket(gamma);
 	g_assert_nonnull(strstr(changes, "asked for changes to task"));
+	{
+		g_autoptr(GPtrArray) chiefs = ever_sent_to(&fixture, "chief");
+		g_autoptr(GPtrArray) gammas = ever_sent_to(&fixture, "gamma");
+
+		/* Work on the task for who does it, and not for who judges it. */
+		g_assert_true(clawt_mailbox_item_is_work(only_item_saying(gammas,
+			"asked for changes to task")));
+		g_assert_false(clawt_mailbox_item_is_work(only_item_saying(chiefs,
+			"waiting for your review")));
+	}
 
 	room = clawt_room_manager_get_direct(
 		clawt_daemon_get_rooms(fixture.daemon), "chief", "beta");

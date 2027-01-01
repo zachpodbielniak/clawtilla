@@ -454,8 +454,10 @@ consult_for(Daemon *fixture, const gchar *agent_id, const gchar *group_id)
 		const gchar *body = clawt_mailbox_item_get_body(item);
 
 		if (body != NULL && strstr(body, group_id) != NULL &&
-		    strstr(body, "clawtilla_rank_candidates") != NULL)
+		    strstr(body, "clawtilla_rank_candidates") != NULL) {
+			g_assert_true(clawt_mailbox_item_is_work(item));
 			return g_strdup(body);
+		}
 	}
 
 	return NULL;

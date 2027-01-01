@@ -1098,8 +1098,10 @@ on_wait_ended(
 	}
 	message = clawt_message_new(clawt_room_get_id(room), CLAWT_SYSTEM_SENDER,
 	                            body);
-	if (task != NULL)
+	if (task != NULL) {
 		clawt_message_set_task_id(message, clawt_task_get_id(task));
+		clawt_message_set_work(message, TRUE);
+	}
 	clawt_message_set_depth(message, 0);
 	clawt_message_set_invites_reply(message, FALSE);
 	clawt_message_set_only_for(message, wait->agent_id);

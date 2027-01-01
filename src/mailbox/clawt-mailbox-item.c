@@ -553,6 +553,15 @@ clawt_mailbox_item_is_resume(
 	return g_strcmp0(self->subject, CLAWT_MAILBOX_RESUME_SUBJECT) == 0;
 }
 
+gboolean
+clawt_mailbox_item_is_work(
+	ClawtMailboxItem *self
+){
+	g_return_val_if_fail(self != NULL, FALSE);
+
+	return g_strcmp0(self->subject, CLAWT_MAILBOX_WORK_SUBJECT) == 0;
+}
+
 gint64
 clawt_mailbox_item_get_created_at(ClawtMailboxItem *self)
 {
