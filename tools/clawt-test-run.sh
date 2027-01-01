@@ -391,6 +391,47 @@ by_weight () {
 	done | sort -t "$(printf '\t')" -k1,1 -rn | cut -f2-
 }
 
+# What was skipped, and why: every `# SKIP` a binary said and every shell
+# test that exited 77, under its reason (VENTURE #1133).  A case left to
+# the serial run ("by request") is not one.  Without this a machine that
+# cannot run a part of the suite reads like one that did.
+list_skips () {
+	local log_name
+	local verdict
+
+	for log_name in "${all_names[@]}"
+	do
+		[[ -f "${log_dir}/${log_name}.verdict" ]] || continue
+		read -r verdict _ < "${log_dir}/${log_name}.verdict"
+		if [[ "${verdict}" == 'SKIP' ]]
+		then
+			printf '%s\t%s\n' \
+				"$(grep -av '^#' "${log_dir}/${log_name}.log" | tail -n 1 | cut -c1-200)" \
+				"${log_name}"
+			continue
+		fi
+		sed -nE 's|^ok [0-9]+ (/[^ ]*) # SKIP ?(.*)$|\2\t\1|p' \
+			"${log_dir}/${log_name}.log" |
+			grep -av '^by request'
+	done | sort | awk -F '\t' '
+		{
+			reason = $1 == "" ? "no reason given" : $1
+			if (!(reason in cases))
+				order[++reasons] = reason
+			cases[reason] = cases[reason] "        " $2 "\n"
+			count[reason]++
+			total++
+		}
+		END {
+			if (total == 0)
+				exit
+			printf "  skipped, and why (%d):\n", total
+			for (i = 1; i <= reasons; i++)
+				printf "    %s (%d)\n%s", order[i],
+					count[order[i]], cases[order[i]]
+		}'
+}
+
 # Read every verdict and print the summary.  Returns non-zero when any
 # test did not pass.  Writes the number of binaries that ran to
 # <log-dir>/ran for the floor, and this run's times for the next one.
@@ -443,6 +484,7 @@ summarise () {
 	echo '  slowest:'
 	printf '%s\n' "${timings[@]}" | sort -rn | sed -n '1,5p' | \
 		awk '{ printf "    %-50s %6ss\n", $2, $1 }'
+	list_skips
 	if [[ "${#failed[@]}" -gt 0 ]]
 	then
 		echo '  did not pass:'

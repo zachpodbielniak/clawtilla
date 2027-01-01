@@ -154,10 +154,35 @@ needed an awk pass comparing each binary's TAP plan with what it ran,
 and a core dump, to find the binary that had died, and the two suites
 took about thirty of the gate's thirty-six minutes.
 
+The summary then lists what was skipped, under its reason (VENTURE #1133):
+a test case's ~# SKIP~ and a shell test's exit 77.  A case left to the
+serial run is not in it.
+#+begin_example
+  skipped, and why (12):
+    cannot make a child cgroup: Read-only file system (4)
+        /task-scope/a-left-scope-is-ended-beside-a-new-one
+        ...
+#+end_example
+
+~make test~ first runs ~tools/clawt-test-deps-check.sh~, which fails with
+the package's name when a GStreamer element the suite needs is not
+installed.  Nothing that only builds clawtilla finds that out.  A test
+binary run by hand skips those cases instead (~tests/clawt-test-gst.h~).
+
 The longest tests start first.  The times come from the last run, kept
 in ~build/test-times/<type>.times~ -- outside ~build/<type>/~, so the
 gate's ~clean~ does not throw them away -- with the size of a test's
 source standing in for a test that has never run.
+
+*** A test that needs a refusal, as root
+
+The suite passes as root, which is what an agent's container runs it as.
+Root goes past a file's mode, so a test that makes a file unreadable with
+~chmod()~ proves nothing there.  What lets it past is a capability and
+not the user id: a binary with such a test calls
+~clawt_test_obey_file_modes(argv)~ as the first line of its ~main()~, and the
+mode then refuses root, and every program the test starts, as it refuses
+anybody.  Do not ask ~geteuid()~ and skip.
 
 *** A wall-clock bound runs alone
 
@@ -173,16 +198,6 @@ make a loaded machine.  Such a test case says so in a comment beside it:
  * clawt-test: serial /store/reply-does-not-wait
  */
 #+end_src
-
-*** A test that needs a refusal, as root
-
-The suite passes as root, which is what an agent's container runs it as.
-Root goes past a file's mode, so a test that makes a file unreadable with
-~chmod()~ proves nothing there.  What lets it past is a capability and
-not the user id: a binary with such a test calls
-~clawt_test_obey_file_modes(argv)~ as the first line of its ~main()~, and the
-mode then refuses root, and every program the test starts, as it refuses
-anybody.  Do not ask ~geteuid()~ and skip.
 
 The runner skips it (~-s~) in the parallel run and runs it on its own
 (~-p~) once everything else has finished, as the whole suite used to

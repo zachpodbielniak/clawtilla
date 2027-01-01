@@ -114,6 +114,31 @@ grep -q '        test-litter: the suite passed but left' out.log ||
 grep -q '1 passed, 0 skipped, 5 failed' out.log ||
 	fail 'the counts are wrong'
 
+# ── What was skipped is listed with its reason (#1133) ─────────────────
+
+fake test-partly 'echo "ok 1 /partly/runs"
+echo "ok 2 /partly/needs-a # SKIP no cgroup here"
+echo "ok 3 /partly/needs-b # SKIP no cgroup here"
+echo "ok 4 /partly/alone # SKIP by request (-s option)"'
+fake test-skips 'echo "needs a browser"; exit 77'
+bash tools/clawt-test-run.sh -b build/fake "${bin}/test-good" \
+	"${bin}/test-partly" "${bin}/test-skips" > out.log 2>&1 || true
+sed -n '/skipped, and why/,$p' out.log > skipped.log
+printf '%s\n' '  skipped, and why (3):' '    needs a browser (1)' \
+	'        test-skips' '    no cgroup here (2)' \
+	'        /partly/needs-a' '        /partly/needs-b' > wanted.log
+head -n 6 skipped.log | diff wanted.log - ||
+	fail 'the summary does not list what was skipped, and why'
+if grep -q '/partly/alone\|/partly/runs' skipped.log
+then
+	fail 'a case that is not skipped is listed as one'
+fi
+bash tools/clawt-test-run.sh -b build/fake "${bin}/test-good" > out.log 2>&1 || true
+if grep -q 'skipped, and why' out.log
+then
+	fail 'a run that skipped nothing says it did'
+fi
+
 # ── An option without its value is refused, not looped on (#1002) ──────
 
 for option in -j --jobs -t --timeout -l --log-dir -b --build-dir -p --pod-modules
