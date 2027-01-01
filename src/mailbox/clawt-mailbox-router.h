@@ -947,6 +947,21 @@ guint clawt_mailbox_router_drain(ClawtMailboxRouter *self,
                                  const gchar        *agent_id);
 
 /**
+ * clawt_mailbox_router_turn_acts:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: (nullable): the agent whose turn did something
+ *
+ * Hands over what was said about the agent's task between a delivery and
+ * the turn it starts.  Before the turn there is nothing to steer into,
+ * and its first moments refuse a steer, so the daemon calls this when a
+ * turn first does something.  Cheap when nothing waits for that.
+ *
+ * Since: 0.110.11
+ */
+void  clawt_mailbox_router_turn_acts(ClawtMailboxRouter *self,
+                                     const gchar        *agent_id);
+
+/**
  * clawt_mailbox_router_add_ack_note:
  * @self: a #ClawtMailboxRouter
  * @agent_id: the agent whose next turn it opens

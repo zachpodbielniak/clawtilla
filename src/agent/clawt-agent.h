@@ -1376,6 +1376,29 @@ const gchar *clawt_agent_get_turn_origin_in(ClawtAgent  *self,
 gboolean clawt_agent_awaits_turn_in(ClawtAgent *self, const gchar *room_id);
 
 /**
+ * clawt_agent_has_turn_due_in:
+ * @self: a #ClawtAgent
+ * @room_id: (nullable): the room being asked about, or %NULL for any
+ * @now: the monotonic time, in microseconds
+ * @patience_usec: how long a delivery may wait for its turn
+ *
+ * Whether a turn is about to begin in @room_id: the agent was handed
+ * something there and has not raised its typing indicator for it yet.
+ * A delivery that waits to hear whether it was steered is not counted,
+ * since it may start no turn.  Nor is one that an agent with no turn
+ * running has left for @patience_usec: nothing says that its turn will
+ * ever come, and what waits for it must not wait for good.
+ *
+ * Returns: %TRUE when a turn there is due
+ *
+ * Since: 0.110.11
+ */
+gboolean clawt_agent_has_turn_due_in(ClawtAgent  *self,
+                                     const gchar *room_id,
+                                     gint64       now,
+                                     gint64       patience_usec);
+
+/**
  * clawt_agent_is_typing_in:
  * @self: a #ClawtAgent
  * @room_id: (nullable): the room being asked about

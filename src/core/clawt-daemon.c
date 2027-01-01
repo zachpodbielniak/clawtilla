@@ -3512,6 +3512,11 @@ on_link_step(ClawtLinkServer *server,
     (void)server;
 
     clawt_daemon_note_step(self, step);
+
+    /* The turn takes a steer by now: see clawt_mailbox_router_turn_acts(). */
+    if (self->router != NULL)
+        clawt_mailbox_router_turn_acts(self->router,
+                                       clawt_turn_step_get_agent_id(step));
 }
 
 static void turn_was_capped(ClawtDaemon *self, ClawtAgent *agent,
@@ -3725,9 +3730,9 @@ on_link_typing(ClawtLinkServer *server,
         clawt_daemon_task_scope_sweep(self);
 
         /*
-         * And whatever results were held for this room while its turn
-         * ran, handed over now as one turn (the router's
-         * result_is_held()).  Without this drain they would wait for
+         * And whatever was held for this room while its turn ran --
+         * results, and what was said about another task -- handed over
+         * now (the router's result_is_held()).  Without this drain they would wait for
          * the next unrelated delivery to come along.
          */
         if (self->router != NULL)

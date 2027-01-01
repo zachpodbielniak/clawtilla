@@ -427,10 +427,11 @@ waits_for_rate(
 
 /*
  * A comment on a task: kept as a note by @author and, while the task is
- * with its assignee, said to it in the conversation the work is in.  The
- * router does what it does with any message for a busy agent -- steers
- * it into the running turn when steering is on, or queues it for the
- * next -- so a comment never starts a turn of its own on a busy agent.
+ * with its assignee, said to it in the conversation the work is in.  With
+ * a turn running there the router steers it in when it may, and otherwise
+ * keeps it until that turn ends; it then goes over with everything else
+ * that waits about the task, as one turn (clawtilla#149).  With none
+ * running it starts one.
  * A backlog or finished task, or one held for other tasks or for its
  * sender's rate limit, only keeps it.
  *

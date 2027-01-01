@@ -1734,7 +1734,10 @@ clawt_agent_deliver_merged(
 			g_strcmp0(item_origin, CLAWT_SYSTEM_SENDER) != 0) {
 			origin = item_origin;
 			peer_origin = TRUE;
-		} else if (origin == NULL && item_origin != NULL) {
+		} else if (item_origin != NULL && (origin == NULL ||
+			(!peer_origin &&
+			 g_strcmp0(origin, CLAWT_SYSTEM_SENDER) == 0))) {
+			/* The daemon's own notice asks nothing: anybody else did. */
 			origin = item_origin;
 		}
 	}
@@ -2958,6 +2961,34 @@ clawt_agent_take_untaken_overdue(
 		*next_due = soonest;
 
 	return rooms;
+}
+
+gboolean
+clawt_agent_has_turn_due_in(
+	ClawtAgent  *self,
+	const gchar *room_id,
+	gint64       now,
+	gint64       patience_usec
+){
+	GList *l;
+
+	g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+	for (l = self->pending->head; l != NULL; l = l->next) {
+		TurnSetup *setup = l->data;
+
+		if (!untaken(setup) ||
+			(room_id != NULL && g_strcmp0(setup->room, room_id) != 0))
+			continue;
+
+		/* Behind another turn it may be in libreclaw's queue. */
+		if (g_hash_table_size(self->typing_rooms) > 0 ||
+			now < MAX(setup->delivered_at, self->idle_since) +
+				patience_usec)
+			return TRUE;
+	}
+
+	return FALSE;
 }
 
 void
