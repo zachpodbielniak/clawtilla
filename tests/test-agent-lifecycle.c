@@ -2923,6 +2923,66 @@ test_a_restart_keeps_the_socket(void)
 }
 
 /*
+ * The same with a bind that takes a second, so that the start it belongs
+ * to ends last (VENTURE #1138).  Stopped once or twice over, whoever is
+ * started last has the socket by the time its process is, and what an
+ * earlier start leaves does not take it away.  With no start after the
+ * stop there is no socket, and no file of one.
+ */
+static void
+test_a_slow_bind_is_waited_for(void)
+{
+    static const guint restarts[] = { 1, 2, 0 };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(restarts); i++) {
+        Fixture fixture = { 0 };
+        Started first = { 0 };
+        Started last = { 0 };
+        g_autofree gchar *path = NULL;
+        guint n;
+
+        fixture_setup(&fixture, SLOW_AGENT);
+        path = clawt_config_agent_socket_path(
+            clawt_daemon_get_config(fixture.daemon), "kudu");
+
+        clawt_daemon_start_set_next_bind_delay(1000);
+        clawt_daemon_start_agent_then(fixture.daemon, "kudu", on_started,
+                                      &first, NULL);
+        for (n = 0; n < restarts[i]; n++) {
+            clawt_daemon_stop_agent(fixture.daemon, "kudu", TRUE);
+            clawt_daemon_start_agent_then(fixture.daemon, "kudu", on_started,
+                                          &last, NULL);
+        }
+
+        if (restarts[i] == 0) {
+            clawt_daemon_stop_agent(fixture.daemon, "kudu", TRUE);
+            while (!first.called)
+                g_main_context_iteration(fixture.context, TRUE);
+            g_assert_false(clawt_ipc_server_has_agent_socket(
+                fixture.daemon->ipc_server, "kudu", path));
+            g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+        } else {
+            wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
+            g_assert_true(clawt_ipc_server_has_agent_socket(
+                fixture.daemon->ipc_server, "kudu", path));
+            while (!first.called || !last.called ||
+                   clawt_daemon_start_pending(fixture.daemon, "kudu"))
+                g_main_context_iteration(fixture.context, TRUE);
+            g_assert_true(clawt_ipc_server_has_agent_socket(
+                fixture.daemon->ipc_server, "kudu", path));
+            g_assert_true(g_file_test(path, G_FILE_TEST_EXISTS));
+        }
+
+        g_assert_nonnull(first.error);
+        g_assert_nonnull(strstr(first.error, "stopped before it had started"));
+        g_free(first.error);
+        g_free(last.error);
+        fixture_teardown(&fixture);
+    }
+}
+
+/*
  * An agent says `stopped` while its machine is still going down and while
  * a start of it is on its way: what takes its machine or its files away
  * is refused in both.
@@ -3969,6 +4029,8 @@ main(int argc, char **argv)
                     test_a_rename_takes_what_was_said);
     g_test_add_func("/agent-lifecycle/restart/keeps-the-socket",
                     test_a_restart_keeps_the_socket);
+    g_test_add_func("/agent-lifecycle/restart/slow-bind-is-waited-for",
+                    test_a_slow_bind_is_waited_for);
     g_test_add_func("/agent-lifecycle/stop/unsettled-is-left-alone",
                     test_an_unsettled_agent_is_left_alone);
     g_test_add_func("/agent-lifecycle/helper/stopped-is-not-retried",

@@ -7983,23 +7983,29 @@ typedef struct {
     GHashTable          *resolved;        /* source -> resolved */
 } StartProbes;
 
+/* A socket bound and never adopted is nobody's: its file goes. */
+static void
+start_probes_drop_sockets(StartProbes *probes)
+{
+    if (probes->socket != NULL) {
+        g_socket_close(probes->socket, NULL);
+        g_unlink(probes->socket_path);
+        g_clear_object(&probes->socket);
+    }
+    if (probes->read_socket != NULL) {
+        g_socket_close(probes->read_socket, NULL);
+        g_unlink(probes->read_path);
+        g_clear_object(&probes->read_socket);
+    }
+}
+
 static void
 start_probes_free(StartProbes *probes)
 {
     if (probes == NULL)
         return;
 
-    /* A socket bound and never adopted is nobody's: its file goes. */
-    if (probes->socket != NULL) {
-        g_socket_close(probes->socket, NULL);
-        g_unlink(probes->socket_path);
-        g_object_unref(probes->socket);
-    }
-    if (probes->read_socket != NULL) {
-        g_socket_close(probes->read_socket, NULL);
-        g_unlink(probes->read_path);
-        g_object_unref(probes->read_socket);
-    }
+    start_probes_drop_sockets(probes);
     g_free(probes->agent_id);
     g_free(probes->socket_path);
     g_clear_error(&probes->socket_error);
@@ -8016,10 +8022,26 @@ start_probes_free(StartProbes *probes)
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(StartProbes, start_probes_free)
 
+static gint next_bind_delay_ms;   /* atomic */
+
+void
+clawt_daemon_start_set_next_bind_delay(guint milliseconds)
+{
+    g_atomic_int_set(&next_bind_delay_ms, (gint)milliseconds);
+}
+
 /* Waits, on whichever thread it is called from. */
 static void
 start_probes_run(StartProbes *probes)
 {
+    /* The test hook's slow bind: this one, and not the next. */
+    if (probes->socket_path != NULL) {
+        gint delay = g_atomic_int_exchange(&next_bind_delay_ms, 0);
+
+        if (delay > 0)
+            g_usleep((gulong)delay * 1000);
+    }
+
     if (probes->socket_path != NULL)
         probes->socket = clawt_ipc_agent_socket_bind(probes->socket_path,
                                                      &probes->socket_error);
@@ -8939,6 +8961,62 @@ report_identity(ClawtDaemon *self, const gchar *agent_id,
 }
 
 /*
+ * The sockets @probes' start is to bind, as they are wanted now.  Asked
+ * once nobody else is binding them, not when the start was asked for.
+ */
+static void
+start_probes_want_sockets(ClawtDaemon      *self,
+                          ClawtAgentConfig *config,
+                          StartProbes      *probes)
+{
+    const gchar *agent_id = probes->agent_id;
+
+    /*
+     * Its own IPC socket, before the process exists: a confined agent's
+     * box binds it -- bwrap refuses a bind whose source is not there --
+     * and its tools dial it.  Every agent gets one, confined or not: the
+     * rendered config is the same either way, and an unconfined agent's
+     * tools then go through the same gate (docs/security.org).  The
+     * rendered files only name the path, which is fixed by the config,
+     * so the bind waits for the start probes rather than for nothing.
+     *
+     * Not when it is already listening there, and not when another
+     * start's bind for this agent is still on its worker: that one
+     * would find this one's listener and call it another daemon.  Only
+     * the start that blocks goes on then, and the other serves it; one
+     * on the loop waits (start_agent_probe()).
+     */
+    if (self->ipc_server != NULL &&
+        (self->agent_socket_binds == NULL ||
+         !g_hash_table_contains(self->agent_socket_binds, agent_id))) {
+        g_autofree gchar *socket_path =
+            clawt_config_agent_socket_path(self->config, agent_id);
+
+        if (!clawt_ipc_server_has_agent_socket(self->ipc_server, agent_id,
+                                               socket_path))
+            probes->socket_path = clawt_expand_path(socket_path);
+
+        /*
+         * And the read-only one its container is given, or that one gone
+         * now that the setting is.  By the same claim as the first.
+         */
+        if (clawt_agent_config_get_enum(config, "computer.agent_socket") ==
+            CLAWT_COMPUTER_SOCKET_READ) {
+            g_autofree gchar *dir =
+                clawt_config_computer_socket_dir(self->config, agent_id);
+            g_autofree gchar *read_path = g_build_filename(dir, "daemon.sock",
+                                                           NULL);
+
+            if (!clawt_ipc_server_has_read_socket(self->ipc_server, agent_id,
+                                                  read_path))
+                probes->read_path = clawt_expand_path(read_path);
+        } else {
+            clawt_ipc_server_remove_read_socket(self->ipc_server, agent_id);
+        }
+    }
+}
+
+/*
  * Everything an agent needs doing before its computer is started.
  *
  * Split out because starting a computer is the one step in here that
@@ -9029,48 +9107,6 @@ start_agent_prepare(ClawtDaemon    *self,
 
     probes = g_new0(StartProbes, 1);
     probes->agent_id = g_strdup(agent_id);
-
-    /*
-     * Its own IPC socket, before the process exists: a confined agent's
-     * box binds it -- bwrap refuses a bind whose source is not there --
-     * and its tools dial it.  Every agent gets one, confined or not: the
-     * rendered config is the same either way, and an unconfined agent's
-     * tools then go through the same gate (docs/security.org).  The
-     * rendered files only name the path, which is fixed by the config,
-     * so the bind waits for the start probes rather than for nothing.
-     *
-     * Not when it is already listening there, and not when another
-     * start's bind for this agent is still on its worker: that one
-     * would find this one's listener and call it another daemon.
-     */
-    if (self->ipc_server != NULL &&
-        (self->agent_socket_binds == NULL ||
-         !g_hash_table_contains(self->agent_socket_binds, agent_id))) {
-        g_autofree gchar *socket_path =
-            clawt_config_agent_socket_path(self->config, agent_id);
-
-        if (!clawt_ipc_server_has_agent_socket(self->ipc_server, agent_id,
-                                               socket_path))
-            probes->socket_path = clawt_expand_path(socket_path);
-
-        /*
-         * And the read-only one its container is given, or that one gone
-         * now that the setting is.  By the same claim as the first.
-         */
-        if (clawt_agent_config_get_enum(config, "computer.agent_socket") ==
-            CLAWT_COMPUTER_SOCKET_READ) {
-            g_autofree gchar *dir =
-                clawt_config_computer_socket_dir(self->config, agent_id);
-            g_autofree gchar *read_path = g_build_filename(dir, "daemon.sock",
-                                                           NULL);
-
-            if (!clawt_ipc_server_has_read_socket(self->ipc_server, agent_id,
-                                                  read_path))
-                probes->read_path = clawt_expand_path(read_path);
-        } else {
-            clawt_ipc_server_remove_read_socket(self->ipc_server, agent_id);
-        }
-    }
 
     /*
      * Planned, not written: the files go to the render worker, and the
@@ -9351,10 +9387,6 @@ start_probes_apply(ClawtDaemon    *self,
     ClawtAgent *agent;
     ClawtAgentConfig *config;
     const gchar *agent_id = probes->agent_id;
-
-    if (probes->socket_claimed && self->agent_socket_binds != NULL)
-        g_hash_table_remove(self->agent_socket_binds, agent_id);
-    probes->socket_claimed = FALSE;
 
     agent = clawt_agent_manager_get(self->agents, agent_id);
 
@@ -10111,6 +10143,10 @@ clawt_daemon_start_agent(ClawtDaemon *self, const gchar *agent_id,
      * IPC verb's, go through the asynchronous form, which runs them on a
      * worker (daemon_start_agent_async()).
      */
+    start_probes_want_sockets(
+        self, clawt_agent_get_config(clawt_agent_manager_get(self->agents,
+                                                             agent_id)),
+        probes);
     start_probes_run(probes);
 
     if (!start_probes_apply(self, probes, plan, error))
@@ -10628,6 +10664,127 @@ start_agent_probe_thread(GTask *task, gpointer source, gpointer data,
     g_task_return_boolean(task, TRUE);
 }
 
+static void start_agent_on_probed(GObject *source, GAsyncResult *result,
+                                  gpointer user_data);
+
+/*
+ * The start @task is, as far as its probes: on a worker, and the rest
+ * from start_agent_on_probed() once they are done.
+ *
+ * Another start's bind of this agent's sockets is waited for.  This one
+ * went on without, taking it that the other would serve them, and when it
+ * was up before the other had heard that it was stopped, nobody did: the
+ * agent ran with no daemon socket until its next start (VENTURE #1138).
+ */
+static void
+start_agent_probe(ClawtDaemon *self, GTask *task)
+{
+    StartAgentJob *job = g_task_get_task_data(task);
+    StartProbes *probes = job->probes;
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, job->agent_id);
+    g_autoptr(GTask) probe = NULL;
+    GPtrArray *waiting = self->agent_socket_binds != NULL
+        ? g_hash_table_lookup(self->agent_socket_binds, job->agent_id) : NULL;
+
+    if (waiting != NULL) {
+        g_ptr_array_add(waiting, g_object_ref(task));
+        return;
+    }
+
+    /* Stopped while it waited: it binds nothing. */
+    if (start_agent_job_stopped(self, job)) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    if (agent != NULL)
+        start_probes_want_sockets(self, clawt_agent_get_config(agent),
+                                  probes);
+
+    if (probes->socket_path != NULL || probes->read_path != NULL) {
+        if (self->agent_socket_binds == NULL)
+            self->agent_socket_binds = g_hash_table_new_full(
+                g_str_hash, g_str_equal, g_free,
+                (GDestroyNotify)g_ptr_array_unref);
+        g_hash_table_insert(self->agent_socket_binds,
+                            g_strdup(job->agent_id),
+                            g_ptr_array_new_with_free_func(g_object_unref));
+        probes->socket_claimed = TRUE;
+    }
+
+    /* Named on the daemon's context, as the start's own task is. */
+    if (self->main_context != NULL)
+        g_main_context_push_thread_default(self->main_context);
+
+    probe = g_task_new(self, NULL, start_agent_on_probed,
+                       g_object_ref(task));
+
+    if (self->main_context != NULL)
+        g_main_context_pop_thread_default(self->main_context);
+
+    g_task_set_task_data(probe, probes, NULL);
+    g_task_run_in_thread(probe, start_agent_probe_thread);
+}
+
+/* A stopped start's sockets, to the agent's present one if it has one. */
+static void
+start_probes_hand_over(ClawtDaemon *self, StartProbes *probes)
+{
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents,
+                                                probes->agent_id);
+    ClawtAgentState state = agent != NULL ? clawt_agent_get_state(agent)
+                                          : CLAWT_AGENT_STATE_STOPPED;
+    g_autoptr(GError) error = NULL;
+
+    if (probes->socket == NULL || self->ipc_server == NULL ||
+        (!clawt_daemon_start_pending(self, probes->agent_id) &&
+         state != CLAWT_AGENT_STATE_STARTING &&
+         state != CLAWT_AGENT_STATE_RUNNING &&
+         state != CLAWT_AGENT_STATE_DEGRADED))
+        return;
+
+    if (!clawt_ipc_server_adopt_agent_socket(self->ipc_server,
+                                             probes->agent_id,
+                                             probes->socket_path,
+                                             probes->socket, &error))
+        g_warning("agent %s: its own daemon socket: %s", probes->agent_id,
+                  error->message);
+    /* served and unlinked by the server now, or unlinked already */
+    g_clear_object(&probes->socket);
+    g_clear_error(&error);
+
+    if (!serve_read_socket(self, probes, &error))
+        g_warning("%s", error->message);
+}
+
+/*
+ * @probes' start is done with the agent's sockets.  What it bound and
+ * nobody took goes now, by the path: once the next start has bound its
+ * own there, that would be the one removed.  Then whoever waited goes on.
+ */
+static void
+start_probes_settle(ClawtDaemon *self, StartProbes *probes)
+{
+    g_autofree gchar *agent_id = NULL;
+    g_autoptr(GPtrArray) waiting = NULL;
+    guint i;
+
+    start_probes_drop_sockets(probes);
+
+    if (!probes->socket_claimed)
+        return;
+    probes->socket_claimed = FALSE;
+
+    if (self->agent_socket_binds == NULL ||
+        !g_hash_table_steal_extended(self->agent_socket_binds,
+                                     probes->agent_id, (gpointer *)&agent_id,
+                                     (gpointer *)&waiting))
+        return;
+
+    for (i = 0; i < waiting->len; i++)
+        start_agent_probe(self, g_ptr_array_index(waiting, i));
+}
+
 /*
  * Back on the main context from the probes: the socket served and the
  * plan finished, then the files to the render worker -- and the rest of
@@ -10643,41 +10800,35 @@ start_agent_on_probed(GObject *source, GAsyncResult *result,
     g_autoptr(GTask) task = user_data;
     StartAgentJob *job = g_task_get_task_data(task);
     g_autoptr(GError) error = NULL;
+    gboolean stopped;
+    gboolean applied = FALSE;
 
     (void)result;
 
     /*
      * Stopped while the probes ran: the socket they bound is not adopted
-     * and goes with the job -- unless the agent has been started again
-     * since.  That start found this one's bind claimed and left the
-     * socket to it, so it is served for that one: without it a confined
-     * agent's box has nothing to bind, and its tools nothing to dial.
+     * and goes here -- unless the agent has been started again since.
+     * That start waits for this one's bind, or came up without it when it
+     * was one that blocks, so the socket is served for that one: without
+     * it a confined agent's box has nothing to bind, and its tools
+     * nothing to dial.
      */
-    if (start_agent_job_stopped(self, job)) {
-        StartProbes *probes = job->probes;
+    stopped = start_agent_job_stopped(self, job);
 
-        if (probes->socket_claimed && self->agent_socket_binds != NULL)
-            g_hash_table_remove(self->agent_socket_binds, job->agent_id);
-        probes->socket_claimed = FALSE;
+    if (stopped)
+        start_probes_hand_over(self, job->probes);
+    else
+        applied = start_probes_apply(self, job->probes, job->plan, &error);
 
-        if (probes->socket != NULL && self->ipc_server != NULL &&
-            clawt_daemon_start_pending(self, job->agent_id)) {
-            if (!clawt_ipc_server_adopt_agent_socket(self->ipc_server,
-                                                     job->agent_id,
-                                                     probes->socket_path,
-                                                     probes->socket, &error))
-                g_warning("agent %s: its own daemon socket: %s",
-                          job->agent_id, error->message);
-            g_clear_object(&probes->socket);
+    /* Before anything ends this start, and its probes with it. */
+    start_probes_settle(self, job->probes);
 
-            if (!serve_read_socket(self, probes, &error))
-                g_warning("%s", error->message);
-        }
+    if (stopped) {
         g_task_return_boolean(task, TRUE);
         return;
     }
 
-    if (!start_probes_apply(self, job->probes, job->plan, &error)) {
+    if (!applied) {
         if (clawt_daemon_render_is_purging(self, job->agent_id) ||
             clawt_agent_manager_get(self->agents, job->agent_id) == NULL) {
             g_info("agent %s: start refused: %s", job->agent_id,
@@ -10719,7 +10870,6 @@ daemon_start_agent_async(ClawtDaemon             *self,
                          GDestroyNotify           then_destroy)
 {
     g_autoptr(GTask) task = NULL;
-    g_autoptr(GTask) probe = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *config_path = NULL;
     g_autoptr(ClawtComputer) pending = NULL;
@@ -10785,34 +10935,7 @@ daemon_start_agent_async(ClawtDaemon             *self,
     job->plan = g_steal_pointer(&plan);
     job->probes = probes;
 
-    /*
-     * The probes' socket bind is this start's until they come back:
-     * another start of the same agent meanwhile leaves it alone.
-     */
-    if (probes->socket_path != NULL || probes->read_path != NULL) {
-        if (self->agent_socket_binds == NULL)
-            self->agent_socket_binds = g_hash_table_new_full(
-                g_str_hash, g_str_equal, g_free, NULL);
-        g_hash_table_add(self->agent_socket_binds, g_strdup(agent_id));
-        probes->socket_claimed = TRUE;
-    }
-
-    /*
-     * The start's own I/O on a worker (start_probes_run()), and the rest
-     * of the start from start_agent_on_probed() once it is done.  The
-     * task named on the daemon's context, for the reason given above.
-     */
-    if (self->main_context != NULL)
-        g_main_context_push_thread_default(self->main_context);
-
-    probe = g_task_new(self, NULL, start_agent_on_probed,
-                       g_object_ref(task));
-
-    if (self->main_context != NULL)
-        g_main_context_pop_thread_default(self->main_context);
-
-    g_task_set_task_data(probe, probes, NULL);
-    g_task_run_in_thread(probe, start_agent_probe_thread);
+    start_agent_probe(self, task);
 }
 
 gboolean

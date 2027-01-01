@@ -235,9 +235,10 @@ struct _ClawtDaemon {
     /* event.list's workers, made at the first one (VENTURE #933) */
     struct _ClawtEventReads *event_reads;
     /*
-     * agent id -> itself: an agent start whose socket bind is on a
-     * worker (start_probes_run()), so a second start racing it does not
-     * bind the same path and find the first one listening.
+     * agent id -> the starts (GTask) waiting: an agent start whose socket
+     * bind is on a worker (start_probes_run()).  A second start racing it
+     * does not bind the same path and find the first one listening; it
+     * goes on when that one is done with it (start_agent_probe()).
      */
     GHashTable         *agent_socket_binds;
     /* group id -> GSource, one-shot best-of deadlines.  The value's
@@ -4781,6 +4782,9 @@ void clawt_daemon_persona_set_read_delay(guint milliseconds);
  * (VENTURE #416).  0 for none.
  */
 void clawt_daemon_rehearsal_set_clone_delay(guint milliseconds);
+
+/* Tests: the next bind of an agent's own socket takes this much longer. */
+void clawt_daemon_start_set_next_bind_delay(guint milliseconds);
 
 /*
  * clawt_daemon_notices_record:
