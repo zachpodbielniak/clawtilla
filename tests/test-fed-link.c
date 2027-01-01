@@ -1122,6 +1122,18 @@ chief_of_b_says(
     }
 }
 
+/* Something has been written to the agent whose end of its link @data is. */
+static gboolean
+probe_on_link(
+    Pair     *p,
+    gpointer  data,
+    gchar   **out_seen
+){
+    (void)p;
+    *out_seen = g_strdup("nothing on the agent's link");
+    return g_socket_condition_check(data, G_IO_IN) != 0;
+}
+
 /*
  * A reply in parts to another fleet's agent (VENTURE #1075): B keeps
  * every part in its room, and only the answer crosses, so A's chief is
@@ -1162,6 +1174,13 @@ test_a_reply_in_parts_crosses_once(void)
                                                    "is it green?", TRUE, NULL, &error));
     g_assert_no_error(error);
     if (!wait_for_line(&p, p.cb, b_room, "fleet:alpha:a-chief: is it green?"))
+        goto out;
+    /*
+     * The room has it before the agent does: the delivery waits for the
+     * room's session directory.  Parts of an answer to nothing are not
+     * held back, and no agent writes one (VENTURE #1133).
+     */
+    if (!wait_until(&p, "the message to reach B's chief", probe_on_link, far_end))
         goto out;
 
     g_signal_emit_by_name(clawt_daemon_get_link_server(p.b), "typing", "b-chief", b_room, TRUE);
