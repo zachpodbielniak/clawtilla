@@ -11217,6 +11217,7 @@ test_autostart_does_not_run_inside_start(void)
 typedef struct {
     GSocketListener *listener;
     GCancellable    *cancel;
+    gint             asked;      /* atomic: the connections it was given */
 } MutePodman;
 
 static gpointer
@@ -11234,8 +11235,10 @@ mute_podman(gpointer data)
      * "Connection reset by peer" from a read that was supposed to hang.
      */
     while ((conn = g_socket_listener_accept(mute->listener, NULL,
-                                            mute->cancel, NULL)) != NULL)
+                                            mute->cancel, NULL)) != NULL) {
+        g_atomic_int_inc(&mute->asked);
         g_ptr_array_add(held, conn);
+    }
 
     g_ptr_array_unref(held);
 
@@ -11320,6 +11323,7 @@ test_start_returns_with_a_podman_socket_that_never_answers(void)
 
     mute.listener = listener;
     mute.cancel = g_cancellable_new();
+    mute.asked = 0;
     server = g_thread_new("mute-podman", mute_podman, &mute);
 
     /*
@@ -11359,10 +11363,14 @@ test_start_returns_with_a_podman_socket_that_never_answers(void)
     g_assert_no_error(error);
 
     /*
-     * Generous, because this is not a benchmark: the failure it guards
-     * against is measured in minutes, or in never.
+     * Nobody asked podman, so start cannot have waited for it.  Not the
+     * time it took: a start writes and syncs its files, and on a busy
+     * disk that alone went past the five seconds this once allowed.  A
+     * start that does ask sits in the read until podomation's timeout,
+     * long after the thread above has counted it.
      */
-    g_assert_cmpint(took, <, 5 * G_USEC_PER_SEC);
+    g_test_message("the start took %" G_GINT64_FORMAT " ms", took / 1000);
+    g_assert_cmpint(g_atomic_int_get(&mute.asked), ==, 0);
 
     fixture_teardown(&fixture);
 
@@ -11441,6 +11449,7 @@ test_the_loop_runs_while_a_computer_is_provisioning(void)
 
     mute.listener = listener;
     mute.cancel = g_cancellable_new();
+    mute.asked = 0;
     server = g_thread_new("mute-podman", mute_podman, &mute);
 
     g_setenv("CLAWT_POD_MODULE_DIR", CLAWT_TEST_POD_MODULE_DIR, TRUE);
