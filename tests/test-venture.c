@@ -1988,6 +1988,15 @@ test_a_long_history_is_not_replayed(void)
         "    organization_id: 1\n";
 
     daemon_fixture_setup(&fixture);
+
+    /*
+     * A daemon with no cgroup to make task scopes in says so once, when a
+     * worker has looked.  Let it, before a warning is expected below:
+     * until that one comes every other message is fatal (VENTURE #1133).
+     */
+    while (clawt_task_scopes_get_probing(fixture.daemon->task_scopes))
+        g_main_context_iteration(fixture.context, TRUE);
+
     g_main_context_push_thread_default(fixture.context);
 
     sock = g_build_filename(fixture.dir, "feed.sock", NULL);
