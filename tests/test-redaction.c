@@ -22,6 +22,7 @@
 #include <clawtilla.h>
 
 #include <string.h>
+#include <time.h>
 
 /* The secret is gone and something says so in its place. */
 static void
@@ -371,9 +372,45 @@ test_a_private_key_line_by_line(void)
 }
 
 /*
+ * What this thread has run for, in seconds.  Not the time that went by:
+ * that is the machine's too, and a loaded one took 5.8 s by the clock
+ * over what is allowed 5 (VENTURE #1133).
+ */
+static gdouble
+thread_ran_for(void)
+{
+    struct timespec now;
+
+    g_assert_cmpint(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now), ==, 0);
+
+    return (gdouble)now.tv_sec + (gdouble)now.tv_nsec / 1e9;
+}
+
+/* What masking @length bytes of @unit, over and over, costs this thread. */
+static gdouble
+cost_of(const gchar *unit, gsize length)
+{
+    g_autoptr(GString) text = g_string_sized_new(length + 64);
+    g_autofree gchar *out = NULL;
+    gdouble started;
+
+    while (text->len < length)
+        g_string_append(text, unit);
+
+    started = thread_ran_for();
+    out = clawt_redact_secrets(text->str);
+    g_assert_nonnull(out);
+
+    return thread_ran_for() - started;
+}
+
+/*
  * Eight megabytes made to be slow.  A log line, a tool's output and a
  * task's result are as long as whoever wrote them likes, and the loop
- * waits for this; each of these took seconds, or minutes (#1034).
+ * waits for this; each of these took seconds, or minutes (#1034).  So
+ * eight times the text costs about eight times as much: what goes over it
+ * once per marker costs sixty-four times.  And none of it costs more than
+ * a few times what ordinary text of that length does.
  *
  * clawt-test: serial /redaction/hostile-text-is-bounded
  */
@@ -386,26 +423,20 @@ test_hostile_text_is_bounded(void)
         "-----BEGIN ", "docker ", "docker -u a:", " -u a", "mysql -p",
         "http://a:", "sk-", "$A:", "${A}", "-u $A:", "Private-Lines: 1\n", "password: ", "eyJ."
     };
-#if defined(__SANITIZE_ADDRESS__)
-    const gdouble bound = 40.0;
-#else
-    const gdouble bound = 5.0;
-#endif
+    const gsize eight_mb = 8 * 1024 * 1024;
+    gdouble ordinary = cost_of("an ordinary line of a build's output\n",
+                               eight_mb);
     gsize i;
 
     for (i = 0; i < G_N_ELEMENTS(units); i++) {
-        const gsize length = 8 * 1024 * 1024;
-        g_autoptr(GString) text = g_string_sized_new(length + 64);
-        g_autoptr(GTimer) timer = NULL;
-        g_autofree gchar *out = NULL;
+        gdouble one = cost_of(units[i], 1024 * 1024);
+        gdouble eight = cost_of(units[i], eight_mb);
 
-        while (text->len < length)
-            g_string_append(text, units[i]);
-        timer = g_timer_new();
-        out = clawt_redact_secrets(text->str);
-        g_assert_nonnull(out);
-        g_test_message("%s: %.2f s", units[i], g_timer_elapsed(timer, NULL));
-        g_assert_cmpfloat(g_timer_elapsed(timer, NULL), <, bound);
+        g_test_message("%s: %.3f s, %.2f s for eight times as much, where "
+                       "ordinary text is %.2f s", units[i], one, eight,
+                       ordinary);
+        g_assert_cmpfloat(eight, <, 24 * MAX(one, 0.05));
+        g_assert_cmpfloat(eight, <, 12 * ordinary);
     }
 }
 
@@ -421,15 +452,15 @@ test_many_open_keys_are_quick(void)
 {
     g_autoptr(GString) text = g_string_new(NULL);
     g_autofree gchar *out = NULL;
-    gint64 started;
+    gdouble started;
     guint i;
 
     for (i = 0; i < 120000; i++)
         g_string_append(text, KEY_BEGIN "\n" KEY_LINE_1 "\n");
 
-    started = g_get_monotonic_time();
+    started = thread_ran_for();
     out = clawt_redact_secrets(text->str);
-    g_assert_cmpint(g_get_monotonic_time() - started, <, 20 * G_USEC_PER_SEC);
+    g_assert_cmpfloat(thread_ran_for() - started, <, 20);
     g_assert_null(strstr(out, KEY_LINE_1));
 }
 
