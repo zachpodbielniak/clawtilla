@@ -611,7 +611,10 @@ and neither is rendered into libreclaw: the daemon acts on them.
   reaches it, and ~fresh_on_task~ never fires for such wakes either.
   The reset is the same one -- the same stop, clear, start and brief --
   and happens at the next turn boundary: never during a turn, and
-  before the next delivery, which waits for the new session.
+  before the next delivery, which waits for the new session.  For both
+  settings a turn on another channel of the agent's, such as Matrix, is
+  a turn like any other, and so is a message that waits for one there
+  (since 0.110.11; see [[file:mailboxes.org::*A new task held for a fresh session][mailboxes]]).
   ~fresh_min_seconds~ applies to both reasons together, a new task and
   an old session at the same boundary make one reset, and any fresh
   session restarts the age.  ~0~ never drops a session for its age.

@@ -17,6 +17,7 @@
 
 #include <clawtilla.h>
 #include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -461,6 +462,306 @@ test_the_clear_does_not_hold_the_loop(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── What runs or waits on a channel the daemon does not carry ───── */
+
+/* As LEAD_FLEET, and a second agent of ours that is on Matrix. */
+#define MATRIX_FLEET \
+	LEAD_FLEET("1") \
+	"  - id: beta\n" \
+	"    integrations:\n" \
+	"      matrix:\n" \
+	"        enabled: true\n" \
+	"        homeserver: https://example.org\n" \
+	"        user_id: \"@beta:example.org\"\n" \
+	"        access_token: {env: CLAWT_TEST_FAKE_TOKEN}\n"
+
+#define TURN(id, rest) \
+	"{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{\"turn\":\"" id "\"," \
+	rest "}}\n"
+#define ON_MATRIX(sender) \
+	"\"room_id\":\"!a:example.org\",\"channel\":\"matrix\"," \
+	"\"sender\":\"" sender "\""
+#define BEGUN   "\"running\":true," ON_MATRIX("@person:example.org")
+#define WAITING "\"running\":false,\"waiting\":true," \
+	ON_MATRIX("@person:example.org")
+#define OVER    "\"running\":false"
+
+/* Writes @lines as lead's libreclaw, on the link link_lead() made. */
+static void
+lead_sends(Fixture *fixture, const gchar *lines)
+{
+	g_assert_cmpint(g_socket_send(fixture->far_end, lines, strlen(lines),
+	                              NULL, NULL), ==, (gssize)strlen(lines));
+}
+
+/* Runs the loop until lead has been sent @text, or 5 s; what it was sent. */
+static gchar *
+wait_for_text(Fixture *fixture, const gchar *text)
+{
+	gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	g_autoptr(GString) heard = g_string_new(NULL);
+
+	while (strstr(heard->str, text) == NULL) {
+		g_autofree gchar *got = NULL;
+
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		while (g_main_context_iteration(fixture->context, FALSE))
+			;
+		got = read_all(fixture);
+		g_string_append(heard, got);
+		g_usleep(2000);
+	}
+
+	return g_string_free(g_steal_pointer(&heard), FALSE);
+}
+
+/* Until the daemon has read all that lead sent: a ping's answer. */
+static gchar *
+settle(Fixture *fixture)
+{
+	lead_sends(fixture, "{\"v\":1,\"kind\":\"control.ping\"}\n");
+	return wait_for_text(fixture, "control.pong");
+}
+
+/* lead's libreclaw connects, its hello with @more members. */
+static void
+link_lead(Fixture *fixture, const gchar *more)
+{
+	g_autoptr(GSocketAddress) address =
+		g_unix_socket_address_new(fixture->daemon->link_socket);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *hello = NULL;
+
+	clawt_daemon_render_flush(fixture->daemon);
+	path = g_build_filename(fixture->dir, "state", "agents", "lead", "token",
+	                        NULL);
+	g_assert_true(g_file_get_contents(path, &token, NULL, NULL));
+	g_strstrip(token);
+
+	g_clear_object(&fixture->far_end);
+	fixture->far_end = g_socket_new(G_SOCKET_FAMILY_UNIX,
+		G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, &error);
+	g_assert_no_error(error);
+	g_socket_connect(fixture->far_end, address, NULL, &error);
+	g_assert_no_error(error);
+	g_socket_set_blocking(fixture->far_end, FALSE);
+
+	hello = g_strdup_printf("{\"v\":1,\"kind\":\"control.hello\",\"payload\":"
+	                        "{\"agent_id\":\"lead\",\"token\":\"%s\"%s}}\n",
+	                        token, more);
+	lead_sends(fixture, hello);
+}
+
+/* lead's libreclaw goes without a word, as one that was killed does. */
+static void
+unlink_lead(Fixture *fixture)
+{
+	ClawtAgent *agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture->daemon), "lead");
+	gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+	g_clear_object(&fixture->far_end);
+	while (clawt_agent_get_link(agent) != NULL) {
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(fixture->context, FALSE);
+		g_usleep(1000);
+	}
+}
+
+/* How often lead's session was dropped since the daemon started. */
+static guint
+drops(Fixture *fixture)
+{
+	return clawt_mailbox_router_get_session_generation(
+		clawt_daemon_get_router(fixture->daemon), "lead");
+}
+
+/* A started daemon and a linked lead whose session is a minute old. */
+static void
+start_with_an_old_session(Fixture *fixture)
+{
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *rest = NULL;
+
+	g_setenv("CLAWT_TEST_FAKE_TOKEN", "FAKE", TRUE);
+	fixture_setup(fixture, MATRIX_FLEET);
+	fixture_start_daemon(fixture);
+	link_lead(fixture, "");
+	say_to_lead(fixture, "good morning");
+	first = wait_for_text(fixture, "good morning");
+	end_turn(fixture);
+	rest = settle(fixture);
+	fixture->offset = 61;
+}
+
+/* Everything lead has sent is read, and its session is still the old one. */
+static void
+assert_not_dropped(Fixture *fixture)
+{
+	g_autofree gchar *heard = settle(fixture);
+
+	g_assert_cmpuint(drops(fixture), ==, 0);
+	g_assert_null(strstr(heard, "the next thing"));
+}
+
+/* And now the delivery that waited goes, with nothing else asking. */
+static void
+assert_dropped_and_delivered(Fixture *fixture)
+{
+	g_autofree gchar *heard = wait_for_text(fixture, "the next thing");
+
+	g_assert_nonnull(strstr(heard, "This is a fresh session"));
+	g_assert_cmpuint(drops(fixture), ==, 1);
+}
+
+/*
+ * The end of a turn on Matrix hands over what waited for it.  Nothing
+ * else drains the mailbox then, and the delivery sat there.
+ */
+static void
+test_the_end_of_a_channel_turn_hands_over(void)
+{
+	Fixture fixture = { 0 };
+
+	start_with_an_old_session(&fixture);
+	lead_sends(&fixture, TURN("t-1", BEGUN) TURN("t-2", BEGUN));
+	g_free(settle(&fixture));
+	say_to_lead(&fixture, "the next thing");
+	assert_not_dropped(&fixture);
+
+	/* Two at once, and the last of them to end is the one that counts. */
+	lead_sends(&fixture, TURN("t-1", OVER));
+	assert_not_dropped(&fixture);
+	lead_sends(&fixture, TURN("t-2", OVER));
+	assert_dropped_and_delivered(&fixture);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A message behind the running turn holds the drop over the gap between
+ * the two turns, and one that never gets a turn lets go of it.
+ */
+static void
+test_a_waiting_message_holds_the_drop(void)
+{
+	Fixture fixture = { 0 };
+
+	start_with_an_old_session(&fixture);
+	lead_sends(&fixture, TURN("t-1", BEGUN) TURN("t-2", WAITING)
+	                     TURN("t-3", WAITING));
+	g_free(settle(&fixture));
+	say_to_lead(&fixture, "the next thing");
+	lead_sends(&fixture, TURN("t-1", OVER));
+	assert_not_dropped(&fixture);
+	lead_sends(&fixture, TURN("t-2", BEGUN));
+	assert_not_dropped(&fixture);
+	lead_sends(&fixture, TURN("t-2", OVER));
+	assert_not_dropped(&fixture);
+	lead_sends(&fixture, TURN("t-3", OVER));
+	assert_dropped_and_delivered(&fixture);
+
+	fixture_teardown(&fixture);
+}
+
+/* One of our own agents writing on Matrix: no person's turn, but a turn. */
+static void
+test_a_fleet_agents_channel_turn_holds_the_drop(void)
+{
+	Fixture fixture = { 0 };
+	ClawtAgent *lead;
+
+	start_with_an_old_session(&fixture);
+	lead = clawt_agent_manager_get(clawt_daemon_get_agents(fixture.daemon),
+	                               "lead");
+	lead_sends(&fixture, TURN("t-1", "\"running\":true,"
+	                          ON_MATRIX("@beta:example.org")));
+	g_free(settle(&fixture));
+	g_assert_true(clawt_agent_is_channel_busy(lead));
+	g_assert_false(clawt_agent_has_channel_turn(lead, NULL));
+	g_assert_false(clawt_agent_has_channel_turn(lead, "!a:example.org"));
+
+	say_to_lead(&fixture, "the next thing");
+	assert_not_dropped(&fixture);
+	lead_sends(&fixture, TURN("t-1", OVER));
+	assert_dropped_and_delivered(&fixture);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * A libreclaw that dies with a message in it says nothing of it again.
+ * What it told of goes with its link, or no session of the agent's would
+ * be dropped any more.
+ */
+static void
+test_a_lost_link_releases_the_drop(void)
+{
+	Fixture fixture = { 0 };
+
+	start_with_an_old_session(&fixture);
+	lead_sends(&fixture, TURN("t-1", BEGUN) TURN("t-2", WAITING));
+	g_free(settle(&fixture));
+	say_to_lead(&fixture, "the next thing");
+	assert_not_dropped(&fixture);
+
+	unlink_lead(&fixture);
+	g_assert_false(clawt_agent_is_channel_busy(clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture.daemon), "lead")));
+	link_lead(&fixture, "");
+	assert_dropped_and_delivered(&fixture);
+
+	fixture_teardown(&fixture);
+}
+
+/* A new link in place of one the daemon never saw close, likewise. */
+static void
+test_a_replaced_link_releases_the_drop(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GSocket) old = NULL;
+
+	start_with_an_old_session(&fixture);
+	lead_sends(&fixture, TURN("t-1", WAITING));
+	g_free(settle(&fixture));
+	say_to_lead(&fixture, "the next thing");
+	assert_not_dropped(&fixture);
+
+	old = g_steal_pointer(&fixture.far_end);
+	link_lead(&fixture, "");
+	assert_dropped_and_delivered(&fixture);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The backlog goes out as the hello is read, and with it an old session:
+ * a libreclaw that only lost its link names what it has in the hello, for
+ * the frames that say so again come behind it.
+ */
+static void
+test_a_hello_that_names_turns_holds_the_drop(void)
+{
+	Fixture fixture = { 0 };
+
+	start_with_an_old_session(&fixture);
+	unlink_lead(&fixture);
+	say_to_lead(&fixture, "the next thing");
+
+	link_lead(&fixture, ",\"turns\":[3,{\"turn\":\"t-1\"," BEGUN "},"
+	                    "{\"turn\":\"t-2\"," WAITING "}]");
+	assert_not_dropped(&fixture);
+	lead_sends(&fixture, TURN("t-1", BEGUN) TURN("t-2", WAITING)
+	                     TURN("t-2", OVER));
+	assert_not_dropped(&fixture);
+	lead_sends(&fixture, TURN("t-1", OVER));
+	assert_dropped_and_delivered(&fixture);
+
+	fixture_teardown(&fixture);
+}
+
 /* ── A stop right after ──────────────────────────────────────────── */
 
 /*
@@ -635,6 +936,19 @@ main(int argc, char **argv)
 
 	g_test_add_func("/session-age/removed-while-keeping",
 	                test_removed_while_keeping);
+
+	g_test_add_func("/session-age/channel/end-hands-over",
+	                test_the_end_of_a_channel_turn_hands_over);
+	g_test_add_func("/session-age/channel/waiting-message",
+	                test_a_waiting_message_holds_the_drop);
+	g_test_add_func("/session-age/channel/fleet-agents-turn",
+	                test_a_fleet_agents_channel_turn_holds_the_drop);
+	g_test_add_func("/session-age/channel/lost-link-releases",
+	                test_a_lost_link_releases_the_drop);
+	g_test_add_func("/session-age/channel/replaced-link-releases",
+	                test_a_replaced_link_releases_the_drop);
+	g_test_add_func("/session-age/channel/hello-names-turns",
+	                test_a_hello_that_names_turns_holds_the_drop);
 
 	return g_test_run();
 }

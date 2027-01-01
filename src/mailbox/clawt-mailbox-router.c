@@ -3605,6 +3605,23 @@ turn_running(ClawtAgent *agent)
 	       clawt_agent_get_typing_rooms(agent) > 0;
 }
 
+/*
+ * Whether dropping the agent's session now would lose something: a turn
+ * of ours, or anything that runs or waits on a channel we do not carry,
+ * such as Matrix (VENTURE #1125).
+ *
+ * Only for the drop, which stops the agent and clears every session it
+ * has.  turn_running() goes on asking about our own turns alone where
+ * the question is whether another delivery would meet one: a channel of
+ * the agent's has a session of its own in every routing mode, so our
+ * mail need not wait for a conversation on Matrix.
+ */
+static gboolean
+session_in_use(ClawtAgent *agent)
+{
+	return turn_running(agent) || clawt_agent_is_channel_busy(agent);
+}
+
 static gboolean
 checkout_turn_running(ClawtMailboxRouter *self, ClawtAgent *agent)
 {
@@ -3757,9 +3774,10 @@ move_to_task_rooms(ClawtMailboxRouter *self, ClawtAgent *agent,
  *
  * When the item to deliver brings the agent a new task and the agent
  * gets a fresh session for it, nothing is leased: *@fresh is set, and
- * the item waits in the queue for the new session.  While the agent has
- * a turn running such an item waits for the turn to end -- a session is
- * not dropped under a turn -- and what is behind it goes on as usual.
+ * the item waits in the queue for the new session.  While the agent's
+ * session is in use (session_in_use()) such an item waits for that to
+ * end -- a session is not dropped under a turn -- and what is behind it
+ * goes on as usual.
  */
 static ClawtMailboxItem *
 lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
@@ -3856,7 +3874,7 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 		 * session for it a second time.
 		 */
 		if (overdue) {
-			if (turn_running(agent))
+			if (session_in_use(agent))
 				continue;
 
 			if (fresh_enabled && task_is_new(self, agent_id, candidate))
@@ -3879,7 +3897,7 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 			 * fresh_min_seconds wants no fresh session and goes to the
 			 * running one as usual.
 			 */
-			if (wanted && turn_running(agent))
+			if (wanted && session_in_use(agent))
 				continue;
 
 			task_seen(self, agent_id,

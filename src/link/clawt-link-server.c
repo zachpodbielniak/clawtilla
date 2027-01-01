@@ -73,6 +73,7 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_CHANNEL_TURN,
+    SIGNAL_CHANNEL_WAITING,
     SIGNAL_STEERED,
     SIGNAL_DELTA,
     SIGNAL_CANCELLED,
@@ -215,6 +216,17 @@ on_link_channel_turn(ClawtLink   *link,
 
     g_signal_emit(self, signals[SIGNAL_CHANNEL_TURN], 0,
                   clawt_link_get_agent_id(link), turn_id, room_id, sender);
+}
+
+static void
+on_link_channel_waiting(ClawtLink   *link,
+                        const gchar *turn_id,
+                        gpointer     user_data)
+{
+    ClawtLinkServer *self = user_data;
+
+    g_signal_emit(self, signals[SIGNAL_CHANNEL_WAITING], 0,
+                  clawt_link_get_agent_id(link), turn_id);
 }
 
 /* Relays what became of a steer, with the agent the link belongs to. */
@@ -661,6 +673,8 @@ on_incoming(GSocketService    *service,
     g_signal_connect(link, "failover", G_CALLBACK(on_link_failover), self);
     g_signal_connect(link, "channel-turn", G_CALLBACK(on_link_channel_turn),
                      self);
+    g_signal_connect(link, "channel-waiting",
+                     G_CALLBACK(on_link_channel_waiting), self);
     g_signal_connect(link, "steered", G_CALLBACK(on_link_steered), self);
     g_signal_connect(link, "delta", G_CALLBACK(on_link_delta), self);
     g_signal_connect(link, "cancelled", G_CALLBACK(on_link_cancelled), self);
@@ -1157,6 +1171,22 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
                      G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 4,
                      G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
                      G_TYPE_STRING);
+
+    /**
+     * ClawtLinkServer::channel-waiting:
+     * @self: the server
+     * @agent_id: the agent
+     * @turn_id: the agent's own name for the message, and for its turn
+     *
+     * A message from another channel of the agent's waits in it (see
+     * #ClawtLink::channel-waiting).
+     *
+     * Since: 0.110.11
+     */
+    signals[SIGNAL_CHANNEL_WAITING] =
+        g_signal_new("channel-waiting", CLAWT_TYPE_LINK_SERVER,
+                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+                     G_TYPE_STRING, G_TYPE_STRING);
 
     /**
      * ClawtLinkServer::steered:

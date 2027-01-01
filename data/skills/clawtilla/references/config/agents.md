@@ -747,7 +747,10 @@ the daemon stops the agent, clears its saved conversations and starts
 it again, and then opens with the same brief a fresh session for a new
 task gets (`session.fresh_on_task`) -- every open task with its latest
 progress note, and the last thing said in each room. It is the same
-reset: every session is cleared, not just one room's.
+reset: every session is cleared, not just one room's. A turn on
+another channel of the agent's, such as Matrix, counts like any other
+(since 0.110.11), and so does a message there that waits for its turn
+(with libreclaw 0.51.8 or newer).
 
 Not more often than `session.fresh_min_seconds`, which both reasons
 share; when a new task and the age want a fresh session at the same

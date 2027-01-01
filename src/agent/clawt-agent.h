@@ -260,12 +260,43 @@ gboolean          clawt_agent_has_channel_turn(ClawtAgent  *self,
                                                const gchar *room_id);
 
 /**
+ * clawt_agent_note_channel_busy:
+ * @self: a #ClawtAgent
+ * @turn_id: the agent's own name for the turn, or for the message
+ *
+ * Records something on another channel of the agent's that its session
+ * must be kept for and that is no person's turn: a message whose turn
+ * has not begun, or a turn another agent of the fleet started there.
+ * clawt_agent_has_channel_turn() does not answer for it, so it changes
+ * nothing about hops; clawt_agent_is_channel_busy() does.
+ * clawt_agent_note_channel_turn() with the same @turn_id takes its
+ * place, or ends it with no room.
+ *
+ * Since: 0.110.11
+ */
+void              clawt_agent_note_channel_busy(ClawtAgent  *self,
+                                                const gchar *turn_id);
+
+/**
+ * clawt_agent_is_channel_busy:
+ * @self: a #ClawtAgent
+ *
+ * Returns: whether anything runs or waits on another channel of the
+ *   agent's, whoever started it: stopping the agent, or dropping its
+ *   session, would lose it
+ *
+ * Since: 0.110.11
+ */
+gboolean          clawt_agent_is_channel_busy(ClawtAgent *self);
+
+/**
  * clawt_agent_forget_channel_turns:
  * @self: a #ClawtAgent
  *
- * Forgets every turn clawt_agent_note_channel_turn() was told of, when
- * the link that told of them is gone.  An agent that only lost its link
- * tells of the ones still running again.
+ * Forgets everything clawt_agent_note_channel_turn() and
+ * clawt_agent_note_channel_busy() were told of, when the link that told
+ * of it is gone.  An agent that only lost its link tells of what is
+ * still there again.
  *
  * Since: 0.110.4
  */

@@ -42,7 +42,10 @@ struct _ClawtAgent {
     /* On a fallback backend, or held; see clawt_agent_set_failover(). */
     JsonObject        *failover;
 
-    /* turn id -> room: see clawt_agent_note_channel_turn(). */
+    /*
+     * turn id -> room, or NULL for what is no person's turn: see
+     * clawt_agent_note_channel_turn() and _note_channel_busy().
+     */
     GHashTable        *channel_turns;
     gint64             held_until;   /* Unix seconds; 0 when not held */
     ClawtAgentRuntime *runtime;
@@ -770,6 +773,19 @@ clawt_agent_get_held_until(ClawtAgent *self)
  */
 #define CHANNEL_TURNS_MAX 256
 
+/* One that is known already changes, whatever the table holds. */
+static void
+channel_turn_set(
+	ClawtAgent  *self,
+	const gchar *turn_id,
+	const gchar *room_id
+){
+	if (g_hash_table_size(self->channel_turns) < CHANNEL_TURNS_MAX ||
+	    g_hash_table_contains(self->channel_turns, turn_id))
+		g_hash_table_replace(self->channel_turns, g_strdup(turn_id),
+		                     g_strdup(room_id));
+}
+
 void
 clawt_agent_note_channel_turn(
 	ClawtAgent  *self,
@@ -781,9 +797,27 @@ clawt_agent_note_channel_turn(
 
 	if (room_id == NULL)
 		g_hash_table_remove(self->channel_turns, turn_id);
-	else if (g_hash_table_size(self->channel_turns) < CHANNEL_TURNS_MAX)
-		g_hash_table_replace(self->channel_turns, g_strdup(turn_id),
-		                     g_strdup(room_id));
+	else
+		channel_turn_set(self, turn_id, room_id);
+}
+
+void
+clawt_agent_note_channel_busy(
+	ClawtAgent  *self,
+	const gchar *turn_id
+){
+	g_return_if_fail(CLAWT_IS_AGENT(self));
+	g_return_if_fail(turn_id != NULL);
+
+	channel_turn_set(self, turn_id, NULL);
+}
+
+gboolean
+clawt_agent_is_channel_busy(ClawtAgent *self)
+{
+	g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
+
+	return g_hash_table_size(self->channel_turns) > 0;
 }
 
 gboolean
@@ -796,12 +830,10 @@ clawt_agent_has_channel_turn(
 
 	g_return_val_if_fail(CLAWT_IS_AGENT(self), FALSE);
 
-	if (room_id == NULL)
-		return g_hash_table_size(self->channel_turns) > 0;
-
 	g_hash_table_iter_init(&iter, self->channel_turns);
 	while (g_hash_table_iter_next(&iter, NULL, &room))
-		if (g_str_equal(room, room_id))
+		if (room != NULL &&
+		    (room_id == NULL || g_str_equal(room, room_id)))
 			return TRUE;
 
 	return FALSE;

@@ -62,6 +62,7 @@ enum {
     SIGNAL_STEP,
     SIGNAL_FAILOVER,
     SIGNAL_CHANNEL_TURN,
+    SIGNAL_CHANNEL_WAITING,
     SIGNAL_STEERED,
     SIGNAL_DELTA,
     SIGNAL_CANCELLED,
@@ -112,6 +113,7 @@ struct _ClawtLink {
     gboolean  can_cancel_turn;  /* "turn_cancel": chat.cancel (0.107.0) */
     gboolean  can_matrix_verify; /* "matrix_verify": matrix.verify (#476) */
     gboolean  can_matrix_tools;  /* "matrix_tools": matrix.tool (#735) */
+    JsonArray *hello_turns;      /* the hello's `turns`, until told */
     gboolean  can_calls;         /* "calls": the call.* frames (#1050) */
     gboolean  reactions_on;     /* the daemon's orchestration.reactions */
 
@@ -715,6 +717,13 @@ handle_hello(ClawtLink *self, JsonObject *payload)
         }
     }
 
+    /* Kept as they came: clawt_link_tell_hello_turns() reads them. */
+    g_clear_pointer(&self->hello_turns, json_array_unref);
+    if (json_object_has_member(payload, "turns") &&
+        JSON_NODE_HOLDS_ARRAY(json_object_get_member(payload, "turns")))
+        self->hello_turns = json_array_ref(
+            json_object_get_array_member(payload, "turns"));
+
     /*
      * The server decides whether to accept, because only it knows the
      * fleet.  It sets agent_id via the hello signal handler calling
@@ -935,12 +944,16 @@ handle_failover(ClawtLink *self, JsonObject *payload)
 
 /*
  * A turn somebody started on a channel of libreclaw's own, Matrix say,
- * began or ended.
+ * began or ended, or a message there waits for one.
  *
  * The daemon sees none of that conversation, so this is the only word it
  * has that a call from the room is a person's and not the tail of a chain
- * (VENTURE #1017).  A frame that names no turn is dropped, and so is one
- * that begins a turn nowhere or on the link itself: those have typing.
+ * (VENTURE #1017), and that a session it would drop is in use (VENTURE
+ * #1125).  A frame that names no turn is dropped, and so is one that
+ * begins a turn nowhere or on the link itself: those have typing.
+ *
+ * `waiting` comes with `running` false (libreclaw 0.51.8).  Without it
+ * that is the end, which is all an older libreclaw means by it.
  */
 static void
 handle_channel_turn(ClawtLink *self, JsonObject *payload)
@@ -950,6 +963,7 @@ handle_channel_turn(ClawtLink *self, JsonObject *payload)
     const gchar *channel;
     const gchar *sender;
     gboolean running;
+    gboolean waiting;
 
     if (payload == NULL || self->agent_id == NULL)
         return;
@@ -970,6 +984,15 @@ handle_channel_turn(ClawtLink *self, JsonObject *payload)
     if (running && (room_id == NULL || channel == NULL ||
                     g_strcmp0(channel, "clawtilla") == 0))
         return;
+
+    waiting = !running &&
+        json_object_get_boolean_member_with_default(payload, "waiting",
+                                                    FALSE);
+    if (waiting) {
+        if (channel != NULL && g_strcmp0(channel, "clawtilla") != 0)
+            g_signal_emit(self, signals[SIGNAL_CHANNEL_WAITING], 0, turn_id);
+        return;
+    }
 
     g_signal_emit(self, signals[SIGNAL_CHANNEL_TURN], 0, turn_id,
                   running ? room_id : NULL, sender);
@@ -1597,6 +1620,24 @@ start_read(ClawtLink *self)
 }
 
 /* ── Public API ──────────────────────────────────────────────────── */
+
+void
+clawt_link_tell_hello_turns(ClawtLink *self)
+{
+    g_autoptr(JsonArray) turns = NULL;
+    guint i;
+
+    g_return_if_fail(CLAWT_IS_LINK(self));
+
+    turns = g_steal_pointer(&self->hello_turns);
+
+    for (i = 0; turns != NULL && i < json_array_get_length(turns); i++) {
+        JsonNode *turn = json_array_get_element(turns, i);
+
+        if (JSON_NODE_HOLDS_OBJECT(turn))
+            handle_channel_turn(self, json_node_get_object(turn));
+    }
+}
 
 ClawtLink *
 clawt_link_new(GSocketConnection *connection)
@@ -2538,6 +2579,7 @@ clawt_link_finalize(GObject *object)
     g_clear_pointer(&self->agent_name, g_free);
     g_clear_pointer(&self->turn_ended, g_free);
     g_clear_pointer(&self->reply_failure, g_free);
+    g_clear_pointer(&self->hello_turns, json_array_unref);
     g_clear_pointer(&self->context, g_main_context_unref);
 
     /* Here, not in dispose: a read in flight writes into it until then. */
@@ -2659,6 +2701,22 @@ clawt_link_class_init(ClawtLinkClass *klass)
         g_signal_new("channel-turn", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST, 0,
                      NULL, NULL, NULL, G_TYPE_NONE, 3, G_TYPE_STRING,
                      G_TYPE_STRING, G_TYPE_STRING);
+
+    /**
+     * ClawtLink::channel-waiting:
+     * @self: the link
+     * @turn_id: the agent's own name for the message, and for its turn
+     *
+     * A message from another channel of the agent's is in the agent and
+     * has no turn yet.  #ClawtLink::channel-turn with the same @turn_id
+     * follows: as its turn begins, and with no room once it is dealt
+     * with, whether or not it had one.
+     *
+     * Since: 0.110.11
+     */
+    signals[SIGNAL_CHANNEL_WAITING] =
+        g_signal_new("channel-waiting", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST,
+                     0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
 
     /**
      * ClawtLink::steered:

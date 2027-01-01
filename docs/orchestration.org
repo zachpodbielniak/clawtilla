@@ -2694,8 +2694,9 @@ person's own decision was refused for being six hops down a chain it had
 no part in.  libreclaw 0.51.0 and newer reports the beginning and the end
 of such a turn (~chat.turn~ on the link), and a call from its room is
 then judged as the start of a chain, with no task behind it.  A message
-from another agent of the fleet on that channel is not a person's and is
-not reported.  The report is what counts: a room the call only names,
+from another agent of the fleet on that channel is not a person's and
+does not count as one; like a message that still waits for its turn, it
+only keeps the agent's session from being dropped (0.110.11).  The report is what counts: a room the call only names,
 with no such turn running in it, changes nothing.  With an older
 libreclaw the old rule holds.
 

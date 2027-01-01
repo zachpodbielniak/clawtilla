@@ -489,6 +489,17 @@ on_link_added(ClawtLinkServer *server, const gchar *agent_id,
     if (link != NULL)
         clawt_link_set_mcp_handler(link, on_agent_mcp_request, self, NULL);
 
+    /*
+     * What its other channels have running or waiting is what this link
+     * says, and nothing the one before it did: that one may have gone
+     * without a word, and what it told of may have ended since.  Said
+     * before the drain below, which would otherwise drop a session that
+     * is due under a turn nobody had mentioned yet (VENTURE #1125).
+     */
+    clawt_agent_forget_channel_turns(agent);
+    if (link != NULL)
+        clawt_link_tell_hello_turns(link);
+
     /* Whether its human-facing deliveries say a reply may be a reaction. */
     clawt_daemon_reactions_refresh_link(self, agent_id);
 
@@ -612,11 +623,16 @@ react_for_tools(const gchar  *agent_id,
 /*
  * A turn began or ended on a channel the daemon does not carry.
  *
- * One another agent of this fleet started there is not noted: the hops
- * between two of our own on Matrix are not counted by anybody, and calling
- * each of them a person's first word would let the pair use Matrix to
- * leave the hop limit behind.  Its calls are judged as before, by the
- * other turns the agent has.
+ * One another agent of this fleet started there is not noted as a
+ * person's: the hops between two of our own on Matrix are not counted by
+ * anybody, and calling each of them a person's first word would let the
+ * pair use Matrix to leave the hop limit behind.  Its calls are judged as
+ * before, by the other turns the agent has.  It is a turn all the same,
+ * and the agent's session is not dropped under it (VENTURE #1125).
+ *
+ * The last one to end drains the mailbox, as the end of a turn of the
+ * daemon's own does: what waited for the session to be free has nothing
+ * else to hand it over, and sat there until an unrelated delivery came.
  */
 static void
 on_link_channel_turn(ClawtLinkServer *server, const gchar *agent_id,
@@ -632,10 +648,33 @@ on_link_channel_turn(ClawtLinkServer *server, const gchar *agent_id,
         return;
 
     if (room_id != NULL &&
-        clawt_config_is_fleet_matrix_user(self->config, sender))
+        clawt_config_is_fleet_matrix_user(self->config, sender)) {
+        clawt_agent_note_channel_busy(agent, turn_id);
         return;
+    }
 
     clawt_agent_note_channel_turn(agent, turn_id, room_id);
+
+    if (room_id == NULL && !clawt_agent_is_channel_busy(agent) &&
+        self->router != NULL)
+        clawt_mailbox_router_drain(self->router, agent_id);
+}
+
+/*
+ * A message on such a channel is in the agent and has no turn yet.  Its
+ * end comes as the end of a turn, above, whether it had one or not.
+ */
+static void
+on_link_channel_waiting(ClawtLinkServer *server, const gchar *agent_id,
+                        const gchar *turn_id, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+    ClawtAgent *agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    (void)server;
+
+    if (agent != NULL)
+        clawt_agent_note_channel_busy(agent, turn_id);
 }
 
 /*
@@ -15882,6 +15921,8 @@ daemon_start(ClawtDaemon *self, GError **error)
                      G_CALLBACK(on_link_failover), self);
     g_signal_connect(self->link_server, "channel-turn",
                      G_CALLBACK(on_link_channel_turn), self);
+    g_signal_connect(self->link_server, "channel-waiting",
+                     G_CALLBACK(on_link_channel_waiting), self);
     g_signal_connect(self->link_server, "steered",
                      G_CALLBACK(on_link_steered), self);
     g_signal_connect(self->link_server, "delta",

@@ -1911,6 +1911,14 @@ on_channel_turn(ClawtLinkServer *server, const gchar *agent_id,
                            sender != NULL ? sender : "-");
 }
 
+static void
+on_channel_waiting(ClawtLinkServer *server, const gchar *agent_id,
+                   const gchar *turn_id, gpointer user_data)
+{
+    (void)server;
+    g_string_append_printf(user_data, "%s/%s/waits;", agent_id, turn_id);
+}
+
 static gboolean
 have_an_end(gpointer user_data)
 {
@@ -1918,9 +1926,9 @@ have_an_end(gpointer user_data)
 }
 
 /*
- * A turn on another channel of the agent's is passed on as it begins and
- * as it ends; a frame that begins one nowhere, on this link itself or
- * without a name is not.
+ * A turn on another channel of the agent's is passed on as its message
+ * waits, as it begins and as it ends; a frame that begins one nowhere, on
+ * this link itself or without a name is not.
  */
 static void
 test_a_turn_on_another_channel(void)
@@ -1933,7 +1941,12 @@ test_a_turn_on_another_channel(void)
         "\"running\":true,\"channel\":\"matrix\"}}",
         "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{\"turn\":\"n\","
         "\"running\":true,\"room_id\":\"dm:a:b\","
-        "\"channel\":\"clawtilla\"}}"
+        "\"channel\":\"clawtilla\"}}",
+        "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{\"turn\":\"n\","
+        "\"running\":false,\"waiting\":true,\"room_id\":\"dm:a:b\","
+        "\"channel\":\"clawtilla\"}}",
+        "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{\"waiting\":true,"
+        "\"channel\":\"matrix\"}}"
     };
     Fixture fixture = { 0 };
     Capture capture = { 0 };
@@ -1947,9 +1960,14 @@ test_a_turn_on_another_channel(void)
                              &client, shape);
     g_signal_connect(fixture.server, "channel-turn",
                      G_CALLBACK(on_channel_turn), heard);
+    g_signal_connect(fixture.server, "channel-waiting",
+                     G_CALLBACK(on_channel_waiting), heard);
 
     for (i = 0; i < G_N_ELEMENTS(nothing); i++)
         client_send(&client, nothing[i]);
+    client_send(&client, "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{"
+        "\"turn\":\"t-1\",\"running\":false,\"waiting\":true,"
+        "\"channel\":\"matrix\",\"sender\":\"@p:x\"}}");
     client_send(&client, "{\"v\":1,\"kind\":\"chat.turn\",\"payload\":{"
         "\"turn\":\"t-1\",\"running\":true,\"room_id\":\"!a:x\","
         "\"channel\":\"matrix\",\"sender\":\"@p:x\"}}");
@@ -1957,7 +1975,7 @@ test_a_turn_on_another_channel(void)
         "\"turn\":\"t-1\",\"running\":false}}");
     g_assert_true(pump_until(have_an_end, heard, 2000));
     g_assert_cmpstr(heard->str, ==,
-                    "chief/t-1/!a:x/@p:x;chief/t-1/over/-;");
+                    "chief/t-1/waits;chief/t-1/!a:x/@p:x;chief/t-1/over/-;");
 
     client_close(&client);
     capture_clear(&capture);
