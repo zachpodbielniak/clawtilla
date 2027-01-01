@@ -808,6 +808,16 @@ critical fired.
 - A skip-probe is code. One that names no connection started a pod module
   against the machine's own podman, which `make test` must never need.
 - The hermetic claim is checkable: `unshare -rn <test-binary>`.
+- The suite runs as root too, and root goes past a file's mode. A binary
+  that proves something with `chmod()` calls `clawt_test_obey_file_modes(argv)`
+  (`tests/clawt-test-util.h`) first in `main()`, which gives up the
+  capability that lets it; never `if (geteuid() == 0) g_test_skip()`.
+- A test that needs a GStreamer element asks `CLAWT_TEST_HAS_PNGENC()` or
+  its like (`tests/clawt-test-gst.h`), and the element has a row in
+  `tools/clawt-test-deps-check.sh`, which `make test` runs first.
+- A file being there is not the daemon knowing of it: a worker writes it
+  and the loop is told afterwards. Wait for what the daemon says (an
+  agent's state, `clawt_task_scopes_get_probing()`), not for the file.
 - **`make test` runs with `HOME` pointing at a path that does not
   exist** (`$TMPDIR/no-home`), so every default that names the home
   directory -- `skills.extra_dirs`' `~/.agents/skills`, `skills.dir`,
