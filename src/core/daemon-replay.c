@@ -31,6 +31,7 @@
 
 #include "clawtilla.h"
 #include "core/clawt-daemon-private.h"
+#include "mailbox/clawt-mailbox-private.h"
 #include "task/clawt-incident.h"
 
 #include <string.h>
@@ -362,6 +363,38 @@ note_outward_tasks(
 	}
 }
 
+/* What veto_settled_task() asks, and what it finds out on the way. */
+typedef struct {
+	ClawtDaemon *daemon;
+	GPtrArray   *ended;   /* items whose task ended, of the turns it vetoed */
+} SettledVeto;
+
+/*
+ * Adds to @ended the items of @record that are about a task which is over:
+ * their senders are told, since nobody is handed them again (VENTURE #1151).
+ */
+static void
+gather_ended(
+	ClawtDaemon     *self,
+	ClawtMailbox    *mailbox,
+	ClawtTurnRecord *record,
+	GPtrArray       *ended
+){
+	guint i;
+
+	for (i = 0; record->items[i] != NULL; i++) {
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(mailbox,
+			record->items[i]);
+		const gchar *task_id = item != NULL
+			? clawt_mailbox_item_get_task_id(item) : NULL;
+		ClawtTask *task = task_id != NULL
+			? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+		if (task != NULL && clawt_task_is_finished(task))
+			g_ptr_array_add(ended, g_steal_pointer(&item));
+	}
+}
+
 /*
  * A turn whose task is over is not rerun.  An agent that crashes
  * mid-run has its running tasks failed and their delegators told
@@ -375,7 +408,8 @@ veto_settled_task(
 	ClawtTurnRecord *record,
 	gpointer         user_data
 ){
-	ClawtDaemon *self = user_data;
+	SettledVeto *veto = user_data;
+	ClawtDaemon *self = veto->daemon;
 	guint i;
 
 	if (self->tasks == NULL)
@@ -394,8 +428,10 @@ veto_settled_task(
 		 * states written here: tasks survive a restart now, so this
 		 * sees every state a stored task can be in.
 		 */
-		if (task != NULL && clawt_task_is_finished(task))
+		if (task != NULL && clawt_task_is_finished(task)) {
+			gather_ended(self, mailbox, record, veto->ended);
 			return "the task it was working on had already ended";
+		}
 
 		/*
 		 * The work itself, which was handed on.  Anything else goes back
@@ -423,7 +459,9 @@ settle(
 	ClawtAgent *agent;
 	ClawtMailbox *mailbox;
 	g_autoptr(GPtrArray) settled = NULL;
+	g_autoptr(GPtrArray) ended = NULL;
 	g_autoptr(GError) error = NULL;
+	SettledVeto veto;
 	guint redelivered = 0;
 	guint i;
 
@@ -436,8 +474,12 @@ settle(
 	if (mailbox == NULL || clawt_mailbox_turn_count_open(mailbox) == 0)
 		return 0;
 
+	ended = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_mailbox_item_free);
+	veto.daemon = self;
+	veto.ended = ended;
 	settled = clawt_mailbox_turn_recover_full(mailbox, replay, TRUE, why,
-		veto_settled_task, self, &error);
+		veto_settled_task, &veto, &error);
 
 	if (settled == NULL) {
 		/*
@@ -520,6 +562,13 @@ settle(
 	if (redelivered > 0 && self->router != NULL &&
 		clawt_agent_get_link(agent) != NULL)
 		clawt_mailbox_router_drain(self->router, agent_id);
+
+	/*
+	 * Last, with every record settled and this agent's mail handed over:
+	 * telling somebody drains each mailbox of the room it is told in.
+	 */
+	if (self->router != NULL)
+		clawt_mailbox_router_tell_cut(self->router, agent_id, ended);
 
 	return redelivered;
 }

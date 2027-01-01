@@ -3322,17 +3322,51 @@ clawt_mailbox_dead_letters(ClawtMailbox *self)
 
 /* ── Sweeps ──────────────────────────────────────────────────────── */
 
+/*
+ * clawt_mailbox_purge_expired_into() asks for RETURNING.  Refused here, an
+ * older SQLite is told of; there, nothing would ever expire.
+ */
+#if SQLITE_VERSION_NUMBER < 3035000
+#error "the mailbox needs SQLite 3.35 or newer (DELETE ... RETURNING)"
+#endif
+
+/* Orders items by when they were queued, the oldest first. */
+static gint
+compare_created_at(gconstpointer a, gconstpointer b)
+{
+	gint64 first = clawt_mailbox_item_get_created_at(
+		*(ClawtMailboxItem *const *)a);
+	gint64 second = clawt_mailbox_item_get_created_at(
+		*(ClawtMailboxItem *const *)b);
+
+	return (first > second) - (first < second);
+}
+
 guint
 clawt_mailbox_purge_expired(ClawtMailbox *self)
 {
+	return clawt_mailbox_purge_expired_into(self, NULL);
+}
+
+guint
+clawt_mailbox_purge_expired_into(ClawtMailbox *self, GPtrArray *removed_items)
+{
+	g_autoptr(GPtrArray) gone = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_mailbox_item_free);
     sqlite3_stmt *stmt = NULL;
     guint removed = 0;
+	gint status;
 
     g_return_val_if_fail(CLAWT_IS_MAILBOX(self), 0);
 
+	/*
+	 * RETURNING hands out what is deleted, in no order.  The statement is
+	 * over, and written to the file, at SQLITE_DONE: of one that stops
+	 * before that nothing was removed.
+	 */
     if (sqlite3_prepare_v2(self->db,
             "DELETE FROM items WHERE expires_at > 0 AND expires_at <= ?"
-            " AND state IN (?, ?)",
+            " AND state IN (?, ?) RETURNING " SELECT_COLUMNS,
             -1, &stmt, NULL) != SQLITE_OK)
         return 0;
 
@@ -3340,10 +3374,18 @@ clawt_mailbox_purge_expired(ClawtMailbox *self)
     sqlite3_bind_int(stmt, 2, CLAWT_MAILBOX_PENDING);
     sqlite3_bind_int(stmt, 3, CLAWT_MAILBOX_FAILED);
 
-    if (sqlite3_step(stmt) == SQLITE_DONE)
-        removed = (guint)sqlite3_changes(self->db);
+	while ((status = sqlite3_step(stmt)) == SQLITE_ROW)
+		g_ptr_array_add(gone, item_from_row(stmt));
+
+	if (status == SQLITE_DONE)
+		removed = gone->len;
 
     sqlite3_finalize(stmt);
+
+	if (removed > 0 && removed_items != NULL) {
+		g_ptr_array_sort(gone, compare_created_at);
+		g_ptr_array_extend_and_steal(removed_items, g_steal_pointer(&gone));
+	}
 
     if (removed > 0) {
         g_info("mailbox %s: %u message(s) expired unread", self->agent_id,

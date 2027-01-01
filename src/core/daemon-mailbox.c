@@ -14,6 +14,7 @@
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
+#include "mailbox/clawt-mailbox-private.h"
 
 JsonNode *
 clawt_daemon_handle_mailbox(
@@ -115,8 +116,10 @@ clawt_daemon_handle_mailbox(
 
         json_builder_begin_object(builder);
         json_builder_set_member_name(builder, "purged");
-        json_builder_add_int_value(builder,
-                                   clawt_mailbox_purge_expired(mailbox));
+		/* Through the router, which tells whoever wrote what goes. */
+		json_builder_add_int_value(builder, self->router != NULL
+			? clawt_mailbox_router_purge_expired(self->router, mailbox)
+			: clawt_mailbox_purge_expired(mailbox));
         json_builder_end_object(builder);
 
         return clawt_ipc_response_new(request, json_builder_get_root(builder));

@@ -162,7 +162,11 @@ An agent whose message was dropped because the task had ended is told so (since 
 
 A message that waited to be passed on to a task's new owner (see [[file:tasks.org][tasks.org]]) and is dropped because the task ended is told of in the same way.
 
-Tested by =/settled-task-mail/told=, =/settled-task-mail/nobody-told=, =/task-room/waiting-comments/said-to-be-lost=, =/task-room/waiting-comments/said-once-over-a-restart= and =/task-room/cannot-be-passed-on-any-more=.
+*A turn that was cut and is not run again* (VENTURE #1151).  A message that had been handed over, in a turn that a crash or a restart cut short, is not handed over again when its task has ended by then ([[#turn-recovery][Recovery]]).  Before, that left a line in the room that nobody was given, and the agent that wrote the message was not told.  It now has the same notice, with the same key: an agent that was told for one ending of the task is not told again, whichever of its messages came first, the one that waited or the one that was handed over.  The words are others, because the turn had begun: the message "may well have been read and acted on", so the notice says to check what was done before writing again.  Who is not told is the same.  It is sent when every cut turn of the agent is settled and what goes back to it is handed over; with no link up, as when the daemon starts, it waits in the mailbox like any other message.  A turn that is not run again for another reason -- it acted outside the fleet, it was a rerun already, the operator stopped the agent, the work was handed on -- still tells nobody but the room.
+
+What [[#expired-notice][expires]] has a notice of its own.
+
+Tested by =/settled-task-mail/told=, =/settled-task-mail/nobody-told=, =/replay/cut-turn=, =/task-room/waiting-comments/said-to-be-lost=, =/task-room/waiting-comments/said-once-over-a-restart= and =/task-room/cannot-be-passed-on-any-more=.
 
 *** Several results, one lease each
 
@@ -280,6 +284,24 @@ expiry of its own, which today is every item: nothing sets a per-message
 ~expires_at~.  So with the default of 604800 every queued message
 expires after a week, and only ~default_ttl_seconds: 0~ produces a
 message that lives until it is delivered or dead-lettered.
+
+*** The sender of what expired is told
+:PROPERTIES:
+:CUSTOM_ID: expired-notice
+:END:
+
+An agent whose message expired unread is told so (VENTURE #1151).  Before, the message was deleted with a line in the log, and its sender had heard "queued" and nothing more.  The notice is clawtilla's own, one-way, in the conversation the message was written in, and ~normal~: it is a week old.  It says how many messages there were, how the first began and how long it had waited, and whether they may have been handed over before.
+
+- *One a day for each mailbox.* A sender has at most one such notice for one agent's mailbox and UTC day, however many sweeps delete its messages.  This is a limit on purpose: an agent that is away for long would otherwise cost its correspondents a turn a minute.  What expires later on that day is not reported, and the notice says that it is the only one.  Its idempotency key is ~expired:AGENT:DAY~, found again after a restart.
+- *Who is not told.* The same as in [[#unread-notice][The sender is told]]: the daemon, the operator, anybody outside the fleet, an agent that has left it, the agent itself; and nobody is told about a task's own brief, a note that resumes a cut turn, or an answer.  A notice that expires is the daemon's, so nothing follows it.
+- *About a task that has ended* there is no notice for a sender that was already told, for that ending, that what it wrote about the task was not read.  Otherwise the notice names the task, and says to send the message again without the task's id.  One about a task that is still open does not name it, since reading the notice is no work on that task.
+- *When it is sent.* After the sweep has been through every mailbox; and after ~clawtilla mailbox purge~, which deletes the same messages and tells the same senders.
+
+The sweep asks the mailbox nothing more for it: the statement that deletes hands out what it deleted (~DELETE ... RETURNING~, SQLite 3.35 or newer).
+
+Tested by =/settled-task-mail/expired=, =/replay/expired= and =/mailbox/purged-are-handed-out=.
+
+*** What else the sweep does
 
 The same sweep reaps ~acked~ items older than 24 hours, measured from
 ~created_at~.  Before that the queue only ever grew: a busy agent's
@@ -627,6 +649,9 @@ mark is attached to.  A redelivered steered item is answered by libreclaw
 from its steer journal and is not run twice.
 
 *** Recovery
+:PROPERTIES:
+:CUSTOM_ID: turn-recovery
+:END:
 
 Whenever an agent's process ends -- its state becomes ~stopped~ or
 ~error~, which the restart policy's respawn passes through too -- and
@@ -642,7 +667,7 @@ delivered, ~clawt_daemon_turns_recover()~ settles every open record:
 | marked outward                                | an *interrupted* notice in its room, listing what it had done       |
 | itself a rerun (~replays~ ≥ 1)                | an interrupted notice -- never handed over a third time            |
 | items gone, expired or already back in the queue | an interrupted notice                                            |
-| its task already ended (failed by the crash, cancelled) | an interrupted notice                                     |
+| its task already ended (failed by the crash, cancelled) | an interrupted notice, and each agent that wrote one of its messages about that task is told, once for each ending of the task ([[#unread-notice][The sender is told]]) |
 
 Either way the record is deleted in the same transaction that decides,
 so a daemon killed halfway through recovery reruns nothing twice.  The

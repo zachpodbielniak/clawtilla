@@ -886,6 +886,306 @@ test_it_is_no_part_of_a_request(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── A message that expired (VENTURE #1151) ──────────────────────── */
+
+#define DAY   (24 * 60 * 60)
+#define NOON  G_GINT64_CONSTANT(1798804800)   /* 2027-01-01 12:00 UTC */
+
+static gint64
+fake_clock(gpointer user_data)
+{
+	return *(gint64 *)user_data;
+}
+
+static void
+write_expired(Fixture *fixture, const gchar *from, const gchar *to,
+              const gchar *task_id, const gchar *body, gint64 written,
+              guint replays)
+{
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new(from, to, body);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+
+	clawt_mailbox_item_set_room(item, clawt_room_get_id(
+		clawt_room_manager_get_direct(fixture->rooms, "chief", "worker")));
+	clawt_mailbox_item_set_task_id(item, task_id);
+	clawt_mailbox_item_set_depth(item, 3);
+	clawt_mailbox_item_set_created_at(item, written);
+	clawt_mailbox_item_set_expires_at(item, 1);
+	clawt_mailbox_item_set_replays(item, replays);
+	id = clawt_mailbox_post(mailbox_of(fixture, to), item, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(id);
+}
+
+/*
+ * Two of chief's and one of peer's expire in worker's mailbox: one notice
+ * each, which says how long the first waited and that it is the only one on
+ * this day.  So it is: another that expires is not told of, and one that
+ * expires on the next day is.
+ */
+static void
+test_expired_is_told_once_a_day(void)
+{
+	Fixture fixture = { 0 };
+	gint64 now = NOON;
+	g_autoptr(GPtrArray) notices = NULL;
+	g_autofree gchar *peers = NULL;
+	ClawtMailboxItem *notice;
+	const gchar *body;
+
+	fixture_setup(&fixture);
+	clawt_mailbox_router_set_clock(fixture.router, fake_clock, &now);
+	write_expired(&fixture, "chief", "worker", NULL, "The second.",
+	              NOON - 6 * DAY, 0);
+	write_expired(&fixture, "chief", "worker", NULL, "The first.",
+	              NOON - 7 * DAY - 60, 0);
+	write_expired(&fixture, "peer", "worker", NULL, "From peer.",
+	              NOON - 7 * DAY, 0);
+
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 3);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox_of(&fixture, "worker")),
+	                 ==, 0);
+	g_assert_cmpuint(count_notices(&fixture, "worker"), ==, 0);
+
+	notices = notices_for(&fixture, "chief");
+	g_assert_cmpuint(notices->len, ==, 1);
+	notice = g_ptr_array_index(notices, 0);
+	body = clawt_mailbox_item_get_body(notice);
+	g_test_message("%s", body);
+	g_assert_nonnull(strstr(body, "Your 2 messages to 'worker' expired in "
+	                        "its mailbox, the first after 7d00h, and were "
+	                        "deleted"));
+	g_assert_nonnull(strstr(body, "count them as not read"));
+	g_assert_nonnull(strstr(body, "The first."));
+	g_assert_null(strstr(body, "The second."));
+	g_assert_nonnull(strstr(body, "the only notice about expired messages to "
+	                        "'worker' that you get on 2027-01-01 (UTC)"));
+	g_assert_nonnull(strstr(body, "you are not told"));
+	g_assert_true(clawt_mailbox_item_get_one_way(notice));
+	g_assert_false(clawt_mailbox_item_get_invites_reply(notice));
+	g_assert_null(clawt_mailbox_item_get_task_id(notice));
+	g_assert_cmpint(clawt_mailbox_item_get_depth(notice), ==, 2);
+	g_assert_cmpint(clawt_mailbox_item_get_priority(notice), ==,
+	                CLAWT_PRIORITY_NORMAL);
+	g_assert_cmpstr(clawt_mailbox_item_get_room(notice), ==,
+	                clawt_room_get_id(clawt_room_manager_get_direct(
+					fixture.rooms, "chief", "worker")));
+	peers = only_notice(&fixture, "peer");
+	g_assert_nonnull(strstr(peers, "Your message to 'worker' expired in its "
+	                        "mailbox after 7d00h and was deleted"));
+
+	/* Later that day, and then a second before it ends. */
+	write_expired(&fixture, "chief", "worker", NULL, "The third.", NOON, 0);
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 1);
+	now = NOON + DAY / 2 - 1;
+	write_expired(&fixture, "chief", "worker", NULL, "The fourth.", NOON, 0);
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 1);
+	g_assert_cmpuint(count_notices(&fixture, "chief"), ==, 1);
+	g_assert_cmpuint(count_said_by_the_daemon(&fixture), ==, 2);
+
+	/* Another mailbox is another matter, and the next day another day. */
+	write_expired(&fixture, "chief", "peer", NULL, "To peer.", NOON, 0);
+	clawt_mailbox_router_sweep(fixture.router);
+	g_assert_cmpuint(count_notices(&fixture, "chief"), ==, 2);
+	now++;
+	write_expired(&fixture, "chief", "worker", NULL, "The fifth.", NOON, 0);
+	clawt_mailbox_router_sweep(fixture.router);
+	g_assert_cmpuint(count_notices(&fixture, "chief"), ==, 3);
+
+	fixture_teardown(&fixture);
+}
+
+/* What an agent may have been handed is not said to be unread. */
+static void
+test_expired_after_a_try(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *body = NULL;
+
+	fixture_setup(&fixture);
+	write_expired(&fixture, "chief", "worker", NULL, "One.", NOON, 1);
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 1);
+	body = only_notice(&fixture, "chief");
+	g_assert_nonnull(strstr(body, "It may not have been read"));
+	g_assert_null(strstr(body, "count it as not read"));
+
+	fixture_teardown(&fixture);
+}
+
+/* Who is told of a message that is dropped is told of one that expires. */
+static void
+test_nobody_is_told_it_expired(gconstpointer data)
+{
+	static const gchar *const froms[N_QUIET] = {
+		"chief", "chief", "chief", CLAWT_SYSTEM_SENDER, "chief", "ghost",
+		"worker", "grok:scout", "fleet:north/chief", "user"
+	};
+	Quiet quiet = GPOINTER_TO_INT(data);
+	Fixture fixture = { 0 };
+	g_autoptr(ClawtMailboxItem) item = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *contract = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *id = NULL;
+
+	fixture_setup(&fixture);
+	task_id = start_task(&fixture, "port the parser");
+	contract = clawt_task_assignment_guidance(task_id);
+	body = g_strconcat("Mind the tabs.",
+	                   quiet == QUIET_OLD_BRIEF ? contract : "", NULL);
+	item = clawt_mailbox_item_new(froms[quiet], "worker", body);
+	clawt_mailbox_item_set_expires_at(item, 1);
+	/* A brief of a task that is gone is one all the same. */
+	clawt_mailbox_item_set_task_id(item, quiet == QUIET_BRIEF ? "task-gone"
+	                                                          : task_id);
+	if (quiet == QUIET_BRIEF)
+		clawt_mailbox_item_set_brief(item, 1);
+	if (quiet == QUIET_RESUME)
+		clawt_mailbox_item_set_subject(item, CLAWT_MAILBOX_RESUME_SUBJECT);
+	if (quiet == QUIET_ANSWER)
+		clawt_mailbox_item_set_invites_reply(item, FALSE);
+	id = put_in_mailbox(&fixture, item);
+
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 1);
+	g_assert_cmpuint(count_notices(&fixture, "chief"), ==, 0);
+	g_assert_cmpuint(count_notices(&fixture, "peer"), ==, 0);
+	g_assert_cmpuint(count_notices(&fixture, "worker"), ==, 0);
+	g_assert_cmpuint(count_said_by_the_daemon(&fixture), ==, 0);
+
+	fixture_teardown(&fixture);
+}
+
+/* The notice that something expired expires itself: there it ends. */
+static void
+test_an_expired_notice_is_the_end(void)
+{
+	Fixture fixture = { 0 };
+	gint64 now = NOON;
+	g_autoptr(GPtrArray) notices = NULL;
+	g_autoptr(ClawtMailboxItem) again = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+	ClawtMailbox *chiefs;
+
+	fixture_setup(&fixture);
+	clawt_mailbox_router_set_clock(fixture.router, fake_clock, &now);
+	chiefs = mailbox_of(&fixture, "chief");
+	write_expired(&fixture, "chief", "worker", NULL, "One.", NOON, 0);
+	clawt_mailbox_router_sweep(fixture.router);
+	notices = notices_for(&fixture, "chief");
+	g_assert_cmpuint(notices->len, ==, 1);
+
+	/* The same notice, a week later. */
+	again = clawt_mailbox_item_copy(g_ptr_array_index(notices, 0));
+	g_assert_true(clawt_mailbox_drop(chiefs, clawt_mailbox_item_get_id(again),
+	                                 "for the test", &error));
+	g_assert_no_error(error);
+	clawt_mailbox_item_set_id(again, "a-week-later");
+	clawt_mailbox_item_set_idempotency_key(again, "another");
+	clawt_mailbox_item_set_expires_at(again, 1);
+	id = clawt_mailbox_post(chiefs, again, &error);
+	g_assert_no_error(error);
+	now += 7 * DAY;
+
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 1);
+	g_assert_null(clawt_mailbox_get(chiefs, "a-week-later"));
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 0);
+	g_assert_cmpuint(count_notices(&fixture, "chief"), ==, 1);
+	g_assert_cmpuint(count_notices(&fixture, "worker"), ==, 0);
+	g_assert_cmpuint(count_said_by_the_daemon(&fixture), ==, 1);
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * About a task that has ended: nothing to whoever was told that what it
+ * wrote about it was not read, and the notice of the day to another, which
+ * names the task and says to leave its id out.
+ */
+static void
+test_expired_about_an_ended_task(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GPtrArray) notices = NULL;
+	g_autofree gchar *task_id = NULL;
+	ClawtMailboxItem *notice;
+
+	fixture_setup(&fixture);
+	task_id = start_task(&fixture, "port the parser");
+	writes(&fixture, "chief", "worker", task_id, "One.", SAYS_ASKS);
+	end_task(&fixture, task_id, CLAWT_TASK_COMPLETED);
+	start_agent(&fixture);
+	g_assert_cmpuint(count_notices(&fixture, "chief"), ==, 1);
+
+	write_expired(&fixture, "chief", "worker", task_id, "Two.", NOON, 0);
+	write_expired(&fixture, "peer", "worker", task_id, "From peer.", NOON, 0);
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 2);
+	g_assert_cmpuint(count_notices(&fixture, "chief"), ==, 1);
+
+	notices = notices_for(&fixture, "peer");
+	g_assert_cmpuint(notices->len, ==, 1);
+	notice = g_ptr_array_index(notices, 0);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(notice), ==, task_id);
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(notice),
+	                        "without the id of its task, which has ended"));
+
+	/* One about a task that is open names none: it is no work on it. */
+	g_clear_pointer(&task_id, g_free);
+	g_clear_pointer(&notices, g_ptr_array_unref);
+	task_id = start_task(&fixture, "write the docs");
+	write_expired(&fixture, "worker", "peer", task_id, "Still at it.", NOON,
+	              0);
+	clawt_mailbox_router_sweep(fixture.router);
+	notices = notices_for(&fixture, "worker");
+	g_assert_cmpuint(notices->len, ==, 1);
+	g_assert_null(clawt_mailbox_item_get_task_id(
+		g_ptr_array_index(notices, 0)));
+
+	fixture_teardown(&fixture);
+}
+
+typedef struct {
+	ClawtMailbox *last;
+	guint         waiting;
+	guint         told;
+} SweptBefore;
+
+static void
+on_told(ClawtMailbox *mailbox, const gchar *item_id, gpointer user_data)
+{
+	SweptBefore *swept = user_data;
+
+	swept->told++;
+	swept->waiting += clawt_mailbox_depth(swept->last);
+}
+
+/* Nobody is told before the last mailbox has been swept. */
+static void
+test_expired_is_told_after_the_sweep(void)
+{
+	Fixture fixture = { 0 };
+	SweptBefore swept = { 0 };
+	GPtrArray *agents;
+	const gchar *last;
+
+	fixture_setup(&fixture);
+	agents = clawt_agent_manager_list(fixture.agents);
+	last = clawt_agent_get_id(g_ptr_array_index(agents, agents->len - 1));
+	swept.last = mailbox_of(&fixture, last);
+	g_assert_cmpstr(last, !=, "worker");
+	write_expired(&fixture, "chief", "worker", NULL, "One.", NOON, 0);
+	write_expired(&fixture, "ghost", last, NULL, "Two.", NOON, 0);
+	g_signal_connect(mailbox_of(&fixture, "chief"), "item-added",
+	                 G_CALLBACK(on_told), &swept);
+
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.router), ==, 2);
+	g_assert_cmpuint(swept.told, ==, 1);
+	g_assert_cmpuint(swept.waiting, ==, 0);
+
+	fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -925,6 +1225,13 @@ main(int argc, char **argv)
 
 		g_test_add_data_func(path, GINT_TO_POINTER(i), test_nobody_is_told);
 	}
+	for (i = 0; i < N_QUIET; i++) {
+		g_autofree gchar *path = g_strdup_printf(
+			"/settled-task-mail/expired/nobody-told/%s", quiet_names[i]);
+
+		g_test_add_data_func(path, GINT_TO_POINTER(i),
+		                     test_nobody_is_told_it_expired);
+	}
 	for (i = 0; i < N_WAITS; i++) {
 		g_autofree gchar *path = g_strdup_printf(
 			"/settled-task-mail/told/may-have-been-read/%s", waits_names[i]);
@@ -939,6 +1246,16 @@ main(int argc, char **argv)
 	                test_two_that_tell_each_other);
 	g_test_add_func("/settled-task-mail/told/inside-a-request",
 	                test_it_is_no_part_of_a_request);
+	g_test_add_func("/settled-task-mail/expired/once-a-day",
+	                test_expired_is_told_once_a_day);
+	g_test_add_func("/settled-task-mail/expired/after-a-try",
+	                test_expired_after_a_try);
+	g_test_add_func("/settled-task-mail/expired/the-notice-itself",
+	                test_an_expired_notice_is_the_end);
+	g_test_add_func("/settled-task-mail/expired/ended-task",
+	                test_expired_about_an_ended_task);
+	g_test_add_func("/settled-task-mail/expired/after-the-sweep",
+	                test_expired_is_told_after_the_sweep);
 
 	return g_test_run();
 }

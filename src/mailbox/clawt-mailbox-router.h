@@ -220,8 +220,8 @@ typedef gint64 (*ClawtMailboxRouterClockFunc)(gpointer user_data);
  * @user_data: passed to @func
  *
  * The clock the notice digest reads (`mailbox.digest_seconds`), the
- * fresh session's minimum gap (`session.fresh_min_seconds`), and its wait
- * for a busy channel.  For tests;
+ * fresh session's minimum gap (`session.fresh_min_seconds`), its wait for a
+ * busy channel, and the day a notice about expired messages is of.  For tests;
  * the daemon leaves the real one.
  */
 void clawt_mailbox_router_set_clock(ClawtMailboxRouter          *self,

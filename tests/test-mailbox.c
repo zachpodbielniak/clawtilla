@@ -21,6 +21,7 @@
 
 #include "clawt-test-util.h"
 #include "clawt-store-writer.h"
+#include "mailbox/clawt-mailbox-private.h"
 
 typedef struct {
     gchar        *dir;
@@ -642,6 +643,53 @@ test_expired_items_are_purged(void)
     fixture_teardown(&fixture);
 }
 
+/*
+ * What is purged is handed out, the oldest first, and is gone from the file
+ * as well (VENTURE #1151).
+ */
+static void
+test_purged_items_are_handed_out(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-purge-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "mailbox.db", NULL);
+	static const gchar *const bodies[] = { "second", "third", "first" };
+	static const gint64 written[] = { 200, 300, 100 };
+	g_autoptr(GPtrArray) gone = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_mailbox_item_free);
+	g_autoptr(ClawtMailbox) mailbox = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	mailbox = clawt_mailbox_new("chief", path, &error);
+	g_assert_no_error(error);
+	for (i = 0; i < G_N_ELEMENTS(bodies); i++) {
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("user",
+			"chief", bodies[i]);
+		g_autofree gchar *id = NULL;
+
+		clawt_mailbox_item_set_created_at(item, written[i]);
+		clawt_mailbox_item_set_expires_at(item, 400);
+		id = clawt_mailbox_post(mailbox, item, &error);
+		g_assert_no_error(error);
+	}
+
+	g_assert_cmpuint(clawt_mailbox_purge_expired_into(mailbox, gone), ==, 3);
+	g_assert_cmpuint(gone->len, ==, 3);
+	g_assert_cmpstr(clawt_mailbox_item_get_body(gone->pdata[0]), ==, "first");
+	g_assert_cmpstr(clawt_mailbox_item_get_body(gone->pdata[1]), ==, "second");
+	g_assert_cmpstr(clawt_mailbox_item_get_body(gone->pdata[2]), ==, "third");
+	g_assert_cmpuint(clawt_mailbox_purge_expired_into(mailbox, gone), ==, 0);
+	g_assert_cmpuint(gone->len, ==, 3);
+
+	g_clear_object(&mailbox);
+	mailbox = clawt_mailbox_new("chief", path, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(clawt_mailbox_depth(mailbox), ==, 0);
+
+	g_clear_object(&mailbox);
+	clawt_test_remove_tree(dir);
+}
+
 /* An expired item must not be delivered even before the sweep runs. */
 static void
 test_expired_items_are_not_leased(void)
@@ -1062,6 +1110,8 @@ main(int argc, char *argv[])
     g_test_add_func("/mailbox/no-key-no-collision",
                     test_items_without_keys_do_not_collide);
     g_test_add_func("/mailbox/purge-expired", test_expired_items_are_purged);
+	g_test_add_func("/mailbox/purged-are-handed-out",
+	                test_purged_items_are_handed_out);
     g_test_add_func("/mailbox/expired-not-leased",
                     test_expired_items_are_not_leased);
     g_test_add_func("/mailbox/depth-matches-db", test_depth_matches_the_database);

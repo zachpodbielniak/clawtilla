@@ -377,6 +377,8 @@ static const gchar FLEET[] =
 	"  - id: beta\n    computer:\n      type: none\n"
 	"    runtime:\n      autostart: false\n"
 	"  - id: alpha\n    computer:\n      type: none\n"
+	"    runtime:\n      autostart: false\n"
+	"  - id: gamma\n    computer:\n      type: none\n"
 	"    runtime:\n      autostart: false\n";
 
 static void
@@ -971,9 +973,479 @@ test_untaken_is_reported_once(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── A cut turn that is not run again (VENTURE #1151) ────────────── */
+
+/* A task of alpha's that @assignee works on. */
+static gchar *
+start_task(
+	DaemonFixture *fixture,
+	const gchar   *assignee
+){
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task = clawt_task_manager_create(fixture->daemon->tasks,
+		"alpha", assignee, "port the parser", NULL, &error);
+
+	g_assert_no_error(error);
+	clawt_task_manager_start(fixture->daemon->tasks, clawt_task_get_id(task));
+
+	return g_strdup(clawt_task_get_id(task));
+}
+
+/*
+ * Hands @items to beta, as one turn of its own that does not end: what the
+ * process was at when it died.
+ */
+static gint64
+in_a_turn(
+	DaemonFixture    *fixture,
+	ClawtMailboxItem *first,
+	ClawtMailboxItem *second
+){
+	ClawtMailbox *mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture->daemon->agents, "beta"));
+	ClawtMailboxItem *items[] = { first, second };
+	g_autofree gchar *room = clawt_room_manager_direct_id("alpha", "beta");
+	g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GError) error = NULL;
+	gint64 turn;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(items) && items[i] != NULL; i++) {
+		g_autoptr(ClawtMailboxItem) leased = NULL;
+		gchar *id;
+
+		if (clawt_mailbox_item_get_room(items[i]) == NULL)
+			clawt_mailbox_item_set_room(items[i], room);
+		id = clawt_mailbox_post(mailbox, items[i], &error);
+		g_assert_no_error(error);
+		g_ptr_array_add(ids, id);
+		leased = clawt_mailbox_lease_id(mailbox, id, 0);
+		g_assert_nonnull(leased);
+		g_assert_true(clawt_mailbox_ack(mailbox, id, &error));
+	}
+	g_ptr_array_add(ids, NULL);
+
+	turn = clawt_mailbox_turn_open(mailbox, room,
+		(const gchar *const *)ids->pdata, 0, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(turn, >, 0);
+
+	return turn;
+}
+
+/* One message about @task_id, in a turn of beta's. */
+static gint64
+in_its_turn(
+	DaemonFixture *fixture,
+	const gchar   *from,
+	const gchar   *task_id,
+	const gchar   *body
+){
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new(from, "beta",
+		body);
+
+	clawt_mailbox_item_set_task_id(item, task_id);
+	clawt_mailbox_item_set_depth(item, 3);
+
+	return in_a_turn(fixture, item, NULL);
+}
+
+/* What @agent_id has from the daemon with @words in it. */
+static GPtrArray *
+told(
+	DaemonFixture *fixture,
+	const gchar   *agent_id,
+	const gchar   *words
+){
+	ClawtMailboxFilter all_items = { -1, 0, TRUE };
+	GPtrArray *items = clawt_mailbox_list(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture->daemon->agents, agent_id)),
+		&all_items);
+	guint i = 0;
+
+	while (i < items->len) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+
+		if (g_strcmp0(clawt_mailbox_item_get_from(item),
+				CLAWT_SYSTEM_SENDER) == 0 &&
+			strstr(clawt_mailbox_item_get_body(item), words) != NULL)
+			i++;
+		else
+			g_ptr_array_remove_index(items, i);
+	}
+
+	return items;
+}
+
+static guint
+count_told(
+	DaemonFixture *fixture,
+	const gchar   *agent_id,
+	const gchar   *words
+){
+	g_autoptr(GPtrArray) items = told(fixture, agent_id, words);
+
+	return items->len;
+}
+
+#define CUT_WORDS     "whose turn was then cut short"
+#define DROPPED_WORDS "count it as not read"
+
+/* The daemon goes and another reads what it left. */
+static void
+restart(
+	DaemonFixture *fixture
+){
+	g_autofree gchar *path = g_build_filename(fixture->dir, "config.yaml",
+		NULL);
+
+	clawt_daemon_stop(fixture->daemon);
+	clawt_test_daemon_stopped();
+	g_clear_object(&fixture->daemon);
+	while (g_main_context_iteration(fixture->context, FALSE))
+		;
+	fixture->daemon = clawt_daemon_new(path, fixture->context);
+	g_assert_true(clawt_daemon_start(fixture->daemon, NULL));
+}
+
+/*
+ * beta dies over two messages of alpha's and one of gamma's, about a task
+ * that fails with it.  The turns are not run again, and both are told: that
+ * beta had the message and may have acted on it, not that it was unread.
+ */
+static void
+test_cut_turn_tells_its_senders(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autoptr(GPtrArray) notices = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *room = clawt_room_manager_direct_id("alpha", "beta");
+	ClawtMailboxItem *notice;
+	const gchar *body;
+
+	daemon_setup(&fixture);
+	task_id = start_task(&fixture, "beta");
+	in_its_turn(&fixture, "alpha", task_id, "Keep the old column.");
+	in_its_turn(&fixture, "alpha", task_id, "And the index.");
+	in_its_turn(&fixture, "gamma", task_id, "The schema moved.");
+	clawt_task_manager_fail(fixture.daemon->tasks, task_id, "beta died");
+
+	g_assert_cmpuint(clawt_daemon_turns_recover(fixture.daemon, "beta"),
+		==, 0);
+	g_assert_cmpuint(count_interrupted(&fixture, room), ==, 3);
+
+	notices = told(&fixture, "alpha", CUT_WORDS);
+	g_assert_cmpuint(notices->len, ==, 1);
+	notice = g_ptr_array_index(notices, 0);
+	body = clawt_mailbox_item_get_body(notice);
+	g_test_message("%s", body);
+	g_assert_nonnull(strstr(body, "Your 2 messages about task "));
+	g_assert_nonnull(strstr(body, task_id));
+	g_assert_nonnull(strstr(body, "were handed to 'beta'"));
+	g_assert_nonnull(strstr(body, "has ended (failed)"));
+	g_assert_nonnull(strstr(body, "may well have read them and acted on "
+		"them"));
+	g_assert_nonnull(strstr(body, "Keep the old column."));
+	g_assert_nonnull(strstr(body, "clawtilla_task_retry"));
+	g_assert_null(strstr(body, "not handed"));
+	g_assert_null(strstr(body, "not read"));
+	g_assert_cmpstr(clawt_mailbox_item_get_room(notice), ==, room);
+	g_assert_cmpstr(clawt_mailbox_item_get_task_id(notice), ==, task_id);
+	g_assert_true(clawt_mailbox_item_get_one_way(notice));
+	g_assert_cmpint(clawt_mailbox_item_get_depth(notice), ==, 2);
+	g_assert_cmpint(clawt_mailbox_item_get_priority(notice), ==,
+		CLAWT_PRIORITY_HIGH);
+	g_assert_cmpuint(count_told(&fixture, "gamma", CUT_WORDS), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * One notice for one ending, whichever came first: the message that waited
+ * for the task or the one whose turn was cut.  The task tried again and
+ * ended again has another.
+ */
+static void
+test_cut_and_dropped_are_told_once(
+	gconstpointer data
+){
+	gboolean cut_first = GPOINTER_TO_INT(data);
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *task_id = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	daemon_setup(&fixture);
+	task_id = start_task(&fixture, "beta");
+	in_its_turn(&fixture, "alpha", task_id, "One.");
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.daemon->router,
+		"alpha", "beta", "Two.", task_id, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	clawt_task_manager_fail(fixture.daemon->tasks, task_id, "beta died");
+
+	for (i = 0; i < 2; i++) {
+		if ((i == 0) == cut_first) {
+			clawt_daemon_turns_recover(fixture.daemon, "beta");
+		} else {
+			give_link(&fixture, "beta");
+			clawt_mailbox_router_drain(fixture.daemon->router, "beta");
+			kill_process(&fixture, "beta");
+		}
+		g_assert_cmpuint(count_told(&fixture, "alpha", CUT_WORDS), ==,
+			cut_first ? 1 : 0);
+		g_assert_cmpuint(count_told(&fixture, "alpha", DROPPED_WORDS), ==,
+			cut_first ? 0 : 1);
+	}
+
+	g_assert_true(clawt_task_manager_retry(fixture.daemon->tasks, task_id,
+		"alpha", &error));
+	g_assert_no_error(error);
+	clawt_task_manager_start(fixture.daemon->tasks, task_id);
+	in_its_turn(&fixture, "alpha", task_id, "Three.");
+	clawt_task_manager_fail(fixture.daemon->tasks, task_id, "beta died");
+	clawt_daemon_turns_recover(fixture.daemon, "beta");
+	g_assert_cmpuint(count_told(&fixture, "alpha", CUT_WORDS), ==,
+		cut_first ? 2 : 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The daemon itself died: the next one settles the turn as it starts, with
+ * no link up, and the notice waits for alpha.  The one after that, with
+ * another turn cut over the same ended task, says nothing more.
+ */
+static void
+test_cut_turn_is_told_at_the_start(void)
+{
+	DaemonFixture fixture = { 0 };
+	g_autofree gchar *task_id = NULL;
+
+	daemon_setup(&fixture);
+	task_id = start_task(&fixture, "beta");
+	in_its_turn(&fixture, "alpha", task_id, "One.");
+	clawt_task_manager_fail(fixture.daemon->tasks, task_id, "beta died");
+	g_assert_cmpuint(count_told(&fixture, "alpha", CUT_WORDS), ==, 0);
+
+	restart(&fixture);
+	g_assert_cmpuint(count_told(&fixture, "alpha", CUT_WORDS), ==, 1);
+
+	in_its_turn(&fixture, "alpha", task_id, "Two.");
+	restart(&fixture);
+	g_assert_cmpuint(count_told(&fixture, "alpha", CUT_WORDS), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+typedef struct {
+	DaemonFixture *fixture;
+	ClawtMailbox  *mailbox;   /* beta's */
+	guint          waiting;
+	guint          told;
+} ToldWhen;
+
+static void
+on_told(
+	ClawtMailbox *mailbox,
+	const gchar  *item_id,
+	gpointer      user_data
+){
+	ToldWhen *when = user_data;
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(mailbox, item_id);
+
+	if (strstr(clawt_mailbox_item_get_body(item), CUT_WORDS) == NULL)
+		return;
+
+	when->told++;
+	when->waiting += clawt_mailbox_depth(when->mailbox);
+	/* Asked again from inside, there is nothing left to settle. */
+	g_assert_cmpuint(clawt_daemon_turns_recover(when->fixture->daemon,
+		"beta"), ==, 0);
+}
+
+/*
+ * As beta stops, with a turn to tell of and one to run again: nobody is
+ * told before every turn is settled and what goes back to beta is handed
+ * over, since telling drains beta's mailbox with the rest of the room.
+ */
+static void
+test_cut_turn_is_told_last(void)
+{
+	DaemonFixture fixture = { 0 };
+	ToldWhen when = { &fixture, NULL, 0, 0 };
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *handed = NULL;
+
+	daemon_setup(&fixture);
+	when.mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture.daemon->agents, "beta"));
+	task_id = start_task(&fixture, "beta");
+	in_its_turn(&fixture, "alpha", task_id, "One.");
+	in_its_turn(&fixture, "gamma", NULL, "Run me again.");
+	clawt_task_manager_fail(fixture.daemon->tasks, task_id, "beta died");
+	g_signal_connect(clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture.daemon->agents, "alpha")), "item-added",
+		G_CALLBACK(on_told), &when);
+	give_link(&fixture, "beta");
+
+	g_signal_emit_by_name(fixture.daemon->agents, "agent-state-changed",
+		"beta", CLAWT_AGENT_STATE_STOPPED, "stopped");
+
+	g_assert_cmpuint(when.told, ==, 1);
+	g_assert_cmpuint(when.waiting, ==, 0);
+	g_assert_cmpuint(count_told(&fixture, "alpha", CUT_WORDS), ==, 1);
+	g_assert_cmpuint(count_told(&fixture, "gamma", CUT_WORDS), ==, 0);
+	handed = read_all(&fixture);
+	g_assert_cmpuint(clawt_test_count_substrings(handed, "Run me again."),
+		==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+typedef enum {
+	QUIET_BRIEF,        /* the work itself */
+	QUIET_OLD_BRIEF,    /* and known by its contract alone */
+	QUIET_RESUME,       /* the note that resumes a cut turn */
+	QUIET_DAEMON,
+	QUIET_ANSWER,
+	QUIET_GONE,
+	QUIET_ITSELF,
+	QUIET_GROK,
+	QUIET_OPERATOR,
+	QUIET_OPEN,         /* the task is not over: the turn runs again */
+	QUIET_HANDED_ON,    /* work on a task that somebody else has now */
+	QUIET_OUTWARD,      /* not run again for another reason */
+	QUIET_STOPPED,      /* the operator stopped the agent */
+	N_QUIET
+} Quiet;
+
+/* Nobody is told of these. */
+static void
+test_cut_turn_tells_nobody(
+	gconstpointer data
+){
+	static const gchar *const froms[N_QUIET] = {
+		"alpha", "alpha", "alpha", CLAWT_SYSTEM_SENDER, "alpha", "ghost",
+		"beta", "grok:scout", "user", "alpha", "alpha", "alpha", "alpha"
+	};
+	Quiet quiet = GPOINTER_TO_INT(data);
+	DaemonFixture fixture = { 0 };
+	ClawtMailbox *mailbox;
+	g_autoptr(ClawtMailboxItem) item = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *task_id = NULL;
+	g_autofree gchar *contract = NULL;
+	g_autofree gchar *body = NULL;
+	gint64 turn;
+
+	daemon_setup(&fixture);
+	mailbox = clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture.daemon->agents, "beta"));
+	task_id = start_task(&fixture, quiet == QUIET_HANDED_ON ? "gamma"
+		: "beta");
+	contract = clawt_task_assignment_guidance(task_id);
+	body = g_strconcat("Mind the tabs.",
+		quiet == QUIET_OLD_BRIEF ? contract : "", NULL);
+	item = clawt_mailbox_item_new(froms[quiet], "beta", body);
+	clawt_mailbox_item_set_task_id(item, task_id);
+	if (quiet == QUIET_BRIEF || quiet == QUIET_HANDED_ON)
+		clawt_mailbox_item_set_brief(item, 1);
+	if (quiet == QUIET_RESUME)
+		clawt_mailbox_item_set_subject(item, CLAWT_MAILBOX_RESUME_SUBJECT);
+	if (quiet == QUIET_ANSWER)
+		clawt_mailbox_item_set_invites_reply(item, FALSE);
+	turn = in_a_turn(&fixture, item, NULL);
+	if (quiet == QUIET_OUTWARD)
+		g_assert_true(clawt_mailbox_turn_mark_outward(mailbox, turn,
+			"sent the operator a message", &error));
+	if (quiet != QUIET_OPEN && quiet != QUIET_HANDED_ON)
+		clawt_task_manager_fail(fixture.daemon->tasks, task_id, "beta died");
+
+	if (quiet == QUIET_STOPPED)
+		clawt_daemon_turns_abandon(fixture.daemon, "beta",
+			"its operator stopped it");
+	g_assert_cmpuint(clawt_daemon_turns_recover(fixture.daemon, "beta"),
+		==, quiet == QUIET_OPEN ? 1 : 0);
+	g_assert_cmpuint(clawt_mailbox_turn_count_open(mailbox), ==, 0);
+	g_assert_cmpuint(count_told(&fixture, "alpha", CUT_WORDS), ==, 0);
+	g_assert_cmpuint(count_told(&fixture, "beta", CUT_WORDS), ==, 0);
+	g_assert_cmpuint(count_told(&fixture, "gamma", CUT_WORDS), ==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/* ── What expired, through the daemon (VENTURE #1151) ────────────── */
+
+static gint64
+fake_clock(
+	gpointer user_data
+){
+	return *(gint64 *)user_data;
+}
+
+static void
+write_expired(
+	DaemonFixture *fixture,
+	const gchar   *body
+){
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("alpha", "beta",
+		body);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+
+	clawt_mailbox_item_set_expires_at(item, 1);
+	id = clawt_mailbox_post(clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture->daemon->agents, "beta")), item, &error);
+	g_assert_no_error(error);
+}
+
+/*
+ * `clawtilla mailbox purge` tells whoever wrote what it deletes, as the
+ * sweep does; and the day's notice is found by the next daemon.
+ */
+static void
+test_purge_tells_the_senders(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = G_GINT64_CONSTANT(1798804800);
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new("mailbox.purge", "1");
+	g_autoptr(JsonNode) reply = NULL;
+	JsonObject *payload;
+
+	daemon_setup(&fixture);
+	clawt_mailbox_router_set_clock(fixture.daemon->router, fake_clock, &now);
+	write_expired(&fixture, "One.");
+	clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new("agent", "beta",
+		NULL));
+	reply = clawt_daemon_handle_request(fixture.daemon, frame);
+	g_assert_nonnull(reply);
+	payload = json_object_get_object_member(json_node_get_object(reply),
+		"payload");
+	g_assert_cmpint(json_object_get_int_member(payload, "purged"), ==, 1);
+	g_assert_cmpuint(count_told(&fixture, "alpha", "expired in its mailbox"),
+		==, 1);
+
+	restart(&fixture);
+	clawt_mailbox_router_set_clock(fixture.daemon->router, fake_clock, &now);
+	write_expired(&fixture, "Two.");
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.daemon->router),
+		==, 1);
+	g_assert_cmpuint(count_told(&fixture, "alpha", "expired in its mailbox"),
+		==, 1);
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
+	static const gchar *const quiet_names[N_QUIET] = {
+		"brief", "brief-by-contract", "resume-note", "daemon", "answer",
+		"gone", "itself", "grok", "operator", "task-open", "handed-on",
+		"acted-outward", "operator-stop"
+	};
+	guint i;
+
 	clawt_test_init(&argc, &argv);
 
 	g_test_add_func("/replay/outward-per-tool-class",
@@ -1001,6 +1473,25 @@ main(int argc, char *argv[])
 		test_untaken_mid_turn_is_left);
 	g_test_add_func("/replay/untaken-is-reported-once",
 		test_untaken_is_reported_once);
+
+	g_test_add_func("/replay/cut-turn/its-senders-are-told",
+		test_cut_turn_tells_its_senders);
+	g_test_add_data_func("/replay/cut-turn/told-once/cut-first",
+		GINT_TO_POINTER(TRUE), test_cut_and_dropped_are_told_once);
+	g_test_add_data_func("/replay/cut-turn/told-once/dropped-first",
+		GINT_TO_POINTER(FALSE), test_cut_and_dropped_are_told_once);
+	g_test_add_func("/replay/cut-turn/told-at-the-start",
+		test_cut_turn_is_told_at_the_start);
+	g_test_add_func("/replay/cut-turn/told-last", test_cut_turn_is_told_last);
+	for (i = 0; i < N_QUIET; i++) {
+		g_autofree gchar *path = g_strdup_printf(
+			"/replay/cut-turn/nobody-told/%s", quiet_names[i]);
+
+		g_test_add_data_func(path, GINT_TO_POINTER(i),
+			test_cut_turn_tells_nobody);
+	}
+	g_test_add_func("/replay/expired/purge-tells-the-senders",
+		test_purge_tells_the_senders);
 
 	return g_test_run();
 }

@@ -71,6 +71,20 @@ gboolean clawt_mailbox_has_key(ClawtMailbox *self,
                                const gchar  *key);
 
 /*
+ * clawt_mailbox_purge_expired_into:
+ * @self: a #ClawtMailbox
+ * @removed: (nullable) (element-type ClawtMailboxItem): takes the items
+ *
+ * clawt_mailbox_purge_expired(), which also adds what it removed to
+ * @removed, the oldest first.  They come from the statement that removes
+ * them, so a mailbox with nothing expired is asked nothing more.
+ *
+ * Returns: how many were removed
+ */
+guint clawt_mailbox_purge_expired_into(ClawtMailbox *self,
+                                       GPtrArray    *removed);
+
+/*
  * clawt_mailbox_new_on_context:
  * @agent_id: the agent this belongs to
  * @db_path: where to keep the queue
@@ -164,6 +178,38 @@ gboolean clawt_mailbox_is_held(ClawtMailbox *self,
  */
 void clawt_mailbox_test_fail_writes(ClawtMailbox *self,
                                     guint         count);
+
+/*
+ * clawt_mailbox_router_purge_expired:
+ * @self: a #ClawtMailboxRouter
+ * @mailbox: an agent's mailbox
+ *
+ * clawt_mailbox_purge_expired(), and tells each agent of this fleet whose
+ * messages went unread with it, as the sweep does: once for @mailbox and
+ * UTC day (VENTURE #1151).
+ *
+ * Returns: how many were removed
+ */
+guint clawt_mailbox_router_purge_expired(ClawtMailboxRouter *self,
+                                         ClawtMailbox       *mailbox);
+
+/*
+ * clawt_mailbox_router_tell_cut:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: the agent whose turn was cut
+ * @items: (element-type ClawtMailboxItem): what that turn was handed about
+ *   tasks that have ended, which it is not handed again
+ *
+ * Tells each agent of this fleet that wrote one of @items, with the notice
+ * of a message that was dropped when its task ended, and never with both
+ * for one ending (VENTURE #1151).
+ *
+ * It sends, which drains mailboxes: not to be called halfway through
+ * anything that reads them.
+ */
+void clawt_mailbox_router_tell_cut(ClawtMailboxRouter *self,
+                                   const gchar        *agent_id,
+                                   GPtrArray          *items);
 
 /*
  * ClawtMailboxRouterCapture:
