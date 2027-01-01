@@ -613,8 +613,9 @@ and neither is rendered into libreclaw: the daemon acts on them.
   and happens at the next turn boundary: never during a turn, and
   before the next delivery, which waits for the new session.  For both
   settings a turn on another channel of the agent's, such as Matrix, is
-  a turn like any other, and so is a message that waits for one there
-  (since 0.110.11; see [[file:mailboxes.org::*A new task held for a fresh session][mailboxes]]).
+  a turn like any other, and so is a message that waits for one there,
+  but the mail is held for it no longer than about ten minutes
+  (since 0.111.0; see [[file:mailboxes.org::*A new task held for a fresh session][mailboxes]]).
   ~fresh_min_seconds~ applies to both reasons together, a new task and
   an old session at the same boundary make one reset, and any fresh
   session restarts the age.  ~0~ never drops a session for its age.

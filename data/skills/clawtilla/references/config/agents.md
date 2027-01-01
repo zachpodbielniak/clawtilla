@@ -691,8 +691,10 @@ usage are kept) and starts it again. The first delivery of the new
 session opens with a brief instead of the old history: every open task
 the agent was assigned or delegated, with its latest progress note, and
 the last thing said to it in each of its rooms. Not while a turn is
-running -- the task waits for the turn to end -- and not more often
-than `session.fresh_min_seconds`. A task a routine or a trigger made
+running -- the task waits for the turn to end, but only about ten
+minutes for one on another channel, such as Matrix, and then goes to
+the session there is -- and not more often than
+`session.fresh_min_seconds`. A task a routine or a trigger made
 -- or one such a run delegated -- does not count: a routine on a
 five-minute schedule would otherwise drop the session every five
 minutes. It is delivered to the session there is.
@@ -752,8 +754,10 @@ task gets (`session.fresh_on_task`) -- every open task with its latest
 progress note, and the last thing said in each room. It is the same
 reset: every session is cleared, not just one room's. A turn on
 another channel of the agent's, such as Matrix, counts like any other
-(since 0.110.11), and so does a message there that waits for its turn
-(with libreclaw 0.51.8 or newer).
+(since 0.111.0), and so does a message there that waits for its turn
+(with libreclaw 0.52.0 or newer). Such a channel is waited for about
+ten minutes: after that the mail it held back goes to the old session,
+and the session is dropped the next time nothing is running.
 
 Not more often than `session.fresh_min_seconds`, which both reasons
 share; when a new task and the age want a fresh session at the same

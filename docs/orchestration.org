@@ -2761,7 +2761,9 @@ of such a turn (~chat.turn~ on the link), and a call from its room is
 then judged as the start of a chain, with no task behind it.  A message
 from another agent of the fleet on that channel is not a person's and
 does not count as one; like a message that still waits for its turn, it
-only keeps the agent's session from being dropped (0.110.11).  The report is what counts: a room the call only names,
+only keeps the agent's session from being dropped (0.111.0).  Mail held
+back for that waits about ten minutes at most, and then goes to the
+session there is ([[file:mailboxes.org::*A new task held for a fresh session][mailboxes]]).  The report is what counts: a room the call only names,
 with no such turn running in it, changes nothing.  With an older
 libreclaw the old rule holds.
 

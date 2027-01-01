@@ -28,6 +28,9 @@
 
 #include "clawt-test-util.h"
 
+/* CLAWT_CHANNEL_WAIT_SECONDS */
+#include "mailbox/clawt-mailbox-private.h"
+
 typedef struct {
 	gchar              *dir;
 	ClawtConfig        *config;
@@ -1614,6 +1617,190 @@ test_a_new_tasks_fresh_session_waits_out_a_channel_turn(void)
 	fixture_teardown(&fixture);
 }
 
+/* The pinned clock, @seconds after the channel first held an item back. */
+static void
+sweep_at(Fixture *fixture, gint64 held_at, gint64 seconds)
+{
+	fixture->offset = held_at + seconds;
+	clawt_mailbox_router_sweep(fixture->router);
+}
+
+static void
+assert_delivered(Fixture *fixture, const gchar *text)
+{
+	g_autofree gchar *delivered = read_all(fixture, "lead");
+
+	g_assert_nonnull(strstr(delivered, text));
+}
+
+/* Counts the lines that say a channel is not waited for any longer. */
+static void
+count_given_up(const gchar *domain, GLogLevelFlags level,
+               const gchar *message, gpointer user_data)
+{
+	guint *count = user_data;
+
+	(void)domain;
+	(void)level;
+
+	if (strstr(message, "a fresh session is due and has waited") != NULL)
+		(*count)++;
+}
+
+/*
+ * A channel that never goes quiet.  The sweep alone hands the item over
+ * when the time is up, to the session there is; what follows does not
+ * wait again; and the drop comes once the channel is quiet.
+ */
+static void
+test_a_channel_that_is_never_quiet_does_not_keep_the_mail(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(GError) error = NULL;
+	ClawtAgent *lead = setup_lead_with_an_old_session(&fixture, AGE_FLEET);
+	gint64 held_at = fixture.offset;
+	guint said_again = 0;
+	guint handler;
+
+	fixture.pinned = g_get_real_time() / G_USEC_PER_SEC;
+	clawt_agent_note_channel_turn(lead, "t-1", PERSONS_ROOM);
+	send_a_delivery(&fixture);
+	assert_the_delivery_waits(&fixture, lead);
+
+	/* One turn there after the other, with never a gap. */
+	clawt_agent_note_channel_busy(lead, "t-2");
+	clawt_agent_note_channel_turn(lead, "t-1", NULL);
+	clawt_agent_note_channel_turn(lead, "t-2", PERSONS_ROOM);
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS - 1);
+	assert_the_delivery_waits(&fixture, lead);
+
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_MESSAGE,
+		"*agent lead: *waited 600 s for turn t-2 in room " PERSONS_ROOM "*");
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS);
+	g_test_assert_expected_messages();
+	assert_delivered(&fixture, "the next thing");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+
+	/* Our own turn is waited for as ever, and the channel not again. */
+	g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "chief",
+		"lead", "one more thing", NULL, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	assert_the_delivery_waits(&fixture, lead);
+	end_turn(&fixture, "lead");
+	handler = g_log_set_handler("Clawtilla", G_LOG_LEVEL_MESSAGE,
+	                            count_given_up, &said_again);
+	clawt_mailbox_router_drain(fixture.router, "lead");
+	g_log_remove_handler("Clawtilla", handler);
+	g_assert_cmpuint(said_again, ==, 0);
+	assert_delivered(&fixture, "one more thing");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+
+	/* Quiet: the drop that stayed due, before the next delivery. */
+	end_turn(&fixture, "lead");
+	clawt_agent_note_channel_turn(lead, "t-2", NULL);
+	send_a_delivery(&fixture);
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	assert_the_delivery_waits(&fixture, lead);
+
+	fixture_teardown(&fixture);
+}
+
+/* A wait that ended in quiet counts nothing towards the next one. */
+static void
+test_each_channel_wait_has_its_own_time(void)
+{
+	Fixture fixture = { 0 };
+	ClawtAgent *lead = setup_lead_with_an_old_session(&fixture, AGE_FLEET);
+	gint64 held_at = fixture.offset;
+
+	fixture.pinned = g_get_real_time() / G_USEC_PER_SEC;
+	clawt_agent_note_channel_turn(lead, "t-1", PERSONS_ROOM);
+	send_a_delivery(&fixture);
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS - 1);
+	assert_the_delivery_waits(&fixture, lead);
+
+	clawt_agent_note_channel_turn(lead, "t-1", NULL);
+	clawt_mailbox_router_drain(fixture.router, "lead");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	give_agent_a_link(&fixture, "lead");
+	clawt_mailbox_router_fresh_session_done(fixture.router, "lead");
+	assert_delivered(&fixture, "the next thing");
+	end_turn(&fixture, "lead");
+
+	/* The new session grows old as well, and the channel is busy again. */
+	held_at = fixture.offset + CLAWT_CHANNEL_WAIT_SECONDS;
+	fixture.offset = held_at;
+	clawt_agent_note_channel_turn(lead, "t-2", PERSONS_ROOM);
+	send_a_delivery(&fixture);
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS - 1);
+	assert_the_delivery_waits(&fixture, lead);
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS);
+	assert_delivered(&fixture, "the next thing");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+
+	/*
+	 * Quiet with no mail there to drop the session for, and busy again:
+	 * the wait that was given up is over, and this is another one.
+	 */
+	end_turn(&fixture, "lead");
+	clawt_agent_note_channel_turn(lead, "t-2", NULL);
+	clawt_mailbox_router_drain(fixture.router, "lead");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	held_at = fixture.offset;
+	clawt_agent_note_channel_turn(lead, "t-3", PERSONS_ROOM);
+	send_a_delivery(&fixture);
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS - 1);
+	assert_the_delivery_waits(&fixture, lead);
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS);
+	assert_delivered(&fixture, "the next thing");
+
+	fixture_teardown(&fixture);
+}
+
+/*
+ * The same for a new task: it goes to the running session, which keeps
+ * it, and the next new task has the fresh one.
+ */
+static void
+test_a_new_task_does_not_wait_for_a_channel_without_end(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *task = NULL;
+	g_autofree gchar *next = NULL;
+	ClawtAgent *lead =
+		setup_lead_with_an_old_session(&fixture, FRESH_ON_TASK_FLEET);
+	gint64 held_at = fixture.offset;
+
+	fixture.pinned = g_get_real_time() / G_USEC_PER_SEC;
+	clawt_agent_note_channel_busy(lead, "t-1");
+	task = start_task(&fixture, "chief", "lead", "the widget");
+	send_task(&fixture, "chief", "lead", task, "build the widget");
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS - 1);
+	assert_the_delivery_waits(&fixture, lead);
+
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_MESSAGE,
+		"*agent lead: *waited 600 s for turn t-1;*");
+	sweep_at(&fixture, held_at, CLAWT_CHANNEL_WAIT_SECONDS);
+	g_test_assert_expected_messages();
+	assert_delivered(&fixture, "build the widget");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+
+	/* Quiet, and more about that task: its session is not dropped. */
+	end_turn(&fixture, "lead");
+	clawt_agent_note_channel_turn(lead, "t-1", NULL);
+	send_task(&fixture, "chief", "lead", task, "in blue");
+	assert_delivered(&fixture, "in blue");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 0);
+
+	end_turn(&fixture, "lead");
+	next = start_task(&fixture, "chief", "lead", "the gadget");
+	send_task(&fixture, "chief", "lead", next, "build the gadget");
+	g_assert_cmpuint(fixture.fresh_calls, ==, 1);
+	assert_the_delivery_waits(&fixture, lead);
+
+	fixture_teardown(&fixture);
+}
+
 /* `config validate` refuses a negative max_age_minutes. */
 static void
 test_a_negative_max_age_is_refused(void)
@@ -1825,6 +2012,12 @@ main(int argc, char **argv)
 	                test_an_old_session_waits_out_a_channel_turn);
 	g_test_add_func("/context-bound/channel-turn/fresh-on-task-waits-it-out",
 	                test_a_new_tasks_fresh_session_waits_out_a_channel_turn);
+	g_test_add_func("/context-bound/channel-turn/never-quiet",
+	                test_a_channel_that_is_never_quiet_does_not_keep_the_mail);
+	g_test_add_func("/context-bound/channel-turn/each-wait-its-own-time",
+	                test_each_channel_wait_has_its_own_time);
+	g_test_add_func("/context-bound/channel-turn/fresh-on-task-never-quiet",
+	                test_a_new_task_does_not_wait_for_a_channel_without_end);
 	g_test_add_func("/context-bound/channel-turn/control-old-session-waits-out-a-delivered-turn",
 	                test_an_old_session_waits_out_a_delivered_turn);
 	g_test_add_func("/context-bound/channel-turn/control-old-session-dropped-with-no-turn",

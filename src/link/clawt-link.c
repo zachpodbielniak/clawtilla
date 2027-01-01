@@ -952,7 +952,7 @@ handle_failover(ClawtLink *self, JsonObject *payload)
  * #1125).  A frame that names no turn is dropped, and so is one that
  * begins a turn nowhere or on the link itself: those have typing.
  *
- * `waiting` comes with `running` false (libreclaw 0.51.8).  Without it
+ * `waiting` comes with `running` false (libreclaw 0.52.0).  Without it
  * that is the end, which is all an older libreclaw means by it.
  */
 static void
@@ -2712,7 +2712,7 @@ clawt_link_class_init(ClawtLinkClass *klass)
      * follows: as its turn begins, and with no room once it is dealt
      * with, whether or not it had one.
      *
-     * Since: 0.110.11
+     * Since: 0.111.0
      */
     signals[SIGNAL_CHANNEL_WAITING] =
         g_signal_new("channel-waiting", CLAWT_TYPE_LINK, G_SIGNAL_RUN_LAST,

@@ -664,13 +664,13 @@ void clawt_link_set_media_handler(ClawtLink             *self,
  *
  * Emits #ClawtLink::channel-turn or #ClawtLink::channel-waiting for each
  * turn and message the agent's hello named in `turns` (libreclaw
- * 0.51.8), once: what runs or waits on its other channels as it
+ * 0.52.0), once: what runs or waits on its other channels as it
  * connects.  The agent sends them again as frames of their own, but a
  * session that is too old is dropped before those are read.  For the
  * owner of the link to call once the agent can be told of them, and
  * before anything is delivered to it.
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 void clawt_link_tell_hello_turns(ClawtLink *self);
 

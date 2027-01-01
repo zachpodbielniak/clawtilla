@@ -1181,7 +1181,7 @@ clawt_link_server_class_init(ClawtLinkServerClass *klass)
      * A message from another channel of the agent's waits in it (see
      * #ClawtLink::channel-waiting).
      *
-     * Since: 0.110.11
+     * Since: 0.111.0
      */
     signals[SIGNAL_CHANNEL_WAITING] =
         g_signal_new("channel-waiting", CLAWT_TYPE_LINK_SERVER,

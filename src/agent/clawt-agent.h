@@ -272,7 +272,7 @@ gboolean          clawt_agent_has_channel_turn(ClawtAgent  *self,
  * clawt_agent_note_channel_turn() with the same @turn_id takes its
  * place, or ends it with no room.
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 void              clawt_agent_note_channel_busy(ClawtAgent  *self,
                                                 const gchar *turn_id);
@@ -285,9 +285,24 @@ void              clawt_agent_note_channel_busy(ClawtAgent  *self,
  *   agent's, whoever started it: stopping the agent, or dropping its
  *   session, would lose it
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 gboolean          clawt_agent_is_channel_busy(ClawtAgent *self);
+
+/**
+ * clawt_agent_describe_channel_busy:
+ * @self: a #ClawtAgent
+ *
+ * Names what clawt_agent_is_channel_busy() answers for, for a log line:
+ * one turn, a person's with its room if there is one, and how many more
+ * there are.
+ *
+ * Returns: (transfer full) (nullable): the text, or %NULL when nothing
+ *   runs or waits there
+ *
+ * Since: 0.111.0
+ */
+gchar            *clawt_agent_describe_channel_busy(ClawtAgent *self);
 
 /**
  * clawt_agent_forget_channel_turns:

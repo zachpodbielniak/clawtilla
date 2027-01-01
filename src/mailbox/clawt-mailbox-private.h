@@ -38,6 +38,12 @@
 G_BEGIN_DECLS
 
 /*
+ * How long a fresh session that is due waits for another channel of the
+ * agent's, and its mail with it, before the mail goes to the old one.
+ */
+#define CLAWT_CHANNEL_WAIT_SECONDS 600
+
+/*
  * clawt_mailbox_check_room:
  * @self: a #ClawtMailbox
  * @error: (out) (optional): the refusal a post would get

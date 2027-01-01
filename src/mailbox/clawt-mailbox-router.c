@@ -122,6 +122,8 @@ struct _ClawtMailboxRouter {
 typedef struct {
 	gint64 started_at;   /* first turn of the session; 0 for none yet */
 	guint  generation;   /* fresh sessions so far */
+	gint64 held_since;   /* when a busy channel first held an item back */
+	gboolean gave_up;    /* said that it is not waited for any longer */
 } SessionAge;
 
 /* A delivery reached the agent; defined with the fresh-session code. */
@@ -3614,6 +3616,8 @@ session_age_reset(ClawtMailboxRouter *self, const gchar *agent_id)
 
 	age->started_at = 0;
 	age->generation++;
+	age->held_since = 0;
+	age->gave_up = FALSE;
 }
 
 /*
@@ -3724,6 +3728,64 @@ static gboolean
 session_in_use(ClawtAgent *agent)
 {
 	return turn_running(agent) || clawt_agent_is_channel_busy(agent);
+}
+
+/*
+ * Whether an item that is to have a fresh session stays queued, because
+ * the one there is is in use.
+ *
+ * A turn of our own ends within its time limit.  Another channel has
+ * none the daemon knows of -- a room that is never quiet, a turn that
+ * hangs, a hold that is never let go of -- and would keep every item
+ * from the agent.  So it is waited for no longer than
+ * CLAWT_CHANNEL_WAIT_SECONDS, from the first item it alone held back.
+ * After that %FALSE with the session still in use: the item goes to the
+ * session there is, and so does what follows it until the channel is
+ * quiet (channel_wait_over()).
+ */
+static gboolean
+drop_waits(ClawtMailboxRouter *self, ClawtAgent *agent, gint64 now)
+{
+	const gchar *agent_id = clawt_agent_get_id(agent);
+	g_autofree gchar *what = NULL;
+	SessionAge *age;
+
+	if (turn_running(agent))
+		return TRUE;
+	if (!clawt_agent_is_channel_busy(agent))
+		return FALSE;
+
+	age = session_age(self, agent_id);
+
+	/* A clock that was set back starts the wait again, no longer one. */
+	if (age->held_since == 0 || now < age->held_since)
+		age->held_since = now;
+	if (now - age->held_since < CLAWT_CHANNEL_WAIT_SECONDS)
+		return TRUE;
+
+	if (!age->gave_up) {
+		age->gave_up = TRUE;
+		what = clawt_agent_describe_channel_busy(agent);
+		g_message("agent %s: a fresh session is due and has waited %"
+		          G_GINT64_FORMAT " s for %s; its mail goes to the session "
+		          "there is until that is over", agent_id,
+		          now - age->held_since, what);
+	}
+
+	return FALSE;
+}
+
+/* A quiet channel: the next wait for one counts from its own first item. */
+static void
+channel_wait_over(ClawtMailboxRouter *self, ClawtAgent *agent)
+{
+	SessionAge *age = g_hash_table_lookup(self->session_age,
+	                                      clawt_agent_get_id(agent));
+
+	if (age != NULL && !clawt_agent_is_channel_busy(agent)) {
+		age->held_since = 0;
+		age->gave_up = FALSE;
+	}
 }
 
 static gboolean
@@ -3882,7 +3944,8 @@ move_to_task_rooms(ClawtMailboxRouter *self, ClawtAgent *agent,
  * the item waits in the queue for the new session.  While the agent's
  * session is in use (session_in_use()) such an item waits for that to
  * end -- a session is not dropped under a turn -- and what is behind it
- * goes on as usual.
+ * goes on as usual.  For another channel it waits a bounded time, and
+ * then goes to the session there is (drop_waits()).
  */
 static ClawtMailboxItem *
 lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
@@ -3903,6 +3966,7 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 	*aged = 0;
 
 	move_to_task_rooms(self, agent, mailbox);
+	channel_wait_over(self, agent);
 
 	/*
 	 * An old session (`session.max_age_minutes`, VENTURE #225) is
@@ -3977,12 +4041,13 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 		 * session is dropped and this waits for the new one.  One fresh
 		 * session serves both reasons: a new task it carries is
 		 * remembered as seen, so fresh_on_task does not drop the new
-		 * session for it a second time.
+		 * session for it a second time.  A session still in use when
+		 * the wait is over keeps it: the drop stays due.
 		 */
-		if (overdue) {
-			if (session_in_use(agent))
-				continue;
+		if (overdue && drop_waits(self, agent, now))
+			continue;
 
+		if (overdue && !session_in_use(agent)) {
 			if (fresh_enabled && task_is_new(self, agent_id, candidate))
 				task_seen(self, agent_id,
 				          clawt_mailbox_item_get_task_id(candidate));
@@ -4003,13 +4068,13 @@ lease_next(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtMailbox *mailbox,
 			 * fresh_min_seconds wants no fresh session and goes to the
 			 * running one as usual.
 			 */
-			if (wanted && session_in_use(agent))
+			if (wanted && drop_waits(self, agent, now))
 				continue;
 
 			task_seen(self, agent_id,
 			          clawt_mailbox_item_get_task_id(candidate));
 
-			if (wanted) {
+			if (wanted && !session_in_use(agent)) {
 				*fresh = TRUE;
 				return NULL;
 			}
@@ -6476,6 +6541,10 @@ clawt_mailbox_router_sweep(ClawtMailboxRouter *self)
 		/* And what waits for a turn, however that turn came to its end. */
 		else if (g_hash_table_contains(self->task_waiting,
 		                               clawt_agent_get_id(agent)))
+			clawt_mailbox_router_drain(self, clawt_agent_get_id(agent));
+		/* And what a busy channel holds back: nothing ends that wait. */
+		else if (clawt_mailbox_depth(mailbox) > 0 &&
+		         session_age(self, clawt_agent_get_id(agent))->held_since > 0)
 			clawt_mailbox_router_drain(self, clawt_agent_get_id(agent));
     }
 

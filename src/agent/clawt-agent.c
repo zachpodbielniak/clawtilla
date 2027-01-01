@@ -820,6 +820,38 @@ clawt_agent_is_channel_busy(ClawtAgent *self)
 	return g_hash_table_size(self->channel_turns) > 0;
 }
 
+gchar *
+clawt_agent_describe_channel_busy(ClawtAgent *self)
+{
+	g_autoptr(GString) text = NULL;
+	GHashTableIter iter;
+	gpointer turn;
+	gpointer room;
+	const gchar *named = NULL;
+	const gchar *in = NULL;
+
+	g_return_val_if_fail(CLAWT_IS_AGENT(self), NULL);
+
+	g_hash_table_iter_init(&iter, self->channel_turns);
+	while (in == NULL && g_hash_table_iter_next(&iter, &turn, &room)) {
+		named = (const gchar *)turn;
+		in = (const gchar *)room;
+	}
+
+	if (named == NULL)
+		return NULL;
+
+	text = g_string_new(NULL);
+	g_string_append_printf(text, "turn %s", named);
+	if (in != NULL)
+		g_string_append_printf(text, " in room %s", in);
+	if (g_hash_table_size(self->channel_turns) > 1)
+		g_string_append_printf(text, " and %u more",
+		                       g_hash_table_size(self->channel_turns) - 1);
+
+	return g_string_free(g_steal_pointer(&text), FALSE);
+}
+
 gboolean
 clawt_agent_has_channel_turn(
 	ClawtAgent  *self,
