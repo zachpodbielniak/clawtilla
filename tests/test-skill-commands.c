@@ -668,6 +668,9 @@ said(GPtrArray *messages, const gchar *what)
  * One limit for everything in the agent's directories together, and a
  * directory is only made where a command is.  What is left out is said,
  * and once: the commands are asked for at every slash somebody types.
+ *
+ * No alarm(): nothing here waits, and making and removing its 24000
+ * directories took over 100 s on a loaded machine (VENTURE #1133).
  */
 static void
 test_how_much_is_read(void)
@@ -680,7 +683,6 @@ test_how_much_is_read(void)
     guint i;
     guint n;
 
-    alarm(100);
     fixture_setup_for(&fixture, "claude-code\n"
                                 "    computer:\n"
                                 "      type: container\n"
@@ -720,7 +722,6 @@ test_how_much_is_read(void)
     g_log_remove_handler("Clawtilla", handler);
 
     fixture_teardown(&fixture);
-    alarm(0);
 }
 
 static void
