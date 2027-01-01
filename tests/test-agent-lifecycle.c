@@ -2808,6 +2808,7 @@ on_started(ClawtDaemon *self, const gchar *agent_id, const GError *error,
     (void)self;
     (void)agent_id;
     started->called = TRUE;
+    g_free(started->error);    /* of a start before, told to the same */
     started->error = error != NULL ? g_strdup(error->message) : NULL;
 }
 

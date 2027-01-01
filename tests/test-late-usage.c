@@ -130,19 +130,32 @@ started(Fixture *fixture, const gchar *what)
 	return g_strdup(clawt_task_get_id(task));
 }
 
-/* libreclaw writes the row of a turn in @room that ended @ago seconds ago. */
+/* Now, in the seconds that libreclaw dates a row in. */
+static gint64
+now_seconds(void)
+{
+	return g_get_real_time() / G_USEC_PER_SEC;
+}
+
+/* libreclaw writes the row of a turn in @room that ended at @ended. */
 static void
-row(Fixture *fixture, const gchar *room, gint64 micros, gint64 ago)
+row_at(Fixture *fixture, const gchar *room, gint64 micros, gint64 ended)
 {
 	g_autoptr(LcDatabase) db = LC_DATABASE(lc_sqlite_database_new());
 	g_autoptr(GError) error = NULL;
 
 	g_assert_true(lc_database_open(db, fixture->db_path, &error));
 	g_assert_true(lc_database_add_token_usage(db, "key", "clawtilla", room,
-		"model", "model", 1, 1, micros,
-		g_get_real_time() / G_USEC_PER_SEC - ago, &error));
+		"model", "model", 1, 1, micros, ended, &error));
 	g_assert_no_error(error);
 	lc_database_close(db);
+}
+
+/* The same of one that ended @ago seconds ago. */
+static void
+row(Fixture *fixture, const gchar *room, gint64 micros, gint64 ago)
+{
+	row_at(fixture, room, micros, now_seconds() - ago);
 }
 
 /* worker replies in @room about @task, and the drain that asks for lands. */
@@ -172,11 +185,17 @@ assert_cost(Fixture *fixture, guint index, const gchar *task,
 	g_assert_cmpstr(g_ptr_array_index(fixture->costs, index), ==, expected);
 }
 
-/* The row turns up with the next task's: each is charged its own. */
+/*
+ * The row turns up with the next task's: each is charged its own.  However
+ * late it is written it is dated when its turn ended, before the reply; dated
+ * now, on a busy machine it was a second younger than that, and the next
+ * turn's.
+ */
 static void
 test_a_late_row_is_its_own_turns(gconstpointer data)
 {
 	const gchar *second_room = data;
+	gint64 ended;
 	Fixture fixture = { 0 };
 	g_autofree gchar *first = NULL;
 	g_autofree gchar *second = NULL;
@@ -185,10 +204,11 @@ test_a_late_row_is_its_own_turns(gconstpointer data)
 	first = started(&fixture, "the dear one");
 	second = started(&fixture, "the cheap one");
 
+	ended = now_seconds();
 	reply(&fixture, "dm:user:worker", first);
 	g_assert_cmpfloat(spent(&fixture, first), ==, 0.0);
 
-	row(&fixture, "dm:user:worker", 750000, 0);
+	row_at(&fixture, "dm:user:worker", 750000, ended);
 	row(&fixture, second_room, 250000, 0);
 	reply(&fixture, second_room, second);
 
