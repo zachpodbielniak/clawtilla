@@ -1951,6 +1951,7 @@ test_a_rename_keeps_the_hold(void)
     g_autofree gchar *state = NULL;
 
     fixture_setup(&fixture, ONE_AGENT);
+    clawt_hold_set_delay_for_testing(fixture.daemon->hold, 200);
     ask_ok(&fixture, "control.pause", "{\"agent\":\"kudu\"}");
     g_assert_true(clawt_hold_covers(fixture.daemon->hold, "kudu"));
 
@@ -1958,7 +1959,8 @@ test_a_rename_keeps_the_hold(void)
     g_assert_true(clawt_hold_covers(fixture.daemon->hold, "zebra"));
     g_assert_false(clawt_hold_covers(fixture.daemon->hold, "kudu"));
 
-    clawt_store_writer_flush_removals();
+    /* The record has a writer of its own, which is not the store's. */
+    clawt_hold_flush(fixture.daemon->hold);
     state = g_build_filename(fixture.dir, "state", "hold.yaml", NULL);
     g_assert_true(g_file_get_contents(state, &held, NULL, NULL));
     g_assert_nonnull(strstr(held, "zebra"));
