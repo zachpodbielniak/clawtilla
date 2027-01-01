@@ -251,6 +251,13 @@ fixture_setup(
 	g_assert_nonnull(fixture->daemon->routines);
 
 	/*
+	 * A command condition runs in its agent's workspace, which the start's
+	 * render makes on a worker.  Before it had, on a loaded machine, the
+	 * command could not start and its answer was "error" (VENTURE #1133).
+	 */
+	clawt_daemon_render_flush(fixture->daemon);
+
+	/*
 	 * test_tree() calls the synchronous clawt_routine_runner_test() on
 	 * this thread.  Owning the daemon's context here is what lets the
 	 * services read main-loop state in place, rather than handing it to

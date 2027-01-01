@@ -296,8 +296,13 @@ test_the_start_survives_a_restart(void)
 
 	fixture_setup(&fixture, LEAD_FLEET("1"));
 
-	/* The first daemon: lead's first turn, kept on the disk. */
+	/*
+	 * The first daemon: lead's first turn, kept on the disk -- in lead's
+	 * state directory, which the start's render makes on a worker.  An
+	 * agent is only running once it has; without one the start is not kept.
+	 */
 	fixture_start_daemon(&fixture);
+	clawt_daemon_render_flush(fixture.daemon);
 	give_lead_a_link(&fixture);
 	say_to_lead_and_wait(&fixture, "good morning");
 	first = clawt_mailbox_router_get_session_started(

@@ -183,6 +183,13 @@ fixture_setup(Fixture *fixture)
 	g_assert_true(clawt_daemon_start(fixture->daemon, &error));
 	g_assert_no_error(error);
 
+	/*
+	 * The start's renders, landed.  A copy is cloned with cp, which
+	 * refuses a file replaced while it reads it, and these replace
+	 * USER.org and the others (VENTURE #1133).
+	 */
+	clawt_daemon_render_flush(fixture->daemon);
+
 	/* The test plays every copy's CLI: no process is started. */
 	fixture->daemon->rehearsal_no_start = TRUE;
 	fixture->daemon->rehearsal_bwrap_probe = probe_yes;

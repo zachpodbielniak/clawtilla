@@ -1790,6 +1790,8 @@ fleet_teardown(
 ){
 	clawt_client_disconnect(fleet->client);
 	g_clear_object(&fleet->client);
+	/* A machine's mounts are in its agent's workspace: made by now. */
+	clawt_daemon_render_flush(fleet->daemon);
 	clawt_daemon_stop(fleet->daemon);
 	clawt_test_daemon_stopped();
 	g_clear_object(&fleet->daemon);

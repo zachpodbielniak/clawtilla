@@ -1145,6 +1145,14 @@ daemon_start(DaemonFixture *fixture)
 	                                   fixture->context);
 	g_assert_true(clawt_daemon_start(fixture->daemon, &error));
 	g_assert_no_error(error);
+
+	/*
+	 * The start's renders, landed (VENTURE #497, #1133).  A wait looks
+	 * inside its agent's workspace, which the render worker makes after
+	 * clawt_daemon_start() has returned.  On a loaded machine it had not
+	 * yet, and the wait was refused: no such directory.
+	 */
+	clawt_daemon_render_flush(fixture->daemon);
 }
 
 static void
@@ -2394,18 +2402,6 @@ test_a_gated_agent_gets_no_url_wait(void)
 		fixture.dir, fixture.dir, fixture.dir, fixture.dir);
 	g_assert_true(g_file_set_contents(fixture.config_path, yaml, -1, NULL));
 	daemon_start(&fixture);
-
-	/*
-	 * The start's renders, landed (VENTURE #497).  The file wait below
-	 * stats inside gated's workspace, which nothing here makes: the
-	 * render worker writes it, and the store writer's skill links do
-	 * too, both after clawt_daemon_start() returns.  On a loaded machine
-	 * neither had run yet, and the wait was refused with "the workspace
-	 * ... cannot be read" -- reproduced every time with both workers
-	 * held back.  The other cases make the workspace with
-	 * workspace_of(); this one waits for the daemon's own.
-	 */
-	clawt_daemon_render_flush(fixture.daemon);
 
 	reply = call_tool(&fixture, "gated", "clawtilla_wait_until",
 		"{\"label\":\"x\",\"kind\":\"url\","
