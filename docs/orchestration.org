@@ -670,7 +670,9 @@ with =clawt_link_get_turn_ended()=.  On that frame because it names the
 room and cannot arrive after the room's next turn has begun.  The daemon
 (=turn_was_capped()=) fails the task through
 =clawt_task_manager_fail_on_turn_end()=, which asks the same vetoes as a
-turn that ended with words, and otherwise tells whoever was waiting.  An
+turn that ended with words, and otherwise tells whoever was waiting.  A
+~reply: none~ notice is one of those vetoes: the capped turn does not
+fail the task, and it is not a continuation toward the stall guard.  An
 absent member, or a word the daemon does not know, is an ordinary end.
 Tested by =/capped-turn/*=.
 
@@ -1642,9 +1644,9 @@ reply carries ~false~:
 |-------------------------------------+-------------------------|
 | a person, a routine, a webhook      | is delivered            |
 | ~clawtilla_message_agent~ from a peer | is delivered, and ends it --- unless the turn already messaged them, which was the answer |
-| the same with ~reply: none~           | is not sent anywhere    |
+| the same with ~reply: none~           | is not sent anywhere. An open task it is about stays running, with no result and with its progress note as it was, unless the same turn also carried other work for that task, which is judged by the row for that work |
 | ~clawtilla_delegate~ (a task)         | the *assignee's* is the result, delivered |
-| a notice about an open task, to its assignee (a wait ending in the task's room, a resume, the delegator's answer to a decision) | the result, as above --- unless ~clawtilla_task_progress~ held it |
+| a notice about an open task, to its assignee (a wait ending in the task's room, a resume, the delegator's answer to a decision) --- not a ~reply: none~ message | the result, as above --- unless ~clawtilla_task_progress~ held it |
 | another agent's reply               | is not sent anywhere    |
 
 A message somebody chose to send earns exactly one answer, and the
@@ -1784,7 +1786,12 @@ read this, act on it if it changes what you are doing, and end your
 turn. Do not acknowledge it; there is nowhere for an acknowledgement to
 go. If something genuinely has to reach 'oryx', call
 clawtilla_message_agent.
+If this is about a task you have open, and this turn has no other work
+for that task, ending the turn leaves the task running and leaves its
+progress note as it was; call clawtilla_task_complete to finish it.
 #+end_example
+
+An open task the notice is about stays running.  Ending the turn leaves no result and leaves the progress note as it was.  ~clawtilla_task_complete~ in that turn still finishes the task.  Other work for the same task in the same turn is judged by the row for that work: a ~reply: answer~, or a notice that is not one-way, and the closing text is the result as that row says.  A one-way notice is not a continuation toward the stall guard.  The preamble says so, including that the task stays running only when the turn has no other work for it, because a later fold can make the closing text the result.
 
 The tool's description and the parameter's both say when to use it,
 because a tool's description is part of its behaviour.  A value other

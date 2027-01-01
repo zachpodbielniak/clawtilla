@@ -399,6 +399,43 @@ clawt_mailbox_item_set_one_way(
 }
 
 gboolean
+clawt_mailbox_items_one_way_about(
+	GPtrArray   *items,
+	const gchar *task_id
+){
+	gboolean saw = FALSE;
+	guint i;
+
+	if (items == NULL)
+		return FALSE;
+
+	/*
+	 * Other work for this task decides.  A delivery about a different
+	 * task is not that work, and with no task named every delivery in
+	 * the turn is.
+	 */
+	for (i = 0; i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+		const gchar *item_task;
+
+		if (item == NULL)
+			continue;
+
+		item_task = clawt_mailbox_item_get_task_id(item);
+
+		if (task_id != NULL && g_strcmp0(item_task, task_id) != 0)
+			continue;
+
+		saw = TRUE;
+
+		if (!clawt_mailbox_item_get_one_way(item))
+			return FALSE;
+	}
+
+	return saw;
+}
+
+gboolean
 clawt_mailbox_item_get_consult(
 	ClawtMailboxItem *self
 ){

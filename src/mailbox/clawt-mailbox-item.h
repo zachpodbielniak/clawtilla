@@ -362,6 +362,30 @@ void clawt_mailbox_item_set_one_way(ClawtMailboxItem *self,
                                     gboolean          one_way);
 
 /**
+ * clawt_mailbox_items_one_way_about:
+ * @items: (nullable) (element-type ClawtMailboxItem): the deliveries of
+ *   one turn
+ * @task_id: (nullable): a task those deliveries may be about
+ *
+ * Whether every delivery in @items that is about @task_id is one-way.
+ * A delivery whose task id differs, or is unset when @task_id is set, is
+ * not work for that task and is skipped.  With @task_id unset, every
+ * delivery counts.  No delivery counted -- @items is %NULL, empty, or
+ * nothing names @task_id -- is not a one-way turn.
+ *
+ * One turn can carry a one-way notice and other work for the same task.
+ * The other work decides: the turn is one-way only when every counted
+ * delivery is.
+ *
+ * Returns: %TRUE when at least one delivery counted and each of them is
+ *   one-way
+ *
+ * Since: 0.110.10
+ */
+gboolean clawt_mailbox_items_one_way_about(GPtrArray   *items,
+                                           const gchar *task_id);
+
+/**
  * clawt_mailbox_item_get_consult:
  * @self: a #ClawtMailboxItem
  *

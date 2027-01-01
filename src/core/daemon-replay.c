@@ -273,6 +273,52 @@ post_resume_note(
 	clawt_mailbox_item_set_brief(note, clawt_mailbox_item_get_brief(first));
 	clawt_mailbox_item_set_composed(note, TRUE);
 	clawt_mailbox_item_set_subject(note, CLAWT_MAILBOX_RESUME_SUBJECT);
+	/*
+	 * The turns table has no one_way column and must not grow one.
+	 * The items do.  Fold them the way a merged delivery does: other
+	 * work for this task decides.  These gets are the same sync reads
+	 * append_folded() already does on this recover path.
+	 */
+	{
+		g_autoptr(GPtrArray) about = g_ptr_array_new();
+		g_autoptr(GPtrArray) owned = g_ptr_array_new_with_free_func(
+			(GDestroyNotify)clawt_mailbox_item_free);
+		guint i;
+		guint j;
+
+		g_ptr_array_add(about, first);
+
+		for (j = 1; record->items != NULL && record->items[j] != NULL; j++) {
+			ClawtMailboxItem *item = clawt_mailbox_get(mailbox,
+				record->items[j]);
+
+			if (item == NULL)
+				continue;
+
+			g_ptr_array_add(owned, item);
+			g_ptr_array_add(about, item);
+		}
+
+		for (i = 0; folded != NULL && i < folded->len; i++) {
+			ClawtTurnRecord *extra = g_ptr_array_index(folded, i);
+
+			for (j = 0; extra->items != NULL && extra->items[j] != NULL;
+			     j++) {
+				ClawtMailboxItem *item = clawt_mailbox_get(mailbox,
+					extra->items[j]);
+
+				if (item == NULL)
+					continue;
+
+				g_ptr_array_add(owned, item);
+				g_ptr_array_add(about, item);
+			}
+		}
+
+		clawt_mailbox_item_set_one_way(note,
+			clawt_mailbox_items_one_way_about(about,
+				clawt_mailbox_item_get_task_id(first)));
+	}
 	clawt_mailbox_item_set_replays(note, record->replays + 1);
 
 	id = clawt_mailbox_post(mailbox, note, &error);

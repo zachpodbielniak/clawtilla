@@ -2862,7 +2862,9 @@ compose_single(ClawtMailboxRouter  *self,
                 ? "The sender asked for no answer to this. What you "
                   "write at the end of this turn is NOT posted "
                   "anywhere -- read it, act on it if it changes your "
-                  "work, and end your turn."
+                  "work, and end your turn. If it is about a task you "
+                  "have open and this turn has no other work for that "
+                  "task, ending the turn leaves the task running."
                 : "What you write at the end of this turn is posted "
                   "to this room. Everyone in it can read it, in their "
                   "own time, and it costs nobody anything.",
@@ -2885,7 +2887,11 @@ compose_single(ClawtMailboxRouter  *self,
             "are doing, and end your turn. Do not acknowledge it; "
             "there is nowhere for an acknowledgement to go. If "
             "something genuinely has to reach '%s', call "
-            "clawtilla_message_agent.\n\n%s",
+            "clawtilla_message_agent.\n"
+            "If this is about a task you have open, and this turn has "
+            "no other work for that task, ending the turn leaves the "
+            "task running and leaves its progress note as it was; call "
+            "clawtilla_task_complete to finish it.\n\n%s",
             from, from, text);
     else if (peer && invites)
         body = g_strdup_printf(
@@ -4816,13 +4822,28 @@ deliver_merged(ClawtMailboxRouter *self, ClawtAgent *agent, ClawtLink *link,
 		g_string_append(body,
 			"\n[clawtilla] What you write at the end of this turn is sent "
 			"back into this conversation.\n");
-	else
+	else {
 		g_string_append_printf(body,
 			"\n[clawtilla] None of these asks for an answer. What you write "
 			"at the end of this turn will NOT be sent to anybody -- read "
 			"them, act on them, and end your turn. If something genuinely "
 			"has to reach one of the senders, clawtilla_message_agent "
 			"starts a fresh exchange they may answer once.\n");
+
+		/*
+		 * Only when the fold is one-way.  A merge of notices that are
+		 * not one-way still settles an open task, and must not claim
+		 * otherwise.  any_replies is already false here: a part that
+		 * invites an answer took the other branch.
+		 */
+		if (clawt_mailbox_items_one_way_about(parts, task_id))
+			g_string_append(body,
+				"[clawtilla] If this is about a task you have open, and "
+				"this turn has no other work for that task, ending the "
+				"turn leaves the task running and leaves its progress "
+				"note as it was; call clawtilla_task_complete to finish "
+				"it.\n");
+	}
 
 	g_string_append_printf(body,
 		"\n[clawtilla] This conversation is room '%s'. If you call a "

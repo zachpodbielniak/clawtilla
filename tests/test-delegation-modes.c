@@ -2086,6 +2086,308 @@ test_daemon_a_first_turn_without_progress_goes_to_review(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * Folds @one_way (or not) into the turn already running in the task's
+ * room.  The test link does not advertise steer, so a second real
+ * message would be its own turn; this is the fold the router does when
+ * libreclaw steers.
+ */
+static void
+steer_work_for_the_task(Daemon *fixture, ClawtTask *task, gboolean one_way,
+                        const gchar *task_id)
+{
+	ClawtAgent *beta = daemon_agent(fixture, "beta");
+	const gchar *room = clawt_task_get_thread_room(task);
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("chief",
+		"beta", one_way ? "another notice" : "please answer this");
+
+	clawt_mailbox_item_set_room(item, room);
+	clawt_mailbox_item_set_task_id(item, task_id);
+	clawt_mailbox_item_set_one_way(item, one_way);
+	clawt_mailbox_item_set_invites_reply(item, !one_way);
+	clawt_agent_deliver_item(beta, item, !one_way);
+	g_assert_true(clawt_agent_await_steer(beta,
+		clawt_mailbox_item_get_id(item)));
+	g_assert_cmpint(clawt_agent_settle_steer(beta, room,
+		clawt_mailbox_item_get_id(item), "delivered", TRUE), ==,
+		CLAWT_STEER_SETTLE_JOINED);
+}
+
+/* A merged delivery the agent takes as this turn, task id on the input. */
+static void
+beta_takes_a_merged_turn(Daemon *fixture, ClawtTask *task,
+                         gboolean second_one_way)
+{
+	ClawtAgent *beta = daemon_agent(fixture, "beta");
+	const gchar *room = clawt_task_get_thread_room(task);
+	const gchar *task_id = clawt_task_get_id(task);
+	g_autoptr(ClawtMailboxItem) first = clawt_mailbox_item_new("chief",
+		"beta", "window moved");
+	g_autoptr(ClawtMailboxItem) second = clawt_mailbox_item_new("chief",
+		"beta", second_one_way ? "and the room" : "which day works");
+	g_autoptr(ClawtMailboxItem) merged = clawt_mailbox_item_new("chief",
+		"beta", "two notices");
+	g_autoptr(GPtrArray) parts = g_ptr_array_new();
+	gboolean replies[2];
+	gboolean peers[2] = { TRUE, TRUE };
+
+	clawt_mailbox_item_set_room(first, room);
+	clawt_mailbox_item_set_task_id(first, task_id);
+	clawt_mailbox_item_set_one_way(first, TRUE);
+	clawt_mailbox_item_set_room(second, room);
+	clawt_mailbox_item_set_task_id(second, task_id);
+	clawt_mailbox_item_set_one_way(second, second_one_way);
+	clawt_mailbox_item_set_room(merged, room);
+	clawt_mailbox_item_set_task_id(merged, task_id);
+	g_ptr_array_add(parts, first);
+	g_ptr_array_add(parts, second);
+	replies[0] = FALSE;
+	replies[1] = !second_one_way;
+	clawt_agent_deliver_merged(beta, merged, parts, replies, peers);
+	g_signal_emit_by_name(clawt_daemon_get_link_server(fixture->daemon),
+		"typing", "beta", room, TRUE);
+}
+
+static void
+test_daemon_task_complete_in_a_one_way_turn_finishes_it(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+	g_autofree gchar *arguments = NULL;
+	g_autoptr(JsonNode) response = NULL;
+	gboolean is_error = TRUE;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+	arguments = g_strdup_printf(
+		"{\"task_id\":\"%s\",\"result\":\"guests migrated\"}",
+		clawt_task_get_id(task));
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	response = call_tool_in(clawt_daemon_get_mcp_tools(fixture.daemon),
+		"beta", clawt_task_get_thread_room(task),
+		"clawtilla_task_complete", arguments);
+	response_text(response, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "guests migrated");
+
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Noted.");
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "guests migrated");
+	g_assert_true(clawt_task_get_state(task) == CLAWT_TASK_COMPLETED ||
+		clawt_task_get_state(task) == CLAWT_TASK_REVIEW);
+	g_assert_cmpint(clawt_task_get_state(task), !=, CLAWT_TASK_RUNNING);
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_other_work_steered_into_a_one_way_turn_settles_it(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	steer_work_for_the_task(&fixture, task, FALSE, clawt_task_get_id(task));
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Friday works.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "Friday works.");
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_another_one_way_steered_in_keeps_the_task_open(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	steer_work_for_the_task(&fixture, task, TRUE, clawt_task_get_id(task));
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Noted.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_result(task));
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "more to come");
+
+	daemon_teardown(&fixture);
+}
+
+/* A steer about a different task is not other work for this one. */
+static void
+test_daemon_a_steer_about_another_task_does_not_settle_it(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	steer_work_for_the_task(&fixture, task, FALSE, "task-some-other");
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Noted.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_result(task));
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "more to come");
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_a_merged_answer_settles_the_task(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	beta_takes_a_merged_turn(&fixture, task, FALSE);
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Friday works.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "Friday works.");
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_a_merged_one_way_keeps_the_task_open(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	beta_takes_a_merged_turn(&fixture, task, TRUE);
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"Noted.");
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_result(task));
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "more to come");
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_daemon_the_one_way_preamble_names_the_task(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+	g_autofree gchar *handed = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+	g_free(read_socket(beta_end));
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	handed = read_socket(beta_end);
+	g_assert_nonnull(strstr(handed, "leaves the task running"));
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Progress during the one-way turn consumes the hold.  The next ordinary
+ * turn settles.  If the one-way veto ran first and left the hold armed,
+ * this second turn would stay running.
+ */
+static void
+test_daemon_progress_in_a_one_way_turn_spends_the_hold(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	chief_messages_beta_about(&fixture, task,
+		"The window moved to Friday.", "none");
+	beta_starts_the_turn_it_was_sent(&fixture, task);
+	beta_reports_progress_and_ends_its_turn(&fixture, task, "Noted.");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+	g_assert_cmpstr(clawt_task_get_progress_note(task), ==, "more to come");
+
+	beta_starts_a_turn_on(&fixture, task);
+	beta_ends_a_turn(&fixture, clawt_task_get_thread_room(task), task,
+		"all guests migrated");
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_REVIEW);
+	g_assert_cmpstr(clawt_task_get_result(task), ==, "all guests migrated");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * Two one-way turns that each record a failed step are not two idle
+ * continuations.  Counting them would stall the task: the notice tells
+ * the assignee to end the turn.
+ */
+static void
+test_daemon_one_way_turns_are_not_continuations(void)
+{
+	Daemon fixture = { 0 };
+	ClawtTask *task;
+	g_autoptr(GSocket) beta_end = NULL;
+	guint i;
+	const gchar *texts[] = { "Window moved.", "Room moved." };
+
+	daemon_setup(&fixture);
+	beta_end = link_agent(daemon_agent(&fixture, "beta"));
+	task = task_left_open_by_work_and_a_progress_note(&fixture);
+
+	for (i = 0; i < G_N_ELEMENTS(texts); i++) {
+		const gchar *room = clawt_task_get_thread_room(task);
+
+		chief_messages_beta_about(&fixture, task, texts[i], "none");
+		beta_starts_the_turn_it_was_sent(&fixture, task);
+		beta_sends_a_tool_step(&fixture, room, "Bash", "make test", TRUE);
+		beta_ends_a_turn(&fixture, room, task, "Noted.");
+		g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_RUNNING);
+		g_assert_null(clawt_task_get_result(task));
+	}
+
+	daemon_teardown(&fixture);
+}
+
 static void
 beta_continues_after_a_failure(Daemon *fixture, ClawtTask *task,
                                const FailingCall *call, const gchar *said)
@@ -3377,6 +3679,24 @@ main(int argc, char **argv)
 	                test_daemon_progress_after_a_one_way_notice_keeps_the_task_open);
 	g_test_add_func("/delegation-modes/daemon/a-first-turn-without-progress-goes-to-review",
 	                test_daemon_a_first_turn_without_progress_goes_to_review);
+	g_test_add_func("/delegation-modes/daemon/task-complete-in-a-one-way-turn",
+	                test_daemon_task_complete_in_a_one_way_turn_finishes_it);
+	g_test_add_func("/delegation-modes/daemon/other-work-steered-in-settles-it",
+	                test_daemon_other_work_steered_into_a_one_way_turn_settles_it);
+	g_test_add_func("/delegation-modes/daemon/another-one-way-steered-in",
+	                test_daemon_another_one_way_steered_in_keeps_the_task_open);
+	g_test_add_func("/delegation-modes/daemon/a-steer-about-another-task",
+	                test_daemon_a_steer_about_another_task_does_not_settle_it);
+	g_test_add_func("/delegation-modes/daemon/a-merged-answer-settles-it",
+	                test_daemon_a_merged_answer_settles_the_task);
+	g_test_add_func("/delegation-modes/daemon/a-merged-one-way-keeps-it-open",
+	                test_daemon_a_merged_one_way_keeps_the_task_open);
+	g_test_add_func("/delegation-modes/daemon/the-one-way-preamble-names-the-task",
+	                test_daemon_the_one_way_preamble_names_the_task);
+	g_test_add_func("/delegation-modes/daemon/progress-in-a-one-way-turn-spends-the-hold",
+	                test_daemon_progress_in_a_one_way_turn_spends_the_hold);
+	g_test_add_func("/delegation-modes/daemon/one-way-turns-are-not-continuations",
+	                test_daemon_one_way_turns_are_not_continuations);
 	g_test_add_func("/delegation-modes/daemon/the-last-turn-settles-it",
 	                test_daemon_the_last_turn_of_a_task_settles_it);
 	g_test_add_func("/delegation-modes/daemon/resumed-in-the-tasks-room",

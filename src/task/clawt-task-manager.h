@@ -365,6 +365,13 @@ gboolean clawt_task_manager_note_turn_work(ClawtTaskManager *self,
  * assignee set from a turn on the task is still pending
  * (clawt_task_manager_set_pending_waits_func()).
  *
+ * A fourth vetoes it and records nothing: the turn was a one-way notice
+ * about this task and carried no other work for it
+ * (clawt_task_manager_set_one_way_turn_func()).  It is asked after the
+ * hold, so a progress report in that same turn still consumes the hold,
+ * and before the child and wait vetoes, so @result is not written over
+ * the progress note.  No function is not one-way.
+ *
  * Past every veto the result is an inference, marked so
  * (clawt_task_get_result_inferred()), and since 0.95.1 it is not taken
  * as the work being done (VENTURE #491): the task goes to `review`, its
@@ -956,6 +963,46 @@ void clawt_task_manager_set_run_func(ClawtTaskManager *self,
                                      ClawtTaskRunFunc  func,
                                      gpointer          user_data,
                                      GDestroyNotify    destroy);
+
+/**
+ * ClawtTaskOneWayTurnFunc:
+ * @task: an open task whose assignee's turn just ended
+ * @user_data: the data given to
+ *   clawt_task_manager_set_one_way_turn_func()
+ *
+ * Whether that turn was started by a one-way notice about @task and
+ * carried no other work for it.  The closing text must not settle
+ * @task, and must not replace its progress note.
+ *
+ * Since: 0.110.10
+ *
+ * Returns: %TRUE when the turn is one-way about @task
+ */
+typedef gboolean (*ClawtTaskOneWayTurnFunc)(ClawtTask *task,
+                                            gpointer   user_data);
+
+/**
+ * clawt_task_manager_set_one_way_turn_func:
+ * @self: a #ClawtTaskManager
+ * @func: (nullable) (scope notified) (closure user_data): says whether
+ *   the assignee's turn was a one-way notice about the task, or %NULL
+ *   for never
+ * @user_data: passed to @func
+ * @destroy: (nullable): frees @user_data when @func is replaced or the
+ *   manager is finalized
+ *
+ * Sets how clawt_task_manager_complete_on_turn_end() and
+ * clawt_task_manager_fail_on_turn_end() tell a one-way notice from work.
+ * A manager without a function treats no turn as one-way.  The hold from
+ * clawtilla_task_progress is still consumed first, and the progress note
+ * is left as it was.
+ *
+ * Since: 0.110.10
+ */
+void clawt_task_manager_set_one_way_turn_func(ClawtTaskManager        *self,
+                                              ClawtTaskOneWayTurnFunc  func,
+                                              gpointer                 user_data,
+                                              GDestroyNotify           destroy);
 
 /**
  * clawt_task_manager_set_amend_minutes:

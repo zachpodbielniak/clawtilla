@@ -5020,11 +5020,60 @@ take_reply_failure(ClawtDaemon *self, const gchar *agent_id,
 }
 
 /*
+ * Whether @agent_id's turn in @room_id is a one-way notice about
+ * @task_id and nothing else for it.  Read from the delivery the turn
+ * still holds after typing falls, which is the same item the mailbox
+ * stored, so a redelivery and a restart keep the fact.  In memory: the
+ * item is already on the turn.
+ */
+static gboolean
+turn_input_is_one_way_about(ClawtDaemon *self, const gchar *agent_id,
+                            const gchar *room_id, const gchar *task_id)
+{
+    ClawtAgent *agent;
+    ClawtMailboxItem *input;
+
+    if (self == NULL || self->agents == NULL || agent_id == NULL ||
+        room_id == NULL || task_id == NULL)
+        return FALSE;
+
+    agent = clawt_agent_manager_get(self->agents, agent_id);
+
+    if (agent == NULL)
+        return FALSE;
+
+    input = clawt_agent_get_turn_input_in(agent, room_id);
+
+    if (input == NULL || !clawt_mailbox_item_get_one_way(input))
+        return FALSE;
+
+    return g_strcmp0(clawt_mailbox_item_get_task_id(input), task_id) == 0;
+}
+
+/* The task manager's view of turn_input_is_one_way_about(). */
+static gboolean
+task_turn_is_one_way(ClawtTask *task, gpointer user_data)
+{
+    ClawtDaemon *self = user_data;
+
+    if (task == NULL)
+        return FALSE;
+
+    return turn_input_is_one_way_about(self, clawt_task_get_assignee(task),
+                                       clawt_task_get_thread_room(task),
+                                       clawt_task_get_id(task));
+}
+
+/*
  * A continuation: @agent_id's turn in @room_id ended and its work on
  * @task_id did not, for the reason in @held.  The progress guard ends the
  * task as stalled after two of these in a row with no successful tool
  * call, or three ending in the same error -- the cross-turn half of the
  * repeat watch, which sees only one turn.
+ *
+ * A one-way notice is not one of those.  The preamble tells the assignee
+ * to end the turn without a tool call, and counting that toward the stall
+ * guard would stop real work because an FYI arrived.
  */
 static void
 note_turn_continuation(ClawtDaemon *self, ClawtAgent *agent,
@@ -5510,8 +5559,19 @@ clawt_daemon_link_reply(ClawtDaemon    *self,
                     return;
                 }
             } else if (held != NULL) {
-                note_turn_continuation(self, replier, agent_id, room_id,
-                                       thread_id, held);
+                ClawtTask *open = clawt_task_manager_get(self->tasks,
+                                                         thread_id);
+                const gchar *where = open != NULL
+                    ? clawt_task_get_thread_room(open) : NULL;
+
+                /*
+                 * A one-way notice held the task open.  It is not a
+                 * continuation: the assignee was told to end the turn.
+                 */
+                if (!turn_input_is_one_way_about(self, agent_id, where,
+                                                 thread_id))
+                    note_turn_continuation(self, replier, agent_id, room_id,
+                                           thread_id, held);
             }
         }
     }
@@ -5787,7 +5847,9 @@ turn_was_capped(ClawtDaemon *self, ClawtAgent *agent, const gchar *room_id)
             if (told != NULL &&
                 g_strcmp0(clawt_room_get_id(told), room_id) == 0)
                 return;
-        } else if (held != NULL) {
+        } else if (held != NULL &&
+                   !turn_input_is_one_way_about(self, agent_id,
+                       clawt_task_get_thread_room(task), task_id)) {
             note_turn_continuation(self, agent, agent_id, room_id, task_id,
                                    held);
         }
@@ -15569,6 +15631,13 @@ daemon_start(ClawtDaemon *self, GError **error)
     clawt_task_manager_set_run_func(self->tasks, task_is_a_run, self, NULL);
     clawt_task_manager_set_inferred_reviewer_func(
         self->tasks, clawt_daemon_tasks_inferred_reviewer, self, NULL);
+    /*
+     * A one-way notice in the task's room is not the assignee's result.
+     * The turn's input item is the source, the same one the preamble read.
+     */
+    clawt_task_manager_set_one_way_turn_func(self->tasks,
+                                             task_turn_is_one_way, self,
+                                             NULL);
 
     self->router = clawt_mailbox_router_new(self->agents, self->rooms,
                                             self->guard);

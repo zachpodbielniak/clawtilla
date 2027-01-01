@@ -789,6 +789,44 @@ open_record(
 	return id;
 }
 
+/*
+ * As open_record(), with a task id and the one-way flag stored on the
+ * item.  A restart has to read both back off the item: the turns table
+ * has no column for them.
+ */
+static gchar *
+open_flagged_record(
+	ClawtMailbox *mailbox,
+	const gchar  *from,
+	const gchar  *room,
+	const gchar  *body,
+	const gchar  *task_id,
+	gboolean      one_way
+){
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new(from, "beta",
+		body);
+	g_autoptr(ClawtMailboxItem) leased = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *id;
+	const gchar *ids[2] = { NULL, NULL };
+
+	clawt_mailbox_item_set_room(item, room);
+	clawt_mailbox_item_set_task_id(item, task_id);
+	clawt_mailbox_item_set_one_way(item, one_way);
+	id = clawt_mailbox_post(mailbox, item, &error);
+	g_assert_no_error(error);
+	leased = clawt_mailbox_lease_id(mailbox, id, 0);
+	g_assert_nonnull(leased);
+	g_assert_true(clawt_mailbox_ack(mailbox, id, &error));
+	g_assert_no_error(error);
+	ids[0] = id;
+	g_assert_cmpint(clawt_mailbox_turn_open(mailbox, room, ids, 0, &error),
+		>, 0);
+	g_assert_no_error(error);
+
+	return id;
+}
+
 /* The queued item whose body contains @needle, or %NULL. */
 static ClawtMailboxItem *
 queued_with(
@@ -959,6 +997,91 @@ test_resume_not_for_an_outward_session(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * No session: the original item is handed back, and it is still one-way.
+ * With a session: the resume note copies the fold.  A second record in
+ * that session that is not one-way, about the same task, clears it.
+ */
+static void
+test_one_way_survives_redelivery_and_resume(void)
+{
+	DaemonFixture fixture = { 0 };
+	ClawtAgent *beta;
+	ClawtMailbox *mailbox;
+	g_autofree gchar *room = clawt_room_manager_direct_id("user", "beta");
+	g_autofree gchar *handed_back = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	ClawtMailboxItem *item;
+
+	daemon_setup(&fixture, 30);
+	beta = clawt_agent_manager_get(fixture.daemon->agents, "beta");
+	mailbox = clawt_agent_get_mailbox(beta);
+
+	handed_back = open_flagged_record(mailbox, "user", room,
+		"the window moved", "task-1088", TRUE);
+	g_assert_cmpuint(clawt_daemon_turns_recover(fixture.daemon, "beta"),
+		==, 1);
+
+	queued = clawt_mailbox_list(mailbox, NULL);
+	item = queued_with(queued, "the window moved");
+	g_assert_nonnull(item);
+	g_assert_cmpstr(clawt_mailbox_item_get_id(item), ==, handed_back);
+	g_assert_true(clawt_mailbox_item_get_one_way(item));
+	g_assert_cmpuint(clawt_mailbox_item_get_replays(item), ==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+static void
+test_resume_note_folds_one_way(void)
+{
+	DaemonFixture pure = { 0 };
+	DaemonFixture mixed = { 0 };
+	ClawtMailbox *mailbox;
+	g_autofree gchar *room = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	ClawtMailboxItem *note;
+	const gchar *session = "0b6c1f3e-0000-4000-8000-000000001088";
+
+	daemon_setup(&pure, 30);
+	mailbox = clawt_agent_get_mailbox(
+		clawt_agent_manager_get(pure.daemon->agents, "beta"));
+	room = clawt_room_manager_direct_id("user", "beta");
+	g_free(open_flagged_record(mailbox, "user", room,
+		"pure one-way turn", "task-1088", TRUE));
+	g_assert_true(clawt_mailbox_turn_set_cli_session(mailbox, room,
+		session, NULL));
+	g_assert_cmpuint(clawt_daemon_turns_recover(pure.daemon, "beta"), ==, 1);
+	queued = clawt_mailbox_list(mailbox, NULL);
+	note = queued_with(queued, "your session has been resumed");
+	g_assert_nonnull(note);
+	g_assert_true(clawt_mailbox_item_get_one_way(note));
+	daemon_teardown(&pure);
+
+	daemon_setup(&mixed, 30);
+	mailbox = clawt_agent_get_mailbox(
+		clawt_agent_manager_get(mixed.daemon->agents, "beta"));
+	g_free(room);
+	room = clawt_room_manager_direct_id("user", "beta");
+	g_free(open_flagged_record(mailbox, "user", room,
+		"mixed running turn", "task-1088", TRUE));
+	g_free(open_flagged_record(mailbox, "chief", room,
+		"mixed other work", "task-1088", FALSE));
+	g_assert_true(clawt_mailbox_turn_set_cli_session(mailbox, room,
+		session, NULL));
+	g_assert_cmpuint(clawt_daemon_turns_recover(mixed.daemon, "beta"),
+		==, 1);
+	g_clear_pointer(&queued, g_ptr_array_unref);
+	queued = clawt_mailbox_list(mailbox, NULL);
+	note = queued_with(queued, "your session has been resumed");
+	g_assert_nonnull(note);
+	g_assert_false(clawt_mailbox_item_get_one_way(note));
+	g_assert_nonnull(strstr(clawt_mailbox_item_get_body(note),
+		"mixed other work"));
+
+	daemon_teardown(&mixed);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -988,6 +1111,10 @@ main(int argc, char *argv[])
 		test_resume_not_after_outward);
 	g_test_add_func("/restart-drain/resume/session-written-off-the-main-thread",
 		test_session_written_off_the_main_thread);
+	g_test_add_func("/restart-drain/resume/one-way-survives-redelivery",
+		test_one_way_survives_redelivery_and_resume);
+	g_test_add_func("/restart-drain/resume/one-way-folds-onto-the-note",
+		test_resume_note_folds_one_way);
 
 	return g_test_run();
 }

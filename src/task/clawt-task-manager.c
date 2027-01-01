@@ -112,6 +112,15 @@ struct _ClawtTaskManager {
     ClawtTaskRunFunc run;
     gpointer         run_data;
     GDestroyNotify   run_destroy;
+
+    /*
+     * Whether the turn that just ended was a one-way notice about this
+     * task and nothing else for it.  NULL, as in a manager built without
+     * a daemon, is not one-way: the unit tests settle on the closing text.
+     */
+    ClawtTaskOneWayTurnFunc one_way_turn;
+    gpointer                one_way_turn_data;
+    GDestroyNotify          one_way_turn_destroy;
 };
 
 /*
@@ -217,6 +226,22 @@ clawt_task_manager_set_run_func(ClawtTaskManager *self,
     self->run = func;
     self->run_data = user_data;
     self->run_destroy = destroy;
+}
+
+void
+clawt_task_manager_set_one_way_turn_func(ClawtTaskManager        *self,
+                                         ClawtTaskOneWayTurnFunc  func,
+                                         gpointer                 user_data,
+                                         GDestroyNotify           destroy)
+{
+    g_return_if_fail(CLAWT_IS_TASK_MANAGER(self));
+
+    if (self->one_way_turn_destroy != NULL)
+        self->one_way_turn_destroy(self->one_way_turn_data);
+
+    self->one_way_turn = func;
+    self->one_way_turn_data = user_data;
+    self->one_way_turn_destroy = destroy;
 }
 
 guint
@@ -2090,6 +2115,28 @@ turn_end_is_held(ClawtTaskManager  *self,
         return TRUE;
     }
 
+    /*
+     * After the hold, which this check must not swallow: a one-way turn
+     * that also called clawtilla_task_progress armed a hold for the next
+     * real completion, and that hold is consumed above.  Before the
+     * child and wait vetoes, which would store @note as the progress
+     * note.  A one-way notice leaves the note as it was, and it is not
+     * a change anybody is waiting to hear.
+     *
+     * Only when every delivery in the turn that names this task was
+     * one-way.  Other work for the task in the same turn decides, and
+     * the callback is what can see that.  No callback is not one-way.
+     */
+    if (self->one_way_turn != NULL &&
+        self->one_way_turn(task, self->one_way_turn_data)) {
+        if (held_reason != NULL)
+            *held_reason = g_strdup(
+                "the turn was started by a one-way notice and carried "
+                "no other work for this task");
+
+        return TRUE;
+    }
+
     unfinished = clawt_task_manager_count_unfinished_children(self, task_id);
 
     if (unfinished > 0) {
@@ -2138,6 +2185,8 @@ turn_end_is_held(ClawtTaskManager  *self,
  * here, once, rather than at whichever call site last noticed:
  *
  *   - the assignee said so, through clawtilla_task_progress;
+ *   - the turn was a one-way notice about this task, and nothing else
+ *     in it was work for the task;
  *   - the task has work outstanding that it handed on itself;
  *   - the assignee set a wait for it that is still pending.
  *
@@ -4093,6 +4142,7 @@ clawt_task_manager_finalize(GObject *object)
     clawt_task_manager_set_pending_waits_func(self, NULL, NULL, NULL);
     clawt_task_manager_set_inferred_reviewer_func(self, NULL, NULL, NULL);
     clawt_task_manager_set_run_func(self, NULL, NULL, NULL);
+    clawt_task_manager_set_one_way_turn_func(self, NULL, NULL, NULL);
 
     G_OBJECT_CLASS(clawt_task_manager_parent_class)->finalize(object);
 }

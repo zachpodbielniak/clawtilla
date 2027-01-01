@@ -1712,6 +1712,14 @@ clawt_agent_deliver_merged(
 	setup = g_queue_peek_tail(self->pending);
 	setup->input = clawt_mailbox_item_copy(delivered);
 	setup->consult = consult;
+	/*
+	 * One-way only when every part about this task is.  Other work for
+	 * the same task decides the turn, and the copy is what the turn's
+	 * end reads.  The synthetic the router built does not carry the fold.
+	 */
+	clawt_mailbox_item_set_one_way(setup->input,
+		clawt_mailbox_items_one_way_about(items,
+			clawt_mailbox_item_get_task_id(setup->input)));
 
 	/*
 	 * One record naming every part, with the highest replay count among
@@ -1864,6 +1872,26 @@ fold_steer_into(
 
 	into->replies = into->replies || steer->replies;
 	into->consult = into->consult || steer->consult;
+
+	/*
+	 * Before the task id is dropped.  A steer about this task that is
+	 * not one-way is other work, so the closing text may settle it.  A
+	 * steer about a different task is not, and leaves the flag alone.
+	 * One-way steered into a turn that was not stays not.
+	 */
+	if (into->input != NULL && steer->input != NULL &&
+		clawt_mailbox_item_get_task_id(into->input) != NULL &&
+		(steer->task_id == NULL ||
+		 g_strcmp0(steer->task_id,
+			clawt_mailbox_item_get_task_id(into->input)) == 0)) {
+		g_autoptr(GPtrArray) both = g_ptr_array_new();
+
+		g_ptr_array_add(both, into->input);
+		g_ptr_array_add(both, steer->input);
+		clawt_mailbox_item_set_one_way(into->input,
+			clawt_mailbox_items_one_way_about(both,
+				clawt_mailbox_item_get_task_id(into->input)));
+	}
 
 	if (steer->origin != NULL &&
 		g_strcmp0(steer->origin, "user") != 0 &&
