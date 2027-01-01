@@ -1410,19 +1410,26 @@ ssh_describe(ClawtComputer *computer)
      * between the two filesystems until something is not where it was
      * put.
      */
-    g_string_append(out,
-        "\n\nYour own bash, read and write tools run on the machine "
-        "clawtilla itself is on, NOT over there. Only "
-        "clawtilla_computer_exec crosses the connection. A file you write "
-        "with `write` and then look for with clawtilla_computer_exec will "
-        "not be there, and neither will the other way round -- these are "
-        "two different computers with two different filesystems.");
+    if (self->sandbox == NULL ||
+        clawt_sandbox_get_exec_offered(self->sandbox)) {
+        g_string_append(out,
+            "\n\nYour own bash, read and write tools run on the machine "
+            "clawtilla itself is on, NOT over there. Only "
+            "clawtilla_computer_exec crosses the connection. A file you write "
+            "with `write` and then look for with clawtilla_computer_exec will "
+            "not be there, and neither will the other way round -- these are "
+            "two different computers with two different filesystems.");
 
-    g_string_append(out,
-        "\n\nclawtilla_computer_exec takes a command and its arguments, not "
-        "a shell line: every argument is quoted before it is sent, so '>', "
-        "'|', '&&', ';', '*' and '$VAR' arrive as literal text. To use any "
-        "of them, run a shell explicitly -- for example sh -c 'a > b'.");
+        g_string_append(out,
+            "\n\nclawtilla_computer_exec takes a command and its arguments, not "
+            "a shell line: every argument is quoted before it is sent, so '>', "
+            "'|', '&&', ';', '*' and '$VAR' arrive as literal text. To use any "
+            "of them, run a shell explicitly -- for example sh -c 'a > b'.");
+    } else {
+        g_string_append(out,
+            "\n\nYour own bash, read and write tools run on the machine "
+            "clawtilla itself is on, NOT over there.");
+    }
 
     if (self->workspace != NULL) {
         g_string_append_printf(out,
@@ -1433,7 +1440,8 @@ ssh_describe(ClawtComputer *computer)
     if (self->sandbox != NULL) {
         g_autofree gchar *confinement = clawt_sandbox_describe(self->sandbox);
 
-        g_string_append_printf(out, "\n\n%s", confinement);
+        if (*confinement != '\0')
+            g_string_append_printf(out, "\n\n%s", confinement);
     }
 
     /*

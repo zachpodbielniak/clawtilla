@@ -211,6 +211,11 @@ build_sandbox(ClawtAgentConfig *agent_config)
     clawt_sandbox_set_agent_confined(sandbox,
                                      clawt_agent_confine_wanted(agent_config));
 
+    clawt_sandbox_set_exec_offered(
+        sandbox,
+        clawt_mcp_tools_config_offers(agent_config,
+                                      "clawtilla_computer_exec"));
+
     return sandbox;
 }
 
@@ -842,6 +847,10 @@ create_for(ClawtAgentConfig  *agent_config,
             /* The agent's own tools are boxed here, not over there. */
             clawt_sandbox_set_agent_confined(
                 sandbox, clawt_agent_confine_wanted(agent_config));
+            clawt_sandbox_set_exec_offered(
+                sandbox,
+                clawt_mcp_tools_config_offers(agent_config,
+                                              "clawtilla_computer_exec"));
 
             clawt_ssh_computer_set_sandbox(CLAWT_SSH_COMPUTER(computer),
                                            sandbox);

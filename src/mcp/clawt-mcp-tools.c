@@ -4411,12 +4411,16 @@ settle_arguments(const gchar *tool_name, JsonObject *arguments)
  * differently the first time either was changed.
  */
 static gboolean
+role_may_assign(ClawtAgentConfig *config)
+{
+    return clawt_agent_config_get_boolean(config, "chief_of_staff") ||
+           clawt_team_role_of(config) == CLAWT_TEAM_LEAD;
+}
+
+static gboolean
 may_assign_to_somebody(ClawtAgent *agent)
 {
-    ClawtAgentConfig *mine = clawt_agent_get_config(agent);
-
-    if (!clawt_agent_config_get_boolean(mine, "chief_of_staff") &&
-        clawt_team_role_of(mine) != CLAWT_TEAM_LEAD)
+    if (!role_may_assign(clawt_agent_get_config(agent)))
         return FALSE;
 
     return (clawt_agent_get_caps(agent) & CLAWT_AGENT_CAPS_PEER_COMMS) != 0;
@@ -5665,6 +5669,53 @@ clawt_mcp_tools_cli_refusal(ClawtMcpTools *self, const gchar *agent_id,
         ? policy_refusal_text(mode, rule) : NULL;
 }
 
+/*
+ * tools.deny and tools.allow. Deny is applied after allow and wins, so a
+ * broad allow cannot quietly re-enable something specifically turned off.
+ */
+static gboolean
+lists_permit(ClawtAgentConfig *config, const gchar *tool_name)
+{
+    g_auto(GStrv) allow = NULL;
+    g_auto(GStrv) deny = NULL;
+    gsize i;
+
+    deny = clawt_agent_config_get_string_list(config, "tools.deny");
+    for (i = 0; deny != NULL && deny[i] != NULL; i++) {
+        if (g_strcmp0(deny[i], tool_name) == 0)
+            return FALSE;
+    }
+
+    allow = clawt_agent_config_get_string_list(config, "tools.allow");
+    if (allow == NULL || allow[0] == NULL)
+        return TRUE;
+
+    for (i = 0; allow[i] != NULL; i++) {
+        if (g_strcmp0(allow[i], tool_name) == 0)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+gboolean
+clawt_mcp_tools_config_offers(ClawtAgentConfig *config,
+                              const gchar      *tool_name)
+{
+    const ToolDefinition *tool;
+
+    g_return_val_if_fail(config != NULL, FALSE);
+    g_return_val_if_fail(tool_name != NULL, FALSE);
+
+    tool = find_tool(tool_name);
+
+    if (tool != NULL && tool->requirement == NEEDS_ASSIGNMENT &&
+        !role_may_assign(config))
+        return FALSE;
+
+    return lists_permit(config, tool_name);
+}
+
 gboolean
 clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
                              const gchar   *agent_id,
@@ -5673,9 +5724,6 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
     const ToolDefinition *tool;
     ClawtAgent *agent;
     ClawtAgentConfig *config;
-    g_auto(GStrv) allow = NULL;
-    g_auto(GStrv) deny = NULL;
-    gsize i;
 
     g_return_val_if_fail(CLAWT_IS_MCP_TOOLS(self), FALSE);
 
@@ -6223,26 +6271,7 @@ clawt_mcp_tools_is_permitted(ClawtMcpTools *self,
 
     config = clawt_agent_get_config(agent);
 
-    /*
-     * Deny is applied after allow and wins, so a broad allow cannot quietly
-     * re-enable something specifically turned off.
-     */
-    deny = clawt_agent_config_get_string_list(config, "tools.deny");
-    for (i = 0; deny != NULL && deny[i] != NULL; i++) {
-        if (g_strcmp0(deny[i], tool_name) == 0)
-            return FALSE;
-    }
-
-    allow = clawt_agent_config_get_string_list(config, "tools.allow");
-    if (allow == NULL || allow[0] == NULL)
-        return TRUE;
-
-    for (i = 0; allow[i] != NULL; i++) {
-        if (g_strcmp0(allow[i], tool_name) == 0)
-            return TRUE;
-    }
-
-    return FALSE;
+    return lists_permit(config, tool_name);
 }
 
 /* -- The roster ------------------------------------------------- */
@@ -6716,39 +6745,71 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
     if (self->tasks != NULL &&
         clawt_task_manager_get_store(self->tasks) != NULL &&
         clawt_mcp_tools_is_permitted(self, agent_id, "clawtilla_task_status"))
+    {
+        /* Both carry the role check: a member is offered neither. */
+        gboolean delegates = clawt_mcp_tools_is_permitted(
+            self, agent_id, "clawtilla_delegate");
+        gboolean links = clawt_mcp_tools_is_permitted(
+            self, agent_id, "clawtilla_task_link");
+
         g_string_append(out,
             "* Tasks are kept\n"
             "\n"
             "Every task is kept across a daemon restart, with a record of\n"
             "what happened to it, so a task id you were given yesterday still\n"
-            "answers ~clawtilla_task_status~ and ~clawtilla_task_result~ --\n"
-            "do not delegate the same work again because you cannot see it in\n"
-            "~clawtilla_task_list~, which lists open tasks and the last day's.\n"
+            "answers ~clawtilla_task_status~ and ~clawtilla_task_result~");
+
+        if (delegates)
+            g_string_append(out,
+                " --\n"
+                "do not delegate the same work again because you cannot see it in\n"
+                "~clawtilla_task_list~, which lists open tasks and the last day's.\n");
+        else
+            g_string_append(out,
+                ".\n"
+                "~clawtilla_task_list~ lists open tasks and the last day's.\n");
+
+        g_string_append(out,
             "If the daemon restarts while a task is running and nothing is\n"
             "left to carry it on, it is failed with that reason and can be\n"
             "retried; one you were waiting on reports back as usual.\n"
-            "\n"
-            "A delegation can wait for other tasks: pass their ids as\n"
-            "~after~ to ~clawtilla_delegate~ and it is held, then handed\n"
-            "over by itself once every one of them has completed -- do not\n"
-            "wait and delegate later, and do not poll. If one fails you are\n"
-            "told, and ~clawtilla_task_link~ changes what it waits for.\n"
-            "\n"
-            "Work that changes code goes in a checkout of its own. Give\n"
-            "~clawtilla_delegate~ a ~repo~ (the repository's absolute path\n"
-            "on the host, and a ~base~ ref if not its HEAD) and the assignee\n"
-            "gets a checkout on a branch of its own before the work is\n"
-            "handed over, and the operator can\n"
-            "read what changed as a diff. If an assignment names a checkout,\n"
+            "\n");
+
+        if (delegates) {
+            g_string_append(out,
+                "A delegation can wait for other tasks: pass their ids as\n"
+                "~after~ to ~clawtilla_delegate~ and it is held, then handed\n"
+                "over by itself once every one of them has completed -- do not\n"
+                "wait and delegate later, and do not poll. If one fails you are\n"
+                "told");
+            g_string_append(out, links
+                ? ", and ~clawtilla_task_link~ changes what it waits for.\n\n"
+                : ".\n\n");
+            g_string_append(out,
+                "Work that changes code goes in a checkout of its own. Give\n"
+                "~clawtilla_delegate~ a ~repo~ (the repository's absolute path\n"
+                "on the host, and a ~base~ ref if not its HEAD) and the assignee\n"
+                "gets a checkout on a branch of its own before the work is\n"
+                "handed over, and the operator can\n"
+                "read what changed as a diff.\n");
+        }
+
+        g_string_append(out,
+            "If an assignment names a checkout,\n"
             "work only there, commit on its branch, and do not push, merge\n"
             "or touch the repository itself unless asked.\n"
-            "\n"
-            "Work can belong to a project (your PROJECTS.org lists the ones\n"
-            "you work in): pass ~project~ to ~clawtilla_delegate~, or leave\n"
-            "it out and the work takes your own task's project, or the one\n"
-            "whose directory the ~repo~ is. A project past its budget may\n"
-            "refuse new work; the refusal says so.\n"
-            "\n"
+            "\n");
+
+        if (delegates)
+            g_string_append(out,
+                "Work can belong to a project (your PROJECTS.org lists the ones\n"
+                "you work in): pass ~project~ to ~clawtilla_delegate~, or leave\n"
+                "it out and the work takes your own task's project, or the one\n"
+                "whose directory the ~repo~ is. A project past its budget may\n"
+                "refuse new work; the refusal says so.\n"
+                "\n");
+
+        g_string_append(out,
             "Some work is reviewed before it counts as done. If yours is,\n"
             "finishing a task sends it to its reviewer instead of marking\n"
             "it complete, and changes come back to you as a message with\n"
@@ -6761,6 +6822,7 @@ clawt_mcp_tools_describe_for_agent(ClawtMcpTools *self, const gchar *agent_id)
             "~clawtilla_task_status~ shows the latest -- read them before\n"
             "you report a result.\n"
             "\n");
+    }
 
     /*
      * The room's own directory (VENTURE #213): one line on where ad-hoc

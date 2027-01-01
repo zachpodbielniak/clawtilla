@@ -250,6 +250,28 @@ void clawt_sandbox_set_private_home(ClawtSandbox *self, const gchar *home);
 void clawt_sandbox_set_agent_confined(ClawtSandbox *self, gboolean confined);
 
 /**
+ * clawt_sandbox_set_exec_offered:
+ * @self: a #ClawtSandbox
+ * @offered: whether the agent is offered clawtilla_computer_exec
+ *
+ * Without it clawt_sandbox_describe() says nothing about that tool or
+ * the box around it.  A new sandbox offers it.
+ *
+ * Since: 0.110.11
+ */
+void clawt_sandbox_set_exec_offered(ClawtSandbox *self, gboolean offered);
+
+/**
+ * clawt_sandbox_get_exec_offered:
+ * @self: a #ClawtSandbox
+ *
+ * Returns: what clawt_sandbox_set_exec_offered() was last told
+ *
+ * Since: 0.110.11
+ */
+gboolean clawt_sandbox_get_exec_offered(ClawtSandbox *self);
+
+/**
  * CLAWT_SANDBOX_LINK_WALK_LIMIT:
  *
  * The most entries clawt_sandbox_check_links() walks in one denied

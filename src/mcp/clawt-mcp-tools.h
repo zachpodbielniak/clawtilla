@@ -2012,6 +2012,23 @@ void clawt_mcp_tools_set_main_context(ClawtMcpTools *self,
                                       GMainContext  *context);
 
 /**
+ * clawt_mcp_tools_config_offers:
+ * @config: an agent's settings
+ * @tool_name: a built-in tool
+ *
+ * The part of clawt_mcp_tools_is_permitted() that the settings alone
+ * decide: the assigning role for a tool that assigns, then tools.deny
+ * and tools.allow.  For text written where there is no running agent to
+ * ask; it says nothing about capabilities.
+ *
+ * Returns: %TRUE if the settings offer the tool
+ *
+ * Since: 0.110.11
+ */
+gboolean clawt_mcp_tools_config_offers(ClawtAgentConfig *config,
+                                       const gchar      *tool_name);
+
+/**
  * clawt_mcp_tools_is_permitted:
  * @self: a #ClawtMcpTools
  * @agent_id: an agent

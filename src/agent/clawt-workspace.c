@@ -374,11 +374,7 @@ static const gchar AGENTS_ORG[] =
 "- *Ask, do not assume.* ~clawtilla_ask_agent~ sends the question and\n"
 "  returns at once. It does not wait: the answer comes back later as an\n"
 "  ordinary message, in its own turn.\n"
-"- *Delegate when you need to know it finished.* ~clawtilla_delegate~\n"
-"  hands work over and gives you a task id, and ~clawtilla_task_status~\n"
-"  is the only handle that tells you where it got to.\n"
-"- *Say why.* Every delegation carries a reason. The agent on the other\n"
-"  end has none of your context.\n"
+"{{delegate_etiquette}}"
 "- *Do not loop.* If a conversation with another agent has been round\n"
 "  twice without progress, stop and tell your human. The daemon enforces\n"
 "  a hop limit, but hitting it is a failure, not a safety net.\n"
@@ -436,8 +432,7 @@ static const gchar TOOLS_ORG[] =
 "*Pick the right one.* ~message_agent~ when you are informing;\n"
 "~ask_agent~ when you want an answer but can carry on without it --\n"
 "it *does not wait*, it queues the question and returns, and the reply\n"
-"arrives later as an ordinary message; ~delegate~ when you need to know\n"
-"the work finished, because a task id is the only thing you can check.\n"
+"arrives later as an ordinary message{{delegate_pick}}.\n"
 "\n"
 "** Priority\n"
 "\n"
@@ -457,11 +452,7 @@ static const gchar TOOLS_ORG[] =
 "asking whether you ever heard back. When you have the answer they were\n"
 "waiting for, tell them with this tool.\n"
 "\n"
-"* Delegating work\n"
-"\n"
-"~clawtilla_delegate~ hands work over and gives you a task id at once;\n"
-"~clawtilla_task_list~ shows everything you delegated, everything\n"
-"delegated to you, and what those turned into further down.\n"
+"{{delegate_intro}}"
 "\n"
 "A task does *not* get a session of its own. It lands in whichever\n"
 "conversation it arrived through and inherits the context already there,\n"
@@ -481,10 +472,7 @@ static const gchar TOOLS_ORG[] =
 "without writing something. Calling ~clawtilla_task_complete~ while it\n"
 "waits for them completes it with your real report.\n"
 "\n"
-"You do not have to do this for work you handed on with\n"
-"~clawtilla_delegate~: a task with children still running will not be\n"
-"closed by your turn ending. It is for everything else.\n"
-"\n"
+"{{delegate_children}}"
 "Both take an optional ~phase~, which puts the task in that column of\n"
 "the agent board: ~planning~, ~delegated~, ~reviewing~, ~gating~,\n"
 "~landing~ or ~blocked~. Any other name refuses the whole call and\n"
@@ -821,6 +809,10 @@ computer_blurb(ClawtAgentConfig *agent)
 {
     const gchar *type = clawt_agent_config_get_string(agent, "computer.type");
     g_autofree gchar *confined = clawt_workspace_confined_tools_text(agent);
+    gboolean exec = clawt_mcp_tools_config_offers(agent,
+                                                  "clawtilla_computer_exec");
+    gboolean state = clawt_mcp_tools_config_offers(agent,
+                                                   "clawtilla_computer_state");
 
     /*
      * A confined agent (VENTURE #431) is told what it has rather than the
@@ -837,13 +829,21 @@ computer_blurb(ClawtAgentConfig *agent)
             "the computer tools below will refuse. You work through "
             "conversation and the other agents' computers.");
 
+    /* A machine of its own that the agent cannot run anything in. */
+    if (!exec && (g_strcmp0(type, "container") == 0 ||
+                  g_strcmp0(type, "vm") == 0))
+        return g_strdup_printf(
+            "*You have a %s of your own, named ~clawt-%s~.* Running\n"
+            "commands in it is not offered to you. Your own bash, read\n"
+            "and write tools operate on the host filesystem.",
+            g_strcmp0(type, "vm") == 0 ? "virtual machine" : "container",
+            clawt_agent_config_get_id(agent));
+
     if (g_strcmp0(type, "container") == 0)
         return g_strdup_printf(
             "*You have a container of your own, named ~clawt-%s~.* It is\n"
             "isolated from the host: its filesystem is yours, and nothing\n"
-            "you do in it touches the machine clawtilla runs on. Paths\n"
-            "mounted in from the host are listed by\n"
-            "~clawtilla_computer_state~.\n"
+            "you do in it touches the machine clawtilla runs on.%s\n"
             "\n"
             "*Run every shell command in it, with\n"
             "~clawtilla_computer_exec~.* This is the part that is easy to\n"
@@ -855,7 +855,9 @@ computer_blurb(ClawtAgentConfig *agent)
             "\n"
             "Touch the host only when the user asks you to, and say so\n"
             "when you do.",
-            clawt_agent_config_get_id(agent));
+            clawt_agent_config_get_id(agent),
+            state ? " Paths\nmounted in from the host are listed by\n"
+                    "~clawtilla_computer_state~." : "");
 
     if (g_strcmp0(type, "vm") == 0)
         return g_strdup_printf(
@@ -888,12 +890,16 @@ computer_blurb(ClawtAgentConfig *agent)
             clawt_agent_config_get_id(agent));
 
     if (g_strcmp0(type, "host") == 0)
-        return g_strdup(
+        return g_strdup_printf(
             "*You have the real machine clawtilla runs on.* Real files, "
             "real processes, real network. Confinement is in force and "
-            "will refuse paths outside it -- ~clawtilla_computer_state~ "
-            "says which mode and what it allows. Treat every command as "
-            "affecting a machine somebody uses, because it does.");
+            "will refuse paths outside it%s. Treat every command as "
+            "affecting a machine somebody uses, because it does.",
+            state ? " -- ~clawtilla_computer_state~ says which mode and "
+                    "what it allows" : "");
+
+    if (!state)
+        return g_strdup_printf("*You have a computer of type ~%s~.*", type);
 
     return g_strdup_printf(
         "*You have a computer of type ~%s~.* Ask "
@@ -953,38 +959,8 @@ static const gchar SKILLS_BEGIN[] =
 static const gchar SKILLS_END[] =
     "# END clawtilla skills";
 
-static gchar *
-computer_section(ClawtAgentConfig *agent)
-{
-    const gchar *type = clawt_agent_config_get_string(agent,
-                                                      "computer.type");
-    g_autofree gchar *blurb = NULL;
-
-    if (type == NULL || g_strcmp0(type, "none") == 0)
-        return g_strdup(
-            "* Your computer\n"
-            "\n"
-            "*You have no computer.* There is nothing to run commands on,\n"
-            "and the computer tools are not offered to you -- so do not\n"
-            "go looking for them. You work through conversation and, when\n"
-            "something needs a machine, through the other agents that\n"
-            "have one.\n"
-            "\n"
-            "Your own ~read~, ~write~, ~edit~ and ~bash~ still run where\n"
-            "clawtilla runs. That is the host, not a computer of yours.\n");
-
-    blurb = computer_blurb(agent);
-
-    /*
-     * The marked region goes in empty. The daemon fills it at every
-     * agent start, because it is the only thing that knows what the
-     * computer actually ended up with -- including the fleet's shared
-     * folders, which this function cannot see.
-     */
-    return g_strdup_printf(
-        "* Your computer\n\n%s\n\n%s\n%s\n%s", blurb,
-        COMPUTER_BEGIN, COMPUTER_END,
-"\n"
+/* Only for an agent that is offered clawtilla_computer_exec. */
+static const gchar EXEC_HELP[] =
 "Check the exit code. It is the real one.\n"
 "\n"
 "** exec takes a command, not a shell line\n"
@@ -1023,7 +999,42 @@ computer_section(ClawtAgentConfig *agent)
 "Your computer's description above lists every share as\n"
 "~host path = the path inside~. Looking for the inside path on the host\n"
 "finds nothing, which reads exactly like a share that was never set up.\n"
-"\n"
+"\n";
+
+static gchar *
+computer_section(ClawtAgentConfig *agent)
+{
+    const gchar *type = clawt_agent_config_get_string(agent,
+                                                      "computer.type");
+    g_autofree gchar *blurb = NULL;
+
+    if (type == NULL || g_strcmp0(type, "none") == 0)
+        return g_strdup(
+            "* Your computer\n"
+            "\n"
+            "*You have no computer.* There is nothing to run commands on,\n"
+            "and the computer tools are not offered to you -- so do not\n"
+            "go looking for them. You work through conversation and, when\n"
+            "something needs a machine, through the other agents that\n"
+            "have one.\n"
+            "\n"
+            "Your own ~read~, ~write~, ~edit~ and ~bash~ still run where\n"
+            "clawtilla runs. That is the host, not a computer of yours.\n");
+
+    blurb = computer_blurb(agent);
+
+    /*
+     * The marked region goes in empty. The daemon fills it at every
+     * agent start, because it is the only thing that knows what the
+     * computer actually ended up with -- including the fleet's shared
+     * folders, which this function cannot see.
+     */
+    return g_strdup_printf(
+        "* Your computer\n\n%s\n\n%s\n%s\n%s%s%s", blurb,
+        COMPUTER_BEGIN, COMPUTER_END,
+"\n",
+        clawt_mcp_tools_config_offers(agent, "clawtilla_computer_exec")
+            ? EXEC_HELP : "",
 "* What is shared with your computer\n"
 "\n"
 "Two directories, always, unless somebody turned them off.\n"
@@ -1122,6 +1133,56 @@ loader_is_legacy(const gchar *contents)
     return lines > 0;
 }
 
+/*
+ * The template text about delegating, for an agent that is offered
+ * clawtilla_delegate.  Everybody else gets what an assignee needs and
+ * nothing that names the tool.
+ */
+static void
+insert_delegating_values(GHashTable *values, ClawtAgentConfig *agent)
+{
+    gboolean delegates = clawt_mcp_tools_config_offers(agent,
+                                                       "clawtilla_delegate");
+
+    g_hash_table_insert(values, g_strdup("delegate_etiquette"),
+        g_strdup(delegates
+            ? "- *Delegate when you need to know it finished.* "
+              "~clawtilla_delegate~\n"
+              "  hands work over and gives you a task id, and "
+              "~clawtilla_task_status~\n"
+              "  is the only handle that tells you where it got to.\n"
+              "- *Say why.* Every delegation carries a reason. The agent on "
+              "the other\n"
+              "  end has none of your context.\n"
+            : ""));
+    g_hash_table_insert(values, g_strdup("delegate_pick"),
+        g_strdup(delegates
+            ? "; ~delegate~ when you need to know\n"
+              "the work finished, because a task id is the only thing you "
+              "can check"
+            : ""));
+    g_hash_table_insert(values, g_strdup("delegate_intro"),
+        g_strdup(delegates
+            ? "* Delegating work\n"
+              "\n"
+              "~clawtilla_delegate~ hands work over and gives you a task id "
+              "at once;\n"
+              "~clawtilla_task_list~ shows everything you delegated, "
+              "everything\n"
+              "delegated to you, and what those turned into further down.\n"
+            : "* Tasks\n"
+              "\n"
+              "~clawtilla_task_list~ shows the work delegated to you.\n"));
+    g_hash_table_insert(values, g_strdup("delegate_children"),
+        g_strdup(delegates
+            ? "You do not have to do this for work you handed on with\n"
+              "~clawtilla_delegate~: a task with children still running will "
+              "not be\n"
+              "closed by your turn ending. It is for everything else.\n"
+              "\n"
+            : ""));
+}
+
 static GHashTable *
 build_values(ClawtAgentConfig *agent)
 {
@@ -1165,6 +1226,7 @@ build_values(ClawtAgentConfig *agent)
                         g_strdup(type != NULL ? type : "none"));
     g_hash_table_insert(values, g_strdup("computer_section"),
                         computer_section(agent));
+    insert_delegating_values(values, agent);
     g_hash_table_insert(values, g_strdup("includes"), build_includes(agent));
 
     /*
@@ -3519,8 +3581,8 @@ clawt_workspace_confined_tools_text(ClawtAgentConfig *agent)
 
     return g_strdup_printf(
         "[clawtilla] Your own shell and file tools are turned off "
-        "(computer.confine_tools): you work only in %s. Run programs with "
-        "clawtilla_computer_exec; read, write and change files with "
+        "(computer.confine_tools): you work only in %s. %s, write "
+        "and change files with "
         "clawtilla_computer_read, clawtilla_computer_write and "
         "clawtilla_computer_edit; find them with clawtilla_computer_glob "
         "and clawtilla_computer_grep. Every path you give them is a path "
@@ -3529,7 +3591,10 @@ clawt_workspace_confined_tools_text(ClawtAgentConfig *agent)
         "($CLAWT_SESSION_DIR holds its name as the host spells it). "
         "Anything that says your bash, read or write tools run on the host "
         "is out of date for you.",
-        where, home != NULL ? home : "(none)",
+        where,
+        clawt_mcp_tools_config_offers(agent, "clawtilla_computer_exec")
+            ? "Run programs with clawtilla_computer_exec; read" : "Read",
+        home != NULL ? home : "(none)",
         home != NULL ? home : "", home != NULL ? G_DIR_SEPARATOR_S : "",
         sessions != NULL ? sessions : "your workspace");
 }
@@ -3597,11 +3662,13 @@ clawt_workspace_plan_computer(ClawtAgentConfig *agent,
         "\n"
         "A path on the *left* of an = is on the host, which is where your\n"
         "own ~read~, ~write~ and ~bash~ run. The path on the right is\n"
-        "where the same files are inside the computer, which is where\n"
-        "~clawtilla_computer_exec~ runs. Using the wrong one is the most\n"
-        "common way to conclude a shared folder is missing.\n"
+        "where the same files are inside the computer%s. Using the wrong\n"
+        "one is the most common way to conclude a shared folder is missing.\n"
         "%s\n",
-        COMPUTER_BEGIN, described, COMPUTER_END);
+        COMPUTER_BEGIN, described,
+        clawt_mcp_tools_config_offers(agent, "clawtilla_computer_exec")
+            ? ", which is where\n~clawtilla_computer_exec~ runs" : "",
+        COMPUTER_END);
 
     plan_region(agent, plan, "TOOLS.org", COMPUTER_BEGIN, COMPUTER_END,
                 section);

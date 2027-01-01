@@ -11859,6 +11859,42 @@ test_tmp_sweep_waits_for_tasks(void)
 	daemon_teardown(&fixture);
 }
 
+/*
+ * The "Tasks are kept" region tells a member what an assignee needs, and
+ * names the delegating tools only to who may assign (#1122).
+ */
+static void
+test_kept_region_names_delegate_only_to_who_may_assign(void)
+{
+	static const gchar *const agents[] = { "chief", "lead", "hand" };
+	DaemonFixture fixture = { 0 };
+	guint i;
+
+	daemon_setup_full(&fixture, NULL, CLI_TEAM);
+
+	for (i = 0; i < G_N_ELEMENTS(agents); i++) {
+		g_autofree gchar *whole = clawt_mcp_tools_describe_for_agent(
+			fixture.daemon->mcp_tools, agents[i]);
+		const gchar *start = strstr(whole, "* Tasks are kept");
+		const gchar *end = (start != NULL) ? strstr(start + 2, "\n* ") : NULL;
+		g_autofree gchar *region = NULL;
+		gboolean assigns = g_strcmp0(agents[i], "hand") != 0;
+
+		g_assert_nonnull(start);
+		region = (end != NULL) ? g_strndup(start, end - start)
+		                       : g_strdup(start);
+		g_assert_nonnull(strstr(region, "If an assignment names a checkout"));
+		g_assert_nonnull(strstr(region, "finishing a task sends it"));
+		g_assert_nonnull(strstr(region, "The operator can comment"));
+		g_assert_cmpint(strstr(region, "clawtilla_delegate") != NULL, ==,
+		                assigns);
+		g_assert_cmpint(strstr(region, "clawtilla_task_link") != NULL, ==,
+		                assigns);
+	}
+
+	daemon_teardown(&fixture);
+}
+
 int
 main(
 	int   argc,
@@ -11971,6 +12007,8 @@ main(
 	                test_a_restart_never_retries_cancelled_or_outward);
 	g_test_add_func("/task-store/daemon/restart-retries-on-the-loop",
 	                test_a_restart_retries_without_holding_the_loop);
+	g_test_add_func("/task-store/kept-region-names-delegate-to-assigners",
+	                test_kept_region_names_delegate_only_to_who_may_assign);
 	g_test_add_func("/task-store/daemon/restart-kept-open",
 	                test_a_restart_keeps_a_task_its_assignee_kept_open);
 	g_test_add_func("/task-store/daemon/restart-resumed-turn",

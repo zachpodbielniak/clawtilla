@@ -718,7 +718,7 @@ test_scaffold_describes_this_agent(void)
      * The enumeration is written by the daemon from the live list, so a
      * scaffold-only test is not where it can be checked.
      */
-    g_assert_nonnull(strstr(tools, "clawtilla_delegate"));
+    g_assert_nonnull(strstr(tools, "clawtilla_message_user"));
     g_assert_nonnull(strstr(tools, "# BEGIN clawtilla tools"));
 
     /* And its own computer, described rather than left to discovery. */
@@ -3279,6 +3279,85 @@ test_a_region_body_cannot_end_the_region(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * The scaffold and the computer region name a tool only to an agent that
+ * is offered it (#1122).
+ */
+static void
+check_named(const gchar *agent_yaml, const gchar *tool, gboolean named)
+{
+    static const gchar *const files[] = { "TOOLS.org", "AGENTS.org", NULL };
+    Fixture fixture = { 0 };
+    ClawtAgentConfig *agent;
+    g_autoptr(GError) error = NULL;
+    gboolean found = FALSE;
+    guint i;
+
+    fixture_setup(&fixture, agent_yaml);
+    agent = first_agent(&fixture);
+
+    g_assert_true(clawt_workspace_scaffold(agent, &error));
+    g_assert_no_error(error);
+    g_assert_true(clawt_workspace_update_computer(
+        agent, "You have a computer.", &error));
+    g_assert_no_error(error);
+
+    for (i = 0; files[i] != NULL; i++) {
+        g_autofree gchar *contents = read_workspace_file(agent, files[i]);
+
+        g_assert_nonnull(contents);
+        g_assert_null(strstr(contents, "{{"));
+        if (strstr(contents, tool) != NULL) {
+            g_test_message("%s names %s", files[i], tool);
+            found = TRUE;
+        }
+    }
+
+    g_assert_cmpint(found, ==, named);
+    fixture_teardown(&fixture);
+}
+
+static void
+test_scaffold_names_exec_only_when_offered(void)
+{
+    static const gchar *const types[] = { "container", "vm" };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(types); i++) {
+        g_autofree gchar *allowed = g_strdup_printf(
+            "agents:\n  - id: scribe\n    computer:\n      type: %s\n",
+            types[i]);
+        g_autofree gchar *denied = g_strdup_printf(
+            "%s    tools:\n      deny: [clawtilla_computer_exec, "
+            "clawtilla_computer_state]\n", allowed);
+
+        check_named(allowed, "clawtilla_computer_exec", TRUE);
+        /* Only the container text names computer_state. */
+        check_named(allowed, "clawtilla_computer_state", i == 0);
+        check_named(denied, "clawtilla_computer_exec", FALSE);
+        check_named(denied, "clawtilla_computer_state", FALSE);
+    }
+}
+
+static void
+test_scaffold_names_delegate_only_to_who_may_assign(void)
+{
+    const gchar *member = "agents:\n  - id: scribe\n    team: crew\n";
+    const gchar *chief = "agents:\n  - id: scribe\n    chief_of_staff: true\n";
+    const gchar *lead = "agents:\n  - id: scribe\n    team: crew\n"
+                        "    team_role: lead\n";
+    const gchar *muzzled = "agents:\n  - id: scribe\n"
+                           "    chief_of_staff: true\n"
+                           "    tools:\n      deny: [clawtilla_delegate]\n";
+
+    check_named(member, "clawtilla_delegate", FALSE);
+    check_named(member, "~delegate~", FALSE);
+    check_named(muzzled, "clawtilla_delegate", FALSE);
+    check_named(chief, "clawtilla_delegate", TRUE);
+    check_named(chief, "~delegate~", TRUE);
+    check_named(lead, "clawtilla_delegate", TRUE);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3296,6 +3375,10 @@ main(int argc, char *argv[])
                     test_loader_lists_the_effective_files);
     g_test_add_func("/workspace/agent-maintains-its-own-files",
                     test_the_agent_is_told_to_maintain_its_own_files);
+    g_test_add_func("/workspace/scaffold-names-exec-when-offered",
+                    test_scaffold_names_exec_only_when_offered);
+    g_test_add_func("/workspace/scaffold-names-delegate-to-assigners",
+                    test_scaffold_names_delegate_only_to_who_may_assign);
     g_test_add_func("/workspace/scaffold-writes-the-set",
                     test_scaffold_writes_the_standard_set);
     g_test_add_func("/workspace/scaffold-never-overwrites",

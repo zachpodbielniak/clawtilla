@@ -1930,8 +1930,10 @@ host_describe(ClawtComputer *computer)
 
     g_string_append_printf(
         out,
-        "You can run commands on the machine clawtilla itself is running "
-        "on. %s", confinement);
+        "%s the machine clawtilla itself is running on. %s",
+        clawt_sandbox_get_exec_offered(self->sandbox)
+            ? "You can run commands on" : "Your computer is",
+        confinement);
 
     /*
      * The mounts are listed by name, because an agent told only what it

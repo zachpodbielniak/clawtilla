@@ -45,6 +45,8 @@ struct _ClawtSandbox {
      */
     gchar            *private_home;
     gboolean          agent_confined;
+    /* Inverted so that a new sandbox offers the tool. */
+    gboolean          exec_withheld;
 
     /* Symlinks to recreate inside: pairs of (link path, target). */
     GPtrArray        *symlinks;
@@ -503,6 +505,22 @@ clawt_sandbox_set_agent_confined(ClawtSandbox *self, gboolean confined)
     g_return_if_fail(CLAWT_IS_SANDBOX(self));
 
     self->agent_confined = confined;
+}
+
+void
+clawt_sandbox_set_exec_offered(ClawtSandbox *self, gboolean offered)
+{
+    g_return_if_fail(CLAWT_IS_SANDBOX(self));
+
+    self->exec_withheld = !offered;
+}
+
+gboolean
+clawt_sandbox_get_exec_offered(ClawtSandbox *self)
+{
+    g_return_val_if_fail(CLAWT_IS_SANDBOX(self), FALSE);
+
+    return !self->exec_withheld;
 }
 
 void
@@ -2027,6 +2045,25 @@ clawt_sandbox_describe(ClawtSandbox *self)
     ensure_resolved(self);
 
     out = g_string_new(NULL);
+
+    /*
+     * Everything below but the last two cases describes the box around
+     * clawtilla_computer_exec, so an agent without that tool is told
+     * only about its own.
+     */
+    if (self->exec_withheld) {
+        if (self->agent_confined)
+            g_string_append(out,
+                "Your own Bash, Read and Write tools are confined, in a "
+                "bubblewrap sandbox that holds your workspace and what "
+                "your configuration grants; a path missing there is "
+                "missing on purpose.");
+        else if (self->mode == CLAWT_CONFINE_NONE)
+            g_string_append(out,
+                "You are running on the host with no restrictions.");
+
+        return g_string_free(out, FALSE);
+    }
 
     switch (self->mode) {
     case CLAWT_CONFINE_NONE:

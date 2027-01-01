@@ -2008,6 +2008,49 @@ test_ssh_description_knows_the_agent_is_confined(void)
     g_assert_null(strstr(described, "run on the host outside it"));
 }
 
+/*
+ * A computer's description names clawtilla_computer_exec only for an
+ * agent that is offered it.
+ */
+static void
+test_description_names_exec_only_when_offered(void)
+{
+    static const gchar *const kinds[] = {
+        "type: host\n      host:\n        confirm_host_control: true\n"
+        "        confine: workspace\n",
+        "type: ssh\n      ssh:\n        host: example.invalid\n"
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+        guint denied;
+
+        for (denied = 0; denied < 2; denied++) {
+            g_autoptr(ClawtConfig) config = NULL;
+            g_autoptr(ClawtComputer) computer = NULL;
+            g_autoptr(GError) error = NULL;
+            g_autofree gchar *yaml = g_strdup_printf(
+                "agents:\n  - id: chief\n%s    computer:\n      %s",
+                denied ? "    tools:\n"
+                         "      deny: [clawtilla_computer_exec]\n" : "",
+                kinds[i]);
+            g_autofree gchar *described = NULL;
+            ClawtAgentConfig *agent = agent_from_yaml(&config, yaml);
+
+            computer = clawt_computer_factory_create(agent, NULL, NULL,
+                                                     &error);
+            g_assert_no_error(error);
+            described = clawt_computer_describe(computer);
+
+            if (denied)
+                g_assert_null(strstr(described, "clawtilla_computer_exec"));
+            else
+                g_assert_nonnull(strstr(described,
+                                        "clawtilla_computer_exec"));
+        }
+    }
+}
+
 /* A host computer without the confirmation is refused here as well as at
  * config load, because the cost of checking twice is nothing. */
 static void
@@ -7780,6 +7823,8 @@ main(int argc, char *argv[])
                     test_desktop_description_states_the_grant);
 
     g_test_add_func("/computer/factory/default", test_factory_builds_the_configured_backend);
+    g_test_add_func("/computer/description-names-exec-when-offered",
+                    test_description_names_exec_only_when_offered);
     g_test_add_func("/computer/factory/unconfirmed-host",
                     test_factory_refuses_unconfirmed_host);
     g_test_add_func("/computer/ssh-description-agent-confined",
