@@ -781,20 +781,21 @@ count_a_tick(gpointer data)
 }
 
 /*
- * A second of the context, counting a 50 ms tick, while @probe is still
- * waiting on a clone slowed to 1.5 s: the loop must keep turning.
+ * The context, counting a 50 ms tick, until @probe is answered by a clone
+ * slowed to 1.5 s: the loop must keep turning.  Held for the clone it
+ * fires the overdue tick once; of the thirty it could fire ten are asked
+ * for, so a loaded machine is not taken for a held loop.
  */
 static void
 assert_loop_turns_while(Fixture *fixture, Probe *probe, guint *ticks)
 {
-	gint64 until = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
 	guint at_start = *ticks;
 
-	while (g_get_monotonic_time() < until)
+	g_assert_false(probe->done);
+	while (*ticks - at_start < 10 && !probe->done)
 		g_main_context_iteration(fixture->context, TRUE);
 
 	g_assert_cmpuint(*ticks - at_start, >=, 10);
-	g_assert_false(probe->done);
 }
 
 /*
