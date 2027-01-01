@@ -190,12 +190,23 @@ read_all(Fixture *fixture, const gchar *agent_id)
  * delivery sets the agent busy at once, and a fresh session is never
  * started under a running turn, so a test that hands a task over and
  * then expects the next new task to start one ends the turn between.
+ * Every delivery that waits for its turn has it, and it is over.
  */
 static void
 end_turn(Fixture *fixture, const gchar *agent_id)
 {
-	clawt_agent_set_activity(clawt_agent_manager_get(fixture->agents,
-	                                                 agent_id), FALSE, NULL);
+	ClawtAgent *agent = clawt_agent_manager_get(fixture->agents, agent_id);
+	g_autofree gchar *chief = clawt_room_manager_direct_id("chief", agent_id);
+	g_autofree gchar *user = clawt_room_manager_direct_id("user", agent_id);
+	const gchar *rooms[] = { chief, user };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rooms); i++)
+		while (clawt_agent_awaits_turn_in(agent, rooms[i])) {
+			clawt_agent_note_typing(agent, rooms[i], TRUE);
+			clawt_agent_note_typing(agent, rooms[i], FALSE);
+		}
+	clawt_agent_set_activity(agent, FALSE, NULL);
 }
 
 /* Busy, as just after a delivery: a turn is running. */

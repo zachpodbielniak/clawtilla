@@ -700,7 +700,10 @@ test_the_room_goes_with_the_task(void)
 	wait_for_said(&fixture, room_of(&fixture, "chief", "worker"), "worker",
 		"Handed the parser on.");
 
-	/* The delegator's correction, in the task's own session. */
+	/* The delegator's correction, in the task's own session, between
+	 * two turns of the new owner's. */
+	turn(&fixture, &helper, room, TRUE);
+	turn(&fixture, &helper, room, FALSE);
 	said = tool_ok(&fixture, "chief", NULL, "clawtilla_message_agent",
 		g_strdup("{\"agent_id\":\"helper\","
 		         "\"body\":\"Mind the tabs.\"}"));
@@ -1147,7 +1150,10 @@ test_a_brief_still_queued_is_withdrawn(void)
 	chief_moves(&fixture, &chief, task);
 	assert_members(&fixture, room, "chief", "helper");
 
-	/* What was said about the work went with it, saying whom it was for. */
+	/* What was said about the work went with it, saying whom it was for:
+	 * after the turn that the handoff itself starts. */
+	turn(&fixture, &helper, room, TRUE);
+	turn(&fixture, &helper, room, FALSE);
 	{
 		g_autoptr(JsonObject) in = link_expect_message(&fixture, &helper,
 			"Mind the tabs.");

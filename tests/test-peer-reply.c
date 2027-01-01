@@ -833,6 +833,8 @@ start_task_turn(Fixture *fixture, ClawtTaskManager *tasks, ClawtAgent *alpha,
     clawt_mailbox_router_set_task_manager(fixture->router, tasks);
     give_agent_a_link(fixture, alpha);
     clawt_agent_set_activity(alpha, TRUE, "beta");
+    clawt_agent_deliver_turn(alpha, room, 0, TRUE, "beta",
+                             clawt_task_get_id(task));
     clawt_agent_note_typing(alpha, room, TRUE);
 
     return task;
@@ -1002,9 +1004,9 @@ assert_delegators_answer_stays_out_of_the_direct_room(const gchar *worker_id,
 /*
  * What beta says to alpha in their direct room about a running task with
  * a checkout is handed over at once, in the task's room and as the
- * task's, whether or not a turn is running there: nothing waits for a
- * turn that may never come.  The one item that does wait -- a result,
- * for a room whose turn is running -- goes out when that turn ends.
+ * task's: steered into the turn running there, or to start one, so
+ * nothing waits for a turn that may never come.  What does wait -- a
+ * result, for a room whose turn is running -- goes out when it ends.
  */
 static void
 test_a_delegators_message_is_moved_not_held(void)
@@ -1035,7 +1037,8 @@ test_a_delegators_message_is_moved_not_held(void)
     task_id_frame = g_strdup_printf("\"task_id\":\"%s\"",
                                     clawt_task_get_id(task));
 
-    /* While the task's turn runs. */
+    /* While the task's turn runs, which takes a steer. */
+    clawt_link_set_can_steer(clawt_agent_get_link(alpha), TRUE);
     g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
                         "alpha", "and mind the tests", NULL, 0, &error), >, 0);
     g_assert_no_error(error);
@@ -1068,7 +1071,10 @@ test_a_delegators_message_is_moved_not_held(void)
     g_assert_nonnull(strstr(released, "the second one"));
     g_assert_nonnull(strstr(released, task_room_frame));
 
-    /* And with no turn anywhere. */
+    /* And with no turn anywhere, that one's being over. */
+    clawt_agent_note_typing(alpha, room, TRUE);
+    clawt_agent_note_typing(alpha, room, FALSE);
+    clawt_agent_set_activity(alpha, FALSE, NULL);
     g_assert_cmpint(clawt_mailbox_router_send_to(fixture.router, "beta",
                         "alpha", "ship it", NULL, 0, &error), >, 0);
     g_assert_no_error(error);
