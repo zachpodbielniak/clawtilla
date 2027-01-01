@@ -870,6 +870,218 @@ receipt_int(Job *job, const gchar *key)
                                                     key, 0);
 }
 
+/* ── Whose ticket it is ──────────────────────────────────────────── */
+
+/*
+ * A ticket belongs to the last task that took it.  This is the one place
+ * that says so; intake, a named ticket and every write to a ticket ask it.
+ *
+ * A task may *take* a ticket when
+ *   - its reference is empty, this task's own, or that of a task of this
+ *     host linked to this very ticket; another system's, another host's,
+ *     a `note:` one, or one this store cannot vouch for is somebody
+ *     else's; and
+ *   - no other unfinished task holds it.  A stalled task counts as
+ *     finished: it can still be cancelled or accepted later, which is why
+ *     taking a ticket is written down, below.
+ *
+ * Taking it passes the ticket on (ticket_pass_on()): each task that had it
+ * is marked %CLAWT_VENTURE_REF_PASSED, and never writes to it again
+ * whatever becomes of it -- cancelled, accepted, or retried and then
+ * cancelled (VENTURE #1089).  That mark is what covers a write VENTURE
+ * would have accepted without a 409.
+ *
+ * A task that has written its reference *keeps* the ticket until it passes
+ * on, or until the ticket is seen to carry a reference that is not its
+ * own -- written by hand, or by another daemon.  One whose reference was
+ * cleared and that nobody else took is still its task's.
+ */
+
+/*
+ * Whether @ref is of a ticket on @base.  Two connectors can point at two
+ * VENTUREs, and both have a ticket #1.
+ */
+static gboolean
+ref_is_on(const ClawtVentureRef *ref, const gchar *base)
+{
+    g_autofree gchar *root = NULL;
+    gsize len;
+
+    if (ref->url == NULL || base == NULL)
+        return FALSE;
+
+    len = strlen(base);
+    if (len > 0 && base[len - 1] == '/')
+        len--;
+
+    root = g_strdup_printf("%.*s/", (gint)len, base);
+    return g_str_has_prefix(ref->url, root);
+}
+
+/* Whether the task of @ref has written its reference onto the ticket. */
+static gboolean
+ref_has_taken(const ClawtVentureRef *ref)
+{
+    g_autofree gchar *ours = task_ref_text(ref->task_id);
+    g_autoptr(JsonNode) snap = (ref->snapshot != NULL)
+        ? json_from_string(ref->snapshot, NULL) : NULL;
+
+    return snap != NULL && JSON_NODE_HOLDS_OBJECT(snap) &&
+           g_strcmp0(json_object_get_string_member_with_default(
+                         json_node_get_object(snap), "external_ref", NULL),
+                     ours) == 0;
+}
+
+/*
+ * Why @task_id may not take @ticket, or keep it when it @has_taken it
+ * already; %NULL when it may.  @ext is the reference the ticket carries
+ * as VENTURE has just shown it, or %NULL when it was not read.  @task_id
+ * is %NULL for intake, which asks before there is a task.
+ */
+static gchar *
+ticket_refusal(ClawtVentureMirror *self, const gchar *base, gint64 ticket,
+               const gchar *task_id, gboolean has_taken, const gchar *ext)
+{
+    g_autofree gchar *ours = (task_id != NULL) ? task_ref_text(task_id) : NULL;
+    g_autofree gchar *holder = NULL;
+    g_autoptr(GPtrArray) tasks = NULL;
+    guint i;
+
+    if (!has_taken) {
+        holder = clawt_task_store_venture_ticket_holder(self->store, ticket,
+                                                        task_id);
+        if (holder != NULL) {
+            g_autofree gchar *theirs = task_ref_text(holder);
+
+            return g_strdup_printf("it is the ticket of task %s, which is "
+                                   "still open (reference %s)", holder,
+                                   theirs);
+        }
+    }
+
+    if (ext != NULL && *ext != '\0' && g_strcmp0(ext, ours) != 0) {
+        g_autofree gchar *prefix = task_ref_text("");
+        g_autoptr(ClawtVentureRef) named = NULL;
+
+        /* "note:" refs are not tasks', so none is found for one. */
+        if (!has_taken && g_str_has_prefix(ext, prefix))
+            named = clawt_task_store_venture_ref(self->store,
+                                                 ext + strlen(prefix));
+
+        if (named == NULL || named->ticket_id != ticket)
+            return g_strdup_printf("it already carries the reference %s",
+                                   ext);
+    }
+
+    if (!has_taken)
+        return NULL;
+
+    /*
+     * Two tasks linked to one ticket by a version that did not mark the
+     * older one: the newer has it.  Ids sort by when they were made.
+     */
+    tasks = clawt_task_store_venture_tasks_for_ticket(self->store, ticket);
+
+    for (i = 0; i < tasks->len; i++) {
+        const gchar *other = g_ptr_array_index(tasks, i);
+        g_autoptr(ClawtVentureRef) ref = NULL;
+
+        if (g_strcmp0(other, task_id) <= 0)
+            continue;
+
+        ref = clawt_task_store_venture_ref(self->store, other);
+
+        if (ref != NULL && g_strcmp0(ref->state, "synced") == 0 &&
+            ref_is_on(ref, base))
+            return g_strdup_printf("it went on to task %s", other);
+    }
+
+    return NULL;
+}
+
+/* @task_id takes @ticket on @base: nobody who had it has it any more. */
+static void
+ticket_pass_on(ClawtVentureMirror *self, const gchar *base, gint64 ticket,
+               const gchar *task_id)
+{
+    g_autoptr(GPtrArray) tasks =
+        clawt_task_store_venture_tasks_for_ticket(self->store, ticket);
+    guint i;
+
+    for (i = 0; i < tasks->len; i++) {
+        const gchar *other = g_ptr_array_index(tasks, i);
+        g_autoptr(ClawtVentureRef) ref = NULL;
+
+        if (g_strcmp0(other, task_id) == 0)
+            continue;
+
+        ref = clawt_task_store_venture_ref(self->store, other);
+
+        if (ref == NULL || !ref_is_on(ref, base) ||
+            (g_strcmp0(ref->state, "synced") != 0 &&
+             g_strcmp0(ref->state, "dead") != 0))
+            continue;
+
+        g_free(ref->state);
+        ref->state = g_strdup(CLAWT_VENTURE_REF_PASSED);
+        g_free(ref->reason);
+        ref->reason = g_strdup_printf("ticket #%" G_GINT64_FORMAT " went on "
+                                      "to task %s, and is no longer this "
+                                      "task's to write", ticket, task_id);
+        clawt_task_store_put_venture_ref(self->store, ref, NULL);
+    }
+}
+
+/*
+ * The end of a row of a task whose ticket is another's now.  The run is
+ * the task's own record, not the ticket's: one still open is closed.
+ */
+static void
+job_passed(Job *job)
+{
+    if (g_strcmp0(job->row->kind, "note") != 0 &&
+        receipt_int(job, "_run") > 0)
+        step_run(job);
+    else
+        job_done(job);
+}
+
+/*
+ * Asked before anything is written to the job's ticket; @shown is the
+ * ticket when it has just been read, or %NULL.  %FALSE when the ticket is
+ * not this task's, and then the job has ended, or goes on without it.
+ */
+static gboolean
+job_has_ticket(Job *job, JsonObject *shown)
+{
+    gboolean taken = ref_has_taken(job->ref);
+    gint64 ticket = job->ref->ticket_id;
+    g_autofree gchar *refusal = ticket_refusal(
+        job->mirror, job->writer->base, ticket, job->row->task_id, taken,
+        shown != NULL ? json_object_get_string_member_with_default(
+                            shown, "external_ref", "") : NULL);
+
+    if (refusal == NULL) {
+        if (!taken)
+            ticket_pass_on(job->mirror, job->writer->base, ticket,
+                           job->row->task_id);
+        return TRUE;
+    }
+
+    g_free(job->ref->state);
+    job->ref->state = g_strdup(taken ? CLAWT_VENTURE_REF_PASSED
+                                     : CLAWT_VENTURE_REF_UNBOUND);
+    g_free(job->ref->reason);
+    job->ref->reason = g_strdup_printf("ticket #%" G_GINT64_FORMAT " is not "
+                                       "this task's to write: %s", ticket,
+                                       refusal);
+    clawt_task_store_put_venture_ref(job->mirror->store, job->ref, NULL);
+    g_debug("venture mirror: task %s: %s", job->row->task_id,
+            job->ref->reason);
+    job_passed(job);
+    return FALSE;
+}
+
 static void
 step_whoami(Job *job, Account *account)
 {
@@ -995,6 +1207,10 @@ on_revisited(Job *job, guint status, const gchar *body)
         job_done(job);
         return;
     }
+
+    /* Restored, and given to another task meanwhile. */
+    if (!job_has_ticket(job, o))
+        return;
 
     /* Restored in VENTURE: kept current again from where it stands. */
     job->ref->version = json_object_get_int_member_with_default(
@@ -1122,7 +1338,8 @@ on_bound(Job *job, guint status, const gchar *body)
     job->ref = clawt_task_store_venture_ref(job->mirror->store,
                                             job->row->task_id);
 
-    step_update(job);
+    if (job_has_ticket(job, NULL))
+        step_update(job);
 }
 
 static void
@@ -1447,6 +1664,13 @@ job_next(Job *job)
         return;
     }
 
+    /* Its ticket is another task's now: nothing filed in its place. */
+    if (job->ref != NULL &&
+        g_strcmp0(job->ref->state, CLAWT_VENTURE_REF_PASSED) == 0) {
+        job_passed(job);
+        return;
+    }
+
     /* A ticket of its own, given up on as deleted: never a second one. */
     if (job->ref != NULL && g_strcmp0(job->ref->state, "dead") == 0 &&
         job->ref->ticket_id > 0) {
@@ -1459,6 +1683,9 @@ job_next(Job *job)
         step_repo(job);
         return;
     }
+
+    if (!job_has_ticket(job, NULL))
+        return;
 
     if (job->step == STEP_COMMENT) {
         step_comment(job);
@@ -2488,6 +2715,11 @@ on_refreshed(Job *job, guint status, const gchar *body)
     }
 
     o = answer_object(body, &holder);
+
+    /* What changed may be whose it is (VENTURE #1089). */
+    if (!job_has_ticket(job, o))
+        return;
+
     job->ref->version = (o != NULL)
         ? json_object_get_int_member_with_default(o, "version",
                                                   job->ref->version)
@@ -3222,6 +3454,10 @@ poll_apply_ticket(PollJob *poll, JsonObject *ticket)
     if (ref == NULL || ref->ticket_id == 0 || version <= ref->version)
         return;
 
+    /* The next task has it, and has not written its reference yet. */
+    if (g_strcmp0(ref->state, CLAWT_VENTURE_REF_PASSED) == 0)
+        return;
+
     task = lookup_task(self, task_id);
 
     if (task == NULL)
@@ -3746,6 +3982,8 @@ intake_one(PollJob *poll, Account *account, JsonObject *t,
         ref.url = url;
         clawt_task_store_put_venture_ref(self->store, &ref, NULL);
     }
+
+    ticket_pass_on(self, account->base, ticket, task_id);
 }
 
 /* A change's value as text: a string as it is, a number in decimal. */
@@ -3890,7 +4128,9 @@ ticket_end_unwritten(ClawtVentureMirror *self, gint64 ticket)
         g_autoptr(JsonNode) snap = NULL;
         const gchar *written = NULL;
 
-        if (ref == NULL)
+        /* One the ticket passed from has no ending to write on it. */
+        if (ref == NULL ||
+            g_strcmp0(ref->state, CLAWT_VENTURE_REF_PASSED) == 0)
             continue;
 
         task = lookup_task(self, task_id);
@@ -3931,14 +4171,10 @@ intake_queued(PollJob *poll, gint64 ticket)
 
 /*
  * Whether intake may take @t, a todo ticket assigned to this account's
- * user.  A reference from another system or another host is somebody
- * else's.  This host's own is taken only when it names a task of ours
- * linked to this very ticket: that task has ended, or the open-task test
- * below would hold the ticket, so the ticket was put back to todo with
- * its reference kept (VENTURE #844) -- as good as cleared (VENTURE #487).
- * A reference this store cannot vouch for, or a `note:` one, is left
- * alone.  Either way a task still open holds the ticket, and an ending
- * not yet written waits for the outbox.
+ * user: when a new task may take it at all (ticket_refusal()), and the
+ * todo is a person's.  A reference of this host's that an ended task left
+ * there is as good as cleared (VENTURE #487, #844); an ending not yet
+ * written waits for the outbox.
  */
 static gboolean
 intake_may_take(PollJob *poll, JsonObject *t)
@@ -3947,39 +4183,15 @@ intake_may_take(PollJob *poll, JsonObject *t)
     gint64 ticket = json_object_get_int_member_with_default(t, "id", 0);
     const gchar *ext = json_object_get_string_member_with_default(
         t, "external_ref", "");
-    g_autofree gchar *prefix = g_strdup_printf("clawtilla:%s:",
-                                               g_get_host_name());
-    g_autofree gchar *known = NULL;
+    g_autofree gchar *refusal = NULL;
 
     if (ticket <= 0 || intake_queued(poll, ticket))
         return FALSE;
 
-    if (ext != NULL && *ext != '\0') {
-        const gchar *task_id;
-        g_autoptr(ClawtVentureRef) ref = NULL;
+    refusal = ticket_refusal(self, poll->account->base, ticket, NULL, FALSE,
+                             ext);
 
-        if (!g_str_has_prefix(ext, prefix))
-            return FALSE;
-
-        task_id = ext + strlen(prefix);
-
-        if (g_str_has_prefix(task_id, "note:"))
-            return FALSE;
-
-        ref = clawt_task_store_venture_ref(self->store, task_id);
-
-        if (ref == NULL || ref->ticket_id != ticket)
-            return FALSE;
-    }
-
-    /*
-     * Only a task still going holds its ticket: one that ended left
-     * its ref behind, and a ticket put back to todo is work again
-     * (VENTURE #487, #844).
-     */
-    known = clawt_task_store_venture_open_task_for_ticket(self->store, ticket);
-
-    if (known != NULL)
+    if (refusal != NULL)
         return FALSE;
 
     if (ticket_end_unwritten(self, ticket)) {
@@ -4445,7 +4657,7 @@ on_poll_team(PollJob *poll, guint status, const gchar *body)
     for (i = 0; i < n; i++) {
         JsonObject *t = json_array_get_object_element(rows, i);
         gint64 ticket = json_object_get_int_member_with_default(t, "id", 0);
-        g_autofree gchar *known = NULL;
+        g_autofree gchar *refusal = NULL;
         const gchar *ext = json_object_get_string_member_with_default(
             t, "external_ref", "");
 
@@ -4463,10 +4675,10 @@ on_poll_team(PollJob *poll, guint status, const gchar *body)
          * skipped a team ticket somebody had put back to todo for ever
          * (VENTURE #829).
          */
-        known = clawt_task_store_venture_open_task_for_ticket(self->store,
-                                                              ticket);
+        refusal = ticket_refusal(self, poll->account->base, ticket, NULL,
+                                 FALSE, ext);
 
-        if (known != NULL) {
+        if (refusal != NULL) {
             team_linked_add(self, poll->account->base, ticket);
             continue;
         }
@@ -5516,6 +5728,7 @@ clawt_venture_mirror_describe(ClawtTaskStore                *store,
         state = "dead";
     else if (ref != NULL &&
              (g_strcmp0(ref->state, "skipped") == 0 ||
+              g_strcmp0(ref->state, CLAWT_VENTURE_REF_PASSED) == 0 ||
               g_strcmp0(ref->state, CLAWT_VENTURE_REF_UNBOUND) == 0))
         state = "skipped";
     else if (ref != NULL &&

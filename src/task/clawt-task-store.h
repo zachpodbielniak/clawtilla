@@ -785,7 +785,8 @@ void clawt_venture_outbox_row_free(ClawtVentureOutboxRow *row);
  * @state: `synced`, `bind` (%CLAWT_VENTURE_REF_BIND: @ticket_id is an
  *   existing ticket the task was delegated to do, not yet read),
  *   `unbound` (%CLAWT_VENTURE_REF_UNBOUND: that ticket could not be taken
- *   over, and @reason says why), `skipped`
+ *   over, and @reason says why), `passed` (%CLAWT_VENTURE_REF_PASSED: the
+ *   ticket went on to another task, and @reason says which), `skipped`
  *   (not mirrored, and @reason says why) or `dead` (the mirror gave up;
  *   @reason says why)
  * @reason: (nullable): why, for `skipped` and `dead`
@@ -825,6 +826,16 @@ typedef struct {
  * duplicate naming one was meant to prevent.
  */
 #define CLAWT_VENTURE_REF_UNBOUND "unbound"
+
+/**
+ * CLAWT_VENTURE_REF_PASSED:
+ *
+ * The #ClawtVentureRef state of a task whose ticket another task has
+ * taken over since (or carries a reference that is not this task's).  The
+ * mirror writes nothing of this task to the ticket any more, and files no
+ * other for it; the ref is kept so the task's history still names it.
+ */
+#define CLAWT_VENTURE_REF_PASSED "passed"
 
 /**
  * clawt_venture_ref_free: (skip)
@@ -1080,9 +1091,9 @@ gchar *clawt_task_store_venture_task_for_ticket(ClawtTaskStore *self,
  * @self: a #ClawtTaskStore
  * @ticket_id: a VENTURE ticket
  *
- * Every task mirrored as @ticket_id, open or finished.  A ticket taken
- * in again after its task ended is named by two refs or more; intake
- * asks each whether the mirror has written its ending yet.
+ * Every task mirrored as @ticket_id, open or finished, and those the
+ * ticket has passed from.  A ticket taken in again after its task ended
+ * is named by two refs or more.
  *
  * Returns: (transfer full) (element-type utf8): the task ids, empty when
  *   none
@@ -1105,6 +1116,24 @@ GPtrArray *clawt_task_store_venture_tasks_for_ticket(ClawtTaskStore *self,
  */
 gchar *clawt_task_store_venture_open_task_for_ticket(ClawtTaskStore *self,
                                                      gint64          ticket_id);
+
+/**
+ * clawt_task_store_venture_ticket_holder:
+ * @self: a #ClawtTaskStore
+ * @ticket_id: a VENTURE ticket
+ * @except: (nullable): a task that does not count, or %NULL
+ *
+ * The unfinished task that holds @ticket_id: what
+ * clawt_task_store_venture_open_task_for_ticket() answers, asked on
+ * behalf of a task that may be linked to the ticket itself.  A task the
+ * ticket has passed from (%CLAWT_VENTURE_REF_PASSED) holds it no more,
+ * also when it was retried and is open again.
+ *
+ * Returns: (transfer full) (nullable): the task, or %NULL
+ */
+gchar *clawt_task_store_venture_ticket_holder(ClawtTaskStore *self,
+                                              gint64          ticket_id,
+                                              const gchar    *except);
 
 /**
  * clawt_task_store_note:
