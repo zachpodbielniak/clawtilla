@@ -870,6 +870,146 @@ receipt_int(Job *job, const gchar *key)
                                                     key, 0);
 }
 
+/* ── A delegation that names a ticket ────────────────────────────── */
+
+/*
+ * In the receipt of a ticket named in a delegation that has not been
+ * handed over yet.  The delegation's checkout is made on a worker, so the
+ * mirror runs between the task being made and the answer to the call; it
+ * may read the ticket meanwhile, and writes nothing to it, because a
+ * refused delegation leaves the ticket as it found it (VENTURE #1083).
+ */
+#define RECEIPT_UNDECIDED "_undecided"
+
+static JsonNode *
+receipt_node(const ClawtVentureRef *ref)
+{
+    g_autoptr(JsonNode) snap = (ref->snapshot != NULL)
+        ? json_from_string(ref->snapshot, NULL) : NULL;
+
+    if (snap == NULL || !JSON_NODE_HOLDS_OBJECT(snap))
+        return object_node_new();
+
+    return g_steal_pointer(&snap);
+}
+
+static gboolean
+ref_is_undecided(const ClawtVentureRef *ref)
+{
+    g_autoptr(JsonNode) snap = receipt_node(ref);
+
+    return json_object_has_member(json_node_get_object(snap),
+                                  RECEIPT_UNDECIDED);
+}
+
+static void
+ref_set_decided(ClawtVentureRef *ref)
+{
+    g_autoptr(JsonNode) snap = receipt_node(ref);
+
+    json_object_remove_member(json_node_get_object(snap), RECEIPT_UNDECIDED);
+    g_free(ref->snapshot);
+    ref->snapshot = json_to_string(snap, FALSE);
+}
+
+/* The ticket is not the task's after all, and nothing was written to it. */
+static void
+ref_let_go(ClawtVentureRef *ref, const gchar *why)
+{
+    ref_set_decided(ref);
+    g_free(ref->state);
+    ref->state = g_strdup(CLAWT_VENTURE_REF_UNBOUND);
+    g_free(ref->reason);
+    ref->reason = g_strdup(why);
+}
+
+void
+clawt_venture_mirror_name_ticket(ClawtTaskStore *store, const gchar *task_id,
+                                 gint64 ticket)
+{
+    ClawtVentureRef ref = { 0 };
+
+    g_return_if_fail(CLAWT_IS_TASK_STORE(store));
+    g_return_if_fail(task_id != NULL && ticket > 0);
+
+    ref.task_id = (gchar *)task_id;
+    ref.ticket_id = ticket;
+    ref.state = (gchar *)CLAWT_VENTURE_REF_BIND;
+    ref.snapshot = (gchar *)"{\"" RECEIPT_UNDECIDED "\":true}";
+    clawt_task_store_put_venture_ref(store, &ref, NULL);
+}
+
+gboolean
+clawt_venture_mirror_hand_over_ticket(ClawtTaskStore *store,
+                                      const gchar    *task_id)
+{
+    g_autoptr(ClawtVentureRef) ref = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(store), FALSE);
+    g_return_val_if_fail(task_id != NULL, FALSE);
+
+    ref = clawt_task_store_venture_ref(store, task_id);
+
+    if (ref == NULL || !ref_is_undecided(ref))
+        return FALSE;
+
+    ref_set_decided(ref);
+    clawt_task_store_put_venture_ref(store, ref, NULL);
+
+    return TRUE;
+}
+
+void
+clawt_venture_mirror_leave_ticket(ClawtTaskStore *store, const gchar *task_id)
+{
+    g_autoptr(ClawtVentureRef) ref = NULL;
+
+    g_return_if_fail(CLAWT_IS_TASK_STORE(store));
+    g_return_if_fail(task_id != NULL);
+
+    ref = clawt_task_store_venture_ref(store, task_id);
+
+    if (ref == NULL || !ref_is_undecided(ref))
+        return;
+
+    ref_let_go(ref, "the delegation was refused; the ticket was left as it "
+                    "was");
+    clawt_task_store_put_venture_ref(store, ref, NULL);
+}
+
+/*
+ * Whether the job's ticket may be written to yet.  %FALSE ends the job:
+ * the hand-over saves the task again, which queues the next one.  A task
+ * that has started was handed over, whatever became of the call; one that
+ * ended without starting -- cancelled while its checkout was made, or
+ * failed by a restart in the middle -- never was.
+ */
+static gboolean
+job_is_decided(Job *job)
+{
+    if (!ref_is_undecided(job->ref))
+        return TRUE;
+
+    if (clawt_task_get_started_at(job->task) > 0) {
+        ref_set_decided(job->ref);
+        clawt_task_store_put_venture_ref(job->mirror->store, job->ref, NULL);
+        return TRUE;
+    }
+
+    if (clawt_task_is_finished(job->task)) {
+        ref_let_go(job->ref, "the task ended before it was handed over; the "
+                             "ticket was left as it was");
+        clawt_task_store_put_venture_ref(job->mirror->store, job->ref, NULL);
+        job_done(job);
+    } else if (g_strcmp0(job->row->kind, "note") == 0) {
+        job_later(job, "the delegation has not been handed over yet");
+    } else {
+        job_done(job);
+    }
+
+    return FALSE;
+}
+
 /* ── Whose ticket it is ──────────────────────────────────────────── */
 
 /*
@@ -895,6 +1035,9 @@ receipt_int(Job *job, const gchar *key)
  * on, or until the ticket is seen to carry a reference that is not its
  * own -- written by hand, or by another daemon.  One whose reference was
  * cleared and that nobody else took is still its task's.
+ *
+ * A delegation not yet handed over holds its ticket against others, and
+ * has not taken it: until then the ticket is still the earlier task's.
  */
 
 /*
@@ -992,7 +1135,7 @@ ticket_refusal(ClawtVentureMirror *self, const gchar *base, gint64 ticket,
         ref = clawt_task_store_venture_ref(self->store, other);
 
         if (ref != NULL && g_strcmp0(ref->state, "synced") == 0 &&
-            ref_is_on(ref, base))
+            !ref_is_undecided(ref) && ref_is_on(ref, base))
             return g_strdup_printf("it went on to task %s", other);
     }
 
@@ -1056,7 +1199,12 @@ job_has_ticket(Job *job, JsonObject *shown)
 {
     gboolean taken = ref_has_taken(job->ref);
     gint64 ticket = job->ref->ticket_id;
-    g_autofree gchar *refusal = ticket_refusal(
+    g_autofree gchar *refusal = NULL;
+
+    if (!job_is_decided(job))
+        return FALSE;
+
+    refusal = ticket_refusal(
         job->mirror, job->writer->base, ticket, job->row->task_id, taken,
         shown != NULL ? json_object_get_string_member_with_default(
                             shown, "external_ref", "") : NULL);
@@ -1232,12 +1380,29 @@ on_bound(Job *job, guint status, const gchar *body)
     g_autofree gchar *text = NULL;
     g_autofree gchar *url = NULL;
     g_autofree gchar *why = NULL;
-    gint64 ticket = job->ref->ticket_id;
+    gint64 ticket;
     gint64 organization_id;
     const gchar *assignee;
     JsonObject *so;
     JsonObject *t;
     ClawtVentureRef ref = { 0 };
+
+    /*
+     * The ref as it is now: the delegation may have been handed over, or
+     * refused, while VENTURE was asked.  Writing back what this job began
+     * with would take the ticket for a task that was just called off.
+     */
+    g_clear_pointer(&job->ref, clawt_venture_ref_free);
+    job->ref = clawt_task_store_venture_ref(job->mirror->store,
+                                            job->row->task_id);
+
+    if (job->ref == NULL ||
+        g_strcmp0(job->ref->state, CLAWT_VENTURE_REF_BIND) != 0) {
+        job_done(job);
+        return;
+    }
+
+    ticket = job->ref->ticket_id;
 
     /*
      * Refused or cancelled before the ticket was read: the ticket is a
@@ -1318,6 +1483,8 @@ on_bound(Job *job, guint status, const gchar *body)
     json_object_set_string_member(so, "assignee",
                                   assignee != NULL ? assignee : "");
     json_object_set_boolean_member(so, "_intake", TRUE);
+    if (ref_is_undecided(job->ref))
+        json_object_set_boolean_member(so, RECEIPT_UNDECIDED, TRUE);
     text = json_to_string(snap, FALSE);
 
     organization_id = json_object_get_int_member_with_default(
@@ -4129,9 +4296,13 @@ ticket_end_unwritten(ClawtVentureMirror *self, gint64 ticket)
         g_autoptr(JsonNode) snap = NULL;
         const gchar *written = NULL;
 
-        /* One the ticket passed from has no ending to write on it. */
+        /*
+         * One the ticket passed from, or that never had it, has no ending
+         * to write on it.
+         */
         if (ref == NULL ||
-            g_strcmp0(ref->state, CLAWT_VENTURE_REF_PASSED) == 0)
+            g_strcmp0(ref->state, CLAWT_VENTURE_REF_PASSED) == 0 ||
+            g_strcmp0(ref->state, CLAWT_VENTURE_REF_UNBOUND) == 0)
             continue;
 
         task = lookup_task(self, task_id);

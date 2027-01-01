@@ -11861,22 +11861,14 @@ refuse_delegation(ClawtMcpTools *self, ClawtTask *task,
     g_autofree gchar *id = g_strdup(clawt_task_get_id(task));
     gsize len = (why != NULL) ? strlen(why) : 0;
     ClawtTaskStore *store = clawt_task_manager_get_store(self->tasks);
-    g_autoptr(ClawtVentureRef) bound = (store != NULL)
-        ? clawt_task_store_venture_ref(store, id) : NULL;
 
     /*
-     * A ticket named with `ticket` and not yet taken over is a person's
-     * ticket: the cancel below must not become its status (VENTURE #609).
+     * A ticket named with `ticket` is a person's ticket: the cancel below
+     * must not become its status (VENTURE #609), also when the mirror has
+     * read it while the checkout was made (VENTURE #1083).
      */
-    if (bound != NULL &&
-        g_strcmp0(bound->state, CLAWT_VENTURE_REF_BIND) == 0) {
-        g_free(bound->state);
-        bound->state = g_strdup(CLAWT_VENTURE_REF_UNBOUND);
-        g_free(bound->reason);
-        bound->reason = g_strdup("the delegation was refused; the ticket "
-                                 "was left as it was");
-        clawt_task_store_put_venture_ref(store, bound, NULL);
-    }
+    if (store != NULL)
+        clawt_venture_mirror_leave_ticket(store, id);
 
     clawt_task_manager_cancel(self->tasks, id, why, agent_id);
     *is_error = TRUE;
@@ -11940,6 +11932,20 @@ held_hop_refusal(ClawtMcpTools *self, const gchar *agent_id,
         "is %d hops from the original request, and the limit is %u. "
         "Delegation has gone deeper than intended; do the work yourself, "
         "or say what is needed to the person who asked", depth, limit);
+}
+
+/*
+ * The delegation stands: the mirror may take over the ticket it named.
+ * Saved after, which is what has the mirror look at the task.
+ */
+static void
+delegate_hand_over_ticket(ClawtMcpTools *self, ClawtTask *task)
+{
+    ClawtTaskStore *store = clawt_task_manager_get_store(self->tasks);
+
+    if (store != NULL &&
+        clawt_venture_mirror_hand_over_ticket(store, clawt_task_get_id(task)))
+        clawt_task_manager_save(self->tasks, task, NULL);
 }
 
 /*
@@ -12030,6 +12036,7 @@ delegate_after_checkout(ClawtMcpTools *self, ClawtTask *task,
                                          error->message, is_error);
 
             clawt_task_manager_block(self->tasks, clawt_task_get_id(task));
+            delegate_hand_over_ticket(self, task);
 
             g_string_append_printf(out,
                 "Delegated to %s as task %s, held until ", assignee,
@@ -12066,6 +12073,8 @@ delegate_after_checkout(ClawtMcpTools *self, ClawtTask *task,
             return refuse_delegation(self, task, agent_id, error->message,
                                      is_error);
     }
+
+    delegate_hand_over_ticket(self, task);
 
     {
         g_autoptr(GString) out = g_string_new(NULL);
@@ -12146,21 +12155,18 @@ delegate_ticket(JsonObject *arguments)
  * can mirror it: the ref is written in the same main-context callback
  * that made the task, so the mirror -- which runs on that context too --
  * never sees the task without it and never files a ticket of its own.
- * The mirror reads the ticket and takes it over (CLAWT_VENTURE_REF_BIND).
+ * The mirror reads the ticket, and takes it over once the delegation has
+ * been handed over (delegate_hand_over_ticket()).
  */
 static void
 delegate_bind_ticket(ClawtMcpTools *self, ClawtTask *task, gint64 ticket)
 {
     ClawtTaskStore *store = clawt_task_manager_get_store(self->tasks);
-    ClawtVentureRef ref = { 0 };
 
     if (store == NULL || ticket <= 0)
         return;
 
-    ref.task_id = (gchar *)clawt_task_get_id(task);
-    ref.ticket_id = ticket;
-    ref.state = (gchar *)CLAWT_VENTURE_REF_BIND;
-    clawt_task_store_put_venture_ref(store, &ref, NULL);
+    clawt_venture_mirror_name_ticket(store, clawt_task_get_id(task), ticket);
 }
 
 gchar *

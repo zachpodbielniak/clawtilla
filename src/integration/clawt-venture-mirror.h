@@ -547,6 +547,48 @@ void clawt_venture_mirror_kick(ClawtVentureMirror *self);
 gboolean clawt_venture_mirror_is_busy(ClawtVentureMirror *self);
 
 /**
+ * clawt_venture_mirror_name_ticket:
+ * @store: the task store
+ * @task_id: a task being delegated
+ * @ticket: the existing VENTURE ticket it is to do
+ *
+ * Links a task to the ticket its delegation named, before anything can
+ * mirror it, so the mirror never files a ticket of its own for it.  The
+ * mirror may read the ticket from now on, and writes nothing to it until
+ * clawt_venture_mirror_hand_over_ticket().  Call that or
+ * clawt_venture_mirror_leave_ticket() once the delegation is answered.
+ */
+void clawt_venture_mirror_name_ticket(ClawtTaskStore *store,
+                                      const gchar    *task_id,
+                                      gint64          ticket);
+
+/**
+ * clawt_venture_mirror_hand_over_ticket:
+ * @store: the task store
+ * @task_id: the task
+ *
+ * The delegation was handed over, or is held for other tasks: the ticket
+ * named for it is the task's to take over.  Save the task after this, so
+ * the mirror looks at it.
+ *
+ * Returns: %TRUE when there was a ticket waiting for this
+ */
+gboolean clawt_venture_mirror_hand_over_ticket(ClawtTaskStore *store,
+                                               const gchar    *task_id);
+
+/**
+ * clawt_venture_mirror_leave_ticket:
+ * @store: the task store
+ * @task_id: the task
+ *
+ * The delegation was refused after its task was made: the ticket named
+ * for it is not the task's, and stays as it is.  Call this before the
+ * task is cancelled.
+ */
+void clawt_venture_mirror_leave_ticket(ClawtTaskStore *store,
+                                       const gchar    *task_id);
+
+/**
  * clawt_venture_mirror_look_again:
  * @store: the task store
  * @task: a task
