@@ -257,7 +257,7 @@ void clawt_sandbox_set_agent_confined(ClawtSandbox *self, gboolean confined);
  * Without it clawt_sandbox_describe() says nothing about that tool or
  * the box around it.  A new sandbox offers it.
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 void clawt_sandbox_set_exec_offered(ClawtSandbox *self, gboolean offered);
 
@@ -267,7 +267,7 @@ void clawt_sandbox_set_exec_offered(ClawtSandbox *self, gboolean offered);
  *
  * Returns: what clawt_sandbox_set_exec_offered() was last told
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 gboolean clawt_sandbox_get_exec_offered(ClawtSandbox *self);
 

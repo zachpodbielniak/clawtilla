@@ -957,7 +957,7 @@ guint clawt_mailbox_router_drain(ClawtMailboxRouter *self,
  * and its first moments refuse a steer, so the daemon calls this when a
  * turn first does something.  Cheap when nothing waits for that.
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 void  clawt_mailbox_router_turn_acts(ClawtMailboxRouter *self,
                                      const gchar        *agent_id);

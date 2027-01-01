@@ -1406,7 +1406,7 @@ gboolean clawt_agent_awaits_turn_in(ClawtAgent *self, const gchar *room_id);
  *
  * Returns: %TRUE when a turn there is due
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 gboolean clawt_agent_has_turn_due_in(ClawtAgent  *self,
                                      const gchar *room_id,

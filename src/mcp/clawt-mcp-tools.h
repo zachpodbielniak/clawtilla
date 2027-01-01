@@ -2023,7 +2023,7 @@ void clawt_mcp_tools_set_main_context(ClawtMcpTools *self,
  *
  * Returns: %TRUE if the settings offer the tool
  *
- * Since: 0.110.11
+ * Since: 0.111.0
  */
 gboolean clawt_mcp_tools_config_offers(ClawtAgentConfig *config,
                                        const gchar      *tool_name);
