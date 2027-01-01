@@ -25,8 +25,12 @@
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
+#include <grp.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "clawt-test-util.h"
 #include "net/clawt-net-policy-private.h"
@@ -1453,6 +1457,191 @@ test_gate_freed_during_stuck_lookups(void)
 
 	/* The lookups end with no gate to answer to. */
 	stuck_stop(&stuck);
+}
+
+/* ── Lookup threads that cannot be started ───────────────────────── */
+
+/* This process's threads, or only those named @name. */
+static guint
+count_threads(
+	const gchar *name
+){
+	g_autoptr(GDir) dir = g_dir_open("/proc/self/task", 0, NULL);
+	const gchar *task;
+	guint count = 0;
+
+	g_assert_nonnull(dir);
+
+	while ((task = g_dir_read_name(dir)) != NULL) {
+		g_autofree gchar *path = g_build_filename("/proc/self/task", task,
+		                                          "comm", NULL);
+		g_autofree gchar *comm = NULL;
+
+		if (name == NULL)
+			count++;
+		else if (g_file_get_contents(path, &comm, NULL, NULL) &&
+		         g_str_equal(g_strchomp(comm), name))
+			count++;
+	}
+
+	return count;
+}
+
+/* A thread names itself, and leaves /proc, a moment after the fact. */
+static void
+wait_for_lookup_threads(
+	guint count
+){
+	guint i;
+
+	for (i = 0; i < 500 && count_threads("egress-dns") != count; i++)
+		run_for(10);
+
+	g_assert_cmpuint(count_threads("egress-dns"), ==, count);
+}
+
+static void
+warm_task(
+	GTask        *task,
+	gpointer      source,
+	gpointer      data,
+	GCancellable *cancellable
+){
+	g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * The threads end once the gate and its last lookup are gone, and not
+ * before: the gate is dropped here while one is inside the resolver.
+ */
+static void
+test_gate_leaves_no_lookup_thread(void)
+{
+	Stuck stuck = { 0 };
+
+	if (!g_test_subprocess()) {
+		g_test_trap_subprocess(NULL, 0, G_TEST_SUBPROCESS_DEFAULT);
+		g_test_trap_assert_passed();
+		return;
+	}
+
+	stuck_start(&stuck, 20000);
+	wait_for_lookup_threads(12);
+	stuck_ask(&stuck, "kudu", "stuck-one.example");
+	run_for(200);
+
+	clawt_egress_gate_stop(stuck.gate);
+	g_clear_object(&stuck.gate);
+	run_for(100);
+	g_assert_cmpuint(count_threads("egress-dns"), ==, 12);
+
+	stuck_stop(&stuck);
+	wait_for_lookup_threads(0);
+}
+
+/*
+ * In a process of its own, as a user with no other: a gate that gets only
+ * @spare of its threads, then all of them when the limit is raised.
+ */
+static void
+partial_start_child(
+	guint spare
+){
+	Stuck stuck = { 0 };
+	g_autofree gchar *dir = g_strdup("/tmp/clawt-egress-XXXXXX");
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	struct rlimit limit;
+	struct rlimit low;
+	GSocket *client;
+	uid_t uid = 40000 + (uid_t)(getpid() % 20000);
+
+	/* RLIMIT_NPROC counts a user's threads, and does not bind root. */
+	g_assert_cmpint(setgroups(0, NULL), ==, 0);
+	g_assert_cmpint(setregid(uid, uid), ==, 0);
+	g_assert_cmpint(setreuid(uid, uid), ==, 0);
+	/* Or LeakSanitizer cannot attach at exit. */
+	g_assert_cmpint(prctl(PR_SET_DUMPABLE, 1), ==, 0);
+	g_assert_nonnull(g_mkdtemp(dir));
+
+	/* GLib's own pool aborts by itself when it gets no first thread. */
+	task = g_task_new(NULL, NULL, NULL, NULL);
+	g_task_run_in_thread_sync(task, warm_task);
+
+	/* And a whole run first, for what else is started only once. */
+	stuck_start(&stuck, 20000);
+	client = stuck_ask(&stuck, "kudu", "answers.example");
+	g_assert_true(socket_wait(client,
+	                          "200 Connection Established\r\n\r\n"));
+	stuck_stop(&stuck);
+	wait_for_lookup_threads(0);
+	run_for(100);
+
+	g_assert_cmpint(getrlimit(RLIMIT_NPROC, &limit), ==, 0);
+	low = limit;
+	low.rlim_cur = count_threads(NULL) + spare;
+	g_assert_cmpint(setrlimit(RLIMIT_NPROC, &low), ==, 0);
+
+	/* One warning for the start, and one for the retry at open. */
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*no threads for name lookups*");
+	stuck_start(&stuck, 20000);
+	g_test_assert_expected_messages();
+	wait_for_lookup_threads(0);
+
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*no threads for name lookups*");
+	path = clawt_egress_gate_open(stuck.gate, "kudu", &error);
+	g_test_assert_expected_messages();
+	g_assert_no_error(error);
+	wait_for_lookup_threads(0);
+
+	/* A gate already open still retries, so each ask warns once. */
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*no threads for name lookups*");
+	client = stuck_ask(&stuck, "kudu", "answers.example");
+	g_assert_true(socket_wait(client, "503 Service Unavailable"));
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*no threads for name lookups*");
+	client = stuck_ask(&stuck, "kudu", "127.0.0.1");
+	g_assert_true(socket_wait(client, "403 "));
+	g_test_expect_message("Clawtilla", G_LOG_LEVEL_WARNING,
+	                      "*no threads for name lookups*");
+	client = stuck_ask(&stuck, "kudu", "93.184.216.34");
+	g_assert_true(socket_wait(client,
+	                          "200 Connection Established\r\n\r\n"));
+	g_test_assert_expected_messages();
+
+	g_assert_cmpint(setrlimit(RLIMIT_NPROC, &limit), ==, 0);
+	client = stuck_ask(&stuck, "kudu", "answers.example");
+	g_assert_true(socket_wait(client,
+	                          "200 Connection Established\r\n\r\n"));
+	wait_for_lookup_threads(12);
+
+	stuck_stop(&stuck);
+	wait_for_lookup_threads(0);
+	clawt_test_remove_tree(dir);
+}
+
+static void
+test_gate_survives_a_partial_thread_start(
+	gconstpointer data
+){
+	guint spare = GPOINTER_TO_UINT(data);
+
+	if (g_test_subprocess()) {
+		partial_start_child(spare);
+		return;
+	}
+
+	if (geteuid() != 0) {
+		g_test_skip("needs root, to become a user with no other threads");
+		return;
+	}
+
+	g_test_trap_subprocess(NULL, 0, G_TEST_SUBPROCESS_DEFAULT);
+	g_test_trap_assert_passed();
 }
 
 /* One name asked for many times takes one place, and answers them all. */
@@ -4265,6 +4454,20 @@ main(
 	                test_gate_keeps_a_place_for_a_known_name);
 	g_test_add_func("/egress/gate/serves-waiting-agents-in-turn",
 	                test_gate_serves_waiting_agents_in_turn);
+	g_test_add_func("/egress/gate/leaves-no-lookup-thread",
+	                test_gate_leaves_no_lookup_thread);
+	g_test_add_data_func("/egress/gate/partial-thread-start-1",
+	                     GUINT_TO_POINTER(1),
+	                     test_gate_survives_a_partial_thread_start);
+	g_test_add_data_func("/egress/gate/partial-thread-start-3",
+	                     GUINT_TO_POINTER(3),
+	                     test_gate_survives_a_partial_thread_start);
+	g_test_add_data_func("/egress/gate/partial-thread-start-7",
+	                     GUINT_TO_POINTER(7),
+	                     test_gate_survives_a_partial_thread_start);
+	g_test_add_data_func("/egress/gate/partial-thread-start-11",
+	                     GUINT_TO_POINTER(11),
+	                     test_gate_survives_a_partial_thread_start);
 	g_test_add_func("/egress/gate/next-address",
 	                test_gate_falls_through_to_the_next_address);
 	g_test_add_func("/egress/clients/words", test_client_words);

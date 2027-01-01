@@ -415,7 +415,7 @@ typedef struct _Conn Conn;
  */
 typedef struct {
 	ClawtEgressGate *gate;      /* NULL once the gate is finalized */
-	GThreadPool     *pool;      /* NULL if its threads would not start */
+	GAsyncQueue     *queue;     /* Lookup*; NULL with no threads */
 	GHashTable      *by_agent;  /* agent id -> count */
 	GHashTable      *in_flight; /* "agent/name" -> Lookup, not owned */
 	guint            running;
@@ -544,8 +544,78 @@ today(void)
 	       g_date_time_get_day_of_year(now);
 }
 
-static void lookup_run(gpointer data, gpointer user_data);
+static void lookup_run(gpointer data);
 static void gate_drop_lookups(ClawtEgressGate *self);
+
+/* Pushed once for each lookup thread that is to end. */
+static gchar lookup_stop;
+
+/*
+ * One of the gate's lookup threads.  It holds its own reference on the
+ * queue and touches nothing else of the gate's, so it may end after the
+ * Lookups it served has gone.
+ */
+static gpointer
+lookup_thread(
+	gpointer data
+){
+	GAsyncQueue *queue = data;
+	gpointer item;
+
+	while ((item = g_async_queue_pop(queue)) != &lookup_stop)
+		lookup_run(item);
+
+	g_async_queue_unref(queue);
+
+	return NULL;
+}
+
+/*
+ * Starts all LOOKUPS_PER_GATE threads, or none: a @lookups left with no
+ * queue answers no names.  Not a GThreadPool: an exclusive one whose n-th
+ * thread cannot be started is freed under the threads that did start.
+ */
+static void
+lookups_start(
+	Lookups *lookups
+){
+	g_autoptr(GAsyncQueue) queue = g_async_queue_new();
+	g_autoptr(GError) error = NULL;
+	GThread *threads[LOOKUPS_PER_GATE];
+	guint started;
+	guint i;
+
+	for (started = 0; started < LOOKUPS_PER_GATE; started++) {
+		threads[started] = g_thread_try_new("egress-dns", lookup_thread,
+		                                    g_async_queue_ref(queue),
+		                                    &error);
+
+		if (threads[started] == NULL) {
+			g_async_queue_unref(queue);
+			break;
+		}
+	}
+
+	if (started < LOOKUPS_PER_GATE) {
+		g_warning("egress: no threads for name lookups: %s",
+		          error->message);
+
+		for (i = 0; i < started; i++)
+			g_async_queue_push(queue, &lookup_stop);
+
+		/* Idle, with no lookup ever pushed: this waits on no resolver. */
+		for (i = 0; i < started; i++)
+			g_thread_join(threads[i]);
+
+		return;
+	}
+
+	/* Never joined: one could still be inside the resolver. */
+	for (i = 0; i < started; i++)
+		g_thread_unref(threads[i]);
+
+	lookups->queue = g_steal_pointer(&queue);
+}
 
 static void
 lookups_clear(
@@ -553,9 +623,18 @@ lookups_clear(
 ){
 	Lookups *lookups = data;
 
-	/* Nothing is queued: each lookup held a reference until it ended. */
-	if (lookups->pool != NULL)
-		g_thread_pool_free(lookups->pool, FALSE, FALSE);
+	/*
+	 * Nothing is queued: each lookup held a reference until it ended.  The
+	 * threads are told to end and not waited for.
+	 */
+	if (lookups->queue != NULL) {
+		guint i;
+
+		for (i = 0; i < LOOKUPS_PER_GATE; i++)
+			g_async_queue_push(lookups->queue, &lookup_stop);
+
+		g_async_queue_unref(lookups->queue);
+	}
 	g_hash_table_unref(lookups->by_agent);
 	g_hash_table_unref(lookups->in_flight);
 }
@@ -639,26 +718,8 @@ clawt_egress_gate_init(
 	                                                g_free, NULL);
 	self->lookups->in_flight = g_hash_table_new(g_str_hash, g_str_equal);
 
-	/*
-	 * Exclusive, so the threads are started now and are the gate's alone.
-	 * Never more is pushed than it has threads, so nothing queues in it.
-	 * Without all of them there is no pool, and names are refused.
-	 */
-	{
-		g_autoptr(GError) error = NULL;
-
-		self->lookups->pool = g_thread_pool_new(lookup_run, NULL,
-		                                        LOOKUPS_PER_GATE, TRUE,
-		                                        &error);
-		if (error != NULL) {
-			g_warning("egress: no threads for name lookups: %s",
-			          error->message);
-			if (self->lookups->pool != NULL)
-				g_thread_pool_free(self->lookups->pool, TRUE,
-				                   FALSE);
-			self->lookups->pool = NULL;
-		}
-	}
+	/* Started now; never more is pushed than there are threads. */
+	lookups_start(self->lookups);
 	self->head_ms = CLAWT_EGRESS_HEAD_DEADLINE_SECONDS * 1000u;
 	self->idle_ms = CLAWT_EGRESS_TUNNEL_IDLE_SECONDS * 1000u;
 	self->ended_idle_ms = CLAWT_EGRESS_CLIENT_ENDED_IDLE_SECONDS * 1000u;
@@ -2005,14 +2066,13 @@ on_lookup_done(
 }
 
 /*
- * On a pool thread.  The synchronous call with no cancellable returns when
+ * On a lookup thread.  The synchronous call with no cancellable returns when
  * the lookup is really over; the asynchronous one returns to its caller on
  * cancellation while the lookup goes on, and could not be counted.
  */
 static void
 lookup_run(
-	gpointer data,
-	gpointer user_data
+	gpointer data
 ){
 	Lookup *lookup = data;
 	g_autoptr(GSource) done = g_idle_source_new();
@@ -2026,7 +2086,7 @@ lookup_run(
 	 *
 	 * On a context that is never iterated again this is never dispatched.
 	 * The lookup holds a reference on the context, so neither is freed,
-	 * nor the pool: whoever drops the gate while lookups run has to go on
+	 * nor the threads: whoever drops the gate while lookups run has to go on
 	 * iterating its context until they end, or accept that.
 	 */
 	g_source_set_priority(done, G_PRIORITY_DEFAULT);
@@ -2048,7 +2108,7 @@ conn_join_lookup(
 }
 
 /*
- * Takes a place and hands @conn's name to the pool.  Others of the same
+ * Takes a place and hands @conn's name to a thread.  Others of the same
  * agent waiting for the name join it.
  */
 static void
@@ -2091,8 +2151,8 @@ conn_start_lookup(
 		l = next;
 	}
 
-	/* The threads are all started, so this cannot leave it queued. */
-	g_thread_pool_push(lookups->pool, lookup, NULL);
+	/* A place is a thread, so one is free to take it. */
+	g_async_queue_push(lookups->queue, lookup);
 }
 
 /*
@@ -2192,7 +2252,7 @@ conn_resolve(
 		return;
 	}
 
-	if (lookups->pool == NULL) {
+	if (lookups->queue == NULL) {
 		conn_answer(conn, 503, "Service Unavailable",
 		            "the gate cannot look names up");
 		return;
@@ -2394,6 +2454,14 @@ clawt_egress_gate_open(
 
 	g_return_val_if_fail(CLAWT_IS_EGRESS_GATE(self), NULL);
 	g_return_val_if_fail(agent_id != NULL, NULL);
+
+	/*
+	 * One more try for threads that would not start before, once a call:
+	 * the daemon makes its gate once and would otherwise refuse every name
+	 * until it was restarted.
+	 */
+	if (self->lookups->queue == NULL)
+		lookups_start(self->lookups);
 
 	agent = agent_gate_get(self, agent_id);
 
