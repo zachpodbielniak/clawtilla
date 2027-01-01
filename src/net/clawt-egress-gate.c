@@ -1114,6 +1114,35 @@ pump_read(
 		                          pump));
 }
 
+/*
+ * g_socket_client_set_timeout() is the per-address connect bound, and
+ * GLib leaves it on the socket it connected.  A GSource on that socket
+ * then fires after CONNECT_TIMEOUT_SECONDS of silence, which cut a
+ * joined tunnel at 10 s -- under CLAWT_EGRESS_TUNNEL_IDLE_SECONDS, and
+ * under a half-closed tunnel the idle check is still watching.  Zero
+ * is "no timeout".  The connect has already finished, so the next
+ * address is still tried when this one does not answer in time.
+ *
+ * The accepted client socket is not one of these: the only
+ * g_socket_client_set_timeout() in this file is in conn_connect_next(),
+ * and a dial function's stream is not a GSocketClient socket.
+ */
+static void
+conn_drop_connect_timeout(
+	Conn *conn
+){
+	GSocket *socket;
+
+	if (!G_IS_SOCKET_CONNECTION(conn->upstream))
+		return;
+
+	socket = g_socket_connection_get_socket(
+		G_SOCKET_CONNECTION(conn->upstream));
+
+	if (socket != NULL)
+		g_socket_set_timeout(socket, 0);
+}
+
 /* A tunnel no byte has crossed for the gate's idle bound is cut. */
 static gboolean
 on_idle_check(
@@ -1145,6 +1174,7 @@ conn_splice(
 		g_clear_pointer(&conn->deadline, g_source_unref);
 	}
 
+	conn_drop_connect_timeout(conn);
 	conn->last_activity = g_get_monotonic_time();
 
 	if (conn->gate->idle_ms > 0) {
@@ -1417,6 +1447,12 @@ conn_connect_next(
 		 * liked.  TLS is the client's business inside the tunnel.
 		 */
 		g_socket_client_set_enable_proxy(conn->connector, FALSE);
+
+		/*
+		 * How long this address may take to accept.  Past it, the next
+		 * address is tried.  conn_splice() clears it on the socket:
+		 * left on, those same seconds cut a joined tunnel that is quiet.
+		 */
 		g_socket_client_set_timeout(conn->connector,
 		                            CONNECT_TIMEOUT_SECONDS);
 	}

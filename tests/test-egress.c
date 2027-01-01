@@ -1493,6 +1493,339 @@ test_plain_http_answer_after_long_silence(void)
 		"\r\nanswer");
 }
 
+/* ── The real connector, not the socketpair dial ─────────────────── */
+
+/*
+ * Reads until @needle arrives, the peer closes, or @at_most_seconds
+ * passes.  @elapsed is the wait.  @needle NULL waits for the close.
+ */
+static gchar *
+receive_for(
+	GSocket     *socket,
+	const gchar *needle,
+	guint        at_most_seconds,
+	gdouble     *elapsed
+){
+	GString *got = g_string_new(NULL);
+	gboolean expired = FALSE;
+	gint64 started = g_get_monotonic_time();
+	g_autoptr(GSource) deadline = g_timeout_source_new_seconds(at_most_seconds);
+
+	g_source_set_callback(deadline, on_flag, &expired, NULL);
+	g_source_attach(deadline, NULL);
+
+	while (!expired) {
+		g_autoptr(GError) error = NULL;
+		gchar buffer[256];
+		gssize n = g_socket_receive(socket, buffer, sizeof(buffer), NULL,
+		                            &error);
+
+		if (n > 0) {
+			g_string_append_len(got, buffer, n);
+			if (needle != NULL && strstr(got->str, needle) != NULL)
+				break;
+			continue;
+		}
+
+		if (n == 0)
+			break;
+
+		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK);
+		g_main_context_iteration(NULL, TRUE);
+	}
+
+	g_source_destroy(deadline);
+
+	if (elapsed != NULL)
+		*elapsed = (gdouble)(g_get_monotonic_time() - started) /
+		           G_USEC_PER_SEC;
+
+	return g_string_free(got, FALSE);
+}
+
+/*
+ * A TCP listener that never completes another handshake.  listen(0)
+ * plus sockets already sitting on it: the kernel drops further SYNs
+ * on 127.0.0.1, so the connect times out without a packet leaving
+ * the machine.  The filler sockets are kept open or the queue drains.
+ */
+typedef struct {
+	GSocket   *listener;
+	GPtrArray *fillers;
+	guint16    port;
+} HungConnect;
+
+static void
+hung_connect_clear(
+	HungConnect *hung
+){
+	if (hung->listener != NULL)
+		g_socket_close(hung->listener, NULL);
+
+	g_clear_object(&hung->listener);
+	g_clear_pointer(&hung->fillers, g_ptr_array_unref);
+}
+
+static void
+hung_connect_start(
+	HungConnect *hung
+){
+	g_autoptr(GInetAddress) loopback = NULL;
+	g_autoptr(GSocketAddress) any_port = NULL;
+	g_autoptr(GSocketAddress) bound = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	hung->listener = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM,
+	                              G_SOCKET_PROTOCOL_TCP, &error);
+	g_assert_no_error(error);
+	g_socket_set_listen_backlog(hung->listener, 0);
+	loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+	any_port = g_inet_socket_address_new(loopback, 0);
+	g_assert_true(g_socket_bind(hung->listener, any_port, TRUE, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_socket_listen(hung->listener, &error));
+	g_assert_no_error(error);
+	bound = g_socket_get_local_address(hung->listener, &error);
+	g_assert_no_error(error);
+	hung->port = g_inet_socket_address_get_port(
+		G_INET_SOCKET_ADDRESS(bound));
+
+	hung->fillers = g_ptr_array_new_with_free_func(g_object_unref);
+
+	for (i = 0; i < 64; i++) {
+		g_autoptr(GSocket) filler = NULL;
+		g_autoptr(GSocketAddress) dest = NULL;
+		g_autoptr(GError) fill_error = NULL;
+		gboolean started;
+
+		filler = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM,
+		                      G_SOCKET_PROTOCOL_TCP, &fill_error);
+		g_assert_no_error(fill_error);
+		g_socket_set_blocking(filler, FALSE);
+		dest = g_inet_socket_address_new(loopback, hung->port);
+		started = g_socket_connect(filler, dest, NULL, &fill_error);
+
+		/*
+		 * PENDING is the handshake that never finishes.  One that
+		 * completed only occupies the accept queue.  Either stops
+		 * the next connect being answered.  Anything else is a
+		 * broken fixture.
+		 */
+		if (!started &&
+		    !g_error_matches(fill_error, G_IO_ERROR, G_IO_ERROR_PENDING) &&
+		    !g_error_matches(fill_error, G_IO_ERROR,
+		                     G_IO_ERROR_WOULD_BLOCK))
+			g_assert_no_error(fill_error);
+
+		g_ptr_array_add(hung->fillers, g_steal_pointer(&filler));
+	}
+}
+
+/* Accepts one connection and holds it open.  Never writes. */
+typedef struct {
+	GSocketService    *service;
+	GSocketConnection *held;
+} HeldServer;
+
+static gboolean
+held_server_accepts(
+	GSocketService    *service,
+	GSocketConnection *connection,
+	GObject           *source,
+	gpointer           user_data
+){
+	HeldServer *server = user_data;
+
+	(void)service;
+	(void)source;
+	g_assert_null(server->held);
+	server->held = g_object_ref(connection);
+	return TRUE;
+}
+
+static void
+held_server_start(
+	HeldServer *server,
+	const gchar *address,
+	guint16      port
+){
+	g_autoptr(GInetAddress) where = g_inet_address_new_from_string(address);
+	g_autoptr(GSocketAddress) bound = g_inet_socket_address_new(where, port);
+	g_autoptr(GError) error = NULL;
+
+	server->service = g_socket_service_new();
+	g_socket_listener_add_address(G_SOCKET_LISTENER(server->service), bound,
+	                              G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_TCP,
+	                              NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_signal_connect(server->service, "incoming",
+	                 G_CALLBACK(held_server_accepts), server);
+}
+
+static void
+held_server_stop(
+	HeldServer *server
+){
+	if (server->service == NULL)
+		return;
+
+	g_socket_service_stop(server->service);
+	g_socket_listener_close(G_SOCKET_LISTENER(server->service));
+	g_clear_object(&server->service);
+	g_clear_object(&server->held);
+}
+
+/*
+ * clawt-test: serial /egress/real-connector/next-address-after-timeout
+ *
+ * The first address never completes a handshake.  The connect is given
+ * up after the 10 s bound and the next address -- a socket that does
+ * accept -- is the one the tunnel joins.  Both are loopback.  A head
+ * deadline shorter than nothing would cancel the whole attempt instead,
+ * so this one sits past the connect bound and inside the receive budget:
+ * a connect that is no longer given up still fails here.
+ */
+static void
+test_real_connector_tries_the_next_address(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autoptr(GResolver) previous = g_resolver_get_default();
+	g_autoptr(GResolver) resolver = g_object_new(fake_resolver_get_type(),
+	                                             NULL);
+	g_autoptr(ClawtEgressGate) gate = NULL;
+	g_autoptr(GSocket) client = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *request = NULL;
+	g_autofree gchar *received = NULL;
+	const gchar *entries[3];
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtEgressAllowlist) allow = NULL;
+	HungConnect hung = { 0 };
+	HeldServer open = { 0 };
+	gdouble elapsed = 0;
+
+	hung_connect_start(&hung);
+	held_server_start(&open, "127.0.0.2", hung.port);
+
+	first = g_strdup_printf("127.0.0.1:%u", hung.port);
+	second = g_strdup_printf("127.0.0.2:%u", hung.port);
+	entries[0] = first;
+	entries[1] = second;
+	entries[2] = NULL;
+	allow = clawt_egress_allowlist_new(entries, &error);
+	g_assert_no_error(error);
+
+	((FakeResolver *)resolver)->answers =
+		g_strsplit("127.0.0.1 127.0.0.2", " ", -1);
+	g_resolver_set_default(resolver);
+
+	gate = clawt_egress_gate_new(NULL, dir);
+	clawt_egress_gate_set_allowlist(gate, allow);
+	/* Past the connect bound, inside the 18 s the client waits. */
+	clawt_egress_gate_set_deadlines(gate, 20000, 0);
+	client = gate_connect(gate, "kudu");
+	request = g_strdup_printf(
+		"CONNECT next.example:%u HTTP/1.1\r\nHost: next.example:%u\r\n\r\n",
+		hung.port, hung.port);
+	say(client, request);
+
+	received = receive_for(client, "200 Connection Established\r\n\r\n",
+	                       18, &elapsed);
+	g_test_message("next address answered after %.2f s", elapsed);
+	g_assert_true(g_str_has_prefix(received, TUNNEL_ESTABLISHED));
+	g_assert_cmpfloat(elapsed, >=, 8.0);
+	g_assert_cmpfloat(elapsed, <=, 16.0);
+	g_assert_nonnull(open.held);
+
+	g_resolver_set_default(previous);
+	clawt_egress_gate_stop(gate);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	held_server_stop(&open);
+	hung_connect_clear(&hung);
+	clawt_test_remove_tree(dir);
+}
+
+/*
+ * clawt-test: serial /egress/real-connector/idle-cuts-half-closed
+ *
+ * The tunnel is the real connector's socket, with the connect timeout
+ * taken off, and the client has shut its write side.  The shortened
+ * idle bound still cuts it.  Instant close fails the lower bound; the
+ * 10 s connect timeout, left on the socket, fails the upper one.
+ */
+static void
+test_real_connector_idle_cuts_a_half_closed_tunnel(void)
+{
+	g_autofree gchar *dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	g_autoptr(ClawtEgressGate) gate = NULL;
+	g_autoptr(GSocket) client = NULL;
+	g_autofree gchar *entry = NULL;
+	g_autofree gchar *request = NULL;
+	g_autofree gchar *established = NULL;
+	g_autofree gchar *rest = NULL;
+	const gchar *entries[2];
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtEgressAllowlist) allow = NULL;
+	HeldServer open = { 0 };
+	gdouble elapsed = 0;
+	guint16 port = 0;
+
+	/* Port 0: the service picks one, then the allowlist names it. */
+	{
+		g_autoptr(GInetAddress) loopback =
+			g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+		g_autoptr(GSocketAddress) any_port =
+			g_inet_socket_address_new(loopback, 0);
+		g_autoptr(GSocketAddress) bound = NULL;
+
+		open.service = g_socket_service_new();
+		g_socket_listener_add_address(G_SOCKET_LISTENER(open.service),
+		                              any_port, G_SOCKET_TYPE_STREAM,
+		                              G_SOCKET_PROTOCOL_TCP, NULL, &bound,
+		                              &error);
+		g_assert_no_error(error);
+		port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
+		g_signal_connect(open.service, "incoming",
+		                 G_CALLBACK(held_server_accepts), &open);
+	}
+
+	entry = g_strdup_printf("127.0.0.1:%u", port);
+	entries[0] = entry;
+	entries[1] = NULL;
+	allow = clawt_egress_allowlist_new(entries, &error);
+	g_assert_no_error(error);
+
+	gate = clawt_egress_gate_new(NULL, dir);
+	clawt_egress_gate_set_allowlist(gate, allow);
+	clawt_egress_gate_set_deadlines(gate, 10000, 500);
+	client = gate_connect(gate, "kudu");
+	request = g_strdup_printf(
+		"CONNECT 127.0.0.1:%u HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+		port, port);
+	say(client, request);
+	established = receive_for(client, "200 Connection Established\r\n\r\n",
+	                          5, NULL);
+	g_assert_cmpstr(established, ==, TUNNEL_ESTABLISHED);
+	g_assert_nonnull(open.held);
+
+	g_assert_true(g_socket_shutdown(client, FALSE, TRUE, &error));
+	g_assert_no_error(error);
+	rest = receive_for(client, NULL, 4, &elapsed);
+	g_test_message("half-closed tunnel cut after %.2f s", elapsed);
+	g_assert_cmpstr(rest, ==, "");
+	g_assert_cmpfloat(elapsed, >=, 0.25);
+	g_assert_cmpfloat(elapsed, <, 3.0);
+
+	clawt_egress_gate_stop(gate);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	held_server_stop(&open);
+	clawt_test_remove_tree(dir);
+}
+
 /* ── The broker forwarding, with the upstream on a unix socket ───── */
 
 typedef struct {
@@ -3244,6 +3577,10 @@ main(
 	                test_tunnel_answer_after_long_silence);
 	g_test_add_func("/egress/quiet-server/plain-http/long-silence",
 	                test_plain_http_answer_after_long_silence);
+	g_test_add_func("/egress/real-connector/next-address-after-timeout",
+	                test_real_connector_tries_the_next_address);
+	g_test_add_func("/egress/real-connector/idle-cuts-half-closed",
+	                test_real_connector_idle_cuts_a_half_closed_tunnel);
 
 	return g_test_run();
 }
