@@ -1062,10 +1062,14 @@ clawt_daemon_venture_mirror_retry(ClawtDaemon *self, const gchar *task_id)
         ClawtTask *task = (self->tasks != NULL)
             ? clawt_task_manager_get(self->tasks, task_id) : NULL;
 
-        if (task != NULL && clawt_task_store_get_mirror(self->task_store) &&
-            clawt_task_store_save(self->task_store, task,
-                                  "VENTURE mirror retried", NULL))
-            revived++;
+        if (task != NULL && clawt_task_store_get_mirror(self->task_store)) {
+            /* One whose named ticket was not to be had reads it again. */
+            clawt_venture_mirror_look_again(self->task_store, task);
+
+            if (clawt_task_store_save(self->task_store, task,
+                                      "VENTURE mirror retried", NULL))
+                revived++;
+        }
     }
 
     if (self->venture_mirror != NULL)

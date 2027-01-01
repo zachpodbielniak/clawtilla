@@ -822,8 +822,9 @@ typedef struct {
  *
  * The #ClawtVentureRef state of a task whose named ticket could not be
  * taken over (not there, another's, or the delegation was refused).
- * Final: nothing is filed in its place, since a new ticket is the
- * duplicate naming one was meant to prevent.
+ * Nothing is filed in its place, since a new ticket is the duplicate
+ * naming one was meant to prevent; the operator's Retry reads the same
+ * ticket again (clawt_venture_mirror_look_again()).
  */
 #define CLAWT_VENTURE_REF_UNBOUND "unbound"
 

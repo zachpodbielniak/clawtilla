@@ -1228,13 +1228,12 @@ on_bound(Job *job, guint status, const gchar *body)
 {
     g_autoptr(JsonNode) holder = NULL;
     g_autoptr(JsonNode) snap = NULL;
-    g_autofree gchar *ours = task_ref_text(clawt_task_get_id(job->task));
+    g_autofree gchar *refusal = NULL;
     g_autofree gchar *text = NULL;
     g_autofree gchar *url = NULL;
     g_autofree gchar *why = NULL;
     gint64 ticket = job->ref->ticket_id;
     gint64 organization_id;
-    const gchar *ext;
     const gchar *assignee;
     JsonObject *so;
     JsonObject *t;
@@ -1286,17 +1285,19 @@ on_bound(Job *job, guint status, const gchar *body)
     }
 
     /*
-     * Another system's ticket, or another task's: taking it over would
-     * point two pieces of work at one ticket, and the other's next write
-     * would undo this one's.  Ours already (a retry) is fine.
+     * Another system's ticket, or that of a task still open, is left
+     * alone; one whose task has ended is this task's now, as it would be
+     * for intake (ticket_refusal()).  Ours already (a retry) is fine.
      */
-    ext = json_object_get_string_member_with_default(t, "external_ref", "");
+    refusal = ticket_refusal(job->mirror, job->writer->base, ticket,
+                             job->row->task_id, FALSE,
+                             json_object_get_string_member_with_default(
+                                 t, "external_ref", ""));
 
-    if (ext != NULL && *ext != '\0' && g_strcmp0(ext, ours) != 0) {
+    if (refusal != NULL) {
         why = g_strdup_printf("ticket #%" G_GINT64_FORMAT " was named for "
-                              "this task, but it already carries the "
-                              "reference %s; nothing was filed instead",
-                              ticket, ext);
+                              "this task, but %s; nothing was filed instead",
+                              ticket, refusal);
         bind_refused(job, why);
         return;
     }
@@ -5682,6 +5683,37 @@ clawt_venture_mirror_kick(ClawtVentureMirror *self)
     self->kick = g_idle_source_new();
     g_source_set_callback(self->kick, on_kick, self, NULL);
     g_source_attach(self->kick, self->context);
+}
+
+gboolean
+clawt_venture_mirror_look_again(ClawtTaskStore *store, ClawtTask *task)
+{
+    g_autoptr(ClawtVentureRef) ref = NULL;
+
+    g_return_val_if_fail(CLAWT_IS_TASK_STORE(store), FALSE);
+    g_return_val_if_fail(task != NULL, FALSE);
+
+    ref = clawt_task_store_venture_ref(store, clawt_task_get_id(task));
+
+    if (ref == NULL || ref->ticket_id <= 0)
+        return FALSE;
+
+    /*
+     * A ticket that went on to another task may be free again by now.
+     * Only work still going asks for it back: an ended task would write
+     * its old ending over what the later one left.
+     */
+    if (g_strcmp0(ref->state, CLAWT_VENTURE_REF_UNBOUND) != 0 &&
+        (g_strcmp0(ref->state, CLAWT_VENTURE_REF_PASSED) != 0 ||
+         clawt_task_is_finished(task)))
+        return FALSE;
+
+    g_free(ref->state);
+    ref->state = g_strdup(CLAWT_VENTURE_REF_BIND);
+    g_clear_pointer(&ref->reason, g_free);
+    clawt_task_store_put_venture_ref(store, ref, NULL);
+
+    return TRUE;
 }
 
 gboolean

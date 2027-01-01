@@ -547,6 +547,22 @@ void clawt_venture_mirror_kick(ClawtVentureMirror *self);
 gboolean clawt_venture_mirror_is_busy(ClawtVentureMirror *self);
 
 /**
+ * clawt_venture_mirror_look_again:
+ * @store: the task store
+ * @task: a task
+ *
+ * The operator's Retry of a task that could not have the ticket named for
+ * it, or whose ticket went on to another task while it is still going:
+ * the ticket is read again on the task's next save, and taken over if it
+ * is free by then.  Before, a retry left such a task as it was, and it
+ * could never get its ticket (VENTURE #1084).
+ *
+ * Returns: %TRUE when there is a ticket to look at again
+ */
+gboolean clawt_venture_mirror_look_again(ClawtTaskStore *store,
+                                         ClawtTask      *task);
+
+/**
  * clawt_venture_mirror_ticket_status:
  * @state: a #ClawtTaskState, as an int
  *
