@@ -30,6 +30,7 @@ struct _ClawtMessage {
 	gchar *request_origin;
 	gchar *request_task;
     gchar *model;
+	gchar *once_key;
 
     gint64        timestamp;
     gint          depth;
@@ -144,6 +145,7 @@ clawt_message_copy(ClawtMessage *self)
     copy->body = g_strdup(self->body);
     copy->task_id = g_strdup(self->task_id);
     copy->model = g_strdup(self->model);
+	copy->once_key = g_strdup(self->once_key);
     copy->parent_id = g_strdup(self->parent_id);
     copy->only_for = g_strdup(self->only_for);
 	copy->delivered_body = g_strdup(self->delivered_body);
@@ -220,6 +222,7 @@ clawt_message_free(ClawtMessage *self)
     g_free(self->body);
     g_free(self->task_id);
     g_free(self->model);
+	g_free(self->once_key);
     g_free(self->parent_id);
     g_free(self->only_for);
 	g_free(self->delivered_body);
@@ -807,6 +810,26 @@ clawt_message_set_brief(
 	g_return_if_fail(self != NULL);
 
 	self->brief = brief;
+}
+
+const gchar *
+clawt_message_get_once_key(
+	ClawtMessage *self
+){
+	g_return_val_if_fail(self != NULL, NULL);
+
+	return self->once_key;
+}
+
+void
+clawt_message_set_once_key(
+	ClawtMessage *self,
+	const gchar  *once_key
+){
+	g_return_if_fail(self != NULL);
+
+	g_free(self->once_key);
+	self->once_key = g_strdup(once_key);
 }
 
 /*

@@ -57,6 +57,20 @@ gboolean clawt_mailbox_check_room(ClawtMailbox  *self,
                                   GError       **error);
 
 /*
+ * clawt_mailbox_has_key:
+ * @self: a #ClawtMailbox
+ * @key: an idempotency key
+ *
+ * Whether an item posted with @key is in the mailbox, whatever became of
+ * it since: an acknowledged one stays for a day.  Asked of the copy in
+ * memory, never of the file.
+ *
+ * Returns: %TRUE when one is
+ */
+gboolean clawt_mailbox_has_key(ClawtMailbox *self,
+                               const gchar  *key);
+
+/*
  * clawt_mailbox_new_on_context:
  * @agent_id: the agent this belongs to
  * @db_path: where to keep the queue

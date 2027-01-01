@@ -21,7 +21,8 @@
  *   - an answer to what a task's assignee asked is the answer, whichever
  *     task the tool took the message to be about;
  *   - what is said about a task while its assignee's turn is on another one
- *     reaches the next turn together, or that turn is told what else waits.
+ *     reaches the next turn together, or that turn is told what else waits;
+ *   - and when the task ends before that turn, whoever said it is told.
  *
  * Every agent is a real link on the daemon's agent socket, writing the
  * frames libreclaw writes.
@@ -3203,6 +3204,196 @@ test_waiting_ends_with_its_task(void)
 	busy_helper_teardown(&busy);
 }
 
+/* helper, in its turn on the other task, ends the one comments wait about. */
+static void
+helper_completes_the_waiting_one(BusyHelper *busy)
+{
+	g_autofree gchar *said = tool_ok(&busy->fixture, "helper",
+		busy->running_room, "clawtilla_task_complete", g_strdup_printf(
+			"{\"task_id\":\"%s\",\"result\":\"Migrated.\"}",
+			clawt_task_get_id(busy->waiting)));
+
+	g_assert_nonnull(said);
+	g_assert_cmpint(clawt_task_get_state(busy->waiting), ==,
+		CLAWT_TASK_COMPLETED);
+}
+
+/*
+ * chief comments on a task while helper's turn is on another one, and that
+ * turn ends the task: the comments reach nobody, and chief is told so, once
+ * (VENTURE #1145).  Its turn on that says nothing to anybody, and leaves the
+ * task it has open itself as it was, stalled and all, although that is
+ * worked on in the same conversation.
+ */
+static void
+test_waiting_is_said_to_be_lost(void)
+{
+	BusyHelper busy = { 0 };
+	Link chief = { 0 };
+	g_autoptr(JsonObject) settled = NULL;
+	g_autoptr(JsonObject) told = NULL;
+	g_autoptr(GPtrArray) notices = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *own_id = NULL;
+	ClawtDaemon *daemon;
+	ClawtAgent *agent;
+	ClawtTask *own;
+	const gchar *room;
+	guint queued;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	daemon = busy.fixture.daemon;
+	room = busy.waiting_room;
+	link_open(&busy.fixture, &chief, "chief");
+	agent = clawt_agent_manager_get(daemon->agents, "chief");
+	own = clawt_task_manager_create(daemon->tasks, "user", "chief",
+		"Ship the release.", NULL, &error);
+	g_assert_no_error(error);
+	own_id = g_strdup(clawt_task_get_id(own));
+	clawt_task_set_thread_room(own, room);
+	clawt_task_manager_start(daemon->tasks, own_id);
+
+	chief_comments_three_times(&busy, busy.waiting);
+	helper_completes_the_waiting_one(&busy);
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	assert_handed_nothing(&busy, busy.waiting);
+
+	settled = link_expect_message(&busy.fixture, &chief, "is finished");
+	g_assert_nonnull(settled);
+
+	/* chief takes one turn at a time, and the first is on the result. */
+	turn(&busy.fixture, &chief, room, TRUE);
+	turn(&busy.fixture, &chief, room, FALSE);
+	told = link_expect_message(&busy.fixture, &chief, "not read");
+	g_assert_nonnull(told);
+	g_assert_cmpstr(json_object_get_string_member(told, "room_id"), ==,
+		room);
+	g_assert_nonnull(strstr(json_object_get_string_member(told, "body"),
+		clawt_task_get_id(busy.waiting)));
+	g_assert_nonnull(strstr(json_object_get_string_member(told, "body"),
+		"Your 3 messages"));
+
+	/* The turn on the notice. */
+	clawt_task_set_stuck_since(own, 42);
+	g_hash_table_add(daemon->stuck_marked, g_strdup(own_id));
+	queued = clawt_mailbox_depth(clawt_agent_get_mailbox(
+		helper_agent(&busy)));
+	turn(&busy.fixture, &chief, room, TRUE);
+	g_assert_false(clawt_agent_get_turn_replies_in(agent, room));
+	g_assert_cmpint(clawt_task_get_stuck_since(own), ==, 42);
+	turn(&busy.fixture, &chief, room, FALSE);
+	link_closes(&chief, room, busy.waiting, "Noted, thanks.");
+	link_flush(&busy.fixture, &chief);
+
+	g_assert_cmpint(clawt_task_get_state(own), ==, CLAWT_TASK_RUNNING);
+	g_assert_null(clawt_task_get_progress_note(own));
+	g_assert_null(clawt_task_get_result(own));
+	assert_nothing_handed(&busy.fixture, "helper", "Noted, thanks.");
+	g_assert_cmpuint(clawt_mailbox_depth(clawt_agent_get_mailbox(
+		helper_agent(&busy))), ==, queued);
+	assert_handed_nothing(&busy, busy.waiting);
+	notices = handed_to(&busy.fixture, "chief", "not read");
+	g_assert_cmpuint(notices->len, ==, 1);
+
+	link_close(&chief);
+	busy_helper_teardown(&busy);
+}
+
+/* One more about the same ended task, dropped by the next daemon. */
+static void
+test_told_once_over_a_restart(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(GPtrArray) before = NULL;
+	g_autoptr(GPtrArray) after = NULL;
+	g_autoptr(GPtrArray) dead = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *waiting = NULL;
+	LinkedWait gone = { &busy.fixture, "helper" };
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	waiting = g_strdup(clawt_task_get_id(busy.waiting));
+	chief_comments(&busy, busy.waiting, COMMENTS[0]);
+	helper_completes_the_waiting_one(&busy);
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	link_flush(&busy.fixture, &busy.helper);
+	before = handed_to(&busy.fixture, "chief", "not read");
+	g_assert_cmpuint(before->len, ==, 1);
+
+	link_close(&busy.helper);
+	g_assert_true(wait_until(&busy.fixture, is_unlinked, &gone));
+	g_assert_cmpint(clawt_mailbox_router_send_to(
+		busy.fixture.daemon->router, "chief", "helper", COMMENTS[1],
+		waiting, 0, &error), ==, 1);
+	g_assert_no_error(error);
+	restart(&busy.fixture);
+	memset(&busy.helper, 0, sizeof(busy.helper));
+	link_open(&busy.fixture, &busy.helper, "helper");
+	clawt_mailbox_router_drain(busy.fixture.daemon->router, "helper");
+
+	dead = clawt_mailbox_dead_letters(clawt_agent_get_mailbox(
+		helper_agent(&busy)));
+	g_assert_cmpuint(dead->len, ==, 2);
+	after = handed_to(&busy.fixture, "chief", "not read");
+	g_assert_cmpuint(after->len, ==, 1);
+
+	busy_helper_teardown(&busy);
+}
+
+/*
+ * What waits to be passed on when the task ends, with nobody to take it:
+ * its sender is told as well.
+ */
+static void
+test_what_was_not_passed_on_is_said_to_be_lost(void)
+{
+	Fixture fixture = { 0 };
+	Link chief = { 0 };
+	Link worker = { 0 };
+	g_autoptr(JsonObject) settled = NULL;
+	g_autoptr(JsonObject) told = NULL;
+	g_autofree gchar *said = NULL;
+	ClawtMailbox *full;
+	const gchar *chat;
+	const gchar *room;
+	ClawtTask *task;
+
+	fixture_setup(&fixture, NULL);
+	link_open(&fixture, &chief, "chief");
+	link_open(&fixture, &worker, "worker");
+	full = clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture.daemon->agents, "helper"));
+	chat = room_of(&fixture, "worker", "user");
+	turn(&fixture, &worker, chat, TRUE);
+	task = chief_queues(&fixture, "Build the parser.");
+	said = tool_ok(&fixture, "chief", NULL, "clawtilla_message_agent",
+		g_strdup("{\"agent_id\":\"worker\","
+		         "\"body\":\"Mind the tabs.\"}"));
+	clawt_mailbox_set_policy(full, 1, CLAWT_OVERFLOW_REJECT, 5, 60, 1, 0);
+	chief_moves(&fixture, &chief, task);
+
+	g_assert_cmpuint(clawt_task_manager_cancel(fixture.daemon->tasks,
+		clawt_task_get_id(task), "Not needed.", "user"), >, 0);
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+
+	settled = link_expect_message(&fixture, &chief, "was cancelled");
+	g_assert_nonnull(settled);
+	room = json_object_get_string_member(settled, "room_id");
+	turn(&fixture, &chief, room, TRUE);
+	turn(&fixture, &chief, room, FALSE);
+	told = link_expect_message(&fixture, &chief, "not read");
+	g_assert_nonnull(told);
+	g_assert_nonnull(strstr(json_object_get_string_member(told, "body"),
+		"Mind the tabs."));
+	g_assert_nonnull(strstr(json_object_get_string_member(told, "body"),
+		"send it to 'helper'"));
+	assert_nothing_handed(&fixture, "helper", "Mind the tabs.");
+
+	link_close(&chief);
+	link_close(&worker);
+	fixture_teardown(&fixture);
+}
+
 /* ── What the one turn is ─────────────────────────────────────────── */
 
 static void
@@ -3298,6 +3489,8 @@ main(int argc, char *argv[])
 	                test_handed_on_twice_for_one_reason);
 	g_test_add_func("/task-room/cannot-be-passed-on",
 	                test_what_cannot_be_passed_on_waits);
+	g_test_add_func("/task-room/cannot-be-passed-on-any-more",
+	                test_what_was_not_passed_on_is_said_to_be_lost);
 	g_test_add_data_func("/task-room/passed-on-after-a-restart/drain",
 	                     GINT_TO_POINTER(FALSE),
 	                     test_what_waits_to_be_passed_on_is_stored);
@@ -3398,6 +3591,10 @@ main(int argc, char *argv[])
 		test_waiting_is_handed_over_again);
 	g_test_add_func("/task-room/waiting-comments/its-task-ended",
 		test_waiting_ends_with_its_task);
+	g_test_add_func("/task-room/waiting-comments/said-to-be-lost",
+		test_waiting_is_said_to_be_lost);
+	g_test_add_func("/task-room/waiting-comments/said-once-over-a-restart",
+		test_told_once_over_a_restart);
 	g_test_add_data_func("/task-room/waiting-comments/one-turn/asks",
 		GINT_TO_POINTER(TRUE), test_waiting_makes_one_turn);
 	g_test_add_data_func("/task-room/waiting-comments/one-turn/one-way",

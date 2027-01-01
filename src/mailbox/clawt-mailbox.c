@@ -2480,6 +2480,27 @@ post_item(ClawtMailbox      *self,
     return g_strdup(id);
 }
 
+gboolean
+clawt_mailbox_has_key(ClawtMailbox *self, const gchar *key)
+{
+	sqlite3_stmt *stmt = NULL;
+	gboolean found;
+
+	g_return_val_if_fail(CLAWT_IS_MAILBOX(self), FALSE);
+	g_return_val_if_fail(key != NULL, FALSE);
+
+	if (sqlite3_prepare_v2(self->db,
+	        "SELECT 1 FROM items WHERE idempotency_key = ?", -1, &stmt,
+	        NULL) != SQLITE_OK)
+		return FALSE;
+
+	sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
+	found = sqlite3_step(stmt) == SQLITE_ROW;
+	sqlite3_finalize(stmt);
+
+	return found;
+}
+
 gchar *
 clawt_mailbox_post(ClawtMailbox *self, ClawtMailboxItem *item, GError **error)
 {

@@ -147,6 +147,23 @@ a whole epic was dropped because the child task it was raised on had
 finished.  The brief (recognised by its closing contract) still ends
 with its task, and every drop is logged with the item id.
 
+*** The sender is told
+:PROPERTIES:
+:CUSTOM_ID: unread-notice
+:END:
+
+An agent whose message was dropped because the task had ended is told so (since 0.111.2, VENTURE #1145).  Before, it had heard "queued" and nothing more, so a correction sent in the last minutes of a task was lost and nobody knew.  The notice is clawtilla's own, one-way, in the conversation the message was written in.  It names the task and how it ended, says how many messages there were, quotes the start of one (240 bytes at most, in the sender's own words) and says how to go on: ~clawtilla_task_retry~ for a failed or stalled task, and otherwise the same message without the task's id.
+
+- *Once for each ending.* However many messages a sender had waiting, and in however many drains they are dropped, it has one notice.  The notice carries an idempotency key made of the task, how often it was retried and when it ended, so what says that the sender was told is the notice itself: it is found after a restart, and a notice that was not queued leaves nothing behind.  A task that is retried and ends again gives one more.  The notice's row is kept for a day after it was read; a message about the task that is dropped later than that is told of again.
+- *What it claims.* The message "was not handed to" its reader only when the mailbox never leased it, or leased it and the router kept it back for its room's directory.  One that came back to the queue -- a link that closed, a turn that was cut, a lease left by a crash -- "may not have been read", because the daemon cannot know.  The notice does not say that a message was not read, since ~clawtilla_mailbox_read~ shows an agent what waits for it: it says to count it as not read.
+- *Who is not told.* The daemon; the operator, whose message is handed over again; anybody outside the fleet, a Grok bot or another fleet's agent, for whom the log line is all there is; an agent that has left the fleet; the assignee itself.  Nor is anybody told about the task's own brief, the note that resumes a cut turn, or an answer to something the assignee asked.  A message sent with ~reply: none~ is none of these, and its sender is told.
+- *What it does to the sender.* It costs one turn, whose closing text goes nowhere.  It names the ended task, so that the turn counts as work on no open task of the sender's and lifts no stall from one.  It is sent ~high~, past a digest.
+- *When it cannot be queued* the message is dropped and the rest of the mail handed over all the same; the log says who was not told.
+
+A message that waited to be passed on to a task's new owner (see [[file:tasks.org][tasks.org]]) and is dropped because the task ended is told of in the same way.
+
+Tested by =/settled-task-mail/told=, =/settled-task-mail/nobody-told=, =/task-room/waiting-comments/said-to-be-lost=, =/task-room/waiting-comments/said-once-over-a-restart= and =/task-room/cannot-be-passed-on-any-more=.
+
 *** Several results, one lease each
 
 A drain that finds several results waiting in one room --- answers from
@@ -334,11 +351,7 @@ that applies only where a key was given: a plain ~UNIQUE~ column would
 make every keyless item collide with every other, because SQLite treats
 NULLs as distinct but empty strings as equal.
 
-The mechanism exists in the store and nothing in the product uses it
-yet.  The router posts without a key, so a duplicate send today produces
-a duplicate item.  It is worth knowing which way round that is before
-relying on it: the guarantee is available to a caller that opts in, not
-a property of the queue.
+The guarantee is available to a caller that opts in, not a property of the queue: the router posts without a key, so a duplicate send produces a duplicate item.  A message that has one (~clawt_message_set_once_key()~, since 0.111.2) puts it on every item it makes.  The notice that a message was not read is the only one that does ([[#unread-notice][The sender is told]]).
 
 ** Durability
 :PROPERTIES:

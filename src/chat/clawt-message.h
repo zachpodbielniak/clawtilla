@@ -523,6 +523,32 @@ guint clawt_message_get_brief(ClawtMessage *self);
 void clawt_message_set_brief(ClawtMessage *self, guint brief);
 
 /**
+ * clawt_message_get_once_key:
+ * @self: a #ClawtMessage
+ *
+ * Returns: (transfer none) (nullable): the key set with
+ *   clawt_message_set_once_key()
+ *
+ * Since: 0.111.2
+ */
+const gchar *clawt_message_get_once_key(ClawtMessage *self);
+
+/**
+ * clawt_message_set_once_key:
+ * @self: a #ClawtMessage
+ * @once_key: (nullable): what the message says, as a key, or %NULL
+ *
+ * Has each mailbox take the message once.  The router puts the key on the
+ * mailbox item (clawt_mailbox_item_set_idempotency_key()), so a second
+ * message with it queues nothing for as long as the mailbox has the first,
+ * and that is so after a restart as well.  The room records both.  Not
+ * stored in the transcript.
+ *
+ * Since: 0.111.2
+ */
+void clawt_message_set_once_key(ClawtMessage *self, const gchar *once_key);
+
+/**
  * clawt_message_get_review_of:
  * @self: a #ClawtMessage
  *
