@@ -342,6 +342,9 @@ test_compare_unreadable(
  */
 static gchar *cli_dir = NULL;
 
+/* The longest a create is held, by a test whose daemon waits for it. */
+#define CREATE_HELD_SECONDS (20)
+
 /*
  * The libpod API on a unix socket, answering one container's worth of
  * requests from a few flags, and counting what it was asked to do: the
@@ -369,9 +372,9 @@ typedef struct {
 	guint            starts;
 	guint            inspects;
 
-	/* The last create's body, how long a create takes, a refused remove. */
+	/* The last create's body, whether one is held, a refused remove. */
 	gchar           *created;
-	guint            create_delay_ms;
+	gint             create_held;    /* atomic: a create waits on this */
 	guint            streams;    /* event streams asked for */
 	gboolean         remove_fails;
 
@@ -538,7 +541,17 @@ podman_serve(
 
 			if (words[0] != NULL && words[1] != NULL &&
 			    g_str_has_suffix(words[1], "/libpod/containers/create")) {
-				g_usleep(podman->create_delay_ms * 1000);
+				gint64 held_until = g_get_monotonic_time() +
+				                    CREATE_HELD_SECONDS * G_USEC_PER_SEC;
+
+				/*
+				 * Until the test lets it go.  Not for ever: a loop
+				 * that waits for this could not.
+				 */
+				while (g_atomic_int_get(&podman->create_held) &&
+				       !g_cancellable_is_cancelled(podman->cancel) &&
+				       g_get_monotonic_time() < held_until)
+					g_usleep(1000);
 				g_mutex_lock(&podman->lock);
 				g_free(podman->created);
 				podman->created = g_steal_pointer(&body);
@@ -1777,6 +1790,8 @@ fleet_setup(
 	fleet->daemon = clawt_daemon_new(path, fleet->context);
 	g_assert_true(clawt_daemon_start(fleet->daemon, &error));
 	g_assert_no_error(error);
+	/* A machine's mounts are in its agent's workspace: made by now. */
+	clawt_daemon_render_flush(fleet->daemon);
 	fleet->client = clawt_client_new(fleet->socket);
 	g_assert_true(clawt_client_connect(fleet->client, &error));
 	g_assert_no_error(error);
@@ -1790,8 +1805,6 @@ fleet_teardown(
 ){
 	clawt_client_disconnect(fleet->client);
 	g_clear_object(&fleet->client);
-	/* A machine's mounts are in its agent's workspace: made by now. */
-	clawt_daemon_render_flush(fleet->daemon);
 	clawt_daemon_stop(fleet->daemon);
 	clawt_test_daemon_stopped();
 	g_clear_object(&fleet->daemon);
@@ -1934,9 +1947,9 @@ test_computer_start_is_the_shared_machine(
 
 /*
  * A rebuild answers when it is done and the daemon keeps serving
- * meanwhile: an unrelated timer on its context goes on firing through a
- * create that takes two seconds, and the machine being rebuilt is refused
- * to everybody else until then.
+ * meanwhile: an unrelated timer on its context goes on firing while the
+ * create is held, and the machine being rebuilt is refused to everybody
+ * else until then.
  */
 static void
 test_rebuild_leaves_the_loop_running(
@@ -1954,7 +1967,7 @@ test_rebuild_leaves_the_loop_running(
 	if (!fleet_setup(&fleet))
 		return;
 
-	fleet.podman->create_delay_ms = 2000;
+	g_atomic_int_set(&fleet.podman->create_held, 1);
 
 	tick = g_timeout_source_new(100);
 	g_source_set_callback(tick, on_tick, &ticks, NULL);
@@ -1982,10 +1995,15 @@ test_rebuild_leaves_the_loop_running(
 	                           &second);
 	ticks = 0;
 
-	fleet_wait(&fleet, &answer.done);
+	while (ticks < 8 && !answer.done)
+		g_main_context_iteration(fleet.context, TRUE);
 	fleet_wait(&fleet, &second.done);
-	g_assert_no_error(answer.error);
 	g_assert_cmpuint(ticks, >=, 8);
+	g_assert_false(answer.done);
+
+	g_atomic_int_set(&fleet.podman->create_held, 0);
+	fleet_wait(&fleet, &answer.done);
+	g_assert_no_error(answer.error);
 	g_assert_nonnull(second.error);
 	g_assert_nonnull(strstr(second.error->message, "being rebuilt"));
 	g_assert_cmpuint(fleet.podman->creates, ==, 1);
@@ -2034,7 +2052,7 @@ test_a_start_waits_for_the_rebuild(
 	g_assert_cmpint(clawt_agent_get_state(agent), ==,
 	                CLAWT_AGENT_STATE_STOPPED);
 
-	fleet.podman->create_delay_ms = 1000;
+	g_atomic_int_set(&fleet.podman->create_held, 1);
 	clawt_client_request_async(fleet.client, "computer.rebuild",
 	                           agent_payload("lazy"), NULL, on_answer,
 	                           &answer);
@@ -2064,6 +2082,7 @@ test_a_start_waits_for_the_rebuild(
 	g_assert_cmpint(clawt_agent_get_state(agent), ==,
 	                CLAWT_AGENT_STATE_STOPPED);
 
+	g_atomic_int_set(&fleet.podman->create_held, 0);
 	fleet_wait(&fleet, &answer.done);
 	g_assert_no_error(answer.error);
 
@@ -2128,6 +2147,7 @@ test_module_loads_once(
 	void
 ){
 	Podman *podman = podman_start();
+	gint64 until = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
 	guint before;
 	guint round;
 
@@ -2141,6 +2161,15 @@ test_module_loads_once(
 			podman_stop(podman);
 			return;
 		}
+
+		/*
+		 * Its event stream connects when it gets to it.  Later than the
+		 * first round began, it was counted as a second load there.
+		 */
+		while (podman_streams(podman) == 0) {
+			g_assert_cmpint(g_get_monotonic_time(), <, until);
+			g_usleep(1000);
+		}
 	}
 
 	for (round = 0; round < 20; round++) {
@@ -2148,12 +2177,9 @@ test_module_loads_once(
 			clawt_pod_bridge_new(CLAWT_TEST_POD_MODULE_DIR);
 		Loader loader = { bridge, podman->uri, NULL };
 		GThread *threads[4];
-		gint64 until;
 		gint go = 0;
 		guint i;
 
-		/* The last round's connection, if it was still on its way. */
-		g_usleep(20 * 1000);
 		before = podman_streams(podman);
 
 		loader.go = &go;
