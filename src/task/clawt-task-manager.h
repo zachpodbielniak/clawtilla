@@ -974,7 +974,7 @@ void clawt_task_manager_set_run_func(ClawtTaskManager *self,
  * carried no other work for it.  The closing text must not settle
  * @task, and must not replace its progress note.
  *
- * Since: 0.110.10
+ * Since: 0.111.0
  *
  * Returns: %TRUE when the turn is one-way about @task
  */
@@ -997,7 +997,7 @@ typedef gboolean (*ClawtTaskOneWayTurnFunc)(ClawtTask *task,
  * clawtilla_task_progress is still consumed first, and the progress note
  * is left as it was.
  *
- * Since: 0.110.10
+ * Since: 0.111.0
  */
 void clawt_task_manager_set_one_way_turn_func(ClawtTaskManager        *self,
                                               ClawtTaskOneWayTurnFunc  func,

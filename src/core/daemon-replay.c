@@ -157,19 +157,18 @@ post_interrupted(
 	"Answer any you have not already answered."
 
 /*
- * Appends one section per item of the records in @folded, in order,
- * labelled with its sender the way a merged delivery labels a part.
- * An item no longer in the queue is skipped: there is nothing to quote.
+ * Every item of the records in @folded, in order.  An item no longer in
+ * the queue is skipped.  The array owns what it holds, so the note can
+ * quote them and fold one_way from the same reads.
  *
- * Returns: how many sections were written
+ * Returns: (transfer full): the items, possibly empty
  */
-static guint
-append_folded(
-	GString      *body,
+static GPtrArray *
+load_folded_items(
 	ClawtMailbox *mailbox,
 	GPtrArray    *folded
 ){
-	g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(
+	GPtrArray *items = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_mailbox_item_free);
 	guint i;
 	guint j;
@@ -186,7 +185,23 @@ append_folded(
 		}
 	}
 
-	if (items->len == 0)
+	return items;
+}
+
+/*
+ * Appends one section per item, labelled with its sender the way a
+ * merged delivery labels a part.
+ *
+ * Returns: how many sections were written
+ */
+static guint
+append_folded(
+	GString   *body,
+	GPtrArray *items
+){
+	guint i;
+
+	if (items == NULL || items->len == 0)
 		return 0;
 
 	g_string_append(body, "\n\n" RESUME_FOLDED_INTRO "\n");
@@ -234,7 +249,11 @@ post_resume_note(
 	g_autoptr(ClawtMailboxItem) note = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GString) body = NULL;
+	g_autoptr(GPtrArray) folded_items = NULL;
+	g_autoptr(GPtrArray) carrier_rest = NULL;
+	g_autoptr(GPtrArray) about = NULL;
 	g_autofree gchar *id = NULL;
+	guint i;
 
 	(void)self;
 
@@ -244,8 +263,14 @@ post_resume_note(
 	if (first == NULL)
 		return FALSE;
 
+	/*
+	 * One read of the folded records.  The quote and the one-way fold
+	 * both use it.  Freed after @about, which only borrows.
+	 */
+	folded_items = load_folded_items(mailbox, folded);
+
 	body = g_string_new(RESUME_NOTE);
-	append_folded(body, mailbox, folded);
+	append_folded(body, folded_items);
 
 	note = clawt_mailbox_item_new(clawt_mailbox_item_get_from(first),
 		clawt_mailbox_item_get_to(first), body->str);
@@ -276,49 +301,33 @@ post_resume_note(
 	/*
 	 * The turns table has no one_way column and must not grow one.
 	 * The items do.  Fold them the way a merged delivery does: other
-	 * work for this task decides.  These gets are the same sync reads
-	 * append_folded() already does on this recover path.
+	 * work for this task decides.  The folded records were loaded
+	 * once, above.  The carrier's later ids are only strings on the
+	 * record -- settle() does not hold the items -- so those reads
+	 * stay.
 	 */
-	{
-		g_autoptr(GPtrArray) about = g_ptr_array_new();
-		g_autoptr(GPtrArray) owned = g_ptr_array_new_with_free_func(
-			(GDestroyNotify)clawt_mailbox_item_free);
-		guint i;
-		guint j;
+	about = g_ptr_array_new();
+	carrier_rest = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)clawt_mailbox_item_free);
+	g_ptr_array_add(about, first);
 
-		g_ptr_array_add(about, first);
+	for (i = 1; record->items != NULL && record->items[i] != NULL; i++) {
+		ClawtMailboxItem *item = clawt_mailbox_get(mailbox,
+			record->items[i]);
 
-		for (j = 1; record->items != NULL && record->items[j] != NULL; j++) {
-			ClawtMailboxItem *item = clawt_mailbox_get(mailbox,
-				record->items[j]);
+		if (item == NULL)
+			continue;
 
-			if (item == NULL)
-				continue;
-
-			g_ptr_array_add(owned, item);
-			g_ptr_array_add(about, item);
-		}
-
-		for (i = 0; folded != NULL && i < folded->len; i++) {
-			ClawtTurnRecord *extra = g_ptr_array_index(folded, i);
-
-			for (j = 0; extra->items != NULL && extra->items[j] != NULL;
-			     j++) {
-				ClawtMailboxItem *item = clawt_mailbox_get(mailbox,
-					extra->items[j]);
-
-				if (item == NULL)
-					continue;
-
-				g_ptr_array_add(owned, item);
-				g_ptr_array_add(about, item);
-			}
-		}
-
-		clawt_mailbox_item_set_one_way(note,
-			clawt_mailbox_items_one_way_about(about,
-				clawt_mailbox_item_get_task_id(first)));
+		g_ptr_array_add(carrier_rest, item);
+		g_ptr_array_add(about, item);
 	}
+
+	for (i = 0; i < folded_items->len; i++)
+		g_ptr_array_add(about, g_ptr_array_index(folded_items, i));
+
+	clawt_mailbox_item_set_one_way(note,
+		clawt_mailbox_items_one_way_about(about,
+			clawt_mailbox_item_get_task_id(first)));
 	clawt_mailbox_item_set_replays(note, record->replays + 1);
 
 	id = clawt_mailbox_post(mailbox, note, &error);

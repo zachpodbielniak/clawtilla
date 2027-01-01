@@ -380,7 +380,7 @@ void clawt_mailbox_item_set_one_way(ClawtMailboxItem *self,
  * Returns: %TRUE when at least one delivery counted and each of them is
  *   one-way
  *
- * Since: 0.110.10
+ * Since: 0.111.0
  */
 gboolean clawt_mailbox_items_one_way_about(GPtrArray   *items,
                                            const gchar *task_id);
