@@ -752,6 +752,13 @@ dialler_clear(
 typedef struct {
 	GResolver  parent_instance;
 	gchar    **answers;
+
+	/* Names beginning "stuck" are not answered until released. */
+	GMutex     lock;
+	GCond      released_cond;
+	gboolean   released;
+	guint      stuck_started;
+	guint      stuck_ended;
 } FakeResolver;
 
 typedef struct {
@@ -782,7 +789,34 @@ fake_resolver_lookup_by_name(
 	GCancellable  *cancellable,
 	GError       **error
 ){
-	return fake_resolver_answer((FakeResolver *)resolver);
+	FakeResolver *self = (FakeResolver *)resolver;
+
+	if (g_str_has_prefix(hostname, "stuck")) {
+		g_mutex_lock(&self->lock);
+		self->stuck_started++;
+
+		while (!self->released)
+			g_cond_wait(&self->released_cond, &self->lock);
+
+		self->stuck_ended++;
+		g_mutex_unlock(&self->lock);
+	}
+
+	return fake_resolver_answer(self);
+}
+
+/* A stuck asynchronous lookup answers its cancellation, as GLib's does. */
+static void
+fake_resolver_thread(
+	GTask        *task,
+	gpointer      source,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	g_task_return_pointer(task,
+	                      fake_resolver_lookup_by_name(source, task_data,
+	                                                   NULL, NULL),
+	                      (GDestroyNotify)g_resolver_free_addresses);
 }
 
 static void
@@ -795,6 +829,13 @@ fake_resolver_lookup_by_name_async(
 ){
 	g_autoptr(GTask) task = g_task_new(resolver, cancellable, callback,
 	                                   user_data);
+
+	if (g_str_has_prefix(hostname, "stuck")) {
+		g_task_set_task_data(task, g_strdup(hostname), g_free);
+		g_task_set_return_on_cancel(task, TRUE);
+		g_task_run_in_thread(task, fake_resolver_thread);
+		return;
+	}
 
 	g_task_return_pointer(task, fake_resolver_answer((FakeResolver *)resolver),
 	                      (GDestroyNotify)g_resolver_free_addresses);
@@ -814,6 +855,8 @@ fake_resolver_finalize(
 	GObject *object
 ){
 	g_strfreev(((FakeResolver *)object)->answers);
+	g_mutex_clear(&((FakeResolver *)object)->lock);
+	g_cond_clear(&((FakeResolver *)object)->released_cond);
 	G_OBJECT_CLASS(fake_resolver_parent_class)->finalize(object);
 }
 
@@ -834,6 +877,8 @@ static void
 fake_resolver_init(
 	FakeResolver *self
 ){
+	g_mutex_init(&self->lock);
+	g_cond_init(&self->released_cond);
 }
 
 static gboolean
@@ -1145,6 +1190,260 @@ test_gate_bounds_idle_connections(void)
 		;
 	dialler_clear(&dialler);
 	clawt_test_remove_tree(dir);
+}
+
+static void run_for(guint ms);
+static void say(GSocket *socket, const gchar *text);
+
+/* ── Name lookups that do not come back ──────────────────────────── */
+
+typedef struct {
+	gchar           *dir;
+	ClawtEgressGate *gate;
+	GResolver       *previous;
+	FakeResolver    *resolver;
+	GPtrArray       *clients;   /* GSocket */
+	Dialler          dialler;
+} Stuck;
+
+static void
+stuck_start(
+	Stuck *stuck,
+	guint  head_ms
+){
+	stuck->dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	stuck->gate = clawt_egress_gate_new(NULL, stuck->dir);
+	stuck->previous = g_resolver_get_default();
+	stuck->resolver = g_object_new(fake_resolver_get_type(), NULL);
+	stuck->resolver->answers = g_strsplit("93.184.216.34", " ", -1);
+	g_resolver_set_default(G_RESOLVER(stuck->resolver));
+	stuck->clients = g_ptr_array_new_with_free_func(g_object_unref);
+	stuck->dialler.tried = g_ptr_array_new_with_free_func(g_free);
+	clawt_egress_gate_set_dial_func(stuck->gate, fake_dial, &stuck->dialler,
+	                                NULL);
+	clawt_egress_gate_set_deadlines(stuck->gate, head_ms, 0);
+}
+
+static guint
+stuck_count(
+	Stuck *stuck,
+	guint *field
+){
+	guint value;
+
+	g_mutex_lock(&stuck->resolver->lock);
+	value = *field;
+	g_mutex_unlock(&stuck->resolver->lock);
+	return value;
+}
+
+static void
+stuck_release(
+	Stuck *stuck
+){
+	guint started;
+
+	g_mutex_lock(&stuck->resolver->lock);
+	stuck->resolver->released = TRUE;
+	g_cond_broadcast(&stuck->resolver->released_cond);
+	g_mutex_unlock(&stuck->resolver->lock);
+
+	started = stuck_count(stuck, &stuck->resolver->stuck_started);
+
+	while (stuck_count(stuck, &stuck->resolver->stuck_ended) < started)
+		run_for(10);
+
+	/* For each thread's answer to reach the gate. */
+	run_for(200);
+}
+
+/* Asks, as @agent, for a tunnel to @name; the socket is kept open. */
+static GSocket *
+stuck_ask(
+	Stuck       *stuck,
+	const gchar *agent,
+	const gchar *name
+){
+	GSocket *client = gate_connect(stuck->gate, agent);
+	g_autofree gchar *request = g_strdup_printf(
+		"CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", name, name);
+
+	say(client, request);
+	/* Accepted now, or the listener's backlog fills. */
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_ptr_array_add(stuck->clients, client);
+	return client;
+}
+
+static void
+stuck_stop(
+	Stuck *stuck
+){
+	stuck_release(stuck);
+	g_resolver_set_default(stuck->previous);
+	g_ptr_array_unref(stuck->clients);
+
+	if (stuck->gate != NULL)
+		clawt_egress_gate_stop(stuck->gate);
+
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&stuck->gate);
+	g_clear_object(&stuck->previous);
+	g_clear_object(&stuck->resolver);
+	dialler_clear(&stuck->dialler);
+	clawt_test_remove_tree(stuck->dir);
+	g_clear_pointer(&stuck->dir, g_free);
+}
+
+/*
+ * One agent's unanswered lookups take four places and no more, and another
+ * agent's name still resolves.
+ */
+static void
+test_gate_resolves_past_a_stuck_agent(void)
+{
+	Stuck stuck = { 0 };
+	GSocket *other;
+	guint i;
+
+	stuck_start(&stuck, 20000);
+
+	for (i = 0; i < 20; i++) {
+		g_autofree gchar *name = g_strdup_printf("stuck-%u.example", i);
+
+		stuck_ask(&stuck, "kudu", name);
+	}
+
+	run_for(300);
+	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
+	                 ==, 4);
+
+	other = stuck_ask(&stuck, "oryx", "answers.example");
+	g_assert_true(socket_wait(other,
+	                          "200 Connection Established\r\n\r\n"));
+	stuck_stop(&stuck);
+}
+
+/*
+ * Several agents with stuck lookups do not take every place: each later
+ * one still gets its first, and the total stops at twelve.
+ */
+static void
+test_gate_shares_lookup_places(void)
+{
+	static const gchar *const agents[] = {
+		"kudu", "oryx", "eland", "gerenuk"
+	};
+	Stuck stuck = { 0 };
+	GSocket *other;
+	guint a;
+	guint i;
+
+	stuck_start(&stuck, 1500);
+
+	for (a = 0; a < G_N_ELEMENTS(agents); a++) {
+		for (i = 0; i < 8; i++) {
+			g_autofree gchar *name =
+				g_strdup_printf("stuck-%u-%u.example", a, i);
+
+			stuck_ask(&stuck, agents[a], name);
+		}
+
+		run_for(100);
+	}
+
+	/* Four, then two before half are taken, then one each. */
+	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
+	                 ==, 8);
+
+	other = stuck_ask(&stuck, "dikdik", "answers.example");
+	g_assert_true(socket_wait(other,
+	                          "200 Connection Established\r\n\r\n"));
+
+	/* With every place taken, the wait ends in a 503. */
+	for (i = 0; i < 4; i++) {
+		g_autofree gchar *agent = g_strdup_printf("impala-%u", i);
+
+		stuck_ask(&stuck, agent, "stuck-more.example");
+	}
+
+	run_for(100);
+	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_started),
+	                 ==, 12);
+	other = stuck_ask(&stuck, "steenbok", "answers.example");
+	g_assert_true(socket_wait(other, "HTTP/1.1 503 "));
+	stuck_stop(&stuck);
+}
+
+/*
+ * A lookup keeps its place after its connection has gone, and gives it back
+ * when it ends -- the agent's socket closed and opened again in between.
+ */
+static void
+test_gate_counts_a_lookup_until_it_ends(void)
+{
+	Stuck stuck = { 0 };
+	GSocket *client;
+	guint i;
+
+	stuck_start(&stuck, 300);
+
+	for (i = 0; i < 4; i++) {
+		g_autofree gchar *name = g_strdup_printf("stuck-%u.example", i);
+
+		client = stuck_ask(&stuck, "kudu", name);
+	}
+
+	/* Closed at the setup deadline, the lookups still running. */
+	g_assert_true(socket_wait(client, NULL));
+	g_assert_cmpuint(stuck_count(&stuck, &stuck.resolver->stuck_ended),
+	                 ==, 0);
+	clawt_egress_gate_close(stuck.gate, "kudu");
+
+	client = stuck_ask(&stuck, "kudu", "answers.example");
+	g_assert_true(socket_wait(client, "HTTP/1.1 503 "));
+
+	stuck_release(&stuck);
+	client = stuck_ask(&stuck, "kudu", "answers.example");
+	g_assert_true(socket_wait(client,
+	                          "200 Connection Established\r\n\r\n"));
+	stuck_stop(&stuck);
+}
+
+/* Stopped and freed with lookups running and requests waiting. */
+static void
+test_gate_freed_during_stuck_lookups(void)
+{
+	Stuck stuck = { 0 };
+	GSocket *first = NULL;
+	GSocket *last = NULL;
+	guint i;
+
+	stuck_start(&stuck, 20000);
+
+	for (i = 0; i < 8; i++) {
+		g_autofree gchar *name = g_strdup_printf("stuck-%u.example", i);
+
+		last = stuck_ask(&stuck, "kudu", name);
+
+		if (first == NULL)
+			first = last;
+	}
+
+	run_for(200);
+	clawt_egress_gate_stop(stuck.gate);
+	g_assert_true(socket_wait(first, NULL));
+	g_assert_true(socket_wait(last, NULL));
+
+	g_object_add_weak_pointer(G_OBJECT(stuck.gate),
+	                          (gpointer *)&stuck.gate);
+	g_object_unref(stuck.gate);
+	g_assert_null(stuck.gate);
+
+	/* The lookups end with no gate to answer to. */
+	stuck_stop(&stuck);
 }
 
 /* ── A tunnel whose client has finished sending ──────────────────── */
@@ -3716,6 +4015,14 @@ main(
 	                test_gate_answers_a_half_closed_client);
 	g_test_add_func("/egress/gate/cuts-idle-close-to-its-bound",
 	                test_gate_cuts_idle_close_to_its_bound);
+	g_test_add_func("/egress/gate/resolves-past-a-stuck-agent",
+	                test_gate_resolves_past_a_stuck_agent);
+	g_test_add_func("/egress/gate/shares-lookup-places",
+	                test_gate_shares_lookup_places);
+	g_test_add_func("/egress/gate/counts-a-lookup-until-it-ends",
+	                test_gate_counts_a_lookup_until_it_ends);
+	g_test_add_func("/egress/gate/freed-during-stuck-lookups",
+	                test_gate_freed_during_stuck_lookups);
 	g_test_add_func("/egress/gate/next-address",
 	                test_gate_falls_through_to_the_next_address);
 	g_test_add_func("/egress/clients/words", test_client_words);

@@ -31,6 +31,19 @@
  */
 #define MAX_CONNECTIONS 256
 
+/*
+ * Name lookups running at once: per agent, and for the whole gate.  A
+ * lookup counts from when it starts until the resolver returns, which can
+ * be long after its connection has gone.  GLib runs lookups on a pool of
+ * 20 threads shared with the rest of the daemon, so the gate's total stays
+ * well under that.  An agent's first lookup may take any free place; its
+ * further ones only while fewer than LOOKUPS_SHARED are running, which
+ * keeps places for agents that have none.
+ */
+#define LOOKUPS_PER_AGENT 4
+#define LOOKUPS_PER_GATE  12
+#define LOOKUPS_SHARED    6
+
 /* A plain answer's head longer than this is carried as it came. */
 #define MAX_ANSWER_HEAD (64 * 1024)
 
@@ -389,6 +402,20 @@ G_DEFINE_BOXED_TYPE(ClawtEgressRefusal, clawt_egress_refusal,
 
 /* ── The gate ────────────────────────────────────────────────────── */
 
+typedef struct _Conn Conn;
+
+/*
+ * The lookups that are running.  Apart from the gate, and counted by
+ * reference, because a lookup can outlast it.  Everything here is used on
+ * the gate's context only.
+ */
+typedef struct {
+	ClawtEgressGate *gate;      /* NULL once the gate is finalized */
+	GThreadPool     *pool;
+	GHashTable      *by_agent;  /* agent id -> count */
+	guint            running;
+} Lookups;
+
 /*
  * One agent's socket, and what it has been refused.  Kept after the
  * socket closes, so a stopped agent's refusals are still there to read.
@@ -427,6 +454,10 @@ struct _ClawtEgressGate {
 	guint                 idle_ms;     /* a tunnel with no bytes, at most */
 	/* The same, once the client has finished sending. */
 	guint                 ended_idle_ms;
+
+	Lookups              *lookups;
+	GQueue                waiting;     /* Conn*, for a place; oldest first */
+	GQueue                resolving;   /* Conn*, with a lookup running */
 };
 
 enum {
@@ -498,6 +529,27 @@ today(void)
 	       g_date_time_get_day_of_year(now);
 }
 
+static void lookup_run(gpointer data, gpointer user_data);
+static void gate_drop_lookups(ClawtEgressGate *self);
+
+static void
+lookups_clear(
+	gpointer data
+){
+	Lookups *lookups = data;
+
+	/* Nothing is queued: each lookup held a reference until it ended. */
+	g_thread_pool_free(lookups->pool, FALSE, FALSE);
+	g_hash_table_unref(lookups->by_agent);
+}
+
+static void
+lookups_unref(
+	Lookups *lookups
+){
+	g_rc_box_release_full(lookups, lookups_clear);
+}
+
 static void
 clawt_egress_gate_dispose(
 	GObject *object
@@ -514,6 +566,11 @@ clawt_egress_gate_finalize(
 	GObject *object
 ){
 	ClawtEgressGate *self = CLAWT_EGRESS_GATE(object);
+
+	if (self->lookups != NULL) {
+		self->lookups->gate = NULL;
+		g_clear_pointer(&self->lookups, lookups_unref);
+	}
 
 	g_clear_pointer(&self->agents, g_hash_table_unref);
 	g_clear_pointer(&self->allow, clawt_egress_allowlist_unref);
@@ -557,6 +614,15 @@ clawt_egress_gate_init(
 	self->agents = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                     agent_gate_free);
 	self->cancellable = g_cancellable_new();
+	g_queue_init(&self->waiting);
+	g_queue_init(&self->resolving);
+	self->lookups = g_rc_box_new0(Lookups);
+	self->lookups->gate = self;
+	self->lookups->by_agent = g_hash_table_new_full(g_str_hash, g_str_equal,
+	                                                g_free, NULL);
+	/* Never more pushed than it has threads, so nothing queues in it. */
+	self->lookups->pool = g_thread_pool_new(lookup_run, NULL,
+	                                        LOOKUPS_PER_GATE, FALSE, NULL);
 	self->head_ms = CLAWT_EGRESS_HEAD_DEADLINE_SECONDS * 1000u;
 	self->idle_ms = CLAWT_EGRESS_TUNNEL_IDLE_SECONDS * 1000u;
 	self->ended_idle_ms = CLAWT_EGRESS_CLIENT_ENDED_IDLE_SECONDS * 1000u;
@@ -748,9 +814,27 @@ clawt_egress_gate_recent_refusals(
 
 /* ── One connection ──────────────────────────────────────────────── */
 
+/*
+ * One lookup on the gate's pool.  @conn belongs to the gate's context and
+ * is NULL once the connection has given up; the thread never reads it.
+ */
 typedef struct {
+	Lookups      *lookups;
+	GMainContext *context;
+	Conn         *conn;
+	gchar        *agent_id;
+	gchar        *host;
+	GResolver    *resolver;
+	GList        *found;
+	GError       *error;
+} Lookup;
+
+struct _Conn {
 	ClawtEgressGate    *gate;
 	gchar              *agent_id;
+	/* The lookup this connection waits for, once it has a place. */
+	Lookup             *lookup;
+	gboolean            waiting;     /* in the gate's waiting queue */
 	GSocketConnection  *client;
 	GCancellable       *cancellable;
 	GByteArray         *buffer;
@@ -789,7 +873,7 @@ typedef struct {
 	 */
 	GByteArray         *answer;
 	GByteArray         *sending;
-} Conn;
+};
 
 static void
 conn_free(
@@ -1652,31 +1736,20 @@ conn_decide(
 	conn_connect_next(conn);
 }
 
+/* The lookup has answered: on to the addresses, or say why not. */
 static void
-on_resolved(
-	GObject      *source,
-	GAsyncResult *result,
-	gpointer      user_data
+conn_resolved(
+	Conn   *conn,
+	GList  *found,
+	GError *error
 ){
-	Conn *conn = user_data;
-	g_autoptr(GError) error = NULL;
-	GList *found;
 	GList *l;
 
-	found = g_resolver_lookup_by_name_finish(G_RESOLVER(source), result,
-	                                         &error);
-
 	if (found == NULL) {
-		g_autofree gchar *why = NULL;
+		g_autofree gchar *why = g_strdup_printf(
+			"could not resolve %s: %s", conn->request->host,
+			error != NULL ? error->message : "no answer");
 
-		if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-			conn_free(conn);
-			return;
-		}
-
-		why = g_strdup_printf("could not resolve %s: %s",
-		                      conn->request->host,
-		                      error != NULL ? error->message : "no answer");
 		conn_answer(conn, 502, "Bad Gateway", why);
 		return;
 	}
@@ -1686,8 +1759,185 @@ on_resolved(
 	for (l = found; l != NULL; l = l->next)
 		g_ptr_array_add(conn->addresses, g_object_ref(l->data));
 
-	g_resolver_free_addresses(found);
 	conn_decide(conn);
+}
+
+static guint
+lookups_of(
+	Lookups     *lookups,
+	const gchar *agent_id
+){
+	return GPOINTER_TO_UINT(g_hash_table_lookup(lookups->by_agent,
+	                                            agent_id));
+}
+
+/* Whether @agent_id may start another lookup now. */
+static gboolean
+lookups_have_place(
+	Lookups     *lookups,
+	const gchar *agent_id
+){
+	guint own = lookups_of(lookups, agent_id);
+
+	if (own >= LOOKUPS_PER_AGENT || lookups->running >= LOOKUPS_PER_GATE)
+		return FALSE;
+
+	return own == 0 || lookups->running < LOOKUPS_SHARED;
+}
+
+static void
+lookup_free(
+	gpointer data
+){
+	Lookup *lookup = data;
+
+	g_resolver_free_addresses(lookup->found);
+	g_clear_error(&lookup->error);
+	g_clear_object(&lookup->resolver);
+	g_main_context_unref(lookup->context);
+	lookups_unref(lookup->lookups);
+	g_free(lookup->agent_id);
+	g_free(lookup->host);
+	g_free(lookup);
+}
+
+static void gate_start_waiting(ClawtEgressGate *self);
+
+/* On the gate's context: the resolver has returned. */
+static gboolean
+on_lookup_done(
+	gpointer user_data
+){
+	Lookup *lookup = user_data;
+	Lookups *lookups = lookup->lookups;
+	Conn *conn = lookup->conn;
+	guint own = lookups_of(lookups, lookup->agent_id);
+
+	/* The place is free only now, whatever became of the connection. */
+	lookups->running--;
+
+	if (own > 1)
+		g_hash_table_insert(lookups->by_agent, g_strdup(lookup->agent_id),
+		                    GUINT_TO_POINTER(own - 1));
+	else
+		g_hash_table_remove(lookups->by_agent, lookup->agent_id);
+
+	if (conn != NULL) {
+		g_queue_remove(&conn->gate->resolving, conn);
+		conn->lookup = NULL;
+	}
+
+	if (lookups->gate != NULL)
+		gate_start_waiting(lookups->gate);
+
+	if (conn != NULL)
+		conn_resolved(conn, lookup->found, lookup->error);
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * On a pool thread.  The synchronous call with no cancellable returns when
+ * the lookup is really over; the asynchronous one returns to its caller on
+ * cancellation while the lookup goes on, and could not be counted.
+ */
+static void
+lookup_run(
+	gpointer data,
+	gpointer user_data
+){
+	Lookup *lookup = data;
+	g_autoptr(GSource) done = g_idle_source_new();
+
+	lookup->found = g_resolver_lookup_by_name(lookup->resolver, lookup->host,
+	                                          NULL, &lookup->error);
+
+	/*
+	 * A source rather than g_main_context_invoke(), which would run the
+	 * callback here if nothing owned the context at that moment.
+	 */
+	g_source_set_priority(done, G_PRIORITY_DEFAULT);
+	g_source_set_callback(done, on_lookup_done, lookup, lookup_free);
+	g_source_attach(done, lookup->context);
+}
+
+/* Takes a place and hands @conn's name to the pool. */
+static void
+conn_start_lookup(
+	Conn *conn
+){
+	Lookups *lookups = conn->gate->lookups;
+	Lookup *lookup = g_new0(Lookup, 1);
+
+	lookup->lookups = g_rc_box_acquire(lookups);
+	lookup->context = g_main_context_ref(conn->gate->context);
+	lookup->conn = conn;
+	lookup->agent_id = g_strdup(conn->agent_id);
+	lookup->host = g_strdup(conn->request->host);
+	lookup->resolver = g_resolver_get_default();
+
+	lookups->running++;
+	g_hash_table_insert(lookups->by_agent, g_strdup(conn->agent_id),
+	                    GUINT_TO_POINTER(
+	                            lookups_of(lookups, conn->agent_id) + 1));
+
+	conn->lookup = lookup;
+	g_queue_push_tail(&conn->gate->resolving, conn);
+
+	/* A thread that cannot be started leaves the work queued for one. */
+	g_thread_pool_push(lookups->pool, lookup, NULL);
+}
+
+/*
+ * Gives free places to those waiting: the agent with the fewest lookups
+ * running first, and among equals the request that has waited longest.
+ */
+static void
+gate_start_waiting(
+	ClawtEgressGate *self
+){
+	for (;;) {
+		Conn *next = NULL;
+		guint fewest = 0;
+		GList *l;
+
+		for (l = self->waiting.head; l != NULL; l = l->next) {
+			Conn *conn = l->data;
+			guint own = lookups_of(self->lookups, conn->agent_id);
+
+			if (lookups_have_place(self->lookups, conn->agent_id) &&
+			    (next == NULL || own < fewest)) {
+				next = conn;
+				fewest = own;
+			}
+		}
+
+		if (next == NULL)
+			return;
+
+		g_queue_remove(&self->waiting, next);
+		next->waiting = FALSE;
+		conn_start_lookup(next);
+	}
+}
+
+/*
+ * The gate is stopping: connections with no I/O pending, which no
+ * cancellation would reach.  A running lookup is left to finish alone.
+ */
+static void
+gate_drop_lookups(
+	ClawtEgressGate *self
+){
+	Conn *conn;
+
+	while ((conn = g_queue_pop_head(&self->waiting)) != NULL)
+		conn_free(conn);
+
+	while ((conn = g_queue_pop_head(&self->resolving)) != NULL) {
+		conn->lookup->conn = NULL;
+		conn_free(conn);
+	}
 }
 
 static void
@@ -1723,14 +1973,14 @@ conn_resolve(
 		return;
 	}
 
-	{
-		g_autoptr(GResolver) resolver = g_resolver_get_default();
-
-		WITH_CONTEXT(conn->gate,
-			g_resolver_lookup_by_name_async(resolver, conn->request->host,
-			                                conn->cancellable, on_resolved,
-			                                conn));
+	if (lookups_have_place(conn->gate->lookups, conn->agent_id)) {
+		conn_start_lookup(conn);
+		return;
 	}
+
+	/* The setup deadline bounds the wait. */
+	conn->waiting = TRUE;
+	g_queue_push_tail(&conn->gate->waiting, conn);
 }
 
 static void conn_read(Conn *conn);
@@ -1808,8 +2058,23 @@ on_conn_deadline(
 ){
 	Conn *conn = user_data;
 
-	g_cancellable_cancel(conn->cancellable);
 	g_clear_pointer(&conn->deadline, g_source_unref);
+
+	if (conn->waiting) {
+		g_queue_remove(&conn->gate->waiting, conn);
+		conn->waiting = FALSE;
+		conn_answer(conn, 503, "Service Unavailable",
+		            "name lookups through the gate are all busy; "
+		            "try again shortly");
+	} else if (conn->lookup != NULL) {
+		/* The lookup keeps its place until it ends. */
+		g_queue_remove(&conn->gate->resolving, conn);
+		conn->lookup->conn = NULL;
+		conn_free(conn);
+	} else {
+		g_cancellable_cancel(conn->cancellable);
+	}
+
 	return G_SOURCE_REMOVE;
 }
 
@@ -1987,6 +2252,8 @@ clawt_egress_gate_stop(
 		g_clear_object(&self->cancellable);
 		self->cancellable = g_cancellable_new();
 	}
+
+	gate_drop_lookups(self);
 
 	if (self->agents == NULL)
 		return;
