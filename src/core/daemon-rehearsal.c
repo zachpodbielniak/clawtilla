@@ -37,8 +37,12 @@
 
 #include "clawtilla.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <gio/gunixoutputstream.h>
 #include <glib-unix.h>
 #include <sqlite3.h>
@@ -852,20 +856,69 @@ manifest_walk(GHashTable *manifest, const gchar *root, const gchar *rel,
 }
 
 /*
+ * One entry of the live workspace, @source, into the directory @into.
+ *
+ * A file is opened here and cp is given the descriptor: cp refuses a file
+ * that is replaced between its look and its open ("as it was replaced
+ * while being copied"), and a render replaces USER.org and the others by
+ * renaming a new one over them (VENTURE #1139).  What is open stays the
+ * whole file it was.  Everything else -- a link, a directory, a FIFO, a
+ * file that cannot be opened -- is cp's to copy by name, or to refuse.
+ */
+static gboolean
+clone_entry(const gchar *source, const gchar *into, GError **error)
+{
+	g_autoptr(GSubprocessLauncher) launcher =
+		g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+	g_autoptr(GSubprocess) cp = NULL;
+	struct stat st;
+	gint fd = open(source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+	/* Gone since it was listed: there is nothing of it to clone. */
+	if (fd < 0 && errno == ENOENT)
+		return TRUE;
+
+	if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+		g_autofree gchar *name = g_path_get_basename(source);
+		g_autofree gchar *copy = g_build_filename(into, name, NULL);
+
+		g_subprocess_launcher_take_fd(launcher, fd, 3);
+		cp = g_subprocess_launcher_spawn(launcher, error, "cp",
+		                                 "--preserve=all",
+		                                 "--reflink=auto", "--",
+		                                 "/proc/self/fd/3", copy, NULL);
+	} else {
+		if (fd >= 0)
+			close(fd);
+		cp = g_subprocess_launcher_spawn(launcher, error, "cp", "-a",
+		                                 "--reflink=auto", "--", source,
+		                                 into, NULL);
+	}
+
+	return cp != NULL && g_subprocess_wait_check(cp, NULL, error);
+}
+
+/*
  * The live workspace, cloned into @into: every entry but `tasks` (a task
  * checkout is made afresh by a delegation that names a repository) and
  * `.mcp.json` (rewritten for the copy, without the live agent's own
  * servers).  `cp --reflink=auto` shares blocks where the filesystem can
  * and copies where it cannot -- never a hard link, which would let an
  * edit in place in the copy change the live file.
+ *
+ * A listing read while a file is renamed over another may have neither of
+ * the two, and the copy then had no USER.org and nothing said so.  So
+ * @rendered, what a render writes, is looked up by name after it.
  */
 static gboolean
-clone_workspace(const gchar  *from,
-                const gchar  *into,
-                GError      **error)
+clone_workspace(const gchar         *from,
+                const gchar         *into,
+                const gchar * const *rendered,
+                GError             **error)
 {
 	g_autoptr(GDir) listing = NULL;
 	const gchar *name;
+	guint i;
 
 	if (!clawt_ensure_dir(into, 0700, error))
 		return FALSE;
@@ -879,7 +932,6 @@ clone_workspace(const gchar  *from,
 
 	while ((name = g_dir_read_name(listing)) != NULL) {
 		g_autofree gchar *source = NULL;
-		g_autoptr(GSubprocess) cp = NULL;
 
 		if (g_strcmp0(name, "tasks") == 0 || g_strcmp0(name, ".mcp.json") == 0)
 			continue;
@@ -894,10 +946,21 @@ clone_workspace(const gchar  *from,
 			continue;
 
 		source = g_build_filename(from, name, NULL);
-		cp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE, error,
-		                      "cp", "-a", "--reflink=auto", "--", source,
-		                      into, NULL);
-		if (cp == NULL || !g_subprocess_wait_check(cp, NULL, error)) {
+		if (!clone_entry(source, into, error)) {
+			g_prefix_error(error, "cloning %s: ", source);
+			return FALSE;
+		}
+	}
+
+	for (i = 0; rendered[i] != NULL; i++) {
+		g_autofree gchar *source = g_build_filename(from, rendered[i], NULL);
+		g_autofree gchar *copy = g_build_filename(into, rendered[i], NULL);
+		GStatBuf st;
+
+		if (strchr(rendered[i], G_DIR_SEPARATOR) != NULL ||
+		    g_lstat(copy, &st) == 0)
+			continue;
+		if (!clone_entry(source, into, error)) {
 			g_prefix_error(error, "cloning %s: ", source);
 			return FALSE;
 		}
@@ -1171,6 +1234,7 @@ typedef struct {
 	Copy      *copy;        /* owned until copy_finish() hands it over */
 	gchar     *live_state;
 	gchar     *copy_state;
+	GStrv      rendered;    /* the files a render writes in a workspace */
 	GPtrArray *notes;       /* gathered by the clone, said in the report */
 	GError    *error;       /* the clone's own failure */
 	GSList    *waiters;     /* CopyWaiter: told when the copy is made */
@@ -1204,10 +1268,31 @@ copy_making_free(CopyMaking *making)
 		copy_free(making->copy);
 	g_free(making->live_state);
 	g_free(making->copy_state);
+	g_strfreev(making->rendered);
 	g_ptr_array_unref(making->notes);
 	g_clear_error(&making->error);
 	g_slist_free_full(making->waiters, g_free);
 	g_free(making);
+}
+
+/* The files a render may write in @agent's workspace; `.mcp.json` is not cloned. */
+static GStrv
+rendered_files(ClawtAgentConfig *agent)
+{
+	GPtrArray *names = g_ptr_array_new();
+	g_autofree GStrv identity = clawt_workspace_effective_identity_files(agent);
+	guint n_files = 0;
+	const ClawtWorkspaceFile *files = clawt_workspace_files(&n_files);
+	guint i;
+
+	for (i = 0; identity[i] != NULL; i++)
+		g_ptr_array_add(names, identity[i]);
+	for (i = 0; i < n_files; i++)
+		if (g_strcmp0(files[i].name, ".mcp.json") != 0)
+			g_ptr_array_add(names, g_strdup(files[i].name));
+	g_ptr_array_add(names, NULL);
+
+	return (GStrv)g_ptr_array_free(names, FALSE);
 }
 
 static CopyMaking *
@@ -1244,6 +1329,7 @@ copy_begin(ClawtDaemon  *self,
 	making->live_state = clawt_config_agent_state_dir(self->config, live);
 	making->copy_state = clawt_config_agent_state_dir(self->config,
 	                                                  copy->copy);
+	making->rendered = rendered_files(live_config);
 	making->notes = g_ptr_array_new_with_free_func(g_free);
 
 	return making;
@@ -1261,6 +1347,7 @@ copy_clone_run(CopyMaking *making)
 		g_usleep((gulong)delay * 1000);
 
 	if (!clone_workspace(copy->live_workspace, copy->workspace,
+	                     (const gchar * const *)making->rendered,
 	                     &making->error))
 		return;
 	manifest_walk(copy->manifest, copy->workspace, NULL, 0);

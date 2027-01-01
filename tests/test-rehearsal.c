@@ -769,6 +769,116 @@ test_nothing_leaves(void)
 	fixture_teardown(&fixture);
 }
 
+/* ── A copy is cloned whole, or not at all ─────────────────────── */
+
+/*
+ * A `cp` that does to the live USER.org what a render's rename over it
+ * does to a clone, at the moment it matters (VENTURE #1139):
+ *
+ *   - asked for USER.org, it finds the name gone from what it was asked
+ *     for, as cp does when the file is replaced between its look and its
+ *     open, and refuses ("as it was replaced while being copied");
+ *   - asked for anything else, it puts USER.org there, if it was not: the
+ *     listing has been read by then and does not have it, as one read
+ *     during the rename may not.
+ *
+ * Then it is the real one.  A race against real renames showed both, and
+ * held up every fsync on the disk while it did.
+ */
+static const gchar replacing_cp[] =
+	"#!/bin/sh\n"
+	"case \"$*\" in\n"
+	"*/USER.org*) rm -f '%s/USER.org' ;;\n"
+	"*) test ! -e '%s/USER.org.tmp-late' ||\n"
+	"   mv '%s/USER.org.tmp-late' '%s/USER.org' ;;\n"
+	"esac\n"
+	"exec '%s' \"$@\"\n";
+
+/*
+ * A clone made while a file of the persona is being replaced has that
+ * file, whole: with the file there before the listing, and after it.
+ */
+static void
+test_a_clone_beside_a_render(void)
+{
+	g_autofree gchar *real = g_find_program_in_path("cp");
+	g_autofree gchar *old_path = g_strdup(g_getenv("PATH"));
+	guint late;
+
+	g_assert_nonnull(real);
+
+	for (late = 0; late < 2; late++) {
+		Fixture fixture = { 0 };
+		g_autofree gchar *live = NULL;
+		g_autofree gchar *bin = NULL;
+		g_autofree gchar *shim = NULL;
+		g_autofree gchar *script = NULL;
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *persona = NULL;
+		g_autofree gchar *copy = NULL;
+		g_autofree gchar *workspace = NULL;
+		g_autofree gchar *cloned = NULL;
+		g_autofree gchar *text = NULL;
+
+		fixture_setup(&fixture);
+		live = g_build_filename(fixture.dir, "agents", "chief", NULL);
+		persona = g_build_filename(live, late ? "USER.org.tmp-late"
+		                                      : "USER.org", NULL);
+		if (late) {
+			g_autofree gchar *now = g_build_filename(live, "USER.org",
+			                                         NULL);
+
+			g_assert_cmpint(g_unlink(now), ==, 0);
+		}
+		g_assert_true(g_file_set_contents(persona, "who they are\n", -1,
+		                                  NULL));
+
+		bin = g_build_filename(fixture.dir, "bin", NULL);
+		shim = g_build_filename(bin, "cp", NULL);
+		script = g_strdup_printf(replacing_cp, live, live, live, live, real);
+		path = g_strdup_printf("%s:%s", bin, old_path);
+		g_assert_cmpint(g_mkdir(bin, 0700), ==, 0);
+		g_assert_true(g_file_set_contents(shim, script, -1, NULL));
+		g_assert_cmpint(g_chmod(shim, 0700), ==, 0);
+
+		g_setenv("PATH", path, TRUE);
+		copy = begin(&fixture, "chief", NULL, NULL);
+		g_setenv("PATH", old_path, TRUE);
+
+		workspace = clawt_agent_config_get_workspace(
+			clawt_config_get_agent(fixture.daemon->config, copy));
+		cloned = g_build_filename(workspace, "USER.org", NULL);
+		g_assert_true(g_file_get_contents(cloned, &text, NULL, NULL));
+		g_assert_true(g_str_has_prefix(text, "who they are\n"));
+
+		fixture_teardown(&fixture);
+	}
+}
+
+/* A file that cannot be copied is said, by its name. */
+static void
+test_a_clone_that_cannot(void)
+{
+	Fixture fixture = { 0 };
+	g_autoptr(JsonNode) spec = parse_json(
+		"{\"agent_id\":\"chief\",\"brief\":\"Plan the week.\"}");
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+
+	fixture_setup(&fixture);
+	path = g_build_filename(fixture.dir, "agents", "chief", "NOTES.org",
+	                        NULL);
+	g_assert_cmpint(g_chmod(path, 0), ==, 0);
+	g_assert_null(clawt_daemon_rehearsal_begin(
+		fixture.daemon, json_node_get_object(spec), "user", &error));
+	g_assert_nonnull(error);
+	g_assert_nonnull(strstr(error->message, "cloning "));
+	g_assert_nonnull(strstr(error->message, "NOTES.org"));
+	g_assert_cmpint(g_chmod(path, 0600), ==, 0);
+
+	fixture_teardown(&fixture);
+}
+
 /* ── A copy is cloned off the loop (VENTURE #416) ────────────────── */
 
 static gboolean
@@ -3526,6 +3636,8 @@ main(int argc, char *argv[])
 	g_autofree gchar *home = NULL;
 	gint status;
 
+	clawt_test_obey_file_modes(argv);
+
 	/*
 	 * A home of our own, made before anything asks GLib for one: the
 	 * login tests write a CLI login into it.  Not for the real
@@ -3543,6 +3655,9 @@ main(int argc, char *argv[])
 	                test_stub_equals_outward);
 	g_test_add_func("/rehearsal/r2/dispositions", test_dispositions);
 	g_test_add_func("/rehearsal/r1/nothing-leaves", test_nothing_leaves);
+	g_test_add_func("/rehearsal/clone-beside-a-render",
+	                test_a_clone_beside_a_render);
+	g_test_add_func("/rehearsal/clone-that-cannot", test_a_clone_that_cannot);
 	g_test_add_func("/rehearsal/copies-cloned-off-the-loop",
 	                test_copies_cloned_off_the_loop);
 	g_test_add_func("/rehearsal/r3/never-the-live-files",
