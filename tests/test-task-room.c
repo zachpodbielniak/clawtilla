@@ -2724,6 +2724,533 @@ test_comments_in_the_tasks_own_room_do_not_wait(void)
 	busy_helper_teardown(&busy);
 }
 
+/* ── How what waits about a task is handed over ───────────────────── */
+
+static const Setting DEFAULTS = { NULL };
+
+static ClawtAgent *
+helper_agent(BusyHelper *busy)
+{
+	return clawt_agent_manager_get(busy->fixture.daemon->agents, "helper");
+}
+
+static ClawtMailbox *
+helper_mailbox(BusyHelper *busy)
+{
+	return clawt_agent_get_mailbox(helper_agent(busy));
+}
+
+/* The one delivery about @task since helper last looked. */
+static JsonObject *
+handed_once(BusyHelper *busy, ClawtTask *task)
+{
+	g_autoptr(GPtrArray) deliveries = handed_about(busy, task);
+
+	g_assert_cmpuint(deliveries->len, ==, 1);
+	return json_object_ref(g_ptr_array_index(deliveries, 0));
+}
+
+static void
+assert_handed_nothing(BusyHelper *busy, ClawtTask *task)
+{
+	g_autoptr(GPtrArray) deliveries = handed_about(busy, task);
+
+	g_assert_cmpuint(deliveries->len, ==, 0);
+}
+
+/* @delivery carries each of @texts once, in this order. */
+static void
+assert_in_order(JsonObject *delivery, const gchar *const *texts,
+                guint n_texts)
+{
+	const gchar *at = json_object_get_string_member(delivery, "body");
+	guint i;
+
+	for (i = 0; i < n_texts; i++) {
+		at = strstr(at, texts[i]);
+		g_assert_nonnull(at);
+		at += strlen(texts[i]);
+		g_assert_null(strstr(at, texts[i]));
+	}
+}
+
+/* The label of section @index, from 0, of a delivery with @count. */
+static gchar *
+section_label(JsonObject *delivery, guint index, guint count)
+{
+	g_auto(GStrv) labels = NULL;
+
+	g_assert_cmpuint(clawt_merge_split(json_object_get_string_member(
+		delivery, "body"), NULL, &labels, NULL), ==, count);
+	return g_strdup(labels[index]);
+}
+
+static void
+chief_comments_three_times(BusyHelper *busy, ClawtTask *task)
+{
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(COMMENTS); i++)
+		chief_comments(busy, task, COMMENTS[i]);
+}
+
+/* The running turn does something, which a turn does once it can. */
+static void
+helper_acts(BusyHelper *busy, const gchar *room)
+{
+	JsonObject *step = json_object_new();
+
+	json_object_set_string_member(step, "room_id", room);
+	json_object_set_string_member(step, "sender", "helper");
+	json_object_set_string_member(step, "kind", "tool");
+	json_object_set_string_member(step, "text", "Read");
+	send_frame(&busy->helper, "chat.step", step);
+}
+
+/*
+ * The notes of a review and the comments written after them: one
+ * delivery, the notes first although they are sent high, the last marked
+ * as the newest, and every one of them read for its author.
+ */
+static void
+test_waiting_in_the_order_written(void)
+{
+	static const Setting in_review = { .first_result_in_review = TRUE };
+	const gchar *in_order[] = {
+		REVIEW_NOTES, COMMENTS[0], COMMENTS[1], COMMENTS[2]
+	};
+	ClawtMailboxFilter unread = { CLAWT_MAILBOX_PENDING, 0, TRUE };
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) delivery = NULL;
+	g_autoptr(GPtrArray) left = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *last = NULL;
+	guint i;
+
+	busy_helper_setup(&busy, &in_review);
+	said = tool_ok(&busy.fixture, "chief", NULL, "clawtilla_task_review",
+		g_strdup_printf("{\"task_id\":\"%s\",\"accept\":false,"
+			"\"notes\":\"" REVIEW_NOTES "\"}",
+			clawt_task_get_id(busy.waiting)));
+	chief_comments_three_times(&busy, busy.waiting);
+	assert_handed_nothing(&busy, busy.waiting);
+
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	delivery = handed_once(&busy, busy.waiting);
+	assert_in_order(delivery, in_order, G_N_ELEMENTS(in_order));
+	first = section_label(delivery, 0, 4);
+	last = section_label(delivery, 3, 4);
+	g_assert_null(strstr(first, "newest"));
+	g_assert_cmpstr(last, ==, "from 'chief', the newest");
+
+	left = clawt_mailbox_list(helper_mailbox(&busy), &unread);
+	g_assert_cmpuint(left->len, ==, 0);
+	for (i = 0; i < G_N_ELEMENTS(in_order); i++) {
+		g_autoptr(GPtrArray) items = handed_to(&busy.fixture, "helper",
+			in_order[i]);
+
+		g_assert_cmpuint(items->len, ==, 1);
+		g_assert_cmpint(clawt_mailbox_item_get_state(
+			g_ptr_array_index(items, 0)), ==, CLAWT_MAILBOX_ACKED);
+	}
+
+	busy_helper_teardown(&busy);
+}
+
+/* A task given during the turn, and what was said about it since. */
+static void
+test_waiting_task_and_its_comments(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) delivery = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	g_autofree gchar *said = NULL;
+	g_autofree gchar *label = NULL;
+	ClawtTask *task;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	said = tool_ok(&busy.fixture, "chief", NULL, "clawtilla_delegate",
+		g_strdup("{\"agent_id\":\"helper\",\"task\":\"Draw the logo.\"}"));
+	items = handed_to(&busy.fixture, "helper", "Draw the logo.");
+	g_assert_cmpuint(items->len, ==, 1);
+	task = clawt_task_manager_get(busy.fixture.daemon->tasks,
+		clawt_mailbox_item_get_task_id(g_ptr_array_index(items, 0)));
+	chief_comments_three_times(&busy, task);
+	assert_handed_nothing(&busy, task);
+
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	delivery = handed_once(&busy, task);
+	assert_in_order(delivery, COMMENTS, G_N_ELEMENTS(COMMENTS));
+	label = section_label(delivery, 0, 4);
+	g_assert_cmpstr(label, ==, "the task, from 'chief'");
+
+	busy_helper_teardown(&busy);
+}
+
+/* With `steer: never` the running task's own comments wait as well. */
+static void
+test_waiting_on_the_running_task(void)
+{
+	static const Setting never = { .steer = "never" };
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) delivery = NULL;
+
+	busy_helper_setup(&busy, &never);
+	chief_comments_three_times(&busy, busy.running);
+	assert_handed_nothing(&busy, busy.running);
+
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	delivery = handed_once(&busy, busy.running);
+	assert_in_order(delivery, COMMENTS, G_N_ELEMENTS(COMMENTS));
+
+	busy_helper_teardown(&busy);
+}
+
+/*
+ * What is over orchestration.max_message_bytes stays behind, the delivery
+ * says so, and it is steered into the turn once that can take it.
+ */
+static void
+test_waiting_over_the_size_limit(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) delivery = NULL;
+	g_autoptr(JsonObject) rest = NULL;
+	g_autoptr(GPtrArray) items = NULL;
+	g_autofree gchar *last = NULL;
+	gsize size;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	chief_comments_three_times(&busy, busy.waiting);
+	items = handed_to(&busy.fixture, "helper", COMMENTS[0]);
+	size = strlen(clawt_mailbox_item_get_body(g_ptr_array_index(items, 0)));
+	clawt_mailbox_router_set_max_message_bytes(busy.fixture.daemon->router,
+		size * 2 + size / 2);
+
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	delivery = handed_once(&busy, busy.waiting);
+	assert_in_order(delivery, COMMENTS, 2);
+	g_assert_null(strstr(json_object_get_string_member(delivery, "body"),
+		COMMENTS[2]));
+	g_assert_cmpuint(count_announced(delivery), ==, 1);
+	last = section_label(delivery, 1, 2);
+	g_assert_null(strstr(last, "newest"));
+
+	turn(&busy.fixture, &busy.helper, busy.waiting_room, TRUE);
+	assert_handed_nothing(&busy, busy.waiting);
+	helper_acts(&busy, busy.waiting_room);
+	rest = handed_once(&busy, busy.waiting);
+	assert_in_order(rest, COMMENTS + 2, 1);
+	g_assert_true(asks_to_steer(rest));
+
+	busy_helper_teardown(&busy);
+}
+
+/* No more than CLAWT_MERGE_MAX_PARTS at once; the oldest go first. */
+static void
+test_waiting_over_the_part_limit(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) delivery = NULL;
+	guint i;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	for (i = 0; i < CLAWT_MERGE_MAX_PARTS + 2; i++) {
+		g_autofree gchar *text = g_strdup_printf("Remark %c.", 'a' + i);
+		g_autofree gchar *id = NULL;
+		g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("chief",
+			"helper", text);
+
+		/* Into the mailbox: a pair may not say so much on its own. */
+		clawt_mailbox_item_set_room(item, busy.waiting_room);
+		clawt_mailbox_item_set_task_id(item,
+			clawt_task_get_id(busy.waiting));
+		id = clawt_mailbox_post(helper_mailbox(&busy), item, NULL);
+		g_assert_nonnull(id);
+	}
+
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	delivery = handed_once(&busy, busy.waiting);
+	g_assert_nonnull(strstr(json_object_get_string_member(delivery, "body"),
+		"Remark a."));
+	g_assert_null(strstr(json_object_get_string_member(delivery, "body"),
+		"Remark q."));
+	g_assert_cmpuint(count_announced(delivery), ==, 2);
+
+	busy_helper_teardown(&busy);
+}
+
+/* Between a delivery and its turn nothing overtakes, or goes by itself. */
+static void
+test_waiting_for_a_turn_that_is_due(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) first = NULL;
+	g_autoptr(JsonObject) other = NULL;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	chief_comments(&busy, busy.waiting, COMMENTS[0]);
+	chief_comments(&busy, busy.running, "Mind the gap.");
+	first = handed_once(&busy, busy.running);
+	g_assert_true(asks_to_steer(first));
+	helper_took_into_its_turn(&busy, busy.running_room, first);
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	g_clear_pointer(&first, json_object_unref);
+	first = handed_once(&busy, busy.waiting);
+
+	/* Its turn is due: the other task's words wait for that one's end. */
+	chief_comments(&busy, busy.running, COMMENTS[1]);
+	chief_comments(&busy, busy.running, COMMENTS[2]);
+	assert_handed_nothing(&busy, busy.running);
+	turn(&busy.fixture, &busy.helper, busy.waiting_room, TRUE);
+	helper_acts(&busy, busy.waiting_room);
+	assert_handed_nothing(&busy, busy.running);
+	turn(&busy.fixture, &busy.helper, busy.waiting_room, FALSE);
+	other = handed_once(&busy, busy.running);
+	assert_in_order(other, COMMENTS + 1, 2);
+
+	busy_helper_teardown(&busy);
+}
+
+/* A delivery no turn ever takes does not hold the rest for good. */
+static void
+test_a_due_turn_is_given_up(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(GPtrArray) handed = NULL;
+	ClawtAgent *agent;
+	gint64 now;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	agent = helper_agent(&busy);
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	chief_comments(&busy, busy.waiting, COMMENTS[0]);
+	now = g_get_monotonic_time();
+	g_assert_true(clawt_agent_has_turn_due_in(agent, busy.waiting_room, now,
+		G_USEC_PER_SEC));
+	g_assert_true(clawt_agent_has_turn_due_in(agent, NULL, now,
+		G_USEC_PER_SEC));
+	g_assert_false(clawt_agent_has_turn_due_in(agent, "dm:helper:worker",
+		now, G_USEC_PER_SEC));
+	g_assert_false(clawt_agent_has_turn_due_in(agent, busy.waiting_room,
+		now + 2 * G_USEC_PER_SEC, G_USEC_PER_SEC));
+
+	busy_helper_teardown(&busy);
+}
+
+/* A message about no task goes at once, and so does another room's. */
+static void
+test_other_messages_do_not_wait(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) chat = NULL;
+	g_autoptr(JsonObject) person = NULL;
+	g_autoptr(GError) error = NULL;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	chief_comments(&busy, busy.waiting, COMMENTS[0]);
+	g_assert_cmpint(clawt_mailbox_router_send_to(busy.fixture.daemon->router,
+		"chief", "helper", "Are you well?", NULL, 0, &error), >, 0);
+	g_assert_no_error(error);
+	chat = link_expect_message(&busy.fixture, &busy.helper, "Are you well?");
+	g_assert_nonnull(chat);
+
+	g_assert_cmpint(clawt_daemon_task_comment(busy.fixture.daemon,
+		clawt_task_get_id(busy.waiting), "user", "operator", NULL,
+		"Ship it on Friday.", NULL, &error), >, 0);
+	g_assert_no_error(error);
+	person = link_expect_message(&busy.fixture, &busy.helper,
+		"Ship it on Friday.");
+	g_assert_nonnull(person);
+	g_assert_cmpstr(json_object_get_string_member(person, "room_id"), !=,
+		busy.waiting_room);
+
+	busy_helper_teardown(&busy);
+}
+
+/* ── Every way a turn ends hands them over, once ─────────────────── */
+
+typedef enum {
+	ENDS_BY_ERROR,
+	ENDS_BY_INTERRUPT,
+	ENDS_WITH_ITS_TASK,
+	ENDS_UNSEEN,
+	ENDS_WITH_THE_LINK,
+	ENDS_WITH_THE_DAEMON
+} TurnEnd;
+
+static gboolean
+has_no_link(gpointer data)
+{
+	return clawt_agent_get_link(data) == NULL;
+}
+
+/* The link goes, which the daemon sees, and helper has a new one. */
+static void
+helper_dials_again(BusyHelper *busy)
+{
+	link_close(&busy->helper);
+	g_assert_true(wait_until(&busy->fixture, has_no_link,
+		helper_agent(busy)));
+	memset(&busy->helper, 0, sizeof(busy->helper));
+	link_open(&busy->fixture, &busy->helper, "helper");
+}
+
+static void
+test_waiting_outlives_the_turn(gconstpointer data)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) delivery = NULL;
+	g_autoptr(JsonObject) again = NULL;
+	g_autofree gchar *waiting = NULL;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	waiting = g_strdup(clawt_task_get_id(busy.waiting));
+	chief_comments_three_times(&busy, busy.waiting);
+	assert_handed_nothing(&busy, busy.waiting);
+
+	switch ((TurnEnd)GPOINTER_TO_INT(data)) {
+	case ENDS_BY_ERROR:
+		link_end(&busy.helper, busy.running_room, "error");
+		break;
+	case ENDS_BY_INTERRUPT:
+		clawt_daemon_turn_settle(busy.fixture.daemon, "helper");
+		break;
+	case ENDS_WITH_ITS_TASK:
+		g_assert_cmpuint(clawt_task_manager_cancel(
+			busy.fixture.daemon->tasks, clawt_task_get_id(busy.running),
+			"Not needed.", "chief"), >, 0);
+		assert_handed_nothing(&busy, busy.waiting);
+		turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+		break;
+	case ENDS_UNSEEN:
+		clawt_agent_clear_typing(helper_agent(&busy));
+		clawt_mailbox_router_sweep(busy.fixture.daemon->router);
+		break;
+	case ENDS_WITH_THE_LINK:
+		clawt_agent_clear_typing(helper_agent(&busy));
+		helper_dials_again(&busy);
+		break;
+	case ENDS_WITH_THE_DAEMON:
+		/* Forgotten after the restart, which ends the read it had out. */
+		link_close(&busy.helper);
+		restart(&busy.fixture);
+		memset(&busy.helper, 0, sizeof(busy.helper));
+		link_open(&busy.fixture, &busy.helper, "helper");
+		busy.waiting = clawt_task_manager_get(busy.fixture.daemon->tasks,
+			waiting);
+		g_assert_nonnull(busy.waiting);
+
+		/* The turn that was cut is run again, and is waited for. */
+		again = link_expect_message(&busy.fixture, &busy.helper,
+			"Build the parser.");
+		g_assert_nonnull(again);
+		assert_handed_nothing(&busy, busy.waiting);
+		turn(&busy.fixture, &busy.helper, busy.running_room, TRUE);
+		turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+		break;
+	}
+
+	delivery = handed_once(&busy, busy.waiting);
+	assert_in_order(delivery, COMMENTS, G_N_ELEMENTS(COMMENTS));
+	turn(&busy.fixture, &busy.helper, busy.waiting_room, TRUE);
+	turn(&busy.fixture, &busy.helper, busy.waiting_room, FALSE);
+	clawt_mailbox_router_sweep(busy.fixture.daemon->router);
+	assert_handed_nothing(&busy, busy.waiting);
+
+	busy_helper_teardown(&busy);
+}
+
+/* A link that goes before the turn: the whole delivery, once more. */
+static void
+test_waiting_is_handed_over_again(void)
+{
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) lost = NULL;
+	g_autoptr(JsonObject) again = NULL;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	chief_comments_three_times(&busy, busy.waiting);
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	lost = handed_once(&busy, busy.waiting);
+	helper_dials_again(&busy);
+	again = handed_once(&busy, busy.waiting);
+	assert_in_order(again, COMMENTS, G_N_ELEMENTS(COMMENTS));
+
+	busy_helper_teardown(&busy);
+}
+
+/* What waited about a task that ended is not handed over. */
+static void
+test_waiting_ends_with_its_task(void)
+{
+	BusyHelper busy = { 0 };
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	chief_comments_three_times(&busy, busy.waiting);
+	g_assert_cmpuint(clawt_task_manager_cancel(busy.fixture.daemon->tasks,
+		clawt_task_get_id(busy.waiting), "Not needed.", "chief"), >, 0);
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	assert_handed_nothing(&busy, busy.waiting);
+
+	busy_helper_teardown(&busy);
+}
+
+/* ── What the one turn is ─────────────────────────────────────────── */
+
+static void
+chief_writes(BusyHelper *busy, const gchar *text, gint depth,
+             gboolean one_way)
+{
+	g_autoptr(ClawtMessage) message = clawt_message_new("helper", "chief",
+		text);
+	g_autoptr(GError) error = NULL;
+
+	clawt_message_set_task_id(message, clawt_task_get_id(busy->waiting));
+	clawt_message_set_depth(message, depth);
+	clawt_message_set_one_way(message, one_way);
+	clawt_message_set_invites_reply(message, !one_way);
+	g_assert_cmpint(clawt_mailbox_router_send(busy->fixture.daemon->router,
+		message, &error), >, 0);
+	g_assert_no_error(error);
+}
+
+/* @data: whether a question is among the one-way notices. */
+static void
+test_waiting_makes_one_turn(gconstpointer data)
+{
+	gboolean asks = GPOINTER_TO_INT(data);
+	BusyHelper busy = { 0 };
+	g_autoptr(JsonObject) delivery = NULL;
+	ClawtMailboxItem *input;
+	ClawtAgent *agent;
+
+	busy_helper_setup(&busy, &DEFAULTS);
+	agent = helper_agent(&busy);
+	chief_writes(&busy, "First.", 1, TRUE);
+	chief_writes(&busy, "Second.", 3, !asks);
+	chief_writes(&busy, "Third.", 2, TRUE);
+	turn(&busy.fixture, &busy.helper, busy.running_room, FALSE);
+	delivery = handed_once(&busy, busy.waiting);
+	turn(&busy.fixture, &busy.helper, busy.waiting_room, TRUE);
+
+	input = clawt_agent_get_turn_input_in(agent, busy.waiting_room);
+	g_assert_nonnull(input);
+	g_assert_cmpint(clawt_agent_get_hop_depth_in(agent, busy.waiting_room),
+		==, 3);
+	g_assert_cmpint(clawt_agent_get_turn_replies_in(agent,
+		busy.waiting_room), ==, asks);
+	g_assert_cmpint(clawt_mailbox_item_get_invites_reply(input), ==, asks);
+	g_assert_cmpint(clawt_mailbox_item_get_one_way(input), ==, !asks);
+	g_assert_cmpstr(clawt_agent_get_turn_task_id_in(agent,
+		busy.waiting_room), ==, clawt_task_get_id(busy.waiting));
+	g_assert_cmpstr(clawt_agent_get_turn_origin_in(agent,
+		busy.waiting_room), ==, "chief");
+
+	busy_helper_teardown(&busy);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2832,6 +3359,43 @@ main(int argc, char *argv[])
 	g_test_add_func("/task-room/waiting-comments/"
 		"control-in-the-tasks-own-room-do-not-wait",
 		test_comments_in_the_tasks_own_room_do_not_wait);
+	g_test_add_func("/task-room/waiting-comments/in-the-order-written",
+		test_waiting_in_the_order_written);
+	g_test_add_func("/task-room/waiting-comments/a-task-and-its-comments",
+		test_waiting_task_and_its_comments);
+	g_test_add_func("/task-room/waiting-comments/steer-never-same-task",
+		test_waiting_on_the_running_task);
+	g_test_add_func("/task-room/waiting-comments/over-the-size-limit",
+		test_waiting_over_the_size_limit);
+	g_test_add_func("/task-room/waiting-comments/over-the-part-limit",
+		test_waiting_over_the_part_limit);
+	g_test_add_func("/task-room/waiting-comments/a-turn-is-due",
+		test_waiting_for_a_turn_that_is_due);
+	g_test_add_func("/task-room/waiting-comments/a-due-turn-is-given-up",
+		test_a_due_turn_is_given_up);
+	g_test_add_func("/task-room/waiting-comments/others-do-not-wait",
+		test_other_messages_do_not_wait);
+	g_test_add_data_func("/task-room/waiting-comments/ends/by-error",
+		GINT_TO_POINTER(ENDS_BY_ERROR), test_waiting_outlives_the_turn);
+	g_test_add_data_func("/task-room/waiting-comments/ends/by-interrupt",
+		GINT_TO_POINTER(ENDS_BY_INTERRUPT), test_waiting_outlives_the_turn);
+	g_test_add_data_func("/task-room/waiting-comments/ends/with-its-task",
+		GINT_TO_POINTER(ENDS_WITH_ITS_TASK), test_waiting_outlives_the_turn);
+	g_test_add_data_func("/task-room/waiting-comments/ends/unseen",
+		GINT_TO_POINTER(ENDS_UNSEEN), test_waiting_outlives_the_turn);
+	g_test_add_data_func("/task-room/waiting-comments/ends/with-the-link",
+		GINT_TO_POINTER(ENDS_WITH_THE_LINK), test_waiting_outlives_the_turn);
+	g_test_add_data_func("/task-room/waiting-comments/ends/with-the-daemon",
+		GINT_TO_POINTER(ENDS_WITH_THE_DAEMON),
+		test_waiting_outlives_the_turn);
+	g_test_add_func("/task-room/waiting-comments/handed-over-again",
+		test_waiting_is_handed_over_again);
+	g_test_add_func("/task-room/waiting-comments/its-task-ended",
+		test_waiting_ends_with_its_task);
+	g_test_add_data_func("/task-room/waiting-comments/one-turn/asks",
+		GINT_TO_POINTER(TRUE), test_waiting_makes_one_turn);
+	g_test_add_data_func("/task-room/waiting-comments/one-turn/one-way",
+		GINT_TO_POINTER(FALSE), test_waiting_makes_one_turn);
 
 	return g_test_run();
 }
