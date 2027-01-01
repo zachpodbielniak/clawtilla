@@ -1777,11 +1777,29 @@ copy_state(DaemonProcess *from, DaemonProcess *to)
 	copy_directory(source, copy);
 }
 
+/*
+ * Has the daemon start chief, which it does only once it knows chief's
+ * token, and answers when it has.  The token's file is there before that:
+ * a worker writes it, and the daemon is told afterwards, so a link that
+ * went by the file alone was refused as "not authorised" on a loaded
+ * machine (VENTURE #1133).
+ */
+static void
+start_chief(DaemonProcess *daemon)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) started = daemon_process_ask(daemon,
+		"agent.start", "{\"agent\":\"chief\"}", &error);
+
+	g_assert_no_error(error);
+	g_assert_nonnull(started);
+}
+
 static void
 two_daemons_setup(TwoDaemons *two, gconstpointer data)
 {
 	g_autofree gchar *token_path = NULL;
-	gint64 until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	gint64 until;
 
 	(void)data;
 
@@ -1792,10 +1810,9 @@ two_daemons_setup(TwoDaemons *two, gconstpointer data)
 
 	token_path = g_build_filename(two->first.dir, "state", "agents",
 		"chief", "token", NULL);
-	while (!g_file_test(token_path, G_FILE_TEST_EXISTS) &&
-	       g_get_monotonic_time() < until)
-		pump(&two->chief, 10);
+	start_chief(&two->first);
 	connect_as_chief(&two->chief, two->first.dir, token_path);
+	until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
 	while (!two->chief.connected && g_get_monotonic_time() < until)
 		pump(&two->chief, 1);
 	g_assert_true(two->chief.connected);
