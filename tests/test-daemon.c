@@ -6773,6 +6773,7 @@ test_a_start_that_loses_to_removal_is_refused(void)
     StartRace race = { 0 };
     guint handler;
     gint spins;
+    gint64 deadline;
 
     fixture_setup(&fixture, NULL);
     g_assert_true(clawt_daemon_start(fixture.daemon, NULL));
@@ -6806,8 +6807,12 @@ test_a_start_that_loses_to_removal_is_refused(void)
                         clawt_ipc_frame_get_payload(removed), "files"),
                     ==, "removed");
 
-    for (spins = 0; spins < 200 && !race.called; spins++)
-        g_main_context_iteration(fixture.context, FALSE);
+    /* The probes are a worker's: it is waited for, not a count of turns. */
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (!race.called && g_get_monotonic_time() < deadline) {
+        if (!g_main_context_iteration(fixture.context, FALSE))
+            g_usleep(1000);
+    }
 
     /* And nothing the refusal does puts the trees back. */
     for (spins = 0; spins < 50; spins++)

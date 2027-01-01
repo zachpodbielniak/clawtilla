@@ -529,7 +529,12 @@ test_a_fresh_session_leaves_a_stop_alone(void)
         g_assert_cmpint(g_get_monotonic_time(), <, deadline);
         g_main_context_iteration(fixture.context, FALSE);
     }
-    iterate_for(fixture.context, 200 * 1000);
+    /* Asked to start by then, and its socket and files are a worker's. */
+    deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+    while (clawt_daemon_start_pending(fixture.daemon, "a")) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_main_context_iteration(fixture.context, FALSE);
+    }
     assert_up(&fixture, "a");
 
     fixture_teardown(&fixture);
