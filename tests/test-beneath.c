@@ -265,7 +265,7 @@ test_write_replaces_a_name(Fixture *f, gconstpointer data)
 	 * What cannot be removed does not keep what stands beside it: a file
 	 * in a directory that may not be written, among others that may.
 	 */
-	if (geteuid() != 0) {
+	{
 		static const gchar *const names[] = { "a", "k", "z" };
 		g_autofree gchar *tree = g_build_filename(f->root, "stuck", NULL);
 		guint i;
@@ -1146,6 +1146,7 @@ test_checkout(Fixture *f, gconstpointer data)
 gint
 main(gint argc, gchar **argv)
 {
+	clawt_test_obey_file_modes(argv);
 	g_test_init(&argc, &argv, NULL);
 
 #define ADD(path, func) \

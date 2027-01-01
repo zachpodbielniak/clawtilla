@@ -438,7 +438,7 @@ test_unavailable_paths(void)
 	g_assert_false(clawt_mailbox_router_check_daily_budget(router, "alice", now, NULL));
 	g_assert_cmpint(g_unlink(sessions), ==, 0);
 	g_assert_cmpint(g_mkdir(sessions, 0700), ==, 0);
-	if (geteuid() != 0) {
+	{
 		gboolean admitted;
 
 		g_assert_cmpint(g_chmod(sessions, 0000), ==, 0);
@@ -448,8 +448,6 @@ test_unavailable_paths(void)
 		g_assert_false(admitted);
 		g_assert_error(error, CLAWT_ERROR, CLAWT_ERROR_PERMISSION_DENIED);
 		g_clear_error(&error);
-	} else {
-		g_test_message("Permission denial check skipped for privileged uid 0");
 	}
 	/* Archives use the same strict read path as the current sessions directory. */
 	g_assert_true(g_file_set_contents(archive, "not a directory", -1, &error));
@@ -466,6 +464,7 @@ test_unavailable_paths(void)
 int
 main(int argc, char **argv)
 {
+	clawt_test_obey_file_modes(argv);
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/daily-budgets/persisted-limits", test_daily);
 	g_test_add_func("/daily-budgets/delivery", test_delivery);

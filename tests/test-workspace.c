@@ -3170,16 +3170,12 @@ test_a_copy_is_staged_and_cleaned_up(void)
     g_assert_true(g_file_set_contents(unreadable, "no\n", -1, NULL));
     g_assert_cmpint(g_chmod(unreadable, 0000), ==, 0);
 
-    if (g_access(unreadable, R_OK) != 0) {
-        g_assert_false(clawt_workspace_adopt(CLAWT_IMPORT_COPY, source,
-                                             workspace, FALSE, &files, NULL,
-                                             &error));
-        g_assert_nonnull(error);
-        g_clear_error(&error);
-        g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
-        g_assert_false(has_staging(scratch));
-    }
-    /* else: running as root, which reads anything; nothing to cut. */
+    g_assert_false(clawt_workspace_adopt(CLAWT_IMPORT_COPY, source, workspace,
+                                         FALSE, &files, NULL, &error));
+    g_assert_nonnull(error);
+    g_clear_error(&error);
+    g_assert_false(g_file_test(workspace, G_FILE_TEST_EXISTS));
+    g_assert_false(has_staging(scratch));
 
     g_assert_cmpint(g_chmod(unreadable, 0600), ==, 0);
     g_assert_cmpint(g_unlink(unreadable), ==, 0);
@@ -3361,6 +3357,7 @@ test_scaffold_names_delegate_only_to_who_may_assign(void)
 int
 main(int argc, char *argv[])
 {
+    clawt_test_obey_file_modes(argv);
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/workspace/region-body-cannot-end-the-region",

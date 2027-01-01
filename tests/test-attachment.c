@@ -950,6 +950,7 @@ test_the_sweep_keeps_what_is_named(void)
 int
 main(int argc, char *argv[])
 {
+    clawt_test_obey_file_modes(argv);
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/attachment/copied-not-referenced",

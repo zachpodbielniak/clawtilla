@@ -997,11 +997,6 @@ test_what_is_left_stays_on_the_record(void)
     g_autofree gchar *kept = NULL;
     g_autofree gchar *record = NULL;
 
-    if (geteuid() == 0) {
-        g_test_skip("root removes from a read-only directory");
-        return;
-    }
-
     fixture_setup(&fixture, QEMU_AGENT);
     fixture_down(&fixture);
 
@@ -3896,9 +3891,8 @@ test_a_failed_start_lets_go(void)
 int
 main(int argc, char **argv)
 {
-    g_autofree gchar *data = g_dir_make_tmp("clawt-lifecycle-data-XXXXXX",
-                                            NULL);
-    g_autofree gchar *runtime = g_build_filename(data, "run", NULL);
+    g_autofree gchar *data = NULL;
+    g_autofree gchar *runtime = NULL;
     gint status;
 
     g_setenv("XDG_DATA_HOME", data, TRUE);
@@ -3906,6 +3900,10 @@ main(int argc, char **argv)
     g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
     g_setenv("XDG_RUNTIME_DIR", runtime, TRUE);
     clawt_test_init(&argc, &argv);
+    clawt_test_obey_file_modes(argv);
+
+    data = g_dir_make_tmp("clawt-lifecycle-data-XXXXXX", NULL);
+    runtime = g_build_filename(data, "run", NULL);
     /* a refused save and a reload over one warn, which is the case here */
     g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR);
 

@@ -174,6 +174,16 @@ make a loaded machine.  Such a test case says so in a comment beside it:
  */
 #+end_src
 
+*** A test that needs a refusal, as root
+
+The suite passes as root, which is what an agent's container runs it as.
+Root goes past a file's mode, so a test that makes a file unreadable with
+~chmod()~ proves nothing there.  What lets it past is a capability and
+not the user id: a binary with such a test calls
+~clawt_test_obey_file_modes(argv)~ as the first line of its ~main()~, and the
+mode then refuses root, and every program the test starts, as it refuses
+anybody.  Do not ask ~geteuid()~ and skip.
+
 The runner skips it (~-s~) in the parallel run and runs it on its own
 (~-p~) once everything else has finished, as the whole suite used to
 run.  A marker with no path makes the whole binary serial

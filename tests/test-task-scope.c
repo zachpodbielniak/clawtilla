@@ -975,10 +975,6 @@ test_probe_refuses_a_read_only_base(void)
 	g_autofree gchar *dir = NULL;
 	g_autoptr(GError) error = NULL;
 
-	if (geteuid() == 0) {
-		g_test_skip("root ignores a directory's mode");
-		return;
-	}
 	dir = g_dir_make_tmp("clawt-task-probe-XXXXXX", &error);
 	g_assert_no_error(error);
 	g_assert_cmpint(g_chmod(dir, 0555), ==, 0);
@@ -1910,3 +1906,4 @@ main(int argc, char *argv[])
 
 	return g_test_run();
 }
+	clawt_test_obey_file_modes(argv);

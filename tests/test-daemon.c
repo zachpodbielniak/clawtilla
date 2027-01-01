@@ -22655,9 +22655,12 @@ test_reset_writes_the_queued_tags_where_they_belong(void)
 int
 main(int argc, char *argv[])
 {
-    g_autofree gchar *data_dir = g_dir_make_tmp("clawt-daemon-data-XXXXXX",
-                                                NULL);
+    g_autofree gchar *data_dir = NULL;
     gint status;
+
+    clawt_test_obey_file_modes(argv);
+
+    data_dir = g_dir_make_tmp("clawt-daemon-data-XXXXXX", NULL);
 
     /*
      * Before anything can ask for it: GLib caches the data directory on

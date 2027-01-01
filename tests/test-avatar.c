@@ -174,19 +174,6 @@ test_an_unreadable_file_reads_as_absent(void)
     g_autofree gchar *path = NULL;
     g_autofree gchar *found = NULL;
 
-    /*
-     * Root ignores the permission bits, so a mode-0000 file is still
-     * readable and this case cannot be made to happen.  Skipped rather
-     * than quietly weakened, because `unshare -rn` -- the project's own
-     * hermeticity check -- runs every test binary as root in a new user
-     * namespace, and a test that fails there makes that check unusable
-     * for the whole suite.
-     */
-    if (geteuid() == 0) {
-        g_test_skip("root bypasses the permission bits");
-        return;
-    }
-
     workspace_fixture_setup(&fixture);
     path = g_build_filename(fixture.dir, "profile-picture.png", NULL);
     write_sibling(fixture.dir, "profile-picture.png", PNG_BYTES,
@@ -970,6 +957,7 @@ test_avatar_set_has_no_path_parameter(void)
 int
 main(int argc, char *argv[])
 {
+    clawt_test_obey_file_modes(argv);
     clawt_test_init(&argc, &argv);
 
     g_test_add_func("/avatar/png-detected", test_png_detected);

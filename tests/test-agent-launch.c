@@ -304,10 +304,7 @@ test_an_unreadable_libreclaw_is_asked(Fixture *f, gconstpointer data)
 		                                  length > 0 ? (gssize)length : -1,
 		                                  NULL));
 		g_assert_cmpint(g_chmod(path, 0111), ==, 0);
-		if (g_access(path, R_OK) == 0) {
-			g_test_skip("this user reads every file");
-			return;
-		}
+		g_assert_cmpint(g_access(path, R_OK), !=, 0);
 
 		g_assert_true(clawt_libreclaw_takes_mcp_config(path, &takes, &error)
 		              == cases[i].answers);
@@ -973,6 +970,7 @@ main(gint argc, gchar **argv)
 	if (g_getenv(STAND_IN) != NULL)
 		return stand_in(g_getenv(STAND_IN));
 
+	clawt_test_obey_file_modes(argv);
 	g_test_init(&argc, &argv, NULL);
 
 #define ADD(name, func) \

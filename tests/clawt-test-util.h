@@ -12,10 +12,15 @@
 
 #pragma once
 
+#include <errno.h>
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <linux/capability.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "agent/clawt-session-dir-private.h"
 #include "clawt-store-writer.h"
@@ -162,6 +167,58 @@ clawt_test_remove_home(void)
 
     clawt_test_remove_tree(*home);
     g_clear_pointer(home, g_free);
+}
+
+/*
+ * From here on a file's mode holds for this program and for what it
+ * starts, whoever runs it.
+ *
+ * A test that makes something unreadable or unwritable with chmod()
+ * proves nothing as root, which the mode does not stop: the coders'
+ * containers run the suite as root, and there such tests failed or were
+ * skipped (VENTURE #1133).  What lets root past a mode is a capability
+ * and not the user id, so it is given up, and the same chmod() refuses
+ * root as it refuses anybody.  Out of the bounding set too, or a program
+ * run as root would get it back.
+ *
+ * Capabilities belong to a thread, and GLib's pool has one before main()
+ * is reached, whose workers would keep them.  So the program runs itself
+ * again without: call this first in main(), with what main() was given
+ * and before it makes a directory, which would be made twice.
+ */
+static inline void
+clawt_test_obey_file_modes(gchar **argv)
+{
+    static const guint32 past_modes[] = { CAP_DAC_OVERRIDE,
+                                          CAP_DAC_READ_SEARCH };
+    struct __user_cap_header_struct header = { _LINUX_CAPABILITY_VERSION_3,
+                                               0 };
+    struct __user_cap_data_struct held[_LINUX_CAPABILITY_U32S_3];
+    guint32 mask = 0;
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(past_modes); i++)
+        mask |= CAP_TO_MASK(past_modes[i]);
+
+    /* Both are in the first word. */
+    memset(held, 0, sizeof held);
+    g_assert_cmpint(syscall(SYS_capget, &header, held), ==, 0);
+    if ((held[0].permitted & mask) == 0)
+        return;
+
+    for (i = 0; i < G_N_ELEMENTS(past_modes); i++) {
+        if (prctl(PR_CAPBSET_READ, past_modes[i], 0, 0, 0) == 1)
+            g_assert_cmpint(prctl(PR_CAPBSET_DROP, past_modes[i], 0, 0, 0),
+                            ==, 0);
+    }
+    held[0].effective &= ~mask;
+    held[0].permitted &= ~mask;
+    held[0].inheritable &= ~mask;
+    g_assert_cmpint(syscall(SYS_capset, &header, held), ==, 0);
+
+    execv("/proc/self/exe", argv);
+    g_error("could not run this test again without root's way past a "
+            "file's mode: %s", g_strerror(errno));
 }
 
 /*

@@ -1038,6 +1038,7 @@ test_hostile_bodies_are_stored_verbatim(void)
 int
 main(int argc, char *argv[])
 {
+    clawt_test_obey_file_modes(argv);
     g_test_init(&argc, &argv, NULL);
 
     g_test_add_func("/mailbox/post-and-lease", test_post_and_lease);

@@ -545,11 +545,6 @@ test_a_removal_that_cannot(Fixture *f, gconstpointer data)
 
 	(void)data;
 
-	if (geteuid() == 0) {
-		g_test_skip("root is refused nothing");
-		return;
-	}
-
 	make_deep(f->root, "tree", 4, 0);
 	g_assert_cmpint(g_chmod(sealed, 0500), ==, 0);
 	g_assert_false(clawt_remove_tree(tree, f->root, &error));
@@ -586,6 +581,7 @@ test_a_copy_is_refused(Fixture *f, gconstpointer data)
 gint
 main(gint argc, gchar **argv)
 {
+	clawt_test_obey_file_modes(argv);
 	g_test_init(&argc, &argv, NULL);
 
 #define ADD(name, func) \

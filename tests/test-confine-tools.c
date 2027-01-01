@@ -1566,11 +1566,6 @@ test_grep_past_an_unreadable_file(void)
     g_autofree gchar *none = NULL;
     g_autoptr(GError) error = NULL;
 
-    if (getuid() == 0) {
-        g_test_skip("root can read every file");
-        return;
-    }
-
     host_setup(&h);
     a = host_file(&h, "src/a.c", "int needle = 1;\n");
     shut = host_file(&h, "src/shut.c", "int needle = 2;\n");
@@ -1767,6 +1762,7 @@ test_tools_keep_the_loop(void)
 gint
 main(gint argc, gchar *argv[])
 {
+    clawt_test_obey_file_modes(argv);
     clawt_test_init(&argc, &argv);
 
     g_test_add_func("/confine-tools/key-and-default", test_key_and_default);

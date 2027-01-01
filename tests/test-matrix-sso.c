@@ -2430,11 +2430,6 @@ test_an_unreadable_previous_file_is_not_replaced(void)
 	StoreWait wait;
 	g_autofree gchar *token = NULL;
 
-	if (geteuid() == 0) {
-		g_test_skip("root reads a mode 000 file");
-		return;
-	}
-
 	memset(&fixture, 0, sizeof(fixture));
 	fixture_setup(&fixture);
 	token = store_password(&fixture, NULL, "syt_OLD_629", TRUE);
@@ -2455,6 +2450,7 @@ test_an_unreadable_previous_file_is_not_replaced(void)
 int
 main(int argc, char **argv)
 {
+	clawt_test_obey_file_modes(argv);
 	clawt_test_init(&argc, &argv);
 	g_test_add_func("/matrix/sso/round-trip", test_round_trip);
 	g_test_add_func("/matrix/sso/store-keeps-the-loop",

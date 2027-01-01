@@ -686,6 +686,7 @@ test_a_fleet_is_moved(Fixture *f, gconstpointer data)
 gint
 main(gint argc, gchar **argv)
 {
+	clawt_test_obey_file_modes(argv);
 	g_test_init(&argc, &argv, NULL);
 
 #define ADD(path, func) \
