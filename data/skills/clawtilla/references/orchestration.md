@@ -83,6 +83,7 @@ An AI CLI cannot end a turn without writing text, so routing decides whether tha
 - libreclaw runs one turn per delivered message; five messages = five turns. Turn state (depth, origin, replies, task) is per delivery, per room.
 - Results (peer answers, settle notices) waiting in one room are merged into one sectioned item (up to 16) and one turn; folded safely (deepest depth, replies if any, task only if all agree, any peer origin). Never merged: a person's message, a question, a one-way notice, a mention room's items, a per-turn model.
 - Results for a room where the agent is mid-turn are HELD and handed over together when that room's turn ends ("one wake per parent"). Different rooms are never folded together.
+- What is said to an assignee about its task (the task, comments, review notes, messages naming it) and cannot be steered into the turn running in that room -- it is on another task, or `steer: never` -- is HELD too, and everything waiting about one task is handed over as one turn, in the order written, the newest marked (up to 16 parts and `orchestration.max_message_bytes` of text; the rest is counted as "N newer" and follows). Each task gets its own turn. Not for a consultation, operator-typed chat, or a message about no task (clawtilla#149).
 
 ## Loop safety (all `orchestration.*`, 0 = disabled)
 

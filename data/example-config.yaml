@@ -4892,7 +4892,10 @@ agents:
     # again, and a consultation never steers into a turn that can act; a
     # result held for the end of a turn, a message naming another task or
     # a model of its own, and anything in a group room take turns of their
-    # own. A steered message is still a hop and still passes the loop guard
+    # own. What is said to an agent about a task of its own and cannot steer
+    # waits in its mailbox for the end of the turn that runs in that room, and
+    # all that waits about one task is then handed over together, as one
+    # turn. A steered message is still a hop and still passes the loop guard
     # when it is sent.
     #
     # Only some engines can be steered: Claude Code, claude-tmux and codex

@@ -167,6 +167,10 @@ on that room's falling edge hands the held results over together.  A
 connected agent otherwise takes every delivery at its socket, which left
 nothing in the queue for a merge to find.  See "Results wait for the
 turn they would interrupt" in [[file:orchestration.org][orchestration.org]].
+What is said to an agent about a task of its own waits by the same rule
+when it cannot be steered into the running turn, and is leased together
+with everything else about that task, in the order it was written: see
+[[file:orchestration.org::#what-waits-about-one-task][What waits about one task]].
 
 *** Notices held for a digest
 

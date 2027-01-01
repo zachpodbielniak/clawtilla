@@ -486,7 +486,8 @@ behaviour.
 The parent comes from the delegating agent's own turn:
 ~clawt_agent_get_turn_task_id()~ says which task the running turn is
 answering, set per delivery beside the hop depth and the turn origin.
-Per delivery, because libreclaw runs one turn per message -- a burst of
+Per delivery, because libreclaw runs one turn per delivery (what was said
+about one task is one delivery, see [[#what-waits-about-one-task][What waits about one task]]) -- a burst of
 [task delivery, ordinary message] must not hang the second turn's work
 off the first turn's task.  It is checked against the task manager rather
 than trusted: a finished or forgotten id parents nothing, since a closed
@@ -1959,7 +1960,7 @@ the loop the flag exists to end.
 The same correction applies one layer down.  The reply flag used to be
 accumulated across a drain, so that a bare "thanks, got it" queued
 behind a question could not close the turn the question opened.  With
-one turn per message the question gets its own turn and its own answer,
+one turn per delivery the question gets its own turn and its own answer,
 and the accumulation only made the acknowledgement's turn reply to an
 acknowledgement.
 
@@ -2029,8 +2030,9 @@ So a *result* (the same ~item_is_result()~ test) for a room in which
 the agent has a turn running is held in the mailbox
 (~result_is_held()~), and the drain on that room's falling edge -- or on
 any settle of the agent's turn, which covers an interrupt and the grace
-timer -- hands them over together.  Nothing else waits: a person's
-message, a question and a one-way notice are taken as before, and a
+timer -- hands them over together.  What is said about a task waits in
+the same way (next section).  Nothing else does: a person's message, and
+a question or a one-way notice about no task, are taken as before, and a
 result for another room goes straight through, because that room's turn
 is another session.  In a group room the held results keep their round:
 the merged delivery carries the latest round and the union of the
@@ -2045,6 +2047,69 @@ and are folded there.  Notices for the same delegator in *different*
 rooms are not folded across them on purpose: each room is a different
 conversation and, under the partitioned session modes, a different
 context, and one turn cannot answer two of them.
+
+***** What waits about one task
+:PROPERTIES:
+:CUSTOM_ID: what-waits-about-one-task
+:END:
+
+An agent with two tasks in one conversation used to be handed a comment
+on the one while its turn was on the other.  The comment could not be
+steered in, since one turn must not end two tasks, so it waited inside
+libreclaw, which runs one turn per message: three comments were three
+turns, oldest first, none told of the newer ones, and the closing text of
+the first was taken for the task's result (clawtilla#149).
+
+So what is said to an assignee about its task -- the task itself, a
+comment, the notes of a review, a message that names the task
+(~task_mail()~) -- waits in the mailbox, by the same ~result_is_held()~,
+when it cannot be steered into the turn running in its room: that turn is
+on another task, or ~agents.steer~ does not allow it.  It waits as well
+for a turn that has been started there and has not begun.  When the room
+is free, everything that waits about one task is handed over as one turn
+(~collect_task_mail()~):
+
+#+begin_example
+[clawtilla] 4 messages about task t-41 waited for you in room
+'dm:chief:worker'. They are handed to you together, as one turn, in the
+order they were written. Read all of them before you act: ...
+
+── 1 of 4 · clawtilla: task t-41 ──
+[clawtilla] chief asked for changes to task t-41 ...
+
+── 2 of 4 · from 'chief' ──
+...
+── 4 of 4 · from 'chief', the newest ──
+#+end_example
+
+- The order is the one they were written in, whatever their priority: an
+  ~urgent~ word, or the notes of a review, which are sent ~high~, does not
+  come before what was said earlier.
+- One delivery holds at most sixteen of them, no more of their text than
+  one message may have (~orchestration.max_message_bytes~), and no two
+  that ask for different models.  The oldest go first, a single one is
+  never split, and the delivery says how many newer ones did not fit in.
+  Those are steered into the turn it starts as soon as that turn does
+  something, or wait for its end.
+- Each task gets a turn of its own, so the end of a turn is the end of
+  one task's work.
+- The turn's record is folded as for results: the deepest depth, an
+  answer if any part asks for one, and a one-way notice only when every
+  part is one.  Every part is acknowledged, and has its own
+  ~mailbox.delivered~ event.
+- What can be steered is steered at once, each message by itself.
+- Not held or merged: a consultation, what the operator typed in a chat,
+  a message about no task, a group room's messages, and mail for anybody
+  but the task's assignee.  Another room's turn is another session.
+
+Nothing waits for good.  The end of the turn hands it over, whether by an
+error, an interrupt or the grace timer; so does a new link; and the sweep
+asks again for every agent that has some waiting.  A delivery whose turn
+has not begun after a minute is no longer waited for.  The items stay
+~pending~ in the mailbox's file, so a restart of the daemon or the agent
+keeps them, and a task that ends takes its own with it as before.
+
+Tested by =/task-room/waiting-comments/*=.
 
 *** A question that cannot become work: consultations
 
@@ -3555,7 +3620,8 @@ says ~steering~.
 *** Steering a delivery into a running turn
 
 Without steering, a message for an agent whose turn is running waits in
-libreclaw's queue and becomes its next turn.  A delegator's correction
+libreclaw's queue, or in the mailbox when it is about a task of the
+agent's ([[#what-waits-about-one-task][What waits about one task]]), and becomes its next turn.  A delegator's correction
 ("stop, use the staging DB") then arrives after the work it was meant to
 change, and a peer's follow-up costs a whole extra turn that rereads
 everything.  With libreclaw 0.30.0 and an engine that can take input
