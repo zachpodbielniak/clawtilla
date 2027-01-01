@@ -13,9 +13,8 @@
 
 #include "clawtilla.h"
 
-#include <gst/gst.h>
-
 #include "clawt-test-call.h"
+#include "clawt-test-gst.h"
 
 typedef struct {
 	ClawtCallSource *source;
@@ -80,20 +79,13 @@ end(Fixture *f)
 	clawt_test_call_settle(50);
 }
 
-/* Whether what these need is installed: plugins-good carries the JPEG. */
+/* Whether what these need is installed. */
 static gboolean
 can_run(void)
 {
-	g_autoptr(GstElementFactory) jpeg = NULL;
-	g_autoptr(GstElementFactory) test = NULL;
-
-	gst_init(NULL, NULL);
-	jpeg = gst_element_factory_find("jpegenc");
-	test = gst_element_factory_find("videotestsrc");
-	if (jpeg != NULL && test != NULL)
-		return TRUE;
-	g_test_skip("no jpegenc or videotestsrc");
-	return FALSE;
+	return CLAWT_TEST_HAS_JPEGENC() &&
+	       clawt_test_has_element("videotestsrc",
+	                              "gstreamer1-plugins-base");
 }
 
 /* The size a JPEG's frame header (SOF0) says it is. */

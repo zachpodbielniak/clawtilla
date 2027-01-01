@@ -38,6 +38,7 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
+#include "clawt-test-gst.h"
 #include "clawt-test-util.h"
 #include "point/clawt-point-private.h"
 
@@ -149,6 +150,9 @@ test_picture_round_trip(
 	const guint8 *p;
 	gint w = 0;
 	gint h = 0;
+
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
 
 	g_assert_cmpuint(g_bytes_get_size(crop), ==, 120 * 80 * 4);
 	png = clawt_point_image_encode_png(crop, 120, 80, &error);
@@ -756,6 +760,9 @@ test_gowl_capture(
 	guint8 r = 0;
 	guint8 g = 0;
 
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
+
 	fake_gowl_up(&f, "org.example.Editor");
 	run_capture(clawt_point_gowl_backend(), g_strdup(f.path), s, &w);
 	g_assert_no_error(w.error);
@@ -828,6 +835,9 @@ test_gowl_capture_skips_the_shadow(
 	gdouble rx;
 	gdouble ry;
 
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
+
 	fake_gowl_up(&f, "org.example.Editor");
 	f.shadow = 20;
 	run_capture(clawt_point_gowl_backend(), g_strdup(f.path), s, &w);
@@ -886,6 +896,9 @@ test_gowl_selection_answers(
 		  "does not have the keyboard" },
 	};
 	guint i;
+
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
 
 	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
 		FakeGowl f;
@@ -1643,10 +1656,14 @@ test_pick_capture(
 ){
 	FakeDesktop d;
 	g_autoptr(ClawtPointSettings) s = clawt_point_settings_new();
-	g_autoptr(GBytes) png = coordinate_png(64, 48);
+	g_autoptr(GBytes) png = NULL;
 	g_autofree gchar *dir = NULL;
 	g_autofree gchar *path = NULL;
 	Waiter w;
+
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
+	png = coordinate_png(64, 48);
 
 	if (!fake_desktop_up(&d, "Fake Notes")) {
 		g_test_skip("no dbus-daemon for a private bus");

@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <math.h>
 
+#include "clawt-test-gst.h"
 #include "clawt-test-util.h"
 #include <gio/gunixsocketaddress.h>
 #include "core/clawt-daemon-private.h"
@@ -1863,6 +1864,9 @@ test_host_serves_and_refuses(void)
     g_autofree gchar *log = NULL;
     g_autofree gchar *logged = NULL;
     gboolean is_error = FALSE;
+
+    if (!CLAWT_TEST_HAS_PNGENC())
+        return;
 
     fake_gowl_up(&gowl);
     fixture_setup(&fixture, NULL);

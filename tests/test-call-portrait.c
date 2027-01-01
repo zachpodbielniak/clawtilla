@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "clawtilla.h"
+#include "clawt-test-gst.h"
 #include "clawt-test-util.h"
 
 #define WIDTH  CLAWT_CALL_PORTRAIT_WIDTH
@@ -109,10 +110,9 @@ test_draw(void)
 	guint width = 0;
 	guint height = 0;
 
-	if (jpeg == NULL) {
-		g_test_skip(error->message);
+	if (!CLAWT_TEST_HAS_JPEGENC())
 		goto done;
-	}
+	g_assert_no_error(error);
 	sides(jpeg, &width, &height);
 	g_assert_cmpuint(width, ==, WIDTH);
 	g_assert_cmpuint(height, ==, HEIGHT);
@@ -157,10 +157,9 @@ test_shrink(void)
 	guint height = 0;
 
 	clawt_call_portrait_free(face);
-	if (large == NULL) {
-		g_test_skip(error->message);
+	if (!CLAWT_TEST_HAS_JPEGENC())
 		return;
-	}
+	g_assert_no_error(error);
 	small = clawt_call_picture_shrink(large, 320, &error);
 	g_assert_no_error(error);
 	sides(small, &width, &height);

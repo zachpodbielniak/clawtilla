@@ -1792,8 +1792,12 @@ $(OUTDIR)/tests/test-mcp-server: $(MCP_BIN_TARGET)
 TEST_JOBS ?=
 TEST_TIMEOUT ?= 1800
 
+.PHONY: test-deps-check  ## Check what the suite needs and a build does not (GStreamer elements)
+test-deps-check:
+	@bash $(TOOLSDIR)/clawt-test-deps-check.sh
+
 .PHONY: test  ## Build and run the hermetic test suite (TEST_JOBS=N binaries at once)
-test: $(TEST_BINARIES) test-plugins plugins $(DAEMON_BIN_TARGET)
+test: test-deps-check $(TEST_BINARIES) test-plugins plugins $(DAEMON_BIN_TARGET)
 	@LSAN_OPTIONS="suppressions=$(CURDIR)/$(TESTDIR)/lsan-upstream.supp:print_suppressions=0" \
 		bash $(TOOLSDIR)/clawt-test-run.sh -j "$(TEST_JOBS)" \
 			-t "$(TEST_TIMEOUT)" -b $(OUTDIR) \

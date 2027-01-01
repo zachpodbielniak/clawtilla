@@ -20,6 +20,7 @@
 
 #include <string.h>
 
+#include "clawt-test-gst.h"
 #include "clawt-test-util.h"
 
 /* A context with every field set, the way a gowl capture fills one. */
@@ -484,6 +485,8 @@ test_render_image_draws_the_marks(
 	for (i = 0; i < 64 * 48; i++)
 		px[i * 4 + 3] = 255;              /* opaque black */
 	rgba = g_bytes_new_take(px, 64 * 48 * 4);
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
 	png = clawt_point_image_encode_png(rgba, 64, 48, &error);
 	g_assert_no_error(error);
 

@@ -10,6 +10,7 @@
 
 #include "clawt-test-util.h"
 #include "clawt-test-call.h"
+#include "clawt-test-gst.h"
 
 typedef struct {
 	ClawtCallEngine *engine;
@@ -475,6 +476,21 @@ test_group(Fixture *fixture, gconstpointer data)
 	g_assert_null(strstr(text, "[clawtilla]"));
 }
 
+/* A face is drawn from the first word of a call, so it is asked before. */
+static void
+face_setup(Fixture *fixture, gconstpointer begin)
+{
+	if (CLAWT_TEST_HAS_JPEGENC())
+		fixture_setup(fixture, begin);
+}
+
+static void
+face_teardown(Fixture *fixture, gconstpointer data)
+{
+	if (fixture->engine != NULL)
+		fixture_teardown(fixture, data);
+}
+
 /* A face is there from the start, and moves when it speaks. */
 static void
 test_face(Fixture *fixture, gconstpointer data)
@@ -482,11 +498,10 @@ test_face(Fixture *fixture, gconstpointer data)
 	guint before;
 
 	(void)data;
-	clawt_test_call_settle(500);
-	if (fixture->caller->pictures[0] == 0) {
-		g_test_skip("no jpegenc");
+	if (fixture->engine == NULL)
 		return;
-	}
+	clawt_test_call_wait(fixture->caller->pictures[0] > 0);
+	clawt_test_call_settle(500);
 	/* Still, it is drawn once a second and not ten times. */
 	before = fixture->caller->pictures[0];
 	g_assert_cmpuint(before, <=, 6);
@@ -515,11 +530,11 @@ test_agent_screen(Fixture *fixture, gconstpointer data)
 	portrait = clawt_call_portrait_new(face);
 	jpeg = clawt_call_portrait_draw(portrait, 0, 0.0, NULL);
 	clawt_call_portrait_free(portrait);
-	if (jpeg == NULL) {
-		g_test_skip("no jpegenc");
+	if (!CLAWT_TEST_HAS_JPEGENC()) {
 		clawt_test_remove_tree(dir);
 		return;
 	}
+	g_assert_nonnull(jpeg);
 	g_assert_true(g_file_set_contents(good, g_bytes_get_data(jpeg, NULL),
 		(gssize)g_bytes_get_size(jpeg), NULL));
 	g_assert_true(g_file_set_contents(bad, "no picture", -1, NULL));
@@ -847,7 +862,9 @@ main(int argc, char *argv[])
 	ENGINE("pictures", BEGIN "}", test_pictures);
 	ENGINE("group", BEGIN ",\"names\":\"Chief,chief\",\"group\":true}",
 	       test_group);
-	ENGINE("face", BEGIN ",\"face\":{\"id\":\"chief\"}}", test_face);
+	g_test_add("/call-engine/face", Fixture,
+	           BEGIN ",\"face\":{\"id\":\"chief\"}}", face_setup, test_face,
+	           face_teardown);
 	ENGINE("agent-screen", BEGIN "}", test_agent_screen);
 	ENGINE("failed-turn", BEGIN "}", test_failed_turn);
 	ENGINE("daemon-gone", BEGIN "}", test_daemon_gone);

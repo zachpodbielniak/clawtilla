@@ -27,6 +27,7 @@
 
 #include <string.h>
 
+#include "clawt-test-gst.h"
 #include "clawt-test-util.h"
 
 typedef struct {
@@ -227,11 +228,15 @@ test_work_item(
 ){
 	Fixture f;
 	g_autoptr(ClawtPointSession) s = NULL;
-	g_autoptr(ClawtPointContext) ctx = pointed();
+	g_autoptr(ClawtPointContext) ctx = NULL;
 	g_autofree gchar *body = NULL;
 	g_autofree gchar *follow = NULL;
 	g_autoptr(JsonNode) tasks = NULL;
 	g_autoptr(GError) error = NULL;
+
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
+	ctx = pointed();
 
 	fixture_setup(&f);
 	s = session_for(&f, NULL);
@@ -280,8 +285,12 @@ test_image_off(
 	Fixture f;
 	g_autoptr(ClawtPointSettings) settings = clawt_point_settings_new();
 	g_autoptr(ClawtPointSession) s = NULL;
-	g_autoptr(ClawtPointContext) ctx = pointed();
+	g_autoptr(ClawtPointContext) ctx = NULL;
 	g_autofree gchar *body = NULL;
+
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
+	ctx = pointed();
 
 	fixture_setup(&f);
 	g_assert_true(clawt_point_settings_set_text(settings, "send_image",
@@ -305,9 +314,13 @@ test_new_recipient_gets_the_context(
 ){
 	Fixture f;
 	g_autoptr(ClawtPointSession) s = NULL;
-	g_autoptr(ClawtPointContext) ctx = pointed();
+	g_autoptr(ClawtPointContext) ctx = NULL;
 	g_autofree gchar *first = NULL;
 	g_autofree gchar *second = NULL;
+
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
+	ctx = pointed();
 
 	fixture_setup(&f);
 	s = session_for(&f, NULL);
@@ -345,10 +358,14 @@ test_events(
 ){
 	Fixture f;
 	g_autoptr(ClawtPointSession) s = NULL;
-	g_autoptr(ClawtPointContext) ctx = pointed();
+	g_autoptr(ClawtPointContext) ctx = NULL;
 	const gchar *room;
 	gboolean from_user = TRUE;
 	ClawtEvent *e;
+
+	if (!CLAWT_TEST_HAS_PNGENC())
+		return;
+	ctx = pointed();
 
 	fixture_setup(&f);
 	s = session_for(&f, NULL);
