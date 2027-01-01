@@ -715,6 +715,12 @@ test_a_queued_turn_of_a_cancelled_task_does_not_run(Fixture *fixture,
 	turn_clear(&after);
 }
 
+/*
+ * What is said about a task is handed over during a turn only to be steered
+ * into it (VENTURE #1129).  A turn that refuses it leaves it queued inside
+ * libreclaw, out of the daemon's reach, and the scope has to outlive the
+ * running turn for it.
+ */
 static void
 test_a_queued_turn_keeps_its_task_scope(Fixture *fixture, gconstpointer data)
 {
@@ -727,6 +733,8 @@ test_a_queued_turn_keeps_its_task_scope(Fixture *fixture, gconstpointer data)
 
 	(void)data;
 
+	clawt_agent_config_set_from_string(clawt_agent_get_config(
+		chief(fixture)), "steer", "all");
 	task_id = give_task(fixture, "two turns of work");
 	take_turn(fixture, &running, TRUE);
 	if (!scopes_here(fixture, &running)) {
@@ -737,7 +745,13 @@ test_a_queued_turn_keeps_its_task_scope(Fixture *fixture, gconstpointer data)
 	}
 	send_about(fixture, "chief", "user", task_id, "one more thing");
 	waiting = next_inbound(fixture);
-	g_assert_false(lc_inbound_message_get_steer(waiting));
+	g_assert_true(lc_inbound_message_get_steer(waiting));
+	g_assert_cmpstr(lc_inbound_message_get_task_cgroup(waiting), ==,
+		running.task_cgroup);
+	lc_channel_send_steered(LC_CHANNEL(fixture->channel), running.room,
+		lc_inbound_message_get_message_id(waiting), "refused",
+		"the turn is about to end", TRUE);
+	pump(fixture, 50);
 
 	g_assert_true(clawt_task_manager_complete(tasks, task_id, "done"));
 	turn_end(fixture, &running);
@@ -763,6 +777,78 @@ test_a_queued_turn_keeps_its_task_scope(Fixture *fixture, gconstpointer data)
 
 	turn_clear(&running);
 	turn_clear(&queued);
+}
+
+/* What waits in chief's mailbox and has not been handed over. */
+static guint
+waiting_for_chief(Fixture *fixture)
+{
+	g_autoptr(GPtrArray) waiting = clawt_mailbox_list(
+		clawt_agent_get_mailbox(chief(fixture)), NULL);
+
+	return waiting->len;
+}
+
+/*
+ * A comment the mailbox holds for the end of the turn, whose task is over
+ * by then.  The scope does not wait for it, and it is the operator's, so it
+ * is still handed over, once, as no turn of that task.  Only what is asked
+ * of the scope needs a cgroup; the rest holds on every host.
+ */
+static void
+test_a_held_comment_outlives_its_task(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *task_id = NULL;
+	g_autoptr(LcInboundMessage) comment = NULL;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Turn running = { 0 };
+	Turn after = { 0 };
+
+	(void)data;
+
+	task_id = give_task(fixture, "work that is commented on");
+	take_turn(fixture, &running, TRUE);
+	send_about(fixture, "chief", "user", task_id, "one more thing");
+	pump(fixture, 200);
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+	g_assert_cmpuint(waiting_for_chief(fixture), ==, 1);
+
+	g_assert_true(clawt_task_manager_complete(tasks, task_id, "done"));
+	pump(fixture, 500);
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+	g_assert_cmpuint(waiting_for_chief(fixture), ==, 1);
+	g_assert_false(process_ended(running.sleep_pid));
+
+	turn_end(fixture, &running);
+	comment = next_inbound(fixture);
+	g_assert_nonnull(strstr(lc_inbound_message_get_body(comment),
+		"one more thing"));
+	g_assert_null(lc_inbound_message_get_task_id(comment));
+	g_assert_null(lc_inbound_message_get_task_cgroup(comment));
+	g_assert_false(clawt_agent_has_turn_for_task(chief(fixture), task_id));
+
+	/* Gone while the comment still waits for its turn in libreclaw. */
+	if (running.task_cgroup != NULL) {
+		g_assert_true(ends_within(fixture, running.sleep_pid,
+			GONE_WITHIN_MS));
+		g_assert_true(removed_within(fixture, running.task_cgroup,
+			GONE_WITHIN_MS));
+	}
+
+	run_turn(fixture, comment, &after, FALSE);
+	g_assert_true(g_str_has_prefix(after.said, "task=unset "));
+	clawt_mailbox_router_sweep(fixture->daemon->router);
+	pump(fixture, 500);
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+	g_assert_cmpuint(waiting_for_chief(fixture), ==, 0);
+	if (running.task_cgroup != NULL)
+		g_assert_false(g_file_test(running.task_cgroup,
+			G_FILE_TEST_EXISTS));
+
+	stop_sleep(running.sleep_pid);
+	stop_sleep(after.sleep_pid);
+	turn_clear(&running);
+	turn_clear(&after);
 }
 
 static void
@@ -871,17 +957,42 @@ test_merged_results_of_one_task_keep_its_scope(Fixture *fixture,
 	turn_clear(&after);
 }
 
+/* @delivery is about @task_id alone, in its scope, and takes its turn. */
 static void
-test_merged_results_of_two_tasks_have_no_scope(Fixture *fixture,
+take_result_of(Fixture *fixture, LcInboundMessage *delivery,
+	       const gchar *task_id, const gchar *said, const gchar *not_said,
+	       const gchar *cgroup, Turn *turn)
+{
+	g_autofree gchar *want = g_strdup_printf("task=%s ", task_id);
+
+	g_assert_nonnull(strstr(lc_inbound_message_get_body(delivery), said));
+	g_assert_null(strstr(lc_inbound_message_get_body(delivery), not_said));
+	g_assert_cmpstr(lc_inbound_message_get_task_id(delivery), ==, task_id);
+	g_assert_cmpstr(lc_inbound_message_get_task_cgroup(delivery), ==,
+		cgroup);
+	g_assert_true(clawt_agent_has_turn_for_task(chief(fixture), task_id));
+
+	/* The other one waits for this turn, which has not begun. */
+	pump(fixture, 200);
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+
+	run_turn(fixture, delivery, turn, FALSE);
+	g_assert_true(g_str_has_prefix(turn->said, want));
+}
+
+static void
+test_results_of_two_tasks_keep_their_scopes(Fixture *fixture,
 	gconstpointer data)
 {
 	g_autofree gchar *first_id = NULL;
 	g_autofree gchar *second_id = NULL;
-	g_autoptr(LcInboundMessage) merged = NULL;
+	g_autoptr(LcInboundMessage) of_first = NULL;
+	g_autoptr(LcInboundMessage) of_second = NULL;
 	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
 	Turn first = { 0 };
 	Turn running = { 0 };
-	Turn after = { 0 };
+	Turn first_again = { 0 };
+	Turn second_again = { 0 };
 
 	(void)data;
 
@@ -899,6 +1010,7 @@ test_merged_results_of_two_tasks_have_no_scope(Fixture *fixture,
 	}
 	g_assert_cmpstr(first.task_id, ==, first_id);
 	g_assert_cmpstr(running.task_id, ==, second_id);
+	g_assert_cmpstr(first.task_cgroup, !=, running.task_cgroup);
 
 	send_about(fixture, running.room, CLAWT_SYSTEM_SENDER, first_id,
 		"a result of the first");
@@ -907,6 +1019,104 @@ test_merged_results_of_two_tasks_have_no_scope(Fixture *fixture,
 	g_assert_true(g_queue_is_empty(&fixture->inbound));
 
 	turn_end(fixture, &running);
+	of_first = next_inbound(fixture);
+	take_result_of(fixture, of_first, first_id, "a result of the first",
+		"a result of the second", first.task_cgroup, &first_again);
+	of_second = next_inbound(fixture);
+	take_result_of(fixture, of_second, second_id, "a result of the second",
+		"a result of the first", running.task_cgroup, &second_again);
+
+	g_assert_true(clawt_task_manager_complete(tasks, first_id, "done"));
+	g_assert_true(ends_within(fixture, first.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(ends_within(fixture, first_again.sleep_pid,
+		GONE_WITHIN_MS));
+	pump(fixture, 500);
+	g_assert_false(process_ended(running.sleep_pid));
+	g_assert_false(process_ended(second_again.sleep_pid));
+
+	g_assert_true(clawt_task_manager_complete(tasks, second_id, "done"));
+	g_assert_true(ends_within(fixture, running.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(ends_within(fixture, second_again.sleep_pid,
+		GONE_WITHIN_MS));
+
+	turn_clear(&first);
+	turn_clear(&running);
+	turn_clear(&first_again);
+	turn_clear(&second_again);
+}
+
+/* As the end of a wait tells the agent that set it, in @room_id. */
+static void
+tell_chief_in(Fixture *fixture, const gchar *room_id, const gchar *task_id,
+	      const gchar *body)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(ClawtMessage) message = clawt_message_new(room_id,
+		CLAWT_SYSTEM_SENDER, body);
+
+	clawt_message_set_task_id(message, task_id);
+	clawt_message_set_invites_reply(message, FALSE);
+	clawt_message_set_only_for(message, "chief");
+	clawt_message_set_priority(message, CLAWT_PRIORITY_HIGH);
+	g_assert_cmpint(clawt_mailbox_router_send(fixture->daemon->router,
+		message, &error), ==, 1);
+	g_assert_no_error(error);
+}
+
+/*
+ * In a group, whose turns follow its rounds, results are still merged
+ * whatever task they are about: two waits on two tasks set from there end
+ * as one delivery.
+ */
+static void
+test_merged_results_of_two_tasks_have_no_scope(Fixture *fixture,
+	gconstpointer data)
+{
+	g_autofree gchar *first_id = NULL;
+	g_autofree gchar *second_id = NULL;
+	g_autoptr(LcInboundMessage) merged = NULL;
+	g_autoptr(GError) error = NULL;
+	ClawtRoom *group;
+	ClawtTaskManager *tasks = clawt_daemon_get_tasks(fixture->daemon);
+	Turn first = { 0 };
+	Turn second = { 0 };
+	Turn after = { 0 };
+
+	(void)data;
+
+	group = clawt_room_manager_create(fixture->daemon->rooms, "standup",
+		"Standup", &error);
+	g_assert_no_error(error);
+	clawt_room_add_member(group, "user");
+	clawt_room_add_member(group, "chief");
+	clawt_room_add_member(group, "scribe");
+	g_assert_true(clawt_room_is_group(group));
+	clawt_room_set_require_mention(group, FALSE);
+
+	first_id = give_task(fixture, "the first");
+	second_id = give_task(fixture, "the second");
+	take_turn(fixture, &first, FALSE);
+	take_turn(fixture, &second, FALSE);
+	if (!scopes_here(fixture, &second)) {
+		stop_sleep(first.sleep_pid);
+		stop_sleep(second.sleep_pid);
+		turn_clear(&first);
+		turn_clear(&second);
+		return;
+	}
+	g_assert_cmpstr(first.task_id, ==, first_id);
+	g_assert_cmpstr(second.task_id, ==, second_id);
+
+	/* A turn of chief's in the group, which holds the two back. */
+	lc_channel_set_typing(LC_CHANNEL(fixture->channel), "standup", TRUE);
+	pump(fixture, 50);
+	g_assert_true(clawt_agent_is_typing_in(chief(fixture), "standup"));
+	tell_chief_in(fixture, "standup", first_id, "a result of the first");
+	tell_chief_in(fixture, "standup", second_id, "a result of the second");
+	pump(fixture, 200);
+	g_assert_true(g_queue_is_empty(&fixture->inbound));
+
+	lc_channel_set_typing(LC_CHANNEL(fixture->channel), "standup", FALSE);
 	merged = next_inbound(fixture);
 	g_assert_nonnull(strstr(lc_inbound_message_get_body(merged),
 		"a result of the first"));
@@ -926,11 +1136,11 @@ test_merged_results_of_two_tasks_have_no_scope(Fixture *fixture,
 	g_assert_true(g_str_has_prefix(after.said, "task=unset "));
 
 	g_assert_true(clawt_task_manager_complete(tasks, second_id, "done"));
-	g_assert_true(ends_within(fixture, running.sleep_pid, GONE_WITHIN_MS));
+	g_assert_true(ends_within(fixture, second.sleep_pid, GONE_WITHIN_MS));
 
 	stop_sleep(after.sleep_pid);
 	turn_clear(&first);
-	turn_clear(&running);
+	turn_clear(&second);
 	turn_clear(&after);
 }
 
@@ -1944,12 +2154,18 @@ main(int argc, char *argv[])
 	g_test_add("/task-scope/a-queued-turn-keeps-its-task-scope", Fixture,
 		NULL, fixture_setup, test_a_queued_turn_keeps_its_task_scope,
 		fixture_teardown);
+	g_test_add("/task-scope/a-held-comment-outlives-its-task", Fixture,
+		NULL, fixture_setup, test_a_held_comment_outlives_its_task,
+		fixture_teardown);
 	g_test_add("/task-scope/an-answer-sent-in-a-scope-keeps-it", Fixture,
 		NULL, fixture_setup, test_an_answer_sent_in_a_scope_keeps_it,
 		fixture_teardown);
 	g_test_add("/task-scope/merged-results-of-one-task-keep-its-scope",
 		Fixture, NULL, fixture_setup,
 		test_merged_results_of_one_task_keep_its_scope, fixture_teardown);
+	g_test_add("/task-scope/results-of-two-tasks-keep-their-scopes",
+		Fixture, NULL, fixture_setup,
+		test_results_of_two_tasks_keep_their_scopes, fixture_teardown);
 	g_test_add("/task-scope/merged-results-of-two-tasks-have-no-scope",
 		Fixture, NULL, fixture_setup,
 		test_merged_results_of_two_tasks_have_no_scope, fixture_teardown);
