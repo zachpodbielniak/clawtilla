@@ -342,6 +342,28 @@ clawt_egress_gate_set_dial_func(
 #define CLAWT_EGRESS_TUNNEL_IDLE_SECONDS (600)
 
 /**
+ * CLAWT_EGRESS_CLIENT_ENDED_IDLE_SECONDS:
+ *
+ * The idle bound of a joined tunnel whose client has finished sending:
+ * how long the server may then stay silent before the tunnel is cut.
+ */
+#define CLAWT_EGRESS_CLIENT_ENDED_IDLE_SECONDS (60)
+
+/**
+ * clawt_egress_gate_set_client_ended_idle:
+ * @self: a #ClawtEgressGate
+ * @idle_ms: the bound in milliseconds; 0 to keep the ordinary one
+ *
+ * Replaces %CLAWT_EGRESS_CLIENT_ENDED_IDLE_SECONDS.  Where the ordinary
+ * idle bound is shorter, that one applies.  For tests.
+ */
+void
+clawt_egress_gate_set_client_ended_idle(
+	ClawtEgressGate *self,
+	guint            idle_ms
+);
+
+/**
  * clawt_egress_gate_set_deadlines:
  * @self: a #ClawtEgressGate
  * @head_ms: accept to joined tunnel, at most; 0 for none

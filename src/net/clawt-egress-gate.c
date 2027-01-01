@@ -425,6 +425,8 @@ struct _ClawtEgressGate {
 
 	guint                 head_ms;     /* accept to tunnel, at most */
 	guint                 idle_ms;     /* a tunnel with no bytes, at most */
+	/* The same, once the client has finished sending. */
+	guint                 ended_idle_ms;
 };
 
 enum {
@@ -557,6 +559,7 @@ clawt_egress_gate_init(
 	self->cancellable = g_cancellable_new();
 	self->head_ms = CLAWT_EGRESS_HEAD_DEADLINE_SECONDS * 1000u;
 	self->idle_ms = CLAWT_EGRESS_TUNNEL_IDLE_SECONDS * 1000u;
+	self->ended_idle_ms = CLAWT_EGRESS_CLIENT_ENDED_IDLE_SECONDS * 1000u;
 }
 
 void
@@ -569,6 +572,16 @@ clawt_egress_gate_set_deadlines(
 
 	self->head_ms = head_ms;
 	self->idle_ms = idle_ms;
+}
+
+void
+clawt_egress_gate_set_client_ended_idle(
+	ClawtEgressGate *self,
+	guint            idle_ms
+){
+	g_return_if_fail(CLAWT_IS_EGRESS_GATE(self));
+
+	self->ended_idle_ms = idle_ms;
 }
 
 ClawtEgressGate *
@@ -761,6 +774,13 @@ typedef struct {
 	GSource            *deadline;      /* until the tunnel is joined */
 	GSource            *idle_check;    /* while it is */
 	gint64              last_activity; /* monotonic, a byte either way */
+	/*
+	 * Set once the client has finished sending while the server has not:
+	 * the shorter idle bound applies, and @hangup waits for the client to
+	 * close altogether.
+	 */
+	gboolean            client_ended;
+	GSource            *hangup;
 	guint               pumps;         /* directions still open */
 
 	/*
@@ -791,6 +811,11 @@ conn_free(
 	if (conn->idle_check != NULL) {
 		g_source_destroy(conn->idle_check);
 		g_clear_pointer(&conn->idle_check, g_source_unref);
+	}
+
+	if (conn->hangup != NULL) {
+		g_source_destroy(conn->hangup);
+		g_clear_pointer(&conn->hangup, g_source_unref);
 	}
 
 	g_clear_object(&conn->upstream);
@@ -902,6 +927,7 @@ typedef struct {
 } Pump;
 
 static void pump_read(Pump *pump);
+static void conn_client_ended(Conn *conn);
 static void pump_answer(Pump *pump, gboolean ended);
 
 /* Both directions done, or the tunnel cut: close both and free. */
@@ -1089,6 +1115,13 @@ on_pump_read(
 	}
 
 	if (count == 0) {
+		Conn *conn = pump->conn;
+
+		/* Only while the other direction is still open is there a wait. */
+		if (pump->out_stream != G_IO_STREAM(conn->client) &&
+		    conn->pumps > 1)
+			conn_client_ended(conn);
+
 		pump_half_close(pump);
 		pump_done(pump);
 		return;
@@ -1143,21 +1176,108 @@ conn_drop_connect_timeout(
 		g_socket_set_timeout(socket, 0);
 }
 
-/* A tunnel no byte has crossed for the gate's idle bound is cut. */
+/*
+ * How long @conn's tunnel may carry nothing; 0 for no bound.  Once the
+ * client has finished sending, the shorter of the two that is set.
+ */
+static guint
+conn_idle_bound_ms(
+	Conn *conn
+){
+	guint idle = conn->gate->idle_ms;
+	guint ended = conn->gate->ended_idle_ms;
+
+	if (!conn->client_ended || ended == 0)
+		return idle;
+
+	return (idle == 0) ? ended : MIN(idle, ended);
+}
+
+static gboolean on_idle_check(gpointer user_data);
+
+/*
+ * Sets the idle timer for the time left before the bound is reached,
+ * counted from the last byte, replacing any timer already set.
+ */
+static void
+conn_arm_idle(
+	Conn *conn
+){
+	guint bound = conn_idle_bound_ms(conn);
+	gint64 left_us;
+
+	if (conn->idle_check != NULL) {
+		g_source_destroy(conn->idle_check);
+		g_clear_pointer(&conn->idle_check, g_source_unref);
+	}
+
+	if (bound == 0)
+		return;
+
+	left_us = conn->last_activity + (gint64)bound * 1000 -
+	          g_get_monotonic_time();
+
+	/* Rounded up, so the timer does not fire a fraction early. */
+	conn->idle_check = g_timeout_source_new(
+		(guint)((MAX(left_us, 0) + 999) / 1000));
+	g_source_set_callback(conn->idle_check, on_idle_check, conn, NULL);
+	g_source_attach(conn->idle_check, conn->gate->context);
+}
+
+/* A tunnel no byte has crossed for its idle bound is cut. */
 static gboolean
 on_idle_check(
 	gpointer user_data
 ){
 	Conn *conn = user_data;
-	gint64 idle_us = (gint64)conn->gate->idle_ms * 1000;
+	gint64 bound_us = (gint64)conn_idle_bound_ms(conn) * 1000;
 
-	if (g_get_monotonic_time() - conn->last_activity >= idle_us) {
-		g_cancellable_cancel(conn->cancellable);
-		g_clear_pointer(&conn->idle_check, g_source_unref);
+	/* Bytes crossed since the timer was set: wait out what is left. */
+	if (g_get_monotonic_time() - conn->last_activity < bound_us) {
+		conn_arm_idle(conn);
 		return G_SOURCE_REMOVE;
 	}
 
-	return G_SOURCE_CONTINUE;
+	g_cancellable_cancel(conn->cancellable);
+	g_clear_pointer(&conn->idle_check, g_source_unref);
+	return G_SOURCE_REMOVE;
+}
+
+/* The client closed its socket, or it failed: nobody is left to answer. */
+static gboolean
+on_client_hangup(
+	GSocket      *socket,
+	GIOCondition  condition,
+	gpointer      user_data
+){
+	Conn *conn = user_data;
+
+	g_clear_pointer(&conn->hangup, g_source_unref);
+	g_cancellable_cancel(conn->cancellable);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * The client's read side has ended.  A client that only shut its write
+ * side still reads the answer; one that closed altogether raises
+ * G_IO_HUP, and its tunnel ends then.  A relay keeps its socket open
+ * while the server is silent, so the idle bound is shortened too.
+ */
+static void
+conn_client_ended(
+	Conn *conn
+){
+	GSocket *socket = g_socket_connection_get_socket(conn->client);
+
+	conn->client_ended = TRUE;
+	conn->last_activity = g_get_monotonic_time();
+	conn_arm_idle(conn);
+
+	conn->hangup = g_socket_create_source(socket, G_IO_HUP,
+	                                      conn->cancellable);
+	g_source_set_callback(conn->hangup, G_SOURCE_FUNC(on_client_hangup),
+	                      conn, NULL);
+	g_source_attach(conn->hangup, conn->gate->context);
 }
 
 static void
@@ -1166,7 +1286,6 @@ conn_splice(
 ){
 	Pump *up = g_new0(Pump, 1);
 	Pump *down = g_new0(Pump, 1);
-	guint interval;
 
 	/* Joined: the setup deadline is done with, the idle bound begins. */
 	if (conn->deadline != NULL) {
@@ -1177,12 +1296,7 @@ conn_splice(
 	conn_drop_connect_timeout(conn);
 	conn->last_activity = g_get_monotonic_time();
 
-	if (conn->gate->idle_ms > 0) {
-		interval = MAX(conn->gate->idle_ms / 4, 10u);
-		conn->idle_check = g_timeout_source_new(interval);
-		g_source_set_callback(conn->idle_check, on_idle_check, conn, NULL);
-		g_source_attach(conn->idle_check, conn->gate->context);
-	}
+	conn_arm_idle(conn);
 
 	up->conn = conn;
 	up->in = g_io_stream_get_input_stream(G_IO_STREAM(conn->client));

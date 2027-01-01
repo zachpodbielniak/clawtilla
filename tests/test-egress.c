@@ -1147,6 +1147,173 @@ test_gate_bounds_idle_connections(void)
 	clawt_test_remove_tree(dir);
 }
 
+/* ── A tunnel whose client has finished sending ──────────────────── */
+
+/* A gate with a joined tunnel through the socketpair dial. */
+typedef struct {
+	gchar           *dir;
+	ClawtEgressGate *gate;
+	GSocket         *client;
+	Dialler          dialler;
+} Joined;
+
+static void
+joined_start(
+	Joined *joined,
+	guint   idle_ms,
+	guint   ended_idle_ms
+){
+	g_autoptr(GError) error = NULL;
+	static const gchar connect[] =
+		"CONNECT 93.184.216.34:443 HTTP/1.1\r\n"
+		"Host: 93.184.216.34:443\r\n\r\n";
+
+	joined->dir = g_dir_make_tmp("clawt-egress-XXXXXX", NULL);
+	joined->gate = clawt_egress_gate_new(NULL, joined->dir);
+	joined->dialler.tried = g_ptr_array_new_with_free_func(g_free);
+	clawt_egress_gate_set_dial_func(joined->gate, fake_dial,
+	                                &joined->dialler, NULL);
+	clawt_egress_gate_set_deadlines(joined->gate, 5000, idle_ms);
+	clawt_egress_gate_set_client_ended_idle(joined->gate, ended_idle_ms);
+
+	joined->client = gate_connect(joined->gate, "kudu");
+	g_assert_cmpint(g_socket_send(joined->client, connect, strlen(connect),
+	                              NULL, &error),
+	                ==, (gssize)strlen(connect));
+	g_assert_true(socket_wait(joined->client,
+	                          "200 Connection Established\r\n\r\n"));
+	g_assert_nonnull(joined->dialler.peer);
+	g_socket_set_blocking(joined->dialler.peer, FALSE);
+}
+
+static void
+joined_stop(
+	Joined *joined
+){
+	g_clear_object(&joined->client);
+	clawt_egress_gate_stop(joined->gate);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&joined->gate);
+	dialler_clear(&joined->dialler);
+	clawt_test_remove_tree(joined->dir);
+	g_clear_pointer(&joined->dir, g_free);
+}
+
+/* Iterates the default context for @ms. */
+static void
+run_for(
+	guint ms
+){
+	gboolean expired = FALSE;
+
+	g_timeout_add(ms, on_flag, &expired);
+
+	while (!expired)
+		g_main_context_iteration(NULL, TRUE);
+}
+
+/* The client closes its socket while the server says nothing. */
+static void
+test_gate_ends_with_a_closed_client(void)
+{
+	Joined joined = { 0 };
+
+	/* Both idle bounds far past the five seconds the wait allows. */
+	joined_start(&joined, 60000, 60000);
+	g_assert_true(g_socket_close(joined.client, NULL));
+	g_assert_true(socket_wait(joined.dialler.peer, NULL));
+	/* The far end sees the half-close first; the cut closes it. */
+	run_for(200);
+	g_assert_cmpint(g_socket_send(joined.dialler.peer, "x", 1, NULL, NULL),
+	                ==, -1);
+	joined_stop(&joined);
+}
+
+/*
+ * The client shuts its write side and closes only later, as a relay that
+ * is stopped while it waits for a silent server does.
+ */
+static void
+test_gate_ends_with_a_client_closed_later(void)
+{
+	Joined joined = { 0 };
+
+	joined_start(&joined, 60000, 60000);
+	g_assert_true(g_socket_shutdown(joined.client, FALSE, TRUE, NULL));
+	g_assert_true(socket_wait(joined.dialler.peer, NULL));
+	run_for(200);
+
+	/* Still joined: a half-closed client is waiting for its answer. */
+	g_assert_cmpint(g_socket_send(joined.dialler.peer, "x", 1, NULL, NULL),
+	                ==, 1);
+	g_assert_true(socket_wait(joined.client, "x"));
+
+	g_assert_true(g_socket_close(joined.client, NULL));
+	run_for(200);
+	g_assert_cmpint(g_socket_send(joined.dialler.peer, "y", 1, NULL, NULL),
+	                ==, -1);
+	joined_stop(&joined);
+}
+
+/*
+ * A half-closed client gets an answer that comes inside the shorter bound,
+ * slow bytes after it keep the tunnel, and silence then ends it.
+ */
+static void
+test_gate_answers_a_half_closed_client(void)
+{
+	Joined joined = { 0 };
+	gint64 started;
+	gdouble quiet;
+	guint i;
+
+	joined_start(&joined, 60000, 600);
+	g_assert_true(g_socket_shutdown(joined.client, FALSE, TRUE, NULL));
+	run_for(300);
+
+	/* Six pieces 200 ms apart: twice the bound in all. */
+	for (i = 0; i < 6; i++) {
+		g_assert_cmpint(g_socket_send(joined.dialler.peer, "z", 1, NULL,
+		                              NULL), ==, 1);
+		g_assert_true(socket_wait(joined.client, "z"));
+		run_for(200);
+	}
+
+	started = g_get_monotonic_time() - 200 * 1000;
+	g_assert_true(socket_wait(joined.client, NULL));
+	quiet = (gdouble)(g_get_monotonic_time() - started) / G_USEC_PER_SEC;
+	g_test_message("half-closed tunnel cut %.2f s after its last byte", quiet);
+	g_assert_cmpfloat(quiet, >=, 0.55);
+	g_assert_cmpfloat(quiet, <, 1.5);
+	joined_stop(&joined);
+}
+
+/*
+ * The ordinary bound is counted from the last byte: a byte part way through
+ * moves the cut by that much and no more.
+ */
+static void
+test_gate_cuts_idle_close_to_its_bound(void)
+{
+	Joined joined = { 0 };
+	gint64 started;
+	gdouble quiet;
+
+	joined_start(&joined, 2000, 60000);
+	run_for(100);
+	started = g_get_monotonic_time();
+	g_assert_cmpint(g_socket_send(joined.dialler.peer, "z", 1, NULL, NULL),
+	                ==, 1);
+	g_assert_true(socket_wait(joined.client, "z"));
+	g_assert_true(socket_wait(joined.client, NULL));
+	quiet = (gdouble)(g_get_monotonic_time() - started) / G_USEC_PER_SEC;
+	g_test_message("idle tunnel cut %.2f s after its last byte", quiet);
+	g_assert_cmpfloat(quiet, >=, 1.95);
+	g_assert_cmpfloat(quiet, <, 2.3);
+	joined_stop(&joined);
+}
+
 /* ── A plain answer ends its connection (#1014) ──────────────────── */
 
 /* The head the client is given for @head, or @head when it goes as it is. */
@@ -3541,6 +3708,14 @@ main(
 	                test_gate_rechecks_the_connected_address);
 	g_test_add_func("/egress/gate/bounds-idle-connections",
 	                test_gate_bounds_idle_connections);
+	g_test_add_func("/egress/gate/ends-with-a-closed-client",
+	                test_gate_ends_with_a_closed_client);
+	g_test_add_func("/egress/gate/ends-with-a-client-closed-later",
+	                test_gate_ends_with_a_client_closed_later);
+	g_test_add_func("/egress/gate/answers-a-half-closed-client",
+	                test_gate_answers_a_half_closed_client);
+	g_test_add_func("/egress/gate/cuts-idle-close-to-its-bound",
+	                test_gate_cuts_idle_close_to_its_bound);
 	g_test_add_func("/egress/gate/next-address",
 	                test_gate_falls_through_to_the_next_address);
 	g_test_add_func("/egress/clients/words", test_client_words);
