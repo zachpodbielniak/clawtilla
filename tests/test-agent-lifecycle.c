@@ -2903,9 +2903,14 @@ test_a_restart_keeps_the_socket(void)
     clawt_daemon_stop_agent(fixture.daemon, "kudu", TRUE);
     clawt_daemon_start_agent_then(fixture.daemon, "kudu", NULL, NULL, NULL);
 
-    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
-    g_assert_true(started.called);
+    /*
+     * The two starts finish in either order: what the first one leaves
+     * is only there to see once it has said that it was stopped.
+     */
+    while (!started.called)
+        g_main_context_iteration(fixture.context, TRUE);
     g_assert_nonnull(started.error);
+    wait_for_state(&fixture, "kudu", CLAWT_AGENT_STATE_STARTING);
 
     path = clawt_config_agent_socket_path(
         clawt_daemon_get_config(fixture.daemon), "kudu");
@@ -3895,15 +3900,15 @@ main(int argc, char **argv)
     g_autofree gchar *runtime = NULL;
     gint status;
 
+    clawt_test_obey_file_modes(argv);
+
+    data = g_dir_make_tmp("clawt-lifecycle-data-XXXXXX", NULL);
+    runtime = g_build_filename(data, "run", NULL);
     g_setenv("XDG_DATA_HOME", data, TRUE);
     /* a qemu guest's control socket, removed with the guest */
     g_assert_cmpint(g_mkdir(runtime, 0700), ==, 0);
     g_setenv("XDG_RUNTIME_DIR", runtime, TRUE);
     clawt_test_init(&argc, &argv);
-    clawt_test_obey_file_modes(argv);
-
-    data = g_dir_make_tmp("clawt-lifecycle-data-XXXXXX", NULL);
-    runtime = g_build_filename(data, "run", NULL);
     /* a refused save and a reload over one warn, which is the case here */
     g_log_set_always_fatal(G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR);
 
