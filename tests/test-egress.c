@@ -1564,6 +1564,8 @@ partial_start_child(
 	/* Or LeakSanitizer cannot attach at exit. */
 	g_assert_cmpint(prctl(PR_SET_DUMPABLE, 1), ==, 0);
 	g_assert_nonnull(g_mkdtemp(dir));
+	/* The suite's own TMPDIR is a directory that only root may enter. */
+	g_assert_true(g_setenv("TMPDIR", dir, TRUE));
 
 	/* GLib's own pool aborts by itself when it gets no first thread. */
 	task = g_task_new(NULL, NULL, NULL, NULL);
