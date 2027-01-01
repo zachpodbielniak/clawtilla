@@ -77,16 +77,43 @@ void clawt_store_writer_push_removal(ClawtStoreJobFunc run,
  *
  * How a job hands its answer back: an idle source on @context, always.
  * Not g_main_context_invoke(), which runs @func on the calling thread
- * when it can acquire @context -- for a job, the writer thread, whenever
- * the daemon's context is the global default and is between iterations.
- * @func runs with @context pushed as the thread-default (VENTURE #369),
- * so an async call it starts completes there and not on a loop nobody
- * runs.
+ * when that thread already owns @context, and when @context is the
+ * caller's thread-default (unset counts as the global default) and
+ * acquire succeeds.  The priority is ignored on that path.  This always
+ * attaches a source instead (VENTURE #1153).  @func runs with @context
+ * pushed as the thread-default (VENTURE #369), so an async call it
+ * starts completes there and not on a loop nobody runs.
+ *
+ * clawt_store_writer_return_at() is the same hand-back at a priority of
+ * the caller's choosing.  This one is that at %G_PRIORITY_DEFAULT.
  */
 void clawt_store_writer_return(GMainContext   *context,
                                GSourceFunc     func,
                                gpointer        data,
                                GDestroyNotify  destroy);
+
+/*
+ * clawt_store_writer_return_at:
+ * @context: (nullable): where @func is to run; %NULL for the global default
+ * @priority: the source priority, as g_source_set_priority() takes
+ * @func: what to run there
+ * @data: (transfer full): passed to @func
+ * @destroy: (nullable): frees @data after @func, on @context, and also
+ *     when @context is dropped before the source runs
+ *
+ * clawt_store_writer_return() at @priority.  Always an idle source
+ * attached to @context, never run on the caller.  A hand-back that must
+ * land after the default-priority work already queued -- removing a
+ * scratch agent once task-changed has returned -- passes
+ * %G_PRIORITY_DEFAULT_IDLE.  Dropping @context before that source runs
+ * calls @destroy once and does not call @func.  The hand-back does not
+ * keep @context alive.
+ */
+void clawt_store_writer_return_at(GMainContext   *context,
+                                  gint            priority,
+                                  GSourceFunc     func,
+                                  gpointer        data,
+                                  GDestroyNotify  destroy);
 
 /*
  * clawt_store_writer_flush:

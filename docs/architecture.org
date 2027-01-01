@@ -456,7 +456,13 @@ idle source attached to the context that asked.  Not
 ~g_main_context_invoke()~: from the writer thread it runs the callback
 right there whenever it can acquire the context, which for a daemon on
 the global default context is any moment between iterations -- daemon
-state touched from the wrong thread.  A stop lands the usage drains
+state touched from the wrong thread.  The same return, or
+~clawt_store_writer_return_at()~ when the priority is not the default,
+is how every other worker hands work back (VENTURE #1153): a session
+job, a config save, a module event, the removal of a scratch agent, a
+browser fill notice.  ~tests/test-no-context-invoke.sh~ fails the suite
+when ~src/~ calls ~g_main_context_invoke()~ or
+~g_main_context_invoke_full()~.  A stop lands the usage drains
 that have run but not landed (~clawt_usage_land_pending()~) before the
 ledger is flushed, so their turns are tagged.  ~clawt_store_writer_flush()~ waits for every
 job pushed so far; it is for teardown (~clawt_daemon_stop()~, a mailbox

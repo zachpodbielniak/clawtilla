@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "clawt-store-writer.h"
 #include "config/clawt-config.h"
 #include "config/clawt-config-private.h"
 #include "config/clawt-config-schema.h"
@@ -5959,11 +5960,15 @@ save_worker(gpointer data, gpointer user_data)
      * The queue's reference goes with the result to the main thread and
      * is dropped there: nothing is touched here after this, so the last
      * reference to the config -- and its finalize, which waits for this
-     * very thread -- can never be dropped on the writer.
+     * very thread -- can never be dropped on the writer.  The hand-back
+     * is a source, never invoke.  The writer acquires the global default
+     * between iterations and would apply on itself (VENTURE #1153).
+     * save_wait() and wait_for_saves() still apply on their caller, and
+     * apply is idempotent, so a source that lands afterwards is a no-op.
      */
-    g_main_context_invoke_full(save->config->save_context, G_PRIORITY_DEFAULT,
-                               (GSourceFunc)clawt_config_save_apply, save,
-                               (GDestroyNotify)clawt_config_save_unref);
+    clawt_store_writer_return(save->config->save_context,
+                              (GSourceFunc)clawt_config_save_apply, save,
+                              (GDestroyNotify)clawt_config_save_unref);
 }
 
 /*

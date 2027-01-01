@@ -1368,6 +1368,119 @@ test_a_save_landing_late_keeps_its_actor(void)
     clawt_test_remove_tree(dir);
 }
 
+/*
+ * The save worker hands the result back on the save context.  Nothing
+ * is iterating that context, so the callback has not run when the file
+ * is already the new text, and the next iteration on this thread is
+ * what runs it (VENTURE #1153).
+ *
+ * The context is the global default.  On glib 2.88 a worker whose
+ * thread-default is unset treats that as its thread-default, and
+ * g_main_context_invoke() then runs the function on the worker when
+ * acquire succeeds.  A private context is never that thread-default,
+ * so invoke queues and the test would pass on the code it catches.
+ */
+static gint save_hands_back = 0;
+
+static void
+note_save_landed(ClawtConfigSave *save, gpointer data)
+{
+    gpointer *where = data;
+
+    (void)save;
+    g_atomic_pointer_set(where, g_thread_self());
+    g_atomic_int_inc(&save_hands_back);
+}
+
+static gboolean
+save_hand_back_wake(gpointer data)
+{
+    (void)data;
+
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+test_a_save_lands_on_the_next_iteration(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("clawt-cfg-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+    g_autofree gchar *contents = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(ClawtConfig) config = NULL;
+    g_autoptr(GPtrArray) saves = NULL;
+    GMainContext *context = g_main_context_default();
+    gpointer landed_on = NULL;
+    GSource *wake;
+    gboolean acquirable;
+    gint64 deadline;
+
+    g_atomic_int_set(&save_hands_back, 0);
+    g_assert_true(g_file_set_contents(path, sample_config, -1, &error));
+    config = clawt_config_load(path, &error);
+    g_assert_no_error(error);
+
+    /*
+     * Not pushed, not acquired, and not iterated until the assertion
+     * below.  Owning the context makes invoke queue, which is what the
+     * fix does on purpose, so the test would pass on the code it catches.
+     * The default context is not unref'd: transfer none, and the config
+     * holds the ref set_save_context takes.
+     */
+    clawt_config_set_save_context(config, context);
+    acquirable = g_main_context_acquire(context);
+    g_test_message("default context acquirable %d", acquirable);
+    if (acquirable)
+        g_main_context_release(context);
+    g_assert_true(acquirable);
+    clawt_config_set_save_delay_for_testing(config, 200);
+    g_assert_true(clawt_config_capture_saves(config));
+    clawt_config_set_string(config, "defaults.model", "haiku");
+    g_assert_true(clawt_config_save(config, &error));
+    g_assert_no_error(error);
+    saves = clawt_config_take_captured_saves(config);
+    g_assert_cmpuint(saves->len, ==, 1);
+    clawt_config_save_when_done(g_ptr_array_index(saves, 0),
+                                note_save_landed, &landed_on);
+
+    deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    for (;;) {
+        g_free(contents);
+        contents = NULL;
+        if (g_file_get_contents(path, &contents, NULL, NULL) &&
+            strstr(contents, "haiku") != NULL)
+            break;
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(20 * 1000);
+    }
+
+    /* The write returns, then the hand-back.  This covers that call. */
+    g_usleep(300 * 1000);
+    g_test_message("landed %d on %p (this thread %p) before any iteration",
+                   g_atomic_int_get(&save_hands_back),
+                   g_atomic_pointer_get(&landed_on),
+                   (gpointer)g_thread_self());
+    g_assert_cmpint(g_atomic_int_get(&save_hands_back), ==, 0);
+    g_assert_true(clawt_config_has_unapplied_saves(config));
+
+    wake = g_timeout_source_new(1000);
+    g_source_set_callback(wake, save_hand_back_wake, NULL, NULL);
+    g_source_attach(wake, context);
+    deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+    while (g_atomic_int_get(&save_hands_back) == 0 &&
+           g_get_monotonic_time() < deadline)
+        g_main_context_iteration(context, TRUE);
+    g_source_destroy(wake);
+    g_source_unref(wake);
+
+    g_assert_cmpint(g_atomic_int_get(&save_hands_back), ==, 1);
+    g_assert_true(g_atomic_pointer_get(&landed_on) == g_thread_self());
+    g_assert_false(clawt_config_has_unapplied_saves(config));
+
+    clawt_config_wait_for_saves(config);
+    g_clear_object(&config);
+    clawt_test_remove_tree(dir);
+}
 
 static gchar *observed_note = NULL;
 
@@ -4329,6 +4442,8 @@ main(int argc, char *argv[])
     g_test_add_func("/config/container-init", test_container_init_key);
     g_test_add_func("/config/save/a-late-save-keeps-its-actor",
                     test_a_save_landing_late_keeps_its_actor);
+    g_test_add_func("/config/save/lands-on-the-next-iteration",
+                    test_a_save_lands_on_the_next_iteration);
     g_test_add_func("/config/save/a-replacement-text-holds-off-saves",
                     test_a_replacement_text_is_written_and_holds_off_saves);
     g_test_add_func("/config/save-text/would-not-load",

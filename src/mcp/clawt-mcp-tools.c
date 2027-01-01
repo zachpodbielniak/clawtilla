@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "clawt-store-writer.h"
 #include "usage/clawt-usage-private.h"
 #include "mcp/clawt-mcp-tools.h"
 #include "mcp/clawt-mcp-tools-private.h"
@@ -18519,8 +18520,8 @@ browser_fill_secret(BrowserJob *job)
         notice->kind = g_strdup(entry->kind == CLAWT_VAULT_TOTP ? "totp" : "password");
         notice->host = g_strdup(host);
         notice->session = g_strdup(clawt_browser_get_id(browser));
-        g_main_context_invoke_full(job->tools->main_context, G_PRIORITY_DEFAULT,
-                                   fill_notice_publish, notice, fill_notice_free);
+        clawt_store_writer_return(job->tools->main_context, fill_notice_publish,
+                                  notice, fill_notice_free);
     }
 
     if (submit)

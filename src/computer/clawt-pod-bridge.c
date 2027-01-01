@@ -8,6 +8,7 @@
  */
 
 #include "clawtilla.h"
+#include "clawt-store-writer.h"
 #include "computer/clawt-pod-bridge-private.h"
 #include "computer/clawt-pod-bridge.h"
 
@@ -51,8 +52,12 @@ struct _ClawtPodBridge {
      * connection open and a reader still using it.  @modules itself is
      * read and changed under @silence_lock, which is never held across a
      * load: a module that is slow to reach its backend holds up only
-     * other loads, not calls to what is loaded.  Recursive, because
-     * starting an event source may emit ::module-event on this thread.
+     * other loads, not calls to what is loaded.  Recursive, so a
+     * ::module-event handler that loads another module on this thread
+     * can take it again.  The event is not emitted while the lock is
+     * held: its hand-back is a source (clawt_store_writer_return), so
+     * the signal runs after start() returns and the module is already
+     * in the table (VENTURE #1153).
      */
     GRecMutex     load_lock;
 };
@@ -132,7 +137,9 @@ deliver_event(gpointer data)
  * A module's PodEventSource::event-fired, on whatever thread its stream
  * runs -- the container module emits from its own -- so handed to the
  * bridge's context rather than emitted here, where a handler touching
- * the daemon would race its main loop.
+ * the daemon would race its main loop.  Always a source: invoke runs
+ * the signal on this thread when start() owns the context, before the
+ * module is in the table (VENTURE #1153).
  */
 static void
 on_event_fired(PodEventSource *source,
@@ -160,8 +167,8 @@ on_event_fired(PodEventSource *source,
         ? g_variant_ref_sink(event_data)
         : g_variant_ref_sink(g_variant_new("a{sv}", NULL));
 
-    g_main_context_invoke_full(relay->context, G_PRIORITY_DEFAULT,
-                               deliver_event, delivery, event_delivery_free);
+    clawt_store_writer_return(relay->context, deliver_event, delivery,
+                              event_delivery_free);
 }
 
 /*

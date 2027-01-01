@@ -467,6 +467,128 @@ test_the_clear_does_not_hold_the_loop(void)
 	fixture_teardown(&fixture);
 }
 
+/*
+ * A fresh session's clear runs on the session worker and hands back to
+ * the daemon's context.  Nobody is iterating it, so session_jobs is
+ * still the clear when the session file has already gone, and the next
+ * iteration on this thread is what drops it (VENTURE #1153).
+ *
+ * The daemon's context is the global default, and this thread does not
+ * own it while the worker hands back.  On glib 2.88 a worker with no
+ * thread-default acquires that context and g_main_context_invoke() runs
+ * the hand-back on the worker.  A private context is never that
+ * thread-default, so invoke queues and the test would pass on the code
+ * it catches.  Owning the context does the same.
+ */
+static gboolean
+hand_back_wake(gpointer data)
+{
+	(void)data;
+
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+test_the_hand_back_waits_for_iteration(void)
+{
+	Fixture fixture = { 0 };
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *sessions = NULL;
+	g_autofree gchar *yaml = NULL;
+	ClawtAgent *agent;
+	GSource *wake;
+	gint64 deadline;
+
+	/*
+	 * fixture_setup pushes a private context.  Drop that push and run
+	 * the daemon on the global default instead, without pushing it.
+	 * The default is not unref'd (transfer none).  daemon_new holds
+	 * its own ref, dropped when the daemon goes.
+	 */
+	fixture_setup(&fixture, LEAD_FLEET("60") "  - id: other\n");
+	g_main_context_pop_thread_default(fixture.context);
+	g_main_context_unref(fixture.context);
+	fixture.context = g_main_context_default();
+	fixture_start_daemon(&fixture);
+
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (fixture.daemon->session_jobs > 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_assert_cmpuint(fixture.daemon->session_jobs, ==, 0);
+
+	clawt_daemon_render_flush(fixture.daemon);
+	other = clawt_config_agent_state_dir(fixture.daemon->config, "other");
+	sessions = g_build_filename(other, "sessions", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(sessions, 0700), ==, 0);
+	yaml = g_build_filename(sessions, "sessions.yaml", NULL);
+	g_assert_true(g_file_set_contents(yaml, "sessions: []\n", -1, NULL));
+
+	agent = clawt_agent_manager_get(
+		clawt_daemon_get_agents(fixture.daemon), "other");
+	g_assert_nonnull(agent);
+	g_assert_cmpint(clawt_agent_get_state(agent), ==,
+	                CLAWT_AGENT_STATE_STOPPED);
+
+	{
+		gboolean acquirable = g_main_context_acquire(fixture.context);
+
+		g_test_message("default context acquirable %d", acquirable);
+		if (acquirable)
+			g_main_context_release(fixture.context);
+		g_assert_true(acquirable);
+	}
+	fixture.daemon->fresh_clear_delay_ms = 400;
+	clawt_daemon_fresh_session(fixture.daemon, "other");
+
+	/*
+	 * Dispatches the idle that queues the clear, and releases the
+	 * context again.  Shorter than the clear's delay, so the worker
+	 * is still in that delay when this returns.
+	 */
+	wake = g_timeout_source_new(50);
+	g_source_set_callback(wake, hand_back_wake, NULL, NULL);
+	g_source_attach(wake, fixture.context);
+	g_main_context_iteration(fixture.context, TRUE);
+	g_source_destroy(wake);
+	g_source_unref(wake);
+	g_assert_cmpuint(fixture.daemon->session_jobs, ==, 1);
+
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (g_file_test(yaml, G_FILE_TEST_EXISTS) &&
+	       g_get_monotonic_time() < deadline)
+		g_usleep(20 * 1000);
+	g_assert_false(g_file_test(yaml, G_FILE_TEST_EXISTS));
+
+	/* The clear returns, then the hand-back.  This covers that call. */
+	g_usleep(300 * 1000);
+	g_test_message("session_jobs %u after the clear, before another "
+	               "iteration", fixture.daemon->session_jobs);
+	g_assert_cmpuint(fixture.daemon->session_jobs, ==, 1);
+
+	wake = g_timeout_source_new(1000);
+	g_source_set_callback(wake, hand_back_wake, NULL, NULL);
+	g_source_attach(wake, fixture.context);
+	deadline = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+	while (fixture.daemon->session_jobs > 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(fixture.context, TRUE);
+	g_source_destroy(wake);
+	g_source_unref(wake);
+	g_assert_cmpuint(fixture.daemon->session_jobs, ==, 0);
+
+	/*
+	 * Nothing was pushed, so fixture_teardown's pop would pop some
+	 * other context.  Stop drains this one; the default stays.
+	 */
+	fixture_stop_daemon(&fixture);
+	fixture.context = NULL;
+	if (fixture.dir != NULL)
+		clawt_test_remove_tree(fixture.dir);
+	g_free(fixture.dir);
+	g_free(fixture.config_path);
+}
+
 /* ── What runs or waits on a channel the daemon does not carry ───── */
 
 /* As LEAD_FLEET, and a second agent of ours that is on Matrix. */
@@ -936,6 +1058,8 @@ main(int argc, char **argv)
 	                test_the_start_survives_a_restart);
 	g_test_add_func("/session-age/daemon/clear-does-not-hold-the-loop",
 	                test_the_clear_does_not_hold_the_loop);
+	g_test_add_func("/session-age/daemon/hand-back-waits-for-iteration",
+	                test_the_hand_back_waits_for_iteration);
 	g_test_add_func("/session-age/daemon/a-stop-keeps-session-work",
 	                test_a_stop_keeps_session_work);
 

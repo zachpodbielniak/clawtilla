@@ -27,11 +27,14 @@
  * for -- a start time read at startup, written after a first turn, and
  * removed by a clear never overtake each other.  Each job owns what it
  * carries (a reference on the daemon, copies of the strings) and comes
- * back to the loop with g_main_context_invoke_full(), where the router
- * is touched.
+ * back to the loop with clawt_store_writer_return(), where the router
+ * is touched.  Not g_main_context_invoke_full(): on glib 2.88 that runs
+ * the hand-back on the worker when the daemon's context is the global
+ * default and nobody owns it (VENTURE #1153).
  */
 
 #include "clawtilla.h"
+#include "clawt-store-writer.h"
 
 #include "core/clawt-daemon.h"
 #include "core/clawt-daemon-private.h"
@@ -210,8 +213,8 @@ session_job_run(gpointer data, gpointer pool_data)
 		break;
 	}
 
-	g_main_context_invoke_full(job->daemon->main_context, G_PRIORITY_DEFAULT,
-	                           session_job_done, job, session_job_free);
+	clawt_store_writer_return(job->daemon->main_context, session_job_done,
+	                          job, session_job_free);
 }
 
 /*

@@ -500,6 +500,23 @@ typedef struct {
 	Scratch     *scratch;
 } ScratchRelease;
 
+/*
+ * Frees the release once, as the source's destroy notify.  The idle
+ * must not free it too: a callback that returns G_SOURCE_REMOVE is
+ * followed by that notify, and both freeing is a double-free.  The
+ * notify also runs when the context goes away before the idle does.
+ */
+static void
+scratch_release_free(
+	gpointer data
+){
+	ScratchRelease *release = data;
+
+	g_object_unref(release->daemon);
+	scratch_free(release->scratch);
+	g_free(release);
+}
+
 static gboolean
 scratch_release_idle(
 	gpointer data
@@ -511,15 +528,14 @@ scratch_release_idle(
 		clawt_room_manager_remove(release->daemon->rooms,
 		                          release->scratch->room_id);
 
-	g_object_unref(release->daemon);
-	scratch_free(release->scratch);
-	g_free(release);
 	return G_SOURCE_REMOVE;
 }
 
 /*
- * The run of @task_id settled: its scratch agent goes -- not now, inside
- * the signal that said so, but once that has returned.
+ * The run of @task_id settled: its scratch agent goes once that signal
+ * has returned.  DEFAULT_IDLE, and always a source.  Invoke from the
+ * signal runs the removal inline, because the thread iterating the
+ * context owns it, and the idle priority is ignored (VENTURE #1153).
  */
 static void
 scratch_release(
@@ -539,8 +555,9 @@ scratch_release(
 	release = g_new0(ScratchRelease, 1);
 	release->daemon = g_object_ref(self);
 	release->scratch = value;
-	g_main_context_invoke_full(self->main_context, G_PRIORITY_DEFAULT_IDLE,
-	                           scratch_release_idle, release, NULL);
+	clawt_store_writer_return_at(self->main_context, G_PRIORITY_DEFAULT_IDLE,
+	                             scratch_release_idle, release,
+	                             scratch_release_free);
 }
 
 /* ── The runs' records, on the history's thread (VENTURE #253) ──── */

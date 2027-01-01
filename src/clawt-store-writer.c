@@ -169,9 +169,15 @@ clawt_store_writer_push_removal(
 	store_push(run, data, destroy, TRUE);
 }
 
-/* A job's answer on its way back, and where it is going. */
+/*
+ * A job's answer on its way back, and where it is going.  @context is
+ * not a reference: the context owns the source, and a reference held
+ * here would keep it alive after its caller dropped it, so the destroy
+ * notify would never see that drop (VENTURE #1153).  While the source
+ * runs, the iteration holds the context.  NULL is the global default.
+ */
 typedef struct {
-	GMainContext   *context;   /* owned; NULL for the global default */
+	GMainContext   *context;
 	GSourceFunc     func;
 	gpointer        data;
 	GDestroyNotify  destroy;
@@ -185,8 +191,6 @@ store_return_free(
 
 	if (back->destroy != NULL)
 		back->destroy(back->data);
-	if (back->context != NULL)
-		g_main_context_unref(back->context);
 	g_free(back);
 }
 
@@ -216,8 +220,9 @@ store_return_run(
 }
 
 void
-clawt_store_writer_return(
+clawt_store_writer_return_at(
 	GMainContext   *context,
+	gint            priority,
 	GSourceFunc     func,
 	gpointer        data,
 	GDestroyNotify  destroy
@@ -228,17 +233,28 @@ clawt_store_writer_return(
 	g_return_if_fail(func != NULL);
 
 	back = g_new0(StoreReturn, 1);
-	back->context = context != NULL ? g_main_context_ref(context) : NULL;
+	back->context = context;
 	back->func = func;
 	back->data = data;
 	back->destroy = destroy;
 
 	source = g_idle_source_new();
-	g_source_set_priority(source, G_PRIORITY_DEFAULT);
+	g_source_set_priority(source, priority);
 	g_source_set_callback(source, store_return_run, back, store_return_free);
 	g_source_set_static_name(source, "clawt-store-writer-return");
 	g_source_attach(source, context);
 	g_source_unref(source);
+}
+
+void
+clawt_store_writer_return(
+	GMainContext   *context,
+	GSourceFunc     func,
+	gpointer        data,
+	GDestroyNotify  destroy
+){
+	clawt_store_writer_return_at(context, G_PRIORITY_DEFAULT, func, data,
+	                             destroy);
 }
 
 gboolean
