@@ -1504,6 +1504,8 @@ pending_task(
  * Queues @body for @to as a brief of @task, written at @created and kept
  * until @expires.  @brief is the owner round, or 0 for a brief an older
  * daemon left unmarked.
+ *
+ * Returns: the item's id, to be freed
  */
 static gchar *
 queue_brief(
@@ -1533,14 +1535,14 @@ queue_brief(
 }
 
 /* The current brief, queued a week ago and already past its expiry. */
-static gchar *
+static void
 queue_expired_brief(
 	DaemonFixture *fixture,
 	ClawtTask     *task,
 	const gchar   *to
 ){
-	return queue_brief(fixture, task, to, clawt_task_get_owner_round(task),
-		BRIEF_NOW - BRIEF_WEEK, 1, "Port the parser.");
+	g_free(queue_brief(fixture, task, to, clawt_task_get_owner_round(task),
+		BRIEF_NOW - BRIEF_WEEK, 1, "Port the parser."));
 }
 
 static void
@@ -1671,8 +1673,8 @@ test_expired_note_does_not_fail_the_task(void)
 	daemon_setup(&fixture);
 	arm_brief_clock(&fixture, &now);
 	task = pending_task(&fixture, "beta");
-	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1,
-		"Mind the tabs.");
+	g_free(queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Mind the tabs."));
 	clawt_mailbox_router_sweep(fixture.daemon->router);
 	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
 	g_assert_cmpuint(count_told(&fixture, "alpha", "expired in its mailbox"),
@@ -1697,8 +1699,8 @@ test_expired_note_beside_the_brief(void)
 	arm_brief_clock(&fixture, &now);
 	task = pending_task(&fixture, "beta");
 	queue_expired_brief(&fixture, task, "beta");
-	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1,
-		"Mind the tabs.");
+	g_free(queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Mind the tabs."));
 	clawt_mailbox_router_sweep(fixture.daemon->router);
 	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
 	g_assert_cmpuint(count_told(&fixture, "alpha", "failed"), ==, 1);
@@ -1728,7 +1730,7 @@ test_expired_legacy_brief_fails_the_task(void)
 	task = pending_task(&fixture, "beta");
 	contract = clawt_task_assignment_guidance_for(task);
 	body = g_strconcat("Port the parser.", contract, NULL);
-	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1, body);
+	g_free(queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1, body));
 	clawt_mailbox_router_sweep(fixture.daemon->router);
 	assert_one_failure(&fixture, task);
 
@@ -1755,7 +1757,7 @@ test_expired_brief_to_a_former_assignee(void)
 	g_assert_true(clawt_task_transfer_owner(task, "gamma"));
 	contract = clawt_task_assignment_guidance_for(task);
 	body = g_strconcat("Port the parser.", contract, NULL);
-	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1, body);
+	g_free(queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1, body));
 	clawt_mailbox_router_sweep(fixture.daemon->router);
 	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
 	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "gamma");
@@ -1778,9 +1780,9 @@ test_expired_brief_from_a_later_round(void)
 	daemon_setup(&fixture);
 	arm_brief_clock(&fixture, &now);
 	task = pending_task(&fixture, "beta");
-	queue_brief(&fixture, task, "beta",
+	g_free(queue_brief(&fixture, task, "beta",
 		clawt_task_get_owner_round(task) + 1, BRIEF_NOW - BRIEF_WEEK, 1,
-		"Port the parser.");
+		"Port the parser."));
 	clawt_mailbox_router_sweep(fixture.daemon->router);
 	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
 
@@ -1801,8 +1803,8 @@ test_expired_brief_from_an_earlier_round(void)
 	g_assert_true(clawt_task_transfer_owner(task, "gamma"));
 	g_assert_true(clawt_task_transfer_owner(task, "beta"));
 	g_assert_cmpuint(clawt_task_get_owner_round(task), ==, 3);
-	queue_brief(&fixture, task, "beta", 1, BRIEF_NOW - BRIEF_WEEK, 1,
-		"Port the parser.");
+	g_free(queue_brief(&fixture, task, "beta", 1, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Port the parser."));
 	clawt_mailbox_router_sweep(fixture.daemon->router);
 	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
 
@@ -1822,10 +1824,10 @@ test_expired_brief_while_a_newer_one_waits(void)
 	arm_brief_clock(&fixture, &now);
 	task = pending_task(&fixture, "beta");
 	round = clawt_task_get_owner_round(task);
-	queue_brief(&fixture, task, "beta", round, BRIEF_NOW - BRIEF_WEEK, 1,
-		"Port the parser.");
-	queue_brief(&fixture, task, "beta", round, BRIEF_NOW, BRIEF_FAR,
-		"Port the parser, again.");
+	g_free(queue_brief(&fixture, task, "beta", round, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Port the parser."));
+	g_free(queue_brief(&fixture, task, "beta", round, BRIEF_NOW, BRIEF_FAR,
+		"Port the parser, again."));
 	clawt_mailbox_router_sweep(fixture.daemon->router);
 	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
 
