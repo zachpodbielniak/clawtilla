@@ -15,7 +15,9 @@
 #include <clawtilla.h>
 
 #include <glib/gstdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "clawt-test-util.h"
 
@@ -577,19 +579,24 @@ test_preamble_matches_the_old_search(void)
 	}
 }
 
-/*
- * The quickest of three preambles built from @lines lines of 300 bytes
- * under a 32 KiB cap, in microseconds.  The quickest, because what is
- * measured is the work, and a scheduler stealing the core once is not.
- */
+/* What this thread has worked, in microseconds. */
 static gint64
-preamble_time(guint lines)
+thread_time_us(void)
 {
-	g_autoptr(GPtrArray) history = g_ptr_array_new_with_free_func(
+	struct timespec now;
+
+	g_assert_cmpint(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now), ==, 0);
+
+	return (gint64)now.tv_sec * G_USEC_PER_SEC + now.tv_nsec / 1000;
+}
+
+/* @lines lines of 300 bytes. */
+static GPtrArray *
+long_history(guint lines)
+{
+	GPtrArray *history = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_message_free);
 	g_autofree gchar *body = g_strnfill(300, 'w');
-	gint64 best = G_MAXINT64;
-	guint round;
 	guint i;
 
 	for (i = 0; i < lines; i++) {
@@ -598,21 +605,38 @@ preamble_time(guint lines)
 		g_ptr_array_add(history, line(id, i % 2 ? "chief" : "user", body));
 	}
 
-	for (round = 0; round < 3; round++) {
-		g_autofree gchar *built = NULL;
-		gint64 start = g_get_monotonic_time();
-
-		built = clawt_session_fork_preamble("Talk", "session:chief:aaaa",
-			history, 32 * 1024);
-		best = MIN(best, g_get_monotonic_time() - start);
-
-		g_assert_nonnull(built);
-		g_assert_cmpuint(strlen(built), <=, 32 * 1024);
-		g_assert_nonnull(strstr(built, "messages omitted ...]"));
-	}
-
-	return MAX(best, 1);
+	return history;
 }
+
+/* What one preamble of @history under a 32 KiB cap costs, in microseconds. */
+static gint64
+preamble_time(GPtrArray *history)
+{
+	g_autofree gchar *built = NULL;
+	gint64 start = thread_time_us();
+	gint64 took;
+
+	built = clawt_session_fork_preamble("Talk", "session:chief:aaaa",
+		history, 32 * 1024);
+	took = thread_time_us() - start;
+
+	g_assert_nonnull(built);
+	g_assert_cmpuint(strlen(built), <=, 32 * 1024);
+	g_assert_nonnull(strstr(built, "messages omitted ...]"));
+
+	return MAX(took, 1);
+}
+
+static gint
+compare_ratios(gconstpointer a, gconstpointer b)
+{
+	gdouble one = *(const gdouble *)a;
+	gdouble other = *(const gdouble *)b;
+
+	return (one > other) - (one < other);
+}
+
+#define PREAMBLE_ROUNDS (15)
 
 /*
  * A long history is one pass, not one rebuild per dropped line: 8000
@@ -626,20 +650,31 @@ preamble_time(guint lines)
  * Four times the lines is about four times the time in one pass and
  * sixteen in one rebuild per line; eight splits them in any build.
  *
- * Alone, because the two are timed one after the other: a suite that
- * got busier between them made one pass look like more than eight times.
+ * In the thread's own time, in pairs taken one after the other, and by
+ * the middle one of their ratios: a busy machine moves the thread to a
+ * core that is three times slower, and a pair it did that to says nothing.
  *
  * clawt-test: serial /session-store/fork-preamble-one-pass
  */
 static void
 test_preamble_is_one_pass(void)
 {
-	gint64 small = preamble_time(2000);
-	gint64 large = preamble_time(8000);
+	g_autoptr(GPtrArray) few = long_history(2000);
+	g_autoptr(GPtrArray) many = long_history(8000);
+	gdouble ratios[PREAMBLE_ROUNDS];
+	guint i;
 
-	g_test_message("2000 lines: %" G_GINT64_FORMAT " us, 8000 lines: %"
-		G_GINT64_FORMAT " us", small, large);
-	g_assert_cmpint(large, <, 8 * small);
+	for (i = 0; i < PREAMBLE_ROUNDS; i++) {
+		gint64 small = preamble_time(few);
+
+		ratios[i] = (gdouble)preamble_time(many) / small;
+	}
+	qsort(ratios, PREAMBLE_ROUNDS, sizeof(ratios[0]), compare_ratios);
+
+	g_test_message("four times the lines: %.1f times the time (%.1f to %.1f)",
+		ratios[PREAMBLE_ROUNDS / 2], ratios[0],
+		ratios[PREAMBLE_ROUNDS - 1]);
+	g_assert_cmpfloat(ratios[PREAMBLE_ROUNDS / 2], <, 8.0);
 }
 
 /* One wording for the dropdown in every client. */
