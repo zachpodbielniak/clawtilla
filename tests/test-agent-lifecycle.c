@@ -18,10 +18,13 @@
  * 20 ms tick went on firing, not how long anything took.
  */
 
+#define _GNU_SOURCE   /* renameat2() */
+
 #include <clawtilla.h>
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -1507,18 +1510,24 @@ test_a_login_in_reach_is_refused(void)
     ask_refused(&fixture, "defaults.mount.add", shared, "agent kudu:");
     ask_ok(&fixture, "agent.mount.add", readable);
 
-    /* and a link that arrives after the configuration was read */
+    /*
+     * And a link that arrives after the configuration was read. The two
+     * change places in one step: the daemon may still be writing agents'
+     * files, and makes a workspace that is not there.
+     */
     {
         g_autofree gchar *workspace = clawt_agent_config_get_workspace(
             config_of(&fixture, "oryx"));
-        g_autofree gchar *aside = g_strconcat(workspace, "-aside", NULL);
+        g_autofree gchar *other = g_strconcat(workspace, "-other", NULL);
 
-        g_assert_cmpint(g_rename(workspace, aside), ==, 0);
-        g_assert_cmpint(symlink(folder, workspace), ==, 0);
+        g_assert_cmpint(symlink(folder, other), ==, 0);
+        g_assert_no_errno(renameat2(AT_FDCWD, other, AT_FDCWD, workspace,
+                                    RENAME_EXCHANGE));
         ask_refused(&fixture, "agent.start", "{\"agent\":\"oryx\"}",
                     "account 'spare'");
-        g_assert_cmpint(g_unlink(workspace), ==, 0);
-        g_assert_cmpint(g_rename(aside, workspace), ==, 0);
+        g_assert_no_errno(renameat2(AT_FDCWD, other, AT_FDCWD, workspace,
+                                    RENAME_EXCHANGE));
+        g_assert_cmpint(g_unlink(other), ==, 0);
     }
 
     clawt_daemon_rename_set_podman(NULL);
