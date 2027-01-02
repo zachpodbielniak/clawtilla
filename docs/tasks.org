@@ -153,7 +153,7 @@ Then, after turn recovery has turned every turn the restart cut short into eithe
 - its assignee has a wait pending;
 - a handoff of it is still queued.
 
-A task with none of these is failed with "the daemon restarted while this ran, and nothing was left to carry it on ... Retry it to run it again." Failed, not stalled: nothing stopped it on a limit, the daemon went away under it, which is the answer an agent crash gets too, and a failed task is retryable. Its delegator gets the usual settle notice (a delegator with several gets them folded into one turn by the router). The incident desk is kept quiet for this pass, as it is when an agent's tasks are orphaned: one restart is not a dozen problem reports.
+A task with none of these is re-queued once by the daemon, with its original brief, and its delegator is not told that it failed (since 0.86.0, VENTURE #230; [[file:orchestration.org][orchestration.org]], "A restart retries a task once").  It is failed instead when it was already retried after a restart, when its cut turn had acted outside the fleet, or when there is no incident desk to send it.  The reason is then "the daemon restarted while this ran", and why it was not run again.  Failed, not stalled: nothing stopped it on a limit, the daemon went away under it, which is the answer an agent crash gets too, and a failed task is retryable.  Its delegator gets the usual settle notice (a delegator with several gets them folded into one turn by the router).  The incident desk is kept quiet for this pass, as it is when an agent's tasks are orphaned: one restart is not a dozen problem reports.
 
 ** What a stop does with an agent's tasks (since 0.83.2)
 
@@ -667,7 +667,7 @@ A chief of staff calls ~clawtilla_delegate~ with ~agent: builder~, ~repo: /home/
 
 | What you see                                                     | Why, and what to do                                                                                  |
 |------------------------------------------------------------------+------------------------------------------------------------------------------------------------------|
-| A task failed with "the daemon restarted while this ran"         | Nothing was left to carry it on after a restart. Retry it (~clawtilla task retry~).                  |
+| A task failed with "the daemon restarted while this ran"         | Nothing was left to carry it on after a restart, and it could not be run again by itself. Retry it (~clawtilla task retry~).                  |
 | The Tasks list says tasks are "held in memory"                   | ~tasks.db~ would not open; the daemon's log says why. Fix the state directory and restart.          |
 | "the change is made and in use, but it is not saved yet"         | The disk refuses writes to ~tasks.db~, usually because it is full. Free the space; clawtilla saves the change by itself within 15 seconds and says so. Do not repeat the command and do not restart first. |
 | ~after~ or ~task.link~ is refused                                | No task store (see above), a cycle, a self-link, or the task is already with its assignee.           |
