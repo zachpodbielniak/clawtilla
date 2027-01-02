@@ -609,8 +609,11 @@ The session is busy for the whole run, as it was while the CLI lived:
 messages for the agent wait until it ends.  So a background job that
 never finishes costs the agent up to ~background_wait_ms~ of
 availability; lower it for agents that start long-lived background
-processes, or set ~0~ to wait as long as the CLI runs.  Other backends
-(Grok, codex, opencode, ...) never send either marker.
+processes, or set ~0~ to wait as long as the CLI runs.  Grok's backend
+keeps to ~background_wait_ms~ and sends ~background-abandoned~ too since
+0.114.0 (VENTURE #1208; before, Grok gave up after 600 s, the turn failed
+and its answer was lost).  The others (codex, opencode, ...) never send
+either marker.
 
 A task that *does* end this way is marked as inferred, and
 ~clawtilla_task_status~ and ~clawtilla_task_result~ say so when they are
