@@ -6338,6 +6338,193 @@ is_old_brief(ClawtMailboxItem *item, ClawtTask *task, const gchar *agent_id)
 }
 
 /*
+ * Whether @item is the brief @task's current assignee is still waiting
+ * on.  A comment, a send-back and a reply name the task and are not
+ * this.  A brief from an earlier round is not, and neither is one
+ * addressed to somebody who does not have the task: a former assignee,
+ * or the next owner, whose notice is briefed a round ahead and sent
+ * before the task moves.
+ *
+ * A brief of 0 is one an older daemon queued.  It is recognised by the
+ * assignment contract, which does not say who it was for, so the
+ * address has to.
+ */
+static gboolean
+item_is_current_brief(ClawtMailboxItem *item, ClawtTask *task)
+{
+	const gchar *assignee;
+	const gchar *to;
+	guint brief;
+
+	if (item == NULL || task == NULL)
+		return FALSE;
+
+	/*
+	 * Still waiting to be started.  Running, in review, blocked for a
+	 * blocker or a person, and finished are all somebody else's problem,
+	 * and fail() refuses a best-of group outright.
+	 */
+	if (clawt_task_is_finished(task) ||
+	    clawt_task_is_best_of_group(task) ||
+	    clawt_task_get_state(task) != CLAWT_TASK_PENDING)
+		return FALSE;
+
+	assignee = clawt_task_get_assignee(task);
+	to = clawt_mailbox_item_get_to(item);
+
+	if (assignee == NULL || g_strcmp0(to, assignee) != 0)
+		return FALSE;
+
+	if (!item_is_assignment(item, task))
+		return FALSE;
+
+	brief = clawt_mailbox_item_get_brief(item);
+
+	/* Ahead of the owner round: the handoff notice, not this round's brief. */
+	return brief == 0 || brief == clawt_task_get_owner_round(task);
+}
+
+/*
+ * Whether @task's assignee still has a current brief: pending, including
+ * one backing off behind not_before, failed, or leased.  The copy just
+ * deleted is already gone.  Called only once a brief has expired, so a
+ * sweep that deleted nothing does not ask.
+ */
+static gboolean
+current_brief_still_queued(ClawtMailboxRouter *self, ClawtTask *task)
+{
+	static const ClawtMailboxState states[] = {
+		CLAWT_MAILBOX_PENDING,
+		CLAWT_MAILBOX_FAILED,
+		CLAWT_MAILBOX_LEASED
+	};
+	ClawtAgent *agent;
+	ClawtMailbox *mailbox;
+	guint s;
+
+	agent = clawt_agent_manager_get(self->agents,
+	                                clawt_task_get_assignee(task));
+	mailbox = agent != NULL ? clawt_agent_get_mailbox(agent) : NULL;
+
+	if (mailbox == NULL)
+		return FALSE;
+
+	for (s = 0; s < G_N_ELEMENTS(states); s++) {
+		ClawtMailboxFilter filter;
+		g_autoptr(GPtrArray) items = NULL;
+		guint i;
+
+		filter.state = (gint)states[s];
+		filter.limit = 0;
+		filter.include_future = TRUE;
+		items = clawt_mailbox_list(mailbox, &filter);
+
+		if (items == NULL)
+			continue;
+
+		for (i = 0; i < items->len; i++) {
+			ClawtMailboxItem *queued = g_ptr_array_index(items, i);
+
+			if (g_strcmp0(clawt_mailbox_item_get_task_id(queued),
+			              clawt_task_get_id(task)) == 0 &&
+			    item_is_current_brief(queued, task))
+				return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+/* Keeps the earlier of the two times a brief was queued. */
+static void
+remember_expired_brief(GHashTable *when, const gchar *task_id,
+                       gint64 created)
+{
+	gint64 *kept = g_hash_table_lookup(when, task_id);
+
+	if (kept == NULL) {
+		kept = g_new(gint64, 1);
+		*kept = created;
+		g_hash_table_insert(when, g_strdup(task_id), kept);
+		return;
+	}
+
+	if (created < *kept)
+		*kept = created;
+}
+
+/*
+ * Fails each task whose brief @expired just deleted, once.  After
+ * tell_expired(), so a message about the same task that expired beside
+ * the brief is still described as open.  Not while the sweep walks
+ * agents: failing drains mailboxes and tells the delegator.
+ *
+ * The brief is not queued again.  A restart that finds the task pending
+ * with nothing else carrying it queues one (VENTURE #230), which is what
+ * closes a crash between the delete and this.
+ */
+static void
+fail_expired_briefs(ClawtMailboxRouter *self, GPtrArray *expired)
+{
+	g_autoptr(GHashTable) when = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	guint i;
+
+	if (self->tasks == NULL || expired == NULL || expired->len == 0)
+		return;
+
+	when = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+
+	for (i = 0; i < expired->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(expired, i);
+		const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+		ClawtTask *task;
+
+		if (task_id == NULL)
+			continue;
+
+		task = clawt_task_manager_get(self->tasks, task_id);
+
+		if (!item_is_current_brief(item, task) ||
+		    current_brief_still_queued(self, task))
+			continue;
+
+		remember_expired_brief(when, task_id,
+			clawt_mailbox_item_get_created_at(item));
+	}
+
+	g_hash_table_iter_init(&iter, when);
+
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		ClawtTask *task = clawt_task_manager_get(self->tasks, key);
+		const gchar *assignee;
+		gint64 created;
+		gint64 waited;
+		g_autofree gchar *how_long = NULL;
+		g_autofree gchar *reason = NULL;
+
+		if (task == NULL ||
+		    clawt_task_get_state(task) != CLAWT_TASK_PENDING)
+			continue;
+
+		assignee = clawt_task_get_assignee(task);
+		created = *(gint64 *)value;
+		waited = router_now(self) - created;
+
+		if (waited < 0)
+			waited = 0;
+
+		how_long = clawt_board_duration_label(waited);
+		reason = g_strdup_printf(
+			"%s's brief expired unread in its mailbox after %s",
+			assignee != NULL ? assignee : "its assignee", how_long);
+		clawt_task_manager_fail(self->tasks, key, reason);
+	}
+}
+
+/*
  * Judges @item, waiting for @agent_id, by @task, which was handed on from
  * it.  @moving is the moment of the move, when all that waits was written
  * to the agent as the task's owner; afterwards somebody may write to it
@@ -7123,6 +7310,7 @@ clawt_mailbox_router_sweep(ClawtMailboxRouter *self)
 
 	/* Last: it drains mailboxes, the ones above among them. */
 	tell_expired(self, expired);
+	fail_expired_briefs(self, expired);
 
     return affected;
 }
@@ -7140,6 +7328,7 @@ clawt_mailbox_router_purge_expired(ClawtMailboxRouter *self,
 
 	removed = clawt_mailbox_purge_expired_into(mailbox, expired);
 	tell_expired(self, expired);
+	fail_expired_briefs(self, expired);
 
 	return removed;
 }

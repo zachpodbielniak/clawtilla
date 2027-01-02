@@ -1453,6 +1453,484 @@ test_purge_tells_the_senders(void)
 	daemon_teardown(&fixture);
 }
 
+/* ── A brief that expires unread fails the task (VENTURE #1156) ──── */
+
+#define BRIEF_NOW  G_GINT64_CONSTANT(1798804800)
+#define BRIEF_WEEK (7 * G_GINT64_CONSTANT(86400))
+#define BRIEF_FAR  G_GINT64_CONSTANT(4102444800)
+#define BRIEF_WHY  "brief expired unread"
+
+/* System messages waiting for @agent_id. */
+static guint
+count_from_system(
+	DaemonFixture *fixture,
+	const gchar   *agent_id
+){
+	ClawtMailboxFilter all_items = { -1, 0, TRUE };
+	g_autoptr(GPtrArray) items = clawt_mailbox_list(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture->daemon->agents, agent_id)),
+		&all_items);
+	guint count = 0;
+	guint i;
+
+	for (i = 0; items != NULL && i < items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(items, i);
+
+		if (g_strcmp0(clawt_mailbox_item_get_from(item),
+				CLAWT_SYSTEM_SENDER) == 0)
+			count++;
+	}
+
+	return count;
+}
+
+/* A task of alpha's that @assignee has not started. */
+static ClawtTask *
+pending_task(
+	DaemonFixture *fixture,
+	const gchar   *assignee
+){
+	g_autoptr(GError) error = NULL;
+	ClawtTask *task = clawt_task_manager_create(fixture->daemon->tasks,
+		"alpha", assignee, "port the parser", NULL, &error);
+
+	g_assert_no_error(error);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_PENDING);
+
+	return task;
+}
+
+/*
+ * Queues @body for @to as a brief of @task, written at @created and kept
+ * until @expires.  @brief is the owner round, or 0 for a brief an older
+ * daemon left unmarked.
+ */
+static gchar *
+queue_brief(
+	DaemonFixture *fixture,
+	ClawtTask     *task,
+	const gchar   *to,
+	guint          brief,
+	gint64         created,
+	gint64         expires,
+	const gchar   *body
+){
+	g_autoptr(ClawtMailboxItem) item = clawt_mailbox_item_new("alpha", to,
+		body);
+	g_autoptr(GError) error = NULL;
+	gchar *id;
+
+	clawt_mailbox_item_set_task_id(item, clawt_task_get_id(task));
+	clawt_mailbox_item_set_brief(item, brief);
+	clawt_mailbox_item_set_created_at(item, created);
+	clawt_mailbox_item_set_expires_at(item, expires);
+	id = clawt_mailbox_post(clawt_agent_get_mailbox(clawt_agent_manager_get(
+		fixture->daemon->agents, to)), item, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(id);
+
+	return id;
+}
+
+/* The current brief, queued a week ago and already past its expiry. */
+static gchar *
+queue_expired_brief(
+	DaemonFixture *fixture,
+	ClawtTask     *task,
+	const gchar   *to
+){
+	return queue_brief(fixture, task, to, clawt_task_get_owner_round(task),
+		BRIEF_NOW - BRIEF_WEEK, 1, "Port the parser.");
+}
+
+static void
+arm_brief_clock(
+	DaemonFixture *fixture,
+	gint64        *now
+){
+	*now = BRIEF_NOW;
+	clawt_mailbox_router_set_clock(fixture->daemon->router, fake_clock, now);
+}
+
+/* The delegator was told the task failed, and not that a message expired. */
+static void
+assert_one_failure(
+	DaemonFixture *fixture,
+	ClawtTask     *task
+){
+	const gchar *reason = clawt_task_get_reason(task);
+
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+	g_assert_nonnull(reason);
+	g_assert_nonnull(strstr(reason, "beta's brief expired unread"));
+	g_assert_nonnull(strstr(reason, "7d00h"));
+	g_assert_cmpuint(count_told(fixture, "alpha", "failed"), ==, 1);
+	g_assert_cmpuint(count_told(fixture, "alpha", BRIEF_WHY), ==, 1);
+	g_assert_cmpuint(count_told(fixture, "alpha", "expired in its mailbox"),
+		==, 0);
+	g_assert_cmpuint(count_from_system(fixture, "alpha"), ==, 1);
+}
+
+/* @task is still @state, and alpha was not told it failed. */
+static void
+assert_not_failed(
+	DaemonFixture  *fixture,
+	ClawtTask      *task,
+	ClawtTaskState  state
+){
+	g_assert_cmpint(clawt_task_get_state(task), ==, state);
+	g_assert_cmpuint(count_told(fixture, "alpha", "failed"), ==, 0);
+}
+
+/*
+ * The brief of a task that is still pending passes its expiry.  The task
+ * is failed, and the delegator is told once: the settle notice, not an
+ * expired-message notice as well.
+ */
+static void
+test_expired_brief_fails_the_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	queue_expired_brief(&fixture, task, "beta");
+	g_assert_cmpuint(clawt_mailbox_router_sweep(fixture.daemon->router),
+		==, 1);
+	assert_one_failure(&fixture, task);
+
+	daemon_teardown(&fixture);
+}
+
+/* `clawtilla mailbox purge` fails that task the same way. */
+static void
+test_purge_fails_the_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+	g_autoptr(JsonNode) frame = clawt_ipc_request_new("mailbox.purge", "1");
+	g_autoptr(JsonNode) reply = NULL;
+	JsonObject *payload;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	queue_expired_brief(&fixture, task, "beta");
+	clawt_ipc_frame_set_payload(frame, clawt_ipc_payload_new("agent", "beta",
+		NULL));
+	reply = clawt_daemon_handle_request(fixture.daemon, frame);
+	g_assert_nonnull(reply);
+	payload = json_object_get_object_member(json_node_get_object(reply),
+		"payload");
+	g_assert_cmpint(json_object_get_int_member(payload, "purged"), ==, 1);
+	assert_one_failure(&fixture, task);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A brief left behind by a task that has already ended is still not an
+ * expired-message notice, and it does not fail the task again.
+ */
+static void
+test_expired_brief_of_an_ended_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	g_assert_true(clawt_task_manager_fail(fixture.daemon->tasks,
+		clawt_task_get_id(task), "beta died"));
+	g_assert_cmpuint(count_told(&fixture, "alpha", "failed"), ==, 1);
+	queue_expired_brief(&fixture, task, "beta");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+	g_assert_cmpstr(clawt_task_get_reason(task), ==, "beta died");
+	g_assert_cmpuint(count_told(&fixture, "alpha", "failed"), ==, 1);
+	g_assert_cmpuint(count_told(&fixture, "alpha", "expired in its mailbox"),
+		==, 0);
+
+	daemon_teardown(&fixture);
+}
+
+/* A note about an open task is not its brief, so the task stays pending. */
+static void
+test_expired_note_does_not_fail_the_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Mind the tabs.");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
+	g_assert_cmpuint(count_told(&fixture, "alpha", "expired in its mailbox"),
+		==, 1);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The note and the brief expire together.  The note's sender is told it
+ * expired, as a message about a task that is still open; the brief fails
+ * the task, and that is a second notice, not a second telling of the brief.
+ */
+static void
+test_expired_note_beside_the_brief(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	queue_expired_brief(&fixture, task, "beta");
+	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Mind the tabs.");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	g_assert_cmpint(clawt_task_get_state(task), ==, CLAWT_TASK_FAILED);
+	g_assert_cmpuint(count_told(&fixture, "alpha", "failed"), ==, 1);
+	g_assert_cmpuint(count_told(&fixture, "alpha", "expired in its mailbox"),
+		==, 1);
+	g_assert_cmpuint(count_told(&fixture, "alpha", "which has ended"), ==, 0);
+	g_assert_cmpuint(count_from_system(&fixture, "alpha"), ==, 2);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * An unmarked brief, known by the assignment contract, still fails the
+ * task when it is addressed to the assignee who has it.
+ */
+static void
+test_expired_legacy_brief_fails_the_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+	g_autofree gchar *contract = NULL;
+	g_autofree gchar *body = NULL;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	contract = clawt_task_assignment_guidance_for(task);
+	body = g_strconcat("Port the parser.", contract, NULL);
+	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1, body);
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_one_failure(&fixture, task);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * The same unmarked brief, addressed to whoever used to have the task,
+ * does not fail it.  The contract does not name the assignee; the address
+ * does.
+ */
+static void
+test_expired_brief_to_a_former_assignee(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+	g_autofree gchar *contract = NULL;
+	g_autofree gchar *body = NULL;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	g_assert_true(clawt_task_transfer_owner(task, "gamma"));
+	contract = clawt_task_assignment_guidance_for(task);
+	body = g_strconcat("Port the parser.", contract, NULL);
+	queue_brief(&fixture, task, "beta", 0, BRIEF_NOW - BRIEF_WEEK, 1, body);
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
+	g_assert_cmpstr(clawt_task_get_assignee(task), ==, "gamma");
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A brief numbered ahead of the owner round is the notice sent before a
+ * handoff moves the task.  Expiring in the current assignee's mailbox, it
+ * is not the brief the task is waiting on.
+ */
+static void
+test_expired_brief_from_a_later_round(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	queue_brief(&fixture, task, "beta",
+		clawt_task_get_owner_round(task) + 1, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Port the parser.");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
+
+	daemon_teardown(&fixture);
+}
+
+/* A brief from before the task came back to this assignee does not fail it. */
+static void
+test_expired_brief_from_an_earlier_round(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	g_assert_true(clawt_task_transfer_owner(task, "gamma"));
+	g_assert_true(clawt_task_transfer_owner(task, "beta"));
+	g_assert_cmpuint(clawt_task_get_owner_round(task), ==, 3);
+	queue_brief(&fixture, task, "beta", 1, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Port the parser.");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
+
+	daemon_teardown(&fixture);
+}
+
+/* An older copy expiring while a current one is still queued does not fail it. */
+static void
+test_expired_brief_while_a_newer_one_waits(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+	guint round;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	round = clawt_task_get_owner_round(task);
+	queue_brief(&fixture, task, "beta", round, BRIEF_NOW - BRIEF_WEEK, 1,
+		"Port the parser.");
+	queue_brief(&fixture, task, "beta", round, BRIEF_NOW, BRIEF_FAR,
+		"Port the parser, again.");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
+
+	daemon_teardown(&fixture);
+}
+
+/* And not while that copy is leased, which the sweep does not delete. */
+static void
+test_expired_brief_while_a_leased_one_waits(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+	g_autofree gchar *id = NULL;
+	g_autoptr(ClawtMailboxItem) leased = NULL;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	id = queue_brief(&fixture, task, "beta",
+		clawt_task_get_owner_round(task), BRIEF_NOW, BRIEF_FAR,
+		"Port the parser, again.");
+	leased = clawt_mailbox_lease_id(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture.daemon->agents, "beta")), id, 0);
+	g_assert_nonnull(leased);
+	queue_expired_brief(&fixture, task, "beta");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
+
+	daemon_teardown(&fixture);
+}
+
+/*
+ * A nack puts the copy back to pending with a not_before, which is the
+ * retry the sweep must still count as the brief being alive.
+ */
+static void
+test_expired_brief_while_a_retry_waits(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+	g_autofree gchar *id = NULL;
+	g_autoptr(ClawtMailboxItem) leased = NULL;
+	g_autoptr(GError) error = NULL;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	id = queue_brief(&fixture, task, "beta",
+		clawt_task_get_owner_round(task), BRIEF_NOW, BRIEF_FAR,
+		"Port the parser, again.");
+	leased = clawt_mailbox_lease_id(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture.daemon->agents, "beta")), id, 0);
+	g_assert_nonnull(leased);
+	g_assert_true(clawt_mailbox_nack(clawt_agent_get_mailbox(
+		clawt_agent_manager_get(fixture.daemon->agents, "beta")), id,
+		"try again", &error));
+	g_assert_no_error(error);
+	queue_expired_brief(&fixture, task, "beta");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_PENDING);
+
+	daemon_teardown(&fixture);
+}
+
+/* A task that is already running is not failed because its brief expired. */
+static void
+test_expired_brief_of_a_running_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	g_assert_true(clawt_task_manager_start(fixture.daemon->tasks,
+		clawt_task_get_id(task)));
+	queue_expired_brief(&fixture, task, "beta");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_RUNNING);
+
+	daemon_teardown(&fixture);
+}
+
+/* Nor one held for a blocker or a person, which is no longer pending. */
+static void
+test_expired_brief_of_a_blocked_task(void)
+{
+	DaemonFixture fixture = { 0 };
+	gint64 now = 0;
+	ClawtTask *task;
+
+	daemon_setup(&fixture);
+	arm_brief_clock(&fixture, &now);
+	task = pending_task(&fixture, "beta");
+	clawt_task_set_state(task, CLAWT_TASK_BLOCKED);
+	queue_expired_brief(&fixture, task, "beta");
+	clawt_mailbox_router_sweep(fixture.daemon->router);
+	assert_not_failed(&fixture, task, CLAWT_TASK_BLOCKED);
+
+	daemon_teardown(&fixture);
+}
+
 /* ── Each item of a cut turn by itself (VENTURE #1155) ───────────── */
 
 static ClawtMailbox *
@@ -1956,6 +2434,34 @@ main(int argc, char *argv[])
 	}
 	g_test_add_func("/replay/expired/purge-tells-the-senders",
 		test_purge_tells_the_senders);
+	g_test_add_func("/replay/expired/brief-fails-the-task",
+		test_expired_brief_fails_the_task);
+	g_test_add_func("/replay/expired/purge-fails-the-task",
+		test_purge_fails_the_task);
+	g_test_add_func("/replay/expired/brief-of-an-ended-task",
+		test_expired_brief_of_an_ended_task);
+	g_test_add_func("/replay/expired/a-note-does-not-fail-it",
+		test_expired_note_does_not_fail_the_task);
+	g_test_add_func("/replay/expired/note-beside-the-brief",
+		test_expired_note_beside_the_brief);
+	g_test_add_func("/replay/expired/legacy-contract",
+		test_expired_legacy_brief_fails_the_task);
+	g_test_add_func("/replay/expired/former-assignee",
+		test_expired_brief_to_a_former_assignee);
+	g_test_add_func("/replay/expired/later-round",
+		test_expired_brief_from_a_later_round);
+	g_test_add_func("/replay/expired/earlier-round",
+		test_expired_brief_from_an_earlier_round);
+	g_test_add_func("/replay/expired/newer-copy-waits",
+		test_expired_brief_while_a_newer_one_waits);
+	g_test_add_func("/replay/expired/leased-copy-waits",
+		test_expired_brief_while_a_leased_one_waits);
+	g_test_add_func("/replay/expired/retry-waits",
+		test_expired_brief_while_a_retry_waits);
+	g_test_add_func("/replay/expired/running-is-not-failed",
+		test_expired_brief_of_a_running_task);
+	g_test_add_func("/replay/expired/blocked-is-not-failed",
+		test_expired_brief_of_a_blocked_task);
 
 	g_test_add_data_func("/replay/items/result/process-gone",
 		GINT_TO_POINTER(FALSE), test_a_cut_result_is_handed_over_again);
