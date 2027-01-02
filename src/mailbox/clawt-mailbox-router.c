@@ -5744,7 +5744,8 @@ is_passed_on(ClawtMailboxItem *item, ClawtTask *task)
 typedef enum {
 	UNREAD_DROPPED,  /* it waited when its task ended */
 	UNREAD_CUT,      /* its turn was cut, and is not run again: the same */
-	UNREAD_EXPIRED   /* it waited longer than it was to be kept */
+	UNREAD_EXPIRED,  /* it waited longer than it was to be kept */
+	UNREAD_LOST      /* an outward turn, or a rerun, cut and not run again */
 } UnreadWhy;
 
 /*
@@ -5759,6 +5760,7 @@ typedef struct {
 	gchar    *task_id;    /* one that has ended, or %NULL */
 	gchar    *room;       /* where the first of them was written */
 	gchar    *quote;      /* how the first of them begins */
+	gchar    *turn_key;   /* one lost turn, or %NULL */
 	gint64    written;    /* and when it was queued */
 	guint     messages;
 	gint      depth;      /* the deepest of them */
@@ -5775,6 +5777,7 @@ unread_free(gpointer data)
 	g_free(unread->task_id);
 	g_free(unread->room);
 	g_free(unread->quote);
+	g_free(unread->turn_key);
 	g_free(unread);
 }
 
@@ -5860,26 +5863,44 @@ sender_is_told(ClawtMailboxRouter *self, ClawtMailboxItem *item,
 	        clawt_mailbox_item_get_one_way(item));
 }
 
-/* Adds @item, which @agent_id is not handed any more, to @unread. */
+/*
+ * Adds @item, which @agent_id is not handed any more, to @unread.
+ * @turn_key names one lost turn (VENTURE #1161) and is %NULL otherwise.
+ * Two messages of one sender in that turn are one entry.
+ */
 static void
 note_unread(ClawtMailboxRouter *self, GPtrArray *unread, UnreadWhy why,
-            ClawtMailboxItem *item, ClawtTask *task, const gchar *agent_id)
+            ClawtMailboxItem *item, ClawtTask *task, const gchar *agent_id,
+            const gchar *turn_key)
 {
 	const gchar *from = clawt_mailbox_item_get_from(item);
-	const gchar *task_id = task != NULL && clawt_task_is_finished(task)
-		? clawt_task_get_id(task) : NULL;
+	const gchar *task_id = NULL;
 	Unread *entry = NULL;
 	guint i;
 
 	if (!sender_is_told(self, item, task, agent_id))
 		return;
 
+	/*
+	 * A lost turn whose task is still open names none, as an expiry
+	 * about an open task does.  Naming it would make the notice a turn
+	 * of that task.
+	 */
+	if (why != UNREAD_LOST && task != NULL && clawt_task_is_finished(task))
+		task_id = clawt_task_get_id(task);
+
 	for (i = 0; i < unread->len && entry == NULL; i++) {
 		Unread *other = g_ptr_array_index(unread, i);
 
-		if (g_strcmp0(other->from, from) == 0 &&
-		    g_strcmp0(other->reader, agent_id) == 0 &&
-		    (why == UNREAD_EXPIRED ||
+		if (other->why != why ||
+		    g_strcmp0(other->from, from) != 0 ||
+		    g_strcmp0(other->reader, agent_id) != 0)
+			continue;
+
+		if (why == UNREAD_EXPIRED ||
+		    (why == UNREAD_LOST &&
+		     g_strcmp0(other->turn_key, turn_key) == 0) ||
+		    (why != UNREAD_LOST &&
 		     g_strcmp0(other->task_id, task_id) == 0))
 			entry = other;
 	}
@@ -5890,6 +5911,7 @@ note_unread(ClawtMailboxRouter *self, GPtrArray *unread, UnreadWhy why,
 		entry->from = g_strdup(from);
 		entry->reader = g_strdup(agent_id);
 		entry->task_id = g_strdup(task_id);
+		entry->turn_key = g_strdup(turn_key);
 		entry->room = g_strdup(clawt_mailbox_item_get_room(item));
 		entry->quote = quote_start(item, task);
 		entry->written = clawt_mailbox_item_get_created_at(item);
@@ -5987,6 +6009,31 @@ compose_ended(ClawtMailboxRouter *self, Unread *unread, ClawtTask *task)
 }
 
 /*
+ * What the notice says of messages in a turn that had already begun and
+ * will not be run again (VENTURE #1161).  It names no task: one that is
+ * still open is not this notice's work, and one that has ended is told
+ * with compose_ended() instead.
+ */
+static gchar *
+compose_lost(Unread *unread)
+{
+	gboolean one = unread->messages == 1;
+	g_autofree gchar *which = one
+		? g_strdup_printf("Your message to '%s'", unread->reader)
+		: g_strdup_printf("Your %u messages to '%s'", unread->messages,
+		                  unread->reader);
+
+	return g_strdup_printf(
+		"%s %s in a turn that was cut short after it had begun. That turn "
+		"will not be run again. It may have been acted on: check what was "
+		"done before you send %s again.\n\n%s\n\n%s\n\n"
+		"[clawtilla] You are told this once for this turn. If it still "
+		"matters, send it again with clawtilla_message_agent.",
+		which, one ? "was" : "were", one ? "it" : "them",
+		one ? "It began:" : "One of them began:", unread->quote);
+}
+
+/*
  * What the notice says of messages that expired.  @day is the day it is the
  * only one of for their reader: what expires later in it is not told of, and
  * the notice has to say that.
@@ -6081,11 +6128,21 @@ tell_unread(ClawtMailboxRouter *self, GPtrArray *unread)
 		g_autofree gchar *text = NULL;
 		g_autofree gchar *body = NULL;
 
-		/* Another notice's drain can have moved things on. */
-		if (!expired && (task == NULL || !clawt_task_is_finished(task)))
+		/*
+		 * Another notice's drain can have moved things on.  A lost
+		 * turn is told whether or not its task has ended: the ended
+		 * case uses the task's own key, below, and an open task is
+		 * named on no notice.
+		 */
+		if (entry->why != UNREAD_LOST && !expired &&
+		    (task == NULL || !clawt_task_is_finished(task)))
 			continue;
 
-		if (expired) {
+		if (entry->why == UNREAD_LOST && entry->task_id == NULL) {
+			if (entry->turn_key == NULL)
+				continue;
+			key = g_strdup(entry->turn_key);
+		} else if (expired) {
 			g_autoptr(GDateTime) now = g_date_time_new_from_unix_utc(
 				router_now(self));
 
@@ -6103,8 +6160,12 @@ tell_unread(ClawtMailboxRouter *self, GPtrArray *unread)
 			room = clawt_room_manager_get_direct(self->rooms, entry->from,
 			                                     entry->reader);
 
-		text = expired ? compose_expired(self, entry, day)
-		               : compose_ended(self, entry, task);
+		if (entry->why == UNREAD_LOST && entry->task_id == NULL)
+			text = compose_lost(entry);
+		else if (expired)
+			text = compose_expired(self, entry, day);
+		else
+			text = compose_ended(self, entry, task);
 		body = g_strdup_printf(
 			"[clawtilla] %s\n\nThis conversation is room '%s'; pass "
 			"turn_room: \"%s\" on any clawtilla tool you call while handling "
@@ -6153,7 +6214,152 @@ clawt_mailbox_router_tell_cut(ClawtMailboxRouter *self, const gchar *agent_id,
 			clawt_mailbox_item_get_task_id(item));
 
 		if (task != NULL && clawt_task_is_finished(task))
-			note_unread(self, unread, UNREAD_CUT, item, task, agent_id);
+			note_unread(self, unread, UNREAD_CUT, item, task, agent_id,
+			            NULL);
+	}
+
+	tell_unread(self, unread);
+}
+
+/* Wall clock, as the sweep's expiry delete uses it. */
+static gboolean
+item_is_expired(ClawtMailboxItem *item)
+{
+	gint64 at = clawt_mailbox_item_get_expires_at(item);
+
+	return at > 0 && at <= g_get_real_time() / G_USEC_PER_SEC;
+}
+
+/*
+ * Names the turn, not an ending of its task: the task may still be open.
+ * The id alone collides.  It lives in the reader's mailbox and this key
+ * is stored in the sender's, so two readers' turn 5 are one key.  A
+ * mailbox that is still loading also inserts an explicit id, 1<<40 or
+ * one past MAX(id), and that id can be inserted again once the row is
+ * gone: AUTOINCREMENT does not refuse an explicit id.  opened_at is the
+ * microsecond the row was written and is not reused with it.
+ */
+static gchar *
+lost_turn_key(const gchar *agent_id, ClawtTurnRecord *record)
+{
+	return g_strdup_printf("cut:%s:%" G_GINT64_FORMAT ":%" G_GINT64_FORMAT,
+		agent_id, record->id, record->opened_at);
+}
+
+/*
+ * One message of a turn that will not be run again.  Expired takes the
+ * expiry notice.  Still queued is not lost.  Work the task's new owner
+ * has is not told of.  A task that has ended takes the cut notice, whose
+ * key is that ending, so a drop of the same ending does not tell again.
+ */
+static void
+consider_lost_item(ClawtMailboxRouter *self, GPtrArray *unread,
+                   ClawtMailboxItem *item, const gchar *agent_id,
+                   const gchar *turn_key)
+{
+	const gchar *task_id = clawt_mailbox_item_get_task_id(item);
+	ClawtTask *task = task_id != NULL && self->tasks != NULL
+		? clawt_task_manager_get(self->tasks, task_id) : NULL;
+
+	if (item_is_expired(item)) {
+		note_unread(self, unread, UNREAD_EXPIRED, item, task, agent_id,
+			NULL);
+		return;
+	}
+
+	if (clawt_mailbox_item_get_state(item) != CLAWT_MAILBOX_ACKED)
+		return;
+
+	if (task != NULL &&
+	    clawt_mailbox_router_item_moved(item, task, agent_id))
+		return;
+
+	if (task != NULL && clawt_task_is_finished(task))
+		note_unread(self, unread, UNREAD_CUT, item, task, agent_id, NULL);
+	else
+		note_unread(self, unread, UNREAD_LOST, item, task, agent_id,
+			turn_key);
+}
+
+/*
+ * The messages a resume note carried.  The note's own sender is not
+ * told: the note is the daemon's voice over the carrier's name, and
+ * sender_is_told() refuses it.  The ids were stored when the note was
+ * posted (CLAWT_TURN_RESUME_OF_PREFIX).
+ */
+static void
+consider_resume_originals(ClawtMailboxRouter *self, ClawtMailbox *mailbox,
+                          GPtrArray *unread, ClawtMailboxItem *note,
+                          const gchar *agent_id, const gchar *turn_key)
+{
+	const gchar *key = clawt_mailbox_item_get_idempotency_key(note);
+	g_auto(GStrv) ids = NULL;
+	guint i;
+
+	if (key == NULL || !g_str_has_prefix(key, CLAWT_TURN_RESUME_OF_PREFIX))
+		return;
+
+	ids = g_strsplit(key + strlen(CLAWT_TURN_RESUME_OF_PREFIX), ",", -1);
+
+	for (i = 0; ids != NULL && ids[i] != NULL; i++) {
+		g_autoptr(ClawtMailboxItem) item = NULL;
+
+		if (ids[i][0] == '\0')
+			continue;
+
+		item = clawt_mailbox_get(mailbox, ids[i]);
+
+		if (item == NULL || clawt_mailbox_item_is_resume(item))
+			continue;
+
+		consider_lost_item(self, unread, item, agent_id, turn_key);
+	}
+}
+
+void
+clawt_mailbox_router_tell_lost(ClawtMailboxRouter *self,
+                               const gchar *agent_id, GPtrArray *records)
+{
+	ClawtAgent *agent;
+	ClawtMailbox *mailbox;
+	g_autoptr(GPtrArray) unread = g_ptr_array_new_with_free_func(unread_free);
+	guint i;
+
+	g_return_if_fail(CLAWT_IS_MAILBOX_ROUTER(self));
+	g_return_if_fail(agent_id != NULL);
+	g_return_if_fail(records != NULL);
+
+	agent = self->agents != NULL
+		? clawt_agent_manager_get(self->agents, agent_id) : NULL;
+	mailbox = agent != NULL ? clawt_agent_get_mailbox(agent) : NULL;
+
+	if (mailbox == NULL)
+		return;
+
+	for (i = 0; i < records->len; i++) {
+		ClawtTurnRecord *record = g_ptr_array_index(records, i);
+		g_autofree gchar *turn_key = NULL;
+		guint j;
+
+		if (record == NULL || record->items == NULL)
+			continue;
+
+		turn_key = lost_turn_key(agent_id, record);
+
+		for (j = 0; record->items[j] != NULL; j++) {
+			g_autoptr(ClawtMailboxItem) item = clawt_mailbox_get(mailbox,
+				record->items[j]);
+
+			if (item == NULL)
+				continue;
+
+			if (clawt_mailbox_item_is_resume(item))
+				consider_resume_originals(self, mailbox, unread, item,
+					agent_id, turn_key);
+			else
+				consider_lost_item(self, unread, item, agent_id,
+					turn_key);
+		}
 	}
 
 	tell_unread(self, unread);
@@ -6188,7 +6394,7 @@ tell_expired(ClawtMailboxRouter *self, GPtrArray *items)
 				continue;
 		}
 
-		note_unread(self, unread, UNREAD_EXPIRED, item, task, reader);
+		note_unread(self, unread, UNREAD_EXPIRED, item, task, reader, NULL);
 	}
 
 	tell_unread(self, unread);
@@ -6298,7 +6504,7 @@ drop_settled_assignee_items(ClawtMailboxRouter *self,
 			if (clawt_mailbox_drop(mailbox, item_id,
 			                       "the task has ended", &error))
 				note_unread(self, unread, UNREAD_DROPPED, item, task,
-				            agent_id);
+				            agent_id, NULL);
 			else
 				g_warning("mailbox %s: message %s stayed queued "
 				          "after its task ended: %s",
@@ -6830,7 +7036,7 @@ withdraw_moved(ClawtMailboxRouter *self, const gchar *agent_id,
 				taken++;
 				if (lost)
 					note_unread(self, unread, UNREAD_DROPPED, item, task,
-					            agent_id);
+					            agent_id, NULL);
 			} else
 				g_warning("mailbox %s: message %s stayed queued after its "
 				          "task was handed on: %s", agent_id, item_id,

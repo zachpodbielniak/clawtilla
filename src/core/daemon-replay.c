@@ -233,6 +233,43 @@ append_folded(
 }
 
 /*
+ * The messages a later cut of this note has to tell about (VENTURE
+ * #1161).  The note quotes a folded message and does not quote the
+ * carrier at all, and the turn it opens holds only the note, so the ids
+ * go on the note's existing idempotency key.  The items table already
+ * has that column; this is not a new one.
+ */
+static gchar *
+resume_of_key(ClawtTurnRecord *record, GPtrArray *folded_items)
+{
+	GString *key = g_string_new(CLAWT_TURN_RESUME_OF_PREFIX);
+	gboolean any = FALSE;
+	guint i;
+
+	for (i = 0; record->items != NULL && record->items[i] != NULL; i++) {
+		if (any)
+			g_string_append_c(key, ',');
+		g_string_append(key, record->items[i]);
+		any = TRUE;
+	}
+
+	for (i = 0; folded_items != NULL && i < folded_items->len; i++) {
+		ClawtMailboxItem *item = g_ptr_array_index(folded_items, i);
+		const gchar *id = clawt_mailbox_item_get_id(item);
+
+		if (id == NULL)
+			continue;
+
+		if (any)
+			g_string_append_c(key, ',');
+		g_string_append(key, id);
+		any = TRUE;
+	}
+
+	return g_string_free(key, FALSE);
+}
+
+/*
  * Posts the note that carries one resumed turn on, as a copy of the
  * delivery the turn was answering in everything but its text: the same
  * sender, room, task and model, so the turn's answer goes where the
@@ -337,6 +374,15 @@ post_resume_note(
 		clawt_mailbox_items_one_way_about(about,
 			clawt_mailbox_item_get_task_id(first)));
 	clawt_mailbox_item_set_replays(note, record->replays + 1);
+	/*
+	 * So a cut of the resumed turn can find these messages.  The note
+	 * is the only item that turn holds, and nothing else links it back.
+	 */
+	{
+		g_autofree gchar *of = resume_of_key(record, folded_items);
+
+		clawt_mailbox_item_set_idempotency_key(note, of);
+	}
 
 	id = clawt_mailbox_post(mailbox, note, &error);
 
@@ -461,6 +507,7 @@ settle(
 	ClawtMailbox *mailbox;
 	g_autoptr(GPtrArray) settled = NULL;
 	g_autoptr(GPtrArray) ended = NULL;
+	g_autoptr(GPtrArray) lost = NULL;
 	g_autoptr(GError) error = NULL;
 	guint redelivered = 0;
 	guint i;
@@ -476,6 +523,8 @@ settle(
 
 	ended = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)clawt_mailbox_item_free);
+	/* Not owned: the records belong to @settled. */
+	lost = g_ptr_array_new();
 	settled = clawt_mailbox_turn_recover_items(mailbox, replay, why,
 		judge_item, self, &error);
 
@@ -495,6 +544,17 @@ settle(
 		ClawtTurnRecord *record = g_ptr_array_index(settled, i);
 
 		gather_ended(self, mailbox, record, ended);
+
+		/*
+		 * Not resumed and not riding on one: those turns are carried
+		 * on.  An operator's stop is replay FALSE and is not told of.
+		 * What remains had acted outward, or was already a rerun, and
+		 * is not handed over again (VENTURE #1161).
+		 */
+		if (replay && !record->resumed && record->resumed_with == 0 &&
+			((record->outward != NULL && *record->outward != '\0') ||
+			 record->replays > 0))
+			g_ptr_array_add(lost, record);
 
 		if (record->resumed) {
 			g_autoptr(GPtrArray) folded = g_ptr_array_new();
@@ -570,8 +630,11 @@ settle(
 	 * Last, with every record settled and this agent's mail handed over:
 	 * telling somebody drains each mailbox of the room it is told in.
 	 */
-	if (self->router != NULL)
+	if (self->router != NULL) {
 		clawt_mailbox_router_tell_cut(self->router, agent_id, ended);
+		if (lost->len > 0)
+			clawt_mailbox_router_tell_lost(self->router, agent_id, lost);
+	}
 
 	return redelivered;
 }

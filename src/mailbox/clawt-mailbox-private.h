@@ -273,6 +273,38 @@ void clawt_mailbox_router_tell_cut(ClawtMailboxRouter *self,
                                    GPtrArray          *items);
 
 /*
+ * The idempotency key on the note that carries a resumed turn
+ * (post_resume_note(), VENTURE #1161).  That note does not hold the
+ * carrier's text, and the turn it opens names only the note, so a later
+ * cut reads this key for the messages that were lost.  The items table
+ * already has the column: resume:<id>[,<id>...]
+ */
+#define CLAWT_TURN_RESUME_OF_PREFIX "resume:"
+
+/*
+ * clawt_mailbox_router_tell_lost:
+ * @self: a #ClawtMailboxRouter
+ * @agent_id: the agent whose turn was cut
+ * @records: (element-type ClawtTurnRecord): the turns that will not be
+ *   run again because they had acted outside the fleet, or were already
+ *   a rerun.  Not owned
+ *
+ * Tells each agent of this fleet that wrote a message of one of
+ * @records, once for that turn and that sender (VENTURE #1161).  A
+ * message about a task that has ended takes the notice
+ * clawt_mailbox_router_tell_cut() sends, so the two are never both
+ * queued.  One that has expired takes the expiry notice.  A resumed
+ * turn's record holds only the resume note; the messages it carried are
+ * read back from the note's idempotency key.
+ *
+ * It sends, which drains mailboxes: not to be called halfway through
+ * anything that reads them, and only once every record is settled.
+ */
+void clawt_mailbox_router_tell_lost(ClawtMailboxRouter *self,
+                                    const gchar        *agent_id,
+                                    GPtrArray          *records);
+
+/*
  * clawt_mailbox_router_item_is_over:
  * @item: a message to @agent_id
  * @task: the task it names
